@@ -35,6 +35,17 @@ jobs:
       - name: Flutter version
         run: flutter --version
 
+      - name: Android SDK components
+        run: |
+          yes | flutter doctor --android-licenses > /dev/null 2>&1 || true
+          SDKMANAGER=$(find "$ANDROID_HOME/cmdline-tools" -name sdkmanager -type f | head -1)
+          echo "sdkmanager: $SDKMANAGER"
+          yes | "$SDKMANAGER" --licenses > /dev/null 2>&1 || true
+          "$SDKMANAGER" "platforms;android-36" "build-tools;36.0.0" "ndk;28.2.13676358"
+
+      - name: Flutter doctor
+        run: flutter doctor -v || true
+
       - name: Get dependencies
         run: flutter pub get
 
@@ -42,7 +53,15 @@ jobs:
         run: flutter analyze --no-fatal-infos --no-fatal-warnings lib test
 
       - name: Build APK (release, debug-signed fallback)
-        run: flutter build apk --release --target-platform android-arm,android-arm64
+        run: |
+          set -o pipefail
+          flutter build apk --release --target-platform android-arm,android-arm64 2>&1 | tee build.log || {
+            echo "::group::Build failure tail"
+            tail -n 120 build.log
+            echo "::endgroup::"
+            tail -n 40 build.log | sed 's/%/%25/g' | while IFS= read -r line; do echo "::error::$line"; done
+            exit 1
+          }
 
       - name: Rename APK
         id: apk
