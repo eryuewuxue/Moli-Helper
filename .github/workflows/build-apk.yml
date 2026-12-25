@@ -70,14 +70,14 @@ jobs:
           base_code=$(sed -n 's/^version: .*+\([0-9][0-9]*\)$/\1/p' pubspec.yaml)
           if [[ -z "$base_code" ]]; then echo "Cannot read source build number"; exit 1; fi
           # 预发行 APK 的 versionName 使用独立的 0.0.N 编号；versionCode 随预览序号递增，
-          # 便于已经安装旧预发行构建的测试用户升级。它与正式版签名不同，不可互相覆盖。
+          # 便于已经安装旧预发行构建的测试用户升级。
           build_number=$((base_code + next))
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "tag=v$version" >> "$GITHUB_OUTPUT"
           echo "build_number=$build_number" >> "$GITHUB_OUTPUT"
           echo "Prerelease ${version} (build ${build_number}); previous patch: ${max}"
 
-      - name: Build APK (release, debug-signed fallback)
+      - name: Build prerelease APK
         run: |
           set -o pipefail
           flutter build apk --release --target-platform android-arm,android-arm64 \
@@ -120,7 +120,7 @@ jobs:
           body: |
             预发行版本：**${{ steps.version.outputs.version }}**（自动构建，不是正式版）
 
-            本 APK 由 GitHub Actions 自动构建，使用 Android debug 签名；不能覆盖正式签名版安装。
+            本 APK 由 GitHub Actions 自动构建，属于提前试用版本。
             预发行编号从 0.0.1 起，每个新预发行递增 0.0.1；正式版版本号由项目维护者决定，不会由本工作流生成。
 
             提交：${{ github.sha }}
