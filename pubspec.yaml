@@ -1,0 +1,51 @@
+name: moli_reader
+description: "茉莉 · 本地优先的跨端阅读器"
+publish_to: 'none'
+version: 1.1.0+110
+
+environment:
+  sdk: ^3.14.4
+
+dependencies:
+  flutter:
+    sdk: flutter
+  flutter_localizations:
+    sdk: flutter
+  provider: ^6.1.6
+  drift: ^2.36.0
+  drift_flutter: ^0.3.1
+  archive: ^4.7.1
+  html: ^0.15.8
+  xml: ^7.2.0
+  file_selector: ^1.1.0
+  crypto: ^3.0.8
+  fast_gbk: ^1.0.0
+  path: ^1.9.1
+  path_provider: ^2.1.5
+  flutter_svg: ^2.6.0
+  brotli: ^1.1.0
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  flutter_lints: ^6.0.0
+  drift_dev: ^2.36.0
+  build_runner: ^2.17.2
+
+flutter:
+  uses-material-design: true
+  # Only files actually loaded at runtime; brand source artwork and
+  # launcher-icon masters are not bundled (icons are pre-generated
+  # under android/app/src/main/res).
+  assets:
+    - assets/samples/茉莉与旧书页.txt
+    - assets/brand/moli_mark.png
+  fonts:
+    # Only the serif reading face is bundled; UI/reading sans use the
+    # platform system font stack (see MoliType.sansFamily).
+    # NotoSerifSC-VF.ttf is axis-trimmed to wght 400-800 (the weights the
+    # app uses; original w200-900 backup kept outside the project).
+    # Regenerate: fontTools varLib.instancer wght=(400,800).
+    - family: Noto Serif SC
+      fonts:
+        - asset: assets/fonts/NotoSerifSC-VF.ttf

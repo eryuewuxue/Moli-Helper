@@ -1,0 +1,2423 @@
+import 'dart:async';
+import 'dart:math' as math;
+
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import 'package:provider/provider.dart';
+
+import '../../core/app_theme.dart';
+import '../../data/library_repository.dart';
+import '../../import/import_service.dart';
+import '../../import/incoming_save_flow.dart';
+import '../../widgets/book_cover.dart';
+import '../../widgets/edge_blur_band.dart';
+import '../../widgets/floating_button.dart';
+import '../../widgets/moli_bottom_bar.dart';
+import '../../widgets/moli_mark.dart';
+import '../../widgets/moli_sheet.dart';
+import '../../widgets/moli_snackbar.dart';
+import '../reader/reader_screen.dart';
+import '../sources/source_entry.dart';
+import 'book_detail_screen.dart';
+import 'book_file_picker.dart';
+import 'library_controller.dart';
+import 'settings_screen.dart';
+import 'shelf_search_screen.dart';
+import 'shelf_tools.dart';
+import 'stats_screen.dart';
+import 'user_error.dart';
+import '../../widgets/moli_page_route.dart';
+
+class LibraryScreen extends StatefulWidget {
+  const LibraryScreen({super.key});
+
+  @override
+  State<LibraryScreen> createState() => _LibraryScreenState();
+}
+
+class _LibraryScreenState extends State<LibraryScreen> {
+  final _scrollController = ScrollController();
+
+  /// The stats root page's scroller, owned here so re-tapping
+  /// the selected 统计 tab scrolls it to the top (the shelf
+  /// pattern above).
+  final _statsScrollController = ScrollController();
+  final _searchController = TextEditingController();
+
+  /// True while the shelf is scrolling (drag or ballistic). The
+  /// edge blur bands drop their BackdropFilters then (1.0.14 heat
+  /// audit): four backdrop passes (2 bands x 2 layers, sigma
+  /// 16/40 over ~260dp of full-width shelf) re-blurring on every
+  /// scroll frame is the shell's main GPU/heat cost, exactly as
+  /// the reader already suspends its bands while a page slides
+  /// (1.0.13). The tint gradient alone keeps the edge melt while
+  /// scrolling; blur returns [_blurReturnDelay] after the scroll
+  /// settles. A notifier, not setState, so scroll start/end
+  /// rebuilds only the two bands, never the grid.
+  final _shelfScrolling = ValueNotifier<bool>(false);
+  Timer? _blurReturnTimer;
+  static const _blurReturnDelay = Duration(milliseconds: 140);
+
+  /// Scroll-driven floating search button (1.1.0). The top title row
+  /// (with its round search button) scrolls away with the shelf, so
+  /// once it is out of sight a round search button rises above the
+  /// bottom-right + FAB; it retracts again near the top. A notifier,
+  /// not setState, so crossing the threshold rebuilds only the button.
+  final _floatingSearchVisible = ValueNotifier<bool>(false);
+
+  /// Scroll offset at which the floating search appears: the header
+  /// row ends at insets.top + 74 (sliver padding) + 4 (row padding)
+  /// + 42 (round action) = insets.top + 120, so at this offset the
+  /// round search button has fully left the viewport.
+  static const _floatingSearchShowAfter = 120.0;
+
+  /// Hide threshold, 32dp earlier than the show threshold: a small
+  /// scroll jitter around the boundary must not flicker the button.
+  static const _floatingSearchHideBefore = 88.0;
+
+  /// True while a pushed page/sheet/dialog is transitioning over
+  /// the shell (push entrance, pop exit, predictive-back preview
+  /// and its cancel rebound — all drive this root route's
+  /// secondary animation; the primary covers the shell's own
+  /// entrance). The shelf bands drop their BackdropFilters for
+  /// exactly that window (1.0.16 integration): the shelf is
+  /// being scaled/shifted/faded by the framework transition, so
+  /// resident backdrop passes would re-blur on every transition
+  /// frame for a page nobody can read yet — the same cost the
+  /// scroll suspension already removes. Settled states keep
+  /// blur: uncovered at rest, and covered by a settled
+  /// non-opaque sheet/dialog (visible around the card, static,
+  /// so the passes cost nothing per frame). A notifier, not
+  /// setState, so transition start/end rebuilds only the two
+  /// bands, never the grid.
+  final _routeTransitioning = ValueNotifier<bool>(false);
+
+  /// Scroll + route-transition blur gate for the shelf bands,
+  /// merged once so the bands' [ListenableBuilder]s never churn
+  /// subscriptions across rebuilds.
+  late final Listenable _blurGate = Listenable.merge([
+    _shelfScrolling,
+    _routeTransitioning,
+  ]);
+  Animation<double>? _routeAnimation;
+  Animation<double>? _routeSecondaryAnimation;
+
+  void _onRouteAnimation() {
+    bool animating(Animation<double>? animation) =>
+        animation != null &&
+        (animation.status == AnimationStatus.forward ||
+            animation.status == AnimationStatus.reverse);
+    _routeTransitioning.value =
+        animating(_routeAnimation) || animating(_routeSecondaryAnimation);
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final route = ModalRoute.of(context);
+    final animation = route?.animation;
+    final secondary = route?.secondaryAnimation;
+    if (!identical(animation, _routeAnimation) ||
+        !identical(secondary, _routeSecondaryAnimation)) {
+      _routeAnimation?.removeListener(_onRouteAnimation);
+      _routeSecondaryAnimation?.removeListener(_onRouteAnimation);
+      _routeAnimation = animation;
+      _routeSecondaryAnimation = secondary;
+      _routeAnimation?.addListener(_onRouteAnimation);
+      _routeSecondaryAnimation?.addListener(_onRouteAnimation);
+      _onRouteAnimation();
+    }
+  }
+
+  bool _onShelfScroll(ScrollNotification notification) {
+    if (notification is ScrollStartNotification) {
+      _blurReturnTimer?.cancel();
+      _shelfScrolling.value = true;
+    } else if (notification is ScrollEndNotification) {
+      _blurReturnTimer?.cancel();
+      _blurReturnTimer = Timer(_blurReturnDelay, () {
+        if (mounted) _shelfScrolling.value = false;
+      });
+    }
+    return false; // observe only; never consume the notification
+  }
+
+  /// Keep the floating search button in sync with the shelf scroll
+  /// offset (hysteresis so it cannot chatter at the boundary).
+  void _onShelfScrollMetrics() {
+    if (!mounted || !_scrollController.hasClients) return;
+    final topInset = MediaQuery.paddingOf(context).top;
+    final offset = _scrollController.offset;
+    final wasVisible = _floatingSearchVisible.value;
+    final visible = wasVisible
+        ? offset > topInset + _floatingSearchHideBefore
+        : offset >= topInset + _floatingSearchShowAfter;
+    if (visible != wasVisible) _floatingSearchVisible.value = visible;
+  }
+
+  /// Root tab: 0 = 书架， 1 = 统计， 2 = 设置 (1.0.16; statistics
+  /// was a settings card before). All pages stay mounted under
+  /// one always-visible bottom bar (1.0.6) — stats and settings
+  /// are sibling root pages, not pushed routes, so shelf
+  /// scroll/search state survives a round trip. 1.0.9 cross-fades
+  /// between them (see _buildRootPages).
+  int _tab = 0;
+
+  /// Tab whose fade has settled; the other page goes Offstage
+  /// only then, so at rest the inactive page is truly offstage
+  /// (no paint, no semantics, no finders) — IndexedStack's
+  /// resting semantics, with both pages kept mounted so shelf
+  /// scroll/search and settings state survive the switch.
+  int _settledTab = 0;
+
+  void _switchTab(int tab) {
+    if (tab == _tab) return;
+    setState(() => _tab = tab);
+  }
+
+  @override
+  void initState() {
+    super.initState();
+    _scrollController.addListener(_onShelfScrollMetrics);
+    WidgetsBinding.instance.addPostFrameCallback((_) async {
+      if (!mounted) return;
+      final controller = context.read<LibraryController>();
+      await controller.init();
+      // Disposed during init: never register the static native
+      // listeners (they have no cancel API and would pin this
+      // State's closures for the process lifetime).
+      if (!mounted) return;
+      // Files opened/shared from other apps: hot-start pushes plus
+      // anything held pending through cold start / welcome flow.
+      IncomingFiles.listen(_handleIncomingFiles);
+      // Third-party save fallback outcomes (cancel/failure) get an
+      // in-page message on top of the native toast.
+      IncomingSaveFlow.listen(_handleIncomingSaveEvent);
+      final pending = await IncomingFiles.takePending();
+      if ((pending.files.isNotEmpty || pending.failures.isNotEmpty) &&
+          mounted) {
+        await _handleIncomingFiles(pending);
+      }
+    });
+  }
+
+  // No scroll listener (1.0.11 frame audit): the old _scrolled
+  // flag was passed to the floating header, which never read it,
+  // so crossing the scroll threshold rebuilt the whole shell
+  // (grid + settings + bottom bar) for nothing.
+
+  @override
+  void dispose() {
+    _routeAnimation?.removeListener(_onRouteAnimation);
+    _routeSecondaryAnimation?.removeListener(_onRouteAnimation);
+    _routeTransitioning.dispose();
+    _blurReturnTimer?.cancel();
+    _shelfScrolling.dispose();
+    _floatingSearchVisible.dispose();
+    _scrollController.dispose();
+    _statsScrollController.dispose();
+    _searchController.dispose();
+    super.dispose();
+  }
+
+  /// A book handed over from another app: import it (dedupe and
+  /// limits reuse the normal pipeline), then open it — the user
+  /// tapped the file to read it. Duplicates open the shelf copy with
+  /// a clear message instead of importing twice.
+
+  void _handleIncomingSaveEvent(IncomingSaveEvent event) {
+    if (!mounted) return;
+    final name = event.name.isEmpty ? '该文件' : '《${event.name}》';
+    final message = switch (event.kind) {
+      IncomingSaveEventKind.saved => null, // import announce follows
+      IncomingSaveEventKind.cancelled => '已取消保存$name，未导入。',
+      IncomingSaveEventKind.failed => sanitizeUserMessage(
+        event.message,
+        '保存$name 失败，未导入，请重新打开该文件重试。',
+      ),
+    };
+    if (message == null) return;
+    showMoliSnackBar(context, message);
+  }
+
+  Future<void> _handleIncomingFiles(PickedBookBatch batch) async {
+    if (!mounted || (batch.files.isEmpty && batch.failures.isEmpty)) {
+      return;
+    }
+    final controller = context.read<LibraryController>();
+    // No one-shot toast here: the shell's persistent import
+    // progress capsule （正在导入 i/n, touch-transparent) covers
+    // the whole import, however long a book takes (1.0.9).
+    final outcomes = await controller.importNativeFiles(
+      batch.files,
+      failures: batch.failures,
+    );
+    if (!mounted) return;
+    hideMoliSnackBar(context);
+    if (outcomes.length == 1) {
+      final outcome = outcomes.single;
+      if (outcome.status == ImportStatus.imported && outcome.bookId != null) {
+        final item = controller.allItems
+            .where((e) => e.book.id == outcome.bookId)
+            .firstOrNull;
+        if (item != null) {
+          await _openReader(item);
+          return;
+        }
+      }
+      if (outcome.status == ImportStatus.duplicate) {
+        final item = controller.allItems
+            .where((e) => e.book.title == outcome.title)
+            .firstOrNull;
+        _announceOutcomes(outcomes);
+        if (item != null) await _openReader(item);
+        return;
+      }
+    }
+    _announceOutcomes(outcomes);
+  }
+
+  Future<void> _importLocal() async {
+    final controller = context.read<LibraryController>();
+    final outcomes = await controller.pickAndImport();
+    if (!mounted) return;
+    _announceOutcomes(outcomes);
+  }
+
+  /// The + FAB no longer imports files directly: it first offers the
+  /// two entry points (1.1.0) — a local file, or a book source.
+  Future<void> _openImportMenu() async {
+    final choice = await showMoliSheet<_ShelfImportChoice>(
+      context: context,
+      builder: (_) => const _ShelfImportSheet(),
+    );
+    if (!mounted || choice == null) return;
+    if (choice == _ShelfImportChoice.file) {
+      await _importLocal();
+    } else {
+      await openBookSourceImport(context);
+    }
+  }
+
+  Future<void> _importSample() async {
+    final controller = context.read<LibraryController>();
+    final outcomes = await controller.importSample();
+    if (!mounted) return;
+    _announceOutcomes(outcomes);
+  }
+
+  void _announceOutcomes(List<ImportOutcome> outcomes) {
+    if (outcomes.isEmpty) return; // file picker was cancelled
+    String message;
+    final imported = outcomes
+        .where((o) => o.status == ImportStatus.imported)
+        .toList();
+    final failed = outcomes
+        .where((o) => o.status == ImportStatus.failed)
+        .toList();
+    final duplicates = outcomes
+        .where((o) => o.status == ImportStatus.duplicate)
+        .toList();
+    if (imported.length == 1 && outcomes.length == 1) {
+      message = '已把《${imported.first.title}》放上书架';
+    } else if (imported.isNotEmpty) {
+      final rest = [
+        if (duplicates.isNotEmpty) '${duplicates.length} 本已在书架',
+        if (failed.isNotEmpty)
+          '${failed.length} 本失败：${sanitizeUserMessage(failed.first.message, '文件无法导入，请确认文件完整后重试')}',
+      ];
+      message =
+          '已导入 ${imported.length} 本${rest.isEmpty ? '' : '，${rest.join('，')}'}';
+    } else if (duplicates.isNotEmpty) {
+      message = '《${duplicates.first.title}》已经在书架上了';
+    } else {
+      message = failed.isEmpty
+          ? '没有可导入的书籍'
+          : sanitizeUserMessage(failed.first.message, '导入失败，请确认文件完整后重试。');
+    }
+    showMoliSnackBar(context, message);
+  }
+
+  Future<void> _openReader(BookShelfItem item) async {
+    final controller = context.read<LibraryController>();
+    // An import toast must not linger over the reader's first page.
+    hideMoliSnackBar(context);
+    final route = MoliPageRoute<void>(
+      // Cover bytes are not passed: the reader never displays them,
+      // and holding the original artwork for the whole reading
+      // session wastes memory (1.0.5 audit).
+      builder: (_) => ReaderScreen(
+        book: item.book,
+        repository: controller.repository,
+        onReselectSource: () => controller.rebindBookSource(item.book.id),
+      ),
+    );
+    // Plain push always (1.0.17): from the detail page the
+    // detail route stays under the reader, so back returns to
+    // the detail page (the 1.0.14 pushReplacement landed back
+    // on the shelf — user feedback). One framework entrance
+    // over the detail page; no pop-then-push triple transition.
+    await Navigator.of(context).push(route);
+    if (!mounted) return;
+    await controller.reload();
+  }
+
+  /// Detail page entry (1.0.10): long-pressing a book. A plain tap
+  /// anywhere on the book opens the reader directly; every book
+  /// action lives behind the detail page's top-right 功能收纳键.
+  /// Pushed as a plain [MaterialPageRoute] like every page, so
+  /// enter / pop / predictive-back use the one framework
+  /// transition from the theme.
+  Future<void> _openDetail(BookShelfItem item) async {
+    final deleted = await Navigator.of(context).push<bool>(
+      MoliPageRoute<bool>(
+        builder: (_) => BookDetailScreen(
+          bookId: item.book.id,
+          onRead: (fresh) => _openReader(fresh),
+        ),
+      ),
+    );
+    if (!mounted) return;
+    if (deleted == true) {
+      showMoliSnackBar(context, '已移除《${item.book.title}》');
+    }
+    await context.read<LibraryController>().reload();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final controller = context.watch<LibraryController>();
+    final scheme = Theme.of(context).colorScheme;
+    // No AnnotatedRegion here (1.0.14 dedup): app.dart's builder
+    // already annotates the whole app with the same overlay
+    // style from the effective appearance.
+    // Iron rule (1.0.11): one back, done — from any root
+    // page. No PopScope veto: back on 统计/设置 exits the app
+    // exactly like back on 书架 (the old settings->shelf->exit
+    // two-step is gone); the bottom bar switches roots.
+    return Scaffold(
+      backgroundColor: scheme.surface,
+      body: Stack(
+        children: [
+          _buildRootPages(context, controller),
+          if (controller.importProgress != null)
+            _ImportProgressCapsule(progress: controller.importProgress!),
+          Positioned(
+            left: 0,
+            right: 0,
+            bottom: 0,
+            child: RepaintBoundary(
+              child: MoliBottomBar(
+                // Three root pages （书架/统计/设置）: keep the
+                // capsule compact and centred rather than full
+                // width. Global highlights/bookmarks live in 设置.
+                maxWidth: MoliSpace.rootBarMaxWidth,
+                items: [
+                  MoliBottomBarItem(
+                    icon: _tab == 0
+                        ? Icons.account_circle_rounded
+                        : Icons.account_circle_outlined,
+                    label: '我的',
+                    selected: _tab == 0,
+                    onTap: () {
+                      if (_tab != 0) {
+                        _switchTab(0);
+                      } else if (_scrollController.hasClients) {
+                        _scrollController.animateTo(
+                          0,
+                          duration: MoliMotion.normal,
+                          curve: MoliMotion.curve,
+                        );
+                      }
+                    },
+                  ),
+                  MoliBottomBarItem(
+                    icon: _tab == 1
+                        ? Icons.insights_rounded
+                        : Icons.insights_outlined,
+                    label: '统计',
+                    selected: _tab == 1,
+                    onTap: () {
+                      if (_tab != 1) {
+                        _switchTab(1);
+                      } else if (_statsScrollController.hasClients) {
+                        _statsScrollController.animateTo(
+                          0,
+                          duration: MoliMotion.normal,
+                          curve: MoliMotion.curve,
+                        );
+                      }
+                    },
+                  ),
+                  MoliBottomBarItem(
+                    icon: _tab == 2
+                        ? Icons.settings_rounded
+                        : Icons.settings_outlined,
+                    label: '设置',
+                    selected: _tab == 2,
+                    onTap: () => _switchTab(2),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  /// The three sibling root pages （书架/统计/设置）, fading on switch.
+  ///
+  /// 1.0.10 ghost fix + unified transition: the old simultaneous
+  /// 250ms cross-fade let the shelf's continue card and sort
+  /// toolbar show through the half-transparent settings page
+  /// (double-exposure 重影）, and its timing matched nothing else
+  /// in the app. Root pages are siblings, not routes, so they
+  /// cannot run the route transition itself; they now mirror the
+  /// framework FadeForwards timing every pushed page uses — the
+  /// outgoing page fades out over the first quarter
+  /// ([MoliMotion.rootSwitchOut]) while the incoming page fades
+  /// in over the full [MoliMotion.pageTransition] on the same
+  /// framework curve, over the opaque surface backing below.
+  /// By the time the incoming page is half visible the outgoing
+  /// one is already gone, so nothing ghosts; the fixed toolbar /
+  /// continue card never slide with the tab, they simply fade
+  /// with their own page, clipped to it.
+  ///
+  /// All pages stay mounted (state preservation), pointer /
+  /// semantics / focus of the inactive pages are excluded
+  /// immediately, and they go Offstage once the fade settles.
+  Widget _buildRootPages(BuildContext context, LibraryController controller) {
+    final scheme = Theme.of(context).colorScheme;
+    return ColoredBox(
+      // Opaque backing, like FadeForwards' backgroundColor layer:
+      // mid-fade you see surface, never the other page.
+      color: scheme.surface,
+      child: Stack(
+        children: [
+          _rootPage(
+            0,
+            KeyedSubtree(
+              key: const ValueKey('root-shelf'),
+              child: _buildShelf(context, controller),
+            ),
+          ),
+          _rootPage(
+            1,
+            // Route-transition gate (1.0.16): a pushed page/sheet
+            // covering the stats root suspends its bands for the
+            // transition window, same as the shelf bands.
+            ListenableBuilder(
+              listenable: _routeTransitioning,
+              builder: (context, _) => StatsScreen(
+                key: const ValueKey('root-stats'),
+                active: _tab == 1,
+                // Blur only at rest on the settled stats root,
+                // exactly as the shelf bands gate on tab 0.
+                blurEnabled:
+                    _tab == 1 && _settledTab == 1 && !_routeTransitioning.value,
+                repository: controller.repository,
+                scrollController: _statsScrollController,
+                onGoShelf: () => _switchTab(0),
+              ),
+            ),
+          ),
+          _rootPage(
+            2,
+            SettingsScreen(
+              key: const ValueKey('root-settings'),
+              active: _tab == 2,
+              repository: controller.repository,
+              onDataChanged: () => controller.reload(),
+              legacyCopies: controller.legacyKeptEpubCopies,
+              onRebind: controller.rebindBookSource,
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _rootPage(int index, Widget child) {
+    final active = _tab == index;
+    return Positioned.fill(
+      child: Offstage(
+        // At rest only the settled page is onstage; mid-fade both
+        // are, with the outgoing one gone in the first quarter.
+        offstage: !active && _settledTab == _tab,
+        child: IgnorePointer(
+          ignoring: !active,
+          child: ExcludeSemantics(
+            excluding: !active,
+            child: ExcludeFocus(
+              excluding: !active,
+              child: AnimatedOpacity(
+                opacity: active ? 1 : 0,
+                // Incoming: full unified page-transition duration.
+                // Outgoing: first quarter only (FadeForwards'
+                // fade-out interval), so it cannot ghost through.
+                duration: active
+                    ? MoliMotion.rootSwitchIn
+                    : MoliMotion.rootSwitchOut,
+                curve: MoliMotion.rootSwitchCurve,
+                onEnd: () {
+                  if (mounted && _tab == index && _settledTab != index) {
+                    setState(() => _settledTab = index);
+                  }
+                },
+                child: TickerMode(
+                  enabled: active,
+                  child: RepaintBoundary(child: child),
+                ),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  void _openShelfSearch(BuildContext context) {
+    FocusManager.instance.primaryFocus?.unfocus();
+    Navigator.of(context)
+        .push(MoliPageRoute<void>(builder: (_) => const ShelfSearchScreen()));
+  }
+
+  Future<void> _openShelfTools(
+    BuildContext context,
+    LibraryController controller,
+  ) async {
+    await showShelfToolsSheet(
+      context: context,
+      controller: controller,
+      onDetail: (item) {
+        if (mounted) _openDetail(item);
+      },
+    );
+  }
+
+  /// The shelf root page. The bottom bar is owned by the shell
+  /// (see [build]) so it stays visible over settings too.
+  Widget _buildShelf(BuildContext context, LibraryController controller) {
+    final scheme = Theme.of(context).colorScheme;
+    final all = controller.allItems;
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    return Stack(
+      children: [
+        const Positioned.fill(child: ExcludeSemantics(child: _ShelfBackdrop())),
+        LayoutBuilder(
+          builder: (context, constraints) {
+            final insets = MediaQuery.paddingOf(context);
+            final width = constraints.maxWidth;
+            final side = width >= 1100
+                ? 36.0
+                : width >= 700
+                ? 30.0
+                : 18.0;
+            final contentWidth = math.min(width - side * 2, 1180.0);
+            final horizontal = (width - contentWidth) / 2;
+            return Stack(
+              children: [
+                NotificationListener<ScrollNotification>(
+                  onNotification: _onShelfScroll,
+                  child: CustomScrollView(
+                    controller: _scrollController,
+                    // Platform physics via MoliScrollBehavior
+                    // (Android clamping+stretch, iOS bouncing).
+                    // AlwaysScrollable keeps overscroll available
+                    // on a short shelf.
+                    physics: const AlwaysScrollableScrollPhysics(),
+                    slivers: [
+                      SliverPadding(
+                        padding: EdgeInsets.fromLTRB(
+                          horizontal,
+                          insets.top + 74,
+                          horizontal,
+                          insets.bottom + MoliSpace.bottomBarClearance,
+                        ),
+                        sliver: SliverMainAxisGroup(
+                          slivers: [
+                            SliverToBoxAdapter(
+                              child: Padding(
+                                padding: const EdgeInsets.only(
+                                  top: 4,
+                                  bottom: 8,
+                                ),
+                                child: Row(
+                                  children: [
+                                    Expanded(
+                                      child: Semantics(
+                                        header: true,
+                                        child: Text(
+                                          '我的书架',
+                                          style: MoliType.serif(
+                                            fontSize: width < 560 ? 31 : 36,
+                                            fontWeight: FontWeight.w700,
+                                            height: 1.2,
+                                            letterSpacing: 1.2,
+                                            color: scheme.onSurface,
+                                          ),
+                                        ),
+                                      ),
+                                    ),
+                                    ShelfRoundAction(
+                                      tooltip: '搜索',
+                                      icon: Icons.search_rounded,
+                                      onTap: () => _openShelfSearch(context),
+                                    ),
+                                    const SizedBox(width: 8),
+                                    ShelfRoundAction(
+                                      tooltip: '书架工具',
+                                      icon: Icons.widgets_rounded,
+                                      onTap: () =>
+                                          _openShelfTools(context, controller),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            ),
+                            if (controller.loading && all.isEmpty)
+                              const SliverToBoxAdapter(child: _LoadingView())
+                            else if (controller.loadError != null &&
+                                all.isEmpty)
+                              SliverToBoxAdapter(
+                                child: _ErrorView(
+                                  message: controller.loadError!,
+                                  onRetry: () =>
+                                      controller.reload(showSpinner: true),
+                                ),
+                              )
+                            else if (all.isEmpty)
+                              SliverToBoxAdapter(
+                                child: _EmptyShelf(
+                                  importing: controller.importing,
+                                  onImport: _importLocal,
+                                  onSample: _importSample,
+                                ),
+                              )
+                            else ...[
+                              if (controller.continueItem case final cont?)
+                                SliverToBoxAdapter(
+                                  child: Padding(
+                                    padding: const EdgeInsets.only(top: 18),
+                                    child: RepaintBoundary(
+                                      child: _ContinueCard(
+                                        item: cont,
+                                        chapterTitle:
+                                            controller.continueChapterTitle,
+                                        coverBytes: controller.coverFor(cont),
+                                        onTap: () => _openReader(cont),
+                                        onLongPress: () => _openDetail(cont),
+                                      ),
+                                    ),
+                                  ),
+                                ),
+                              SliverToBoxAdapter(
+                                child: Padding(
+                                  padding: const EdgeInsets.only(top: 18),
+                                  child: RepaintBoundary(
+                                    child: ShelfControls(
+                                      controller: controller,
+                                    ),
+                                  ),
+                                ),
+                              ),
+                              if (controller.visibleItems.isEmpty)
+                                SliverToBoxAdapter(
+                                  child: _NoResults(
+                                    query: controller.query,
+                                    onClear: () {
+                                      _searchController.clear();
+                                      controller.setQuery('');
+                                      controller.setFilter(ShelfFilter.all);
+                                    },
+                                  ),
+                                )
+                              else if (controller.layout == ShelfLayout.list)
+                                _ShelfList(
+                                  items: controller.visibleItems,
+                                  coverFor: controller.coverFor,
+                                  isPinned: controller.isPinned,
+                                  onOpen: _openReader,
+                                  onDetail: _openDetail,
+                                )
+                              else
+                                _ShelfGrid(
+                                  items: controller.visibleItems,
+                                  coverFor: controller.coverFor,
+                                  isPinned: controller.isPinned,
+                                  onOpen: _openReader,
+                                  onDetail: _openDetail,
+                                ),
+                            ],
+                          ],
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+                // Edge-to-edge background blur bands: shelf content
+                // scrolls underneath both, fading at the screen edges.
+                // The floating header itself is solid (no blur).
+                // Blur only at rest on the settled shelf root
+                // (1.0.14): not while scrolling (see
+                // _shelfScrolling), not during the root-page
+                // fade, when the whole shelf is an opacity layer
+                // and the bands would re-blur every fade frame,
+                // and not while a pushed page/sheet/dialog is
+                // transitioning over the shell (1.0.16, see
+                // _routeTransitioning).
+                Positioned(
+                  top: 0,
+                  left: 0,
+                  right: 0,
+                  height: insets.top + 150,
+                  child: ListenableBuilder(
+                    listenable: _blurGate,
+                    builder: (context, _) => EdgeBlurBand(
+                      fromTop: true,
+                      tint: scheme.surface,
+                      isDark: isDark,
+                      blurEnabled:
+                          !_shelfScrolling.value &&
+                          !_routeTransitioning.value &&
+                          _tab == 0 &&
+                          _settledTab == 0,
+                    ),
+                  ),
+                ),
+                Positioned(
+                  left: 0,
+                  right: 0,
+                  bottom: 0,
+                  height: insets.bottom + 110,
+                  child: ListenableBuilder(
+                    listenable: _blurGate,
+                    builder: (context, _) => EdgeBlurBand(
+                      fromTop: false,
+                      tint: scheme.surface,
+                      isDark: isDark,
+                      blurEnabled:
+                          !_shelfScrolling.value &&
+                          !_routeTransitioning.value &&
+                          _tab == 0 &&
+                          _settledTab == 0,
+                    ),
+                  ),
+                ),
+                Positioned(
+                  // Floating search (1.1.0): appears only once the top
+                  // title row has scrolled out, directly above the +
+                  // FAB and right-aligned with it (both centres line up:
+                  // FAB is 56 wide, this is 48 wide, hence the +4), 12dp
+                  // above the FAB's top edge (112 + 56 + 12 = 180).
+                  right: math.max(horizontal, 18.0) + 4,
+                  bottom: insets.bottom + 180,
+                  child: ValueListenableBuilder<bool>(
+                    valueListenable: _floatingSearchVisible,
+                    builder: (context, visible, _) => AnimatedSwitcher(
+                      duration: MoliMotion.normal,
+                      reverseDuration: MoliMotion.fast,
+                      switchInCurve: MoliMotion.curve,
+                      switchOutCurve: MoliMotion.curve,
+                      transitionBuilder: (child, animation) => FadeTransition(
+                        opacity: animation,
+                        child: ScaleTransition(
+                          scale: Tween<double>(
+                            begin: 0.88,
+                            end: 1,
+                          ).animate(animation),
+                          child: child,
+                        ),
+                      ),
+                      child: visible
+                          ? MoliFloatingButton(
+                              key: const ValueKey('shelf-floating-search'),
+                              icon: Icons.search_rounded,
+                              tooltip: '搜索（浮动）',
+                              onPressed: () => _openShelfSearch(context),
+                            )
+                          : const SizedBox.shrink(
+                              key: ValueKey('shelf-floating-search-hidden'),
+                            ),
+                    ),
+                  ),
+                ),
+                Positioned(
+                  right: math.max(horizontal, 18.0),
+                  bottom: insets.bottom + 112,
+                  child: Semantics(
+                    key: const ValueKey('shelf-import-button'),
+                    button: true,
+                    label: '导入书籍',
+                    child: Material(
+                      color: scheme.primary,
+                      shape: const CircleBorder(),
+                      elevation: 6,
+                      shadowColor: scheme.primary.withValues(alpha: 0.38),
+                      child: InkWell(
+                        customBorder: const CircleBorder(),
+                        onTap: _openImportMenu,
+                        child: SizedBox(
+                          width: 56,
+                          height: 56,
+                          child: Icon(
+                            Icons.add_rounded,
+                            size: 31,
+                            color: scheme.onPrimary,
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              ],
+            );
+          },
+        ),
+      ],
+    );
+  }
+}
+
+/// Persistent import feedback (1.0.9): a capsule reading
+/// 「正在导入 i/n《name》」 for the whole batch, however long one
+/// book takes — the 1.2s toast could not do that. Like the toast
+/// it is wrapped in [IgnorePointer], so it never blocks a tap;
+/// the determinate bar advances per finished book.
+class _ImportProgressCapsule extends StatelessWidget {
+  const _ImportProgressCapsule({required this.progress});
+
+  final ImportProgress progress;
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    final brightness = Theme.of(context).brightness;
+    final isLight = brightness == Brightness.light;
+    final semantic = MoliSemanticColors.of(context);
+    final label = '正在导入 ${progress.index}/${progress.total}《${progress.name}》…';
+    // Bottom, same spot as the completion SnackBar (96dp above
+    // the safe area, 1.0.20): imports over the 300ms delay still
+    // relayed top-capsule -> bottom-toast and read as one toast
+    // jumping position (user device report). Same-position
+    // relay: progress capsule and completion toast never appear
+    // in different places.
+    return Positioned(
+      left: 0,
+      right: 0,
+      bottom: 0,
+      child: IgnorePointer(
+        child: SafeArea(
+          top: false,
+          child: Align(
+            alignment: Alignment.bottomCenter,
+            child: Padding(
+              padding: const EdgeInsets.only(bottom: 96),
+              child: ConstrainedBox(
+                constraints: BoxConstraints(
+                  maxWidth: math.min(
+                    420.0,
+                    MediaQuery.sizeOf(context).width - MoliSpace.xl * 2,
+                  ),
+                ),
+                child: Semantics(
+                  liveRegion: true,
+                  label: label,
+                  child: ExcludeSemantics(
+                    child: DecoratedBox(
+                      key: const ValueKey('import-progress'),
+                      decoration: BoxDecoration(
+                        color: isLight ? semantic.card : scheme.inverseSurface,
+                        borderRadius: BorderRadius.circular(MoliRadius.large),
+                        border: isLight
+                            ? Border.all(
+                                color: scheme.outlineVariant.withValues(
+                                  alpha: 0.8,
+                                ),
+                              )
+                            : null,
+                        boxShadow: MoliShadow.floating(brightness),
+                      ),
+                      child: Padding(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: MoliSpace.lg,
+                          vertical: MoliSpace.md,
+                        ),
+                        child: Column(
+                          mainAxisSize: MainAxisSize.min,
+                          crossAxisAlignment: CrossAxisAlignment.stretch,
+                          children: [
+                            Text(
+                              label,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              textAlign: TextAlign.center,
+                              style: MoliType.sans(
+                                fontSize: 13.5,
+                                fontWeight: FontWeight.w500,
+                                height: 1.35,
+                                color: isLight
+                                    ? scheme.onSurface
+                                    : scheme.onInverseSurface,
+                              ),
+                            ),
+                            const SizedBox(height: MoliSpace.sm),
+                            LinearProgressIndicator(
+                              value: progress.fraction.clamp(0.0, 1.0),
+                              minHeight: 3,
+                              borderRadius: MoliRadius.pillBorder,
+                              color: isLight
+                                  ? scheme.primary
+                                  : scheme.onInverseSurface,
+                              backgroundColor:
+                                  (isLight
+                                          ? scheme.primary
+                                          : scheme.onInverseSurface)
+                                      .withValues(alpha: 0.2),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _ShelfBackdrop extends StatelessWidget {
+  const _ShelfBackdrop();
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    final semantic = MoliSemanticColors.of(context);
+    return DecoratedBox(
+      decoration: BoxDecoration(
+        // White-blue tokens (1.0.10): paper melting into the
+        // container tint — same family as settings' surface, so
+        // the root-page fade has no colour seam to ghost on.
+        gradient: LinearGradient(
+          begin: Alignment.topCenter,
+          end: Alignment.bottomCenter,
+          colors: [semantic.paper, scheme.surfaceContainer],
+        ),
+      ),
+      child: Stack(
+        children: [
+          Positioned(
+            right: -130,
+            top: -80,
+            child: IgnorePointer(
+              child: MoliMark(
+                size: 430,
+                foreground: scheme.onSurface.withValues(alpha: 0.028),
+              ),
+            ),
+          ),
+          Positioned(
+            left: -190,
+            bottom: -170,
+            child: IgnorePointer(
+              child: MoliMark(
+                size: 520,
+                foreground: scheme.onSurface.withValues(alpha: 0.018),
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _ContinueCard extends StatefulWidget {
+  const _ContinueCard({
+    required this.item,
+    required this.chapterTitle,
+    required this.coverBytes,
+    required this.onTap,
+    required this.onLongPress,
+  });
+
+  final BookShelfItem item;
+
+  /// Chapter the reader resumes in (null until loaded).
+  final String? chapterTitle;
+  final Uint8List? coverBytes;
+
+  /// Tap: resume reading. Long-press: book detail (1.0.10, same
+  /// gesture language as every book on the shelf).
+  final VoidCallback onTap;
+  final VoidCallback onLongPress;
+
+  @override
+  State<_ContinueCard> createState() => _ContinueCardState();
+}
+
+class _ContinueCardState extends State<_ContinueCard> {
+  bool _hover = false;
+
+  @override
+  Widget build(BuildContext context) {
+    final item = widget.item;
+    final coverWide = MediaQuery.sizeOf(context).width >= 700;
+    final coverWidth = coverWide ? 96.0 : 66.0;
+    final coverHeight = coverWidth * 1.5;
+    final radius = BorderRadius.circular(coverWide ? MoliRadius.large : 26);
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    final semantic = MoliSemanticColors.of(context);
+    // The continue card belongs to the active theme: white-on-blue by
+    // day, and soft night ink with a night-accent action by night.
+    final ink = isDark ? semantic.ink : MoliColors.card;
+    final soft = isDark ? semantic.secondary : MoliColors.accentSoft;
+    final actionFill = isDark ? semantic.accent : ink;
+    final actionInk = isDark ? MoliColors.night : semantic.accent;
+
+    return Semantics(
+      button: true,
+      label:
+          '继续阅读《${item.book.title}》，${item.book.author}，'
+          '${widget.chapterTitle == null ? '' : '${widget.chapterTitle}，'}'
+          '已读 ${(item.fraction * 100).round()}%',
+      hint: '点按继续阅读，长按查看书籍详情',
+      onTap: widget.onTap,
+      onLongPress: widget.onLongPress,
+      child: ExcludeSemantics(
+        child: MouseRegion(
+          cursor: SystemMouseCursors.click,
+          onEnter: (_) => setState(() => _hover = true),
+          onExit: (_) => setState(() => _hover = false),
+          child: AnimatedScale(
+            scale: _hover ? 1.006 : 1.0,
+            duration: MoliMotion.normal,
+            curve: MoliMotion.curve,
+            child: AnimatedContainer(
+              duration: MoliMotion.normal,
+              curve: MoliMotion.curve,
+              decoration: BoxDecoration(
+                borderRadius: radius,
+                gradient: LinearGradient(
+                  begin: Alignment.topLeft,
+                  end: Alignment.bottomRight,
+                  colors: isDark
+                      ? const [MoliColors.nightAccentSoft, MoliColors.nightCard]
+                      : const [MoliColors.accent, MoliColors.accentDeep],
+                ),
+                boxShadow: [
+                  BoxShadow(
+                    // Cold blue shadow, never black/grey.
+                    color: (isDark ? semantic.accent : MoliColors.accent)
+                        .withValues(
+                          alpha: isDark
+                              ? (_hover ? 0.16 : 0.10)
+                              : (_hover ? 0.32 : 0.22),
+                        ),
+                    blurRadius: _hover ? 38 : 28,
+                    offset: Offset(0, _hover ? 20 : 15),
+                    spreadRadius: -10,
+                  ),
+                ],
+              ),
+              child: ClipRRect(
+                borderRadius: radius,
+                child: Material(
+                  color: Colors.transparent,
+                  child: InkWell(
+                    onTap: widget.onTap,
+                    onLongPress: widget.onLongPress,
+                    splashColor: MoliColors.card.withValues(alpha: 0.08),
+                    highlightColor: MoliColors.card.withValues(alpha: 0.04),
+                    child: Stack(
+                      children: [
+                        Positioned(
+                          right: -34,
+                          top: -58,
+                          child: IgnorePointer(
+                            child: MoliMark(
+                              size: coverWide ? 250 : 180,
+                              foreground: MoliColors.card.withValues(
+                                alpha: 0.07,
+                              ),
+                            ),
+                          ),
+                        ),
+                        Padding(
+                          padding: EdgeInsets.all(coverWide ? 26 : 16),
+                          child: Row(
+                            crossAxisAlignment: CrossAxisAlignment.center,
+                            children: [
+                              SizedBox(
+                                width: coverWidth,
+                                height: coverHeight,
+                                child: BookCover(
+                                  title: item.book.title,
+                                  author: item.book.author,
+                                  seed: item.book.id,
+                                  imageBytes: widget.coverBytes,
+                                  borderRadius: BorderRadius.circular(
+                                    coverWide ? 10 : 8,
+                                  ),
+                                  shadows: [
+                                    BoxShadow(
+                                      // Cold-blue shadow on the
+                                      // accent card, never ink/black.
+                                      color: MoliColors.accentDeep.withValues(
+                                        alpha: 0.45,
+                                      ),
+                                      blurRadius: 20,
+                                      offset: const Offset(0, 10),
+                                      spreadRadius: -4,
+                                    ),
+                                  ],
+                                ),
+                              ),
+                              SizedBox(width: coverWide ? 28 : 16),
+                              Expanded(
+                                child: Column(
+                                  mainAxisAlignment: MainAxisAlignment.center,
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  children: [
+                                    Row(
+                                      children: [
+                                        Container(
+                                          width: 5,
+                                          height: 5,
+                                          decoration: BoxDecoration(
+                                            color: isDark
+                                                ? semantic.accent
+                                                : MoliColors.nightHighlight,
+                                            shape: BoxShape.circle,
+                                          ),
+                                        ),
+                                        const SizedBox(width: 8),
+                                        Flexible(
+                                          child: Text(
+                                            '继续阅读  ·  CONTINUE',
+                                            maxLines: 1,
+                                            overflow: TextOverflow.clip,
+                                            style: MoliType.overline.copyWith(
+                                              fontSize: 9.5,
+                                              color: soft,
+                                              letterSpacing: 1.9,
+                                            ),
+                                          ),
+                                        ),
+                                      ],
+                                    ),
+                                    SizedBox(height: coverWide ? 11 : 7),
+                                    Text(
+                                      item.book.title,
+                                      maxLines: coverWide ? 2 : 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: MoliType.serif(
+                                        fontSize: coverWide ? 29 : 20,
+                                        fontWeight: FontWeight.w700,
+                                        color: ink,
+                                        height: 1.25,
+                                        letterSpacing: 0.8,
+                                      ),
+                                    ),
+                                    const SizedBox(height: 8),
+                                    Text(
+                                      widget.chapterTitle == null
+                                          ? '${item.book.author}  ·  已读 ${(item.fraction * 100).round()}%'
+                                          : '${widget.chapterTitle}  ·  已读 ${(item.fraction * 100).round()}%',
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: MoliType.sans(
+                                        fontSize: coverWide ? 12.5 : 12,
+                                        color: soft,
+                                        letterSpacing: 0.4,
+                                      ),
+                                    ),
+                                    SizedBox(height: coverWide ? 16 : 12),
+                                    _AnimatedProgressLine(
+                                      value: item.fraction,
+                                      width: coverWide ? 330 : null,
+                                    ),
+                                    const SizedBox(height: 12),
+                                    // Explicit continue button (the
+                                    // whole card is tappable too and
+                                    // resumes the exact saved position).
+                                    Align(
+                                      alignment: Alignment.centerLeft,
+                                      child: FilledButton.icon(
+                                        onPressed: widget.onTap,
+                                        style: FilledButton.styleFrom(
+                                          backgroundColor: actionFill,
+                                          foregroundColor: actionInk,
+                                          minimumSize: const Size(0, 48),
+                                          padding: const EdgeInsets.symmetric(
+                                            horizontal: 16,
+                                          ),
+                                        ),
+                                        icon: Icon(
+                                          Icons.play_arrow_rounded,
+                                          size: 18,
+                                          color: actionInk,
+                                        ),
+                                        label: const Text('继续阅读'),
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                              if (!coverWide) ...[
+                                const SizedBox(width: 8),
+                                Container(
+                                  width: 48,
+                                  height: 48,
+                                  decoration: BoxDecoration(
+                                    color: actionFill,
+                                    shape: BoxShape.circle,
+                                  ),
+                                  child: Icon(
+                                    Icons.arrow_forward_rounded,
+                                    color: actionInk,
+                                    size: 18,
+                                  ),
+                                ),
+                              ] else
+                                Container(
+                                  width: 48,
+                                  height: 48,
+                                  decoration: BoxDecoration(
+                                    color: actionFill,
+                                    shape: BoxShape.circle,
+                                  ),
+                                  child: Icon(
+                                    Icons.arrow_forward_rounded,
+                                    color: actionInk,
+                                    size: 21,
+                                  ),
+                                ),
+                            ],
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _AnimatedProgressLine extends StatelessWidget {
+  const _AnimatedProgressLine({required this.value, this.width});
+
+  final double value;
+  final double? width;
+
+  @override
+  Widget build(BuildContext context) {
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    final fill = isDark ? MoliColors.nightAccent : MoliColors.card;
+    final track = fill.withValues(alpha: isDark ? 0.24 : 0.25);
+    return SizedBox(
+      width: width,
+      child: LayoutBuilder(
+        builder: (context, constraints) {
+          return TweenAnimationBuilder<double>(
+            tween: Tween(begin: 0, end: value),
+            duration: MoliMotion.pageTransition,
+            curve: MoliMotion.emphasized,
+            builder: (context, v, _) {
+              return Container(
+                height: 2.5,
+                decoration: BoxDecoration(
+                  color: track,
+                  borderRadius: BorderRadius.circular(2),
+                ),
+                alignment: Alignment.centerLeft,
+                child: Container(
+                  width: constraints.maxWidth * v,
+                  decoration: BoxDecoration(
+                    color: fill,
+                    borderRadius: BorderRadius.circular(2),
+                  ),
+                ),
+              );
+            },
+          );
+        },
+      ),
+    );
+  }
+}
+
+class _ShelfGrid extends StatelessWidget {
+  const _ShelfGrid({
+    required this.items,
+    required this.coverFor,
+    required this.isPinned,
+    required this.onOpen,
+    required this.onDetail,
+  });
+
+  final List<BookShelfItem> items;
+  final Uint8List? Function(BookShelfItem) coverFor;
+  final bool Function(String bookId) isPinned;
+
+  /// Tap a book: read it. Long-press: detail page (1.0.10).
+  final ValueChanged<BookShelfItem> onOpen;
+  final ValueChanged<BookShelfItem> onDetail;
+
+  @override
+  Widget build(BuildContext context) {
+    return SliverPadding(
+      padding: const EdgeInsets.only(top: 24),
+      sliver: SliverLayoutBuilder(
+        builder: (context, constraints) {
+          final width = constraints.crossAxisExtent;
+          final columns = width < 420
+              ? 2
+              : width < 640
+              ? 3
+              : width < 840
+              ? 4
+              : width < 1050
+              ? 5
+              : 6;
+          final spacing = width < 520 ? 16.0 : 24.0;
+          final cellWidth = (width - spacing * (columns - 1)) / columns;
+          // Text block under the cover (2-line title + author row +
+          // progress) grows with the system font scale; a fixed 88dp
+          // allowance clipped/overflowed at large scales.
+          final textAllowance = 24 + MediaQuery.textScalerOf(context).scale(64);
+          final cellHeight = cellWidth * 1.5 + textAllowance;
+          return SliverGrid(
+            gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
+              crossAxisCount: columns,
+              crossAxisSpacing: spacing,
+              mainAxisSpacing: width < 520 ? 24 : 32,
+              mainAxisExtent: cellHeight,
+            ),
+            delegate: SliverChildBuilderDelegate((context, index) {
+              final item = items[index];
+              return RepaintBoundary(
+                child: _Entrance(
+                  key: ValueKey('book-${item.book.id}'),
+                  index: index,
+                  bookId: item.book.id,
+                  child: _BookCard(
+                    item: item,
+                    coverBytes: coverFor(item),
+                    pinned: isPinned(item.book.id),
+                    onOpen: () => onOpen(item),
+                    onDetail: () => onDetail(item),
+                  ),
+                ),
+              );
+            }, childCount: items.length),
+          );
+        },
+      ),
+    );
+  }
+}
+
+class _Entrance extends StatefulWidget {
+  const _Entrance({
+    super.key,
+    required this.index,
+    required this.bookId,
+    required this.child,
+  });
+
+  final int index;
+  final String bookId;
+  final Widget child;
+
+  /// Books whose entrance already played this session. Grid cells are
+  /// recycled while scrolling; replaying the fade/slide (and its Opacity
+  /// layer) for every cell that scrolls back into view made shelf
+  /// scrolling feel sticky and flickery.
+  static final Set<String> _played = {};
+
+  @override
+  State<_Entrance> createState() => _EntranceState();
+}
+
+class _EntranceState extends State<_Entrance> {
+  late final bool _animate;
+
+  @override
+  void initState() {
+    super.initState();
+    _animate = _Entrance._played.add(widget.bookId);
+    if (_Entrance._played.length > 512) {
+      _Entrance._played.remove(_Entrance._played.first);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    if (!_animate) return widget.child;
+    return TweenAnimationBuilder<double>(
+      tween: Tween(begin: 0, end: 1),
+      // Framework TweenAnimationBuilder; base is the M3 medium1
+      // token, +18ms/index stagger (capped) has no framework token.
+      duration: MoliMotion.pageTransition,
+      curve: MoliMotion.emphasized,
+      child: widget.child,
+      builder: (context, value, child) {
+        return Opacity(
+          opacity: value.clamp(0.0, 1.0),
+          child: Transform.translate(
+            offset: Offset(0, (1 - value) * 10),
+            child: child,
+          ),
+        );
+      },
+    );
+  }
+}
+
+class _BookCard extends StatefulWidget {
+  const _BookCard({
+    required this.item,
+    required this.coverBytes,
+    required this.pinned,
+    required this.onOpen,
+    required this.onDetail,
+  });
+
+  final BookShelfItem item;
+  final Uint8List? coverBytes;
+  final bool pinned;
+
+  /// Tap anywhere on the book: open the reader (1.0.10).
+  final VoidCallback onOpen;
+
+  /// Long-press anywhere on the book: detail page, whose top-right
+  /// 功能收纳键 holds every book action (1.0.10). There is no
+  /// separate info-area tap zone and no … button any more.
+  final VoidCallback onDetail;
+
+  @override
+  State<_BookCard> createState() => _BookCardState();
+}
+
+class _BookCardState extends State<_BookCard> {
+  bool _hover = false;
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    final book = widget.item.book;
+    final item = widget.item;
+    final status = item.isFinished
+        ? '已读完'
+        : item.progress == null
+        ? '未读'
+        : '${(item.fraction * 100).round()}%';
+    final radius = BorderRadius.circular(MoliRadius.small);
+
+    return MouseRegion(
+      cursor: SystemMouseCursors.click,
+      onEnter: (_) => setState(() => _hover = true),
+      onExit: (_) => setState(() => _hover = false),
+      child: Semantics(
+        button: true,
+        label: '《${book.title}》，${book.author}，$status',
+        hint: '点按打开阅读，长按查看书籍详情',
+        onTap: widget.onOpen,
+        onLongPress: widget.onDetail,
+        child: ExcludeSemantics(
+          child: Material(
+            color: Colors.transparent,
+            borderRadius: radius,
+            clipBehavior: Clip.antiAlias,
+            child: InkWell(
+              onTap: widget.onOpen,
+              onLongPress: widget.onDetail,
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Stack(
+                    children: [
+                      AspectRatio(
+                        aspectRatio: 2 / 3,
+                        child: AnimatedScale(
+                          scale: _hover ? 1.025 : 1.0,
+                          duration: MoliMotion.normal,
+                          curve: MoliMotion.curve,
+                          child: BookCover(
+                            title: book.title,
+                            author: book.author,
+                            seed: book.id,
+                            imageBytes: widget.coverBytes,
+                            borderRadius: radius,
+                          ),
+                        ),
+                      ),
+                      if (widget.pinned)
+                        Positioned(
+                          top: MoliSpace.sm,
+                          left: MoliSpace.sm,
+                          child: Container(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: MoliSpace.sm,
+                              vertical: MoliSpace.xs,
+                            ),
+                            decoration: BoxDecoration(
+                              color: scheme.primary.withValues(alpha: 0.88),
+                              borderRadius: MoliRadius.pillBorder,
+                            ),
+                            child: Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                Icon(
+                                  Icons.push_pin_rounded,
+                                  size: 12,
+                                  color: scheme.onPrimary,
+                                ),
+                                const SizedBox(width: MoliSpace.xs),
+                                Text(
+                                  '置顶',
+                                  style: TextStyle(
+                                    fontSize: 11,
+                                    fontWeight: FontWeight.w600,
+                                    color: scheme.onPrimary,
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                        ),
+                    ],
+                  ),
+                  const SizedBox(height: MoliSpace.md),
+                  // Single-line title (1.0.18): a two-line title
+                  // squeezed the progress bar out of the fixed
+                  // card; ellipsis keeps bar + % always visible.
+                  Text(
+                    book.title,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: MoliType.serif(
+                      fontSize: 15,
+                      fontWeight: FontWeight.w600,
+                      color: scheme.onSurface,
+                      height: 1.36,
+                      letterSpacing: 0.3,
+                    ),
+                  ),
+                  const SizedBox(height: MoliSpace.xs),
+                  Row(
+                    children: [
+                      Expanded(
+                        child: Text(
+                          book.author,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: MoliType.sans(
+                            fontSize: 12,
+                            color: scheme.onSurfaceVariant,
+                            letterSpacing: 0.3,
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: MoliSpace.sm),
+                      Text(
+                        status,
+                        style: MoliType.sans(
+                          fontSize: 11,
+                          fontWeight: FontWeight.w600,
+                          color: item.isFinished
+                              ? scheme.primary
+                              : scheme.onSurfaceVariant,
+                          letterSpacing: 0.3,
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: MoliSpace.sm),
+                  ClipRRect(
+                    borderRadius: BorderRadius.circular(4),
+                    // Static value, no per-card tween (120Hz audit:
+                    // fling-time rebuilds).
+                    child: LinearProgressIndicator(
+                      value: item.isUnread ? 0 : item.fraction,
+                      minHeight: 4,
+                      backgroundColor: scheme.outlineVariant.withValues(
+                        alpha: 0.55,
+                      ),
+                      valueColor: AlwaysStoppedAnimation(scheme.primary),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// List presentation (1.0.9): one row per book, same gestures as
+/// the grid card — tap reads, long-press opens the detail page
+/// (1.0.10).
+class _ShelfList extends StatelessWidget {
+  const _ShelfList({
+    required this.items,
+    required this.coverFor,
+    required this.isPinned,
+    required this.onOpen,
+    required this.onDetail,
+  });
+
+  final List<BookShelfItem> items;
+  final Uint8List? Function(BookShelfItem) coverFor;
+  final bool Function(String bookId) isPinned;
+  final ValueChanged<BookShelfItem> onOpen;
+  final ValueChanged<BookShelfItem> onDetail;
+
+  @override
+  Widget build(BuildContext context) {
+    return SliverPadding(
+      padding: const EdgeInsets.only(top: MoliSpace.xl),
+      sliver: SliverList.separated(
+        itemCount: items.length,
+        separatorBuilder: (_, _) => const SizedBox(height: MoliSpace.md),
+        itemBuilder: (context, index) {
+          final item = items[index];
+          return RepaintBoundary(
+            child: _BookRow(
+              key: ValueKey('book-row-${item.book.id}'),
+              item: item,
+              coverBytes: coverFor(item),
+              pinned: isPinned(item.book.id),
+              onOpen: () => onOpen(item),
+              onDetail: () => onDetail(item),
+            ),
+          );
+        },
+      ),
+    );
+  }
+}
+
+class _BookRow extends StatelessWidget {
+  const _BookRow({
+    super.key,
+    required this.item,
+    required this.coverBytes,
+    required this.pinned,
+    required this.onOpen,
+    required this.onDetail,
+  });
+
+  final BookShelfItem item;
+  final Uint8List? coverBytes;
+  final bool pinned;
+
+  /// Tap: read. Long-press: detail (1.0.10).
+  final VoidCallback onOpen;
+  final VoidCallback onDetail;
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    final semantic = MoliSemanticColors.of(context);
+    final book = item.book;
+    final status = item.isFinished
+        ? '已读完'
+        : item.progress == null
+        ? '未读'
+        : '已读 ${(item.fraction * 100).round()}%';
+    return Semantics(
+      button: true,
+      label: '《${book.title}》，${book.author}，$status',
+      hint: '点按打开阅读，长按查看书籍详情',
+      onTap: onOpen,
+      onLongPress: onDetail,
+      child: ExcludeSemantics(
+        child: Material(
+          color: semantic.card,
+          borderRadius: MoliRadius.mediumBorder,
+          clipBehavior: Clip.antiAlias,
+          child: InkWell(
+            onTap: onOpen,
+            onLongPress: onDetail,
+            child: Container(
+              padding: const EdgeInsets.all(MoliSpace.md),
+              decoration: BoxDecoration(
+                borderRadius: MoliRadius.mediumBorder,
+                border: Border.all(color: semantic.hairline),
+              ),
+              child: Row(
+                crossAxisAlignment: CrossAxisAlignment.center,
+                children: [
+                  SizedBox(
+                    width: 56,
+                    height: 84,
+                    child: BookCover(
+                      title: book.title,
+                      author: book.author,
+                      seed: book.id,
+                      imageBytes: coverBytes,
+                      borderRadius: BorderRadius.circular(MoliSpace.sm),
+                    ),
+                  ),
+                  const SizedBox(width: MoliSpace.lg),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      mainAxisAlignment: MainAxisAlignment.center,
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Row(
+                          children: [
+                            if (pinned) ...[
+                              Icon(
+                                Icons.push_pin_rounded,
+                                size: 14,
+                                color: scheme.primary,
+                              ),
+                              const SizedBox(width: MoliSpace.xs),
+                            ],
+                            Expanded(
+                              child: Text(
+                                book.title,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: MoliType.serif(
+                                  fontSize: 16,
+                                  fontWeight: FontWeight.w600,
+                                  color: scheme.onSurface,
+                                  height: 1.35,
+                                ),
+                              ),
+                            ),
+                          ],
+                        ),
+                        const SizedBox(height: MoliSpace.xs),
+                        Text(
+                          '${book.author} · $status',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: MoliType.sans(
+                            fontSize: 12,
+                            color: scheme.onSurfaceVariant,
+                          ),
+                        ),
+                        const SizedBox(height: MoliSpace.sm),
+                        ClipRRect(
+                          borderRadius: BorderRadius.circular(4),
+                          child: LinearProgressIndicator(
+                            value: item.isUnread ? 0 : item.fraction,
+                            minHeight: 4,
+                            backgroundColor: scheme.outlineVariant.withValues(
+                              alpha: 0.55,
+                            ),
+                            valueColor: AlwaysStoppedAnimation(scheme.primary),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _NoResults extends StatelessWidget {
+  const _NoResults({required this.query, required this.onClear});
+
+  final String query;
+  final VoidCallback onClear;
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 72),
+      child: Center(
+        child: Column(
+          children: [
+            Icon(
+              Icons.auto_stories_outlined,
+              size: 36,
+              color: scheme.onSurfaceVariant.withValues(alpha: 0.55),
+            ),
+            const SizedBox(height: 16),
+            Text(
+              query.isEmpty ? '这个分类里还没有书' : '没有找到与“$query”有关的书',
+              style: MoliType.serif(
+                fontSize: 20,
+                fontWeight: FontWeight.w600,
+                color: scheme.onSurface,
+              ),
+            ),
+            const SizedBox(height: 8),
+            Text(
+              '换一个关键词，或者回到全部藏书看看。',
+              style: MoliType.sans(
+                fontSize: 13,
+                color: scheme.onSurfaceVariant,
+              ),
+            ),
+            const SizedBox(height: 16),
+            OutlinedButton(onPressed: onClear, child: const Text('清除筛选')),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _EmptyShelf extends StatelessWidget {
+  const _EmptyShelf({
+    required this.importing,
+    required this.onImport,
+    required this.onSample,
+  });
+
+  final bool importing;
+  final VoidCallback onImport;
+  final VoidCallback onSample;
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final wide = constraints.maxWidth >= 860;
+        final textBlock = _EmptyText(
+          importing: importing,
+          onImport: onImport,
+          onSample: onSample,
+          centered: !wide,
+          compact: constraints.maxWidth < 520,
+        );
+        return Container(
+          decoration: BoxDecoration(
+            borderRadius: MoliRadius.largeBorder,
+            gradient: LinearGradient(
+              begin: Alignment.topLeft,
+              end: Alignment.bottomRight,
+              colors: [
+                MoliSemanticColors.of(context).card,
+                Theme.of(context).colorScheme.surfaceContainer,
+              ],
+            ),
+            border: Border.all(
+              color: scheme.outlineVariant.withValues(alpha: 0.86),
+            ),
+            boxShadow: [
+              BoxShadow(
+                color: MoliColors.accent.withValues(
+                  alpha: isDark ? 0.18 : 0.08,
+                ),
+                blurRadius: 42,
+                offset: const Offset(0, 20),
+                spreadRadius: -18,
+              ),
+            ],
+          ),
+          child: ClipRRect(
+            borderRadius: MoliRadius.largeBorder,
+            child: Stack(
+              children: [
+                Positioned(
+                  right: wide ? -90 : -170,
+                  top: -110,
+                  child: IgnorePointer(
+                    child: MoliMark(
+                      size: 360,
+                      foreground: scheme.onSurface.withValues(alpha: 0.034),
+                    ),
+                  ),
+                ),
+                Padding(
+                  padding: EdgeInsets.fromLTRB(
+                    wide ? 56 : 26,
+                    wide ? 48 : 30,
+                    wide ? 46 : 26,
+                    wide ? 48 : 30,
+                  ),
+                  child: wide
+                      ? Row(
+                          children: [
+                            Expanded(child: textBlock),
+                            const SizedBox(width: 26),
+                            const ExcludeSemantics(
+                              child: _CoverShowcase(compact: false),
+                            ),
+                          ],
+                        )
+                      : Column(
+                          children: [
+                            const ExcludeSemantics(
+                              child: _CoverShowcase(compact: true),
+                            ),
+                            const SizedBox(height: 24),
+                            textBlock,
+                          ],
+                        ),
+                ),
+              ],
+            ),
+          ),
+        );
+      },
+    );
+  }
+}
+
+class _EmptyText extends StatelessWidget {
+  const _EmptyText({
+    required this.importing,
+    required this.onImport,
+    required this.onSample,
+    required this.centered,
+    required this.compact,
+  });
+
+  final bool importing;
+  final VoidCallback onImport;
+  final VoidCallback onSample;
+  final bool centered;
+  final bool compact;
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    final align = centered
+        ? CrossAxisAlignment.center
+        : CrossAxisAlignment.start;
+    final alignText = centered ? TextAlign.center : TextAlign.start;
+    return Column(
+      crossAxisAlignment: align,
+      children: [
+        Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Container(
+              width: 22,
+              height: 1,
+              color: scheme.onSurface.withValues(alpha: 0.55),
+            ),
+            const SizedBox(width: 9),
+            Flexible(
+              child: Text(
+                'A QUIET PLACE FOR READING',
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: MoliType.overline.copyWith(
+                  color: scheme.onSurfaceVariant,
+                ),
+              ),
+            ),
+          ],
+        ),
+        const SizedBox(height: 17),
+        Text(
+          '书架还是空的，\n先放一本书进来。',
+          textAlign: alignText,
+          style: MoliType.serif(
+            fontSize: compact ? 31 : (centered ? 35 : 43),
+            fontWeight: FontWeight.w700,
+            color: scheme.onSurface,
+            height: 1.32,
+            letterSpacing: 0.6,
+          ),
+        ),
+        const SizedBox(height: 16),
+        ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 470),
+          child: Text(
+            '导入你的 TXT 或 EPUB。书籍、书签与阅读进度，都只保存在这台设备上。',
+            textAlign: alignText,
+            style: MoliType.sans(
+              fontSize: 13.5,
+              color: scheme.onSurfaceVariant,
+              height: 1.75,
+              letterSpacing: 0.25,
+            ),
+          ),
+        ),
+        const SizedBox(height: 26),
+        Wrap(
+          alignment: centered ? WrapAlignment.center : WrapAlignment.start,
+          crossAxisAlignment: WrapCrossAlignment.center,
+          spacing: 8,
+          runSpacing: 10,
+          children: [
+            FilledButton.icon(
+              onPressed: importing ? null : onImport,
+              icon: importing
+                  ? SizedBox(
+                      width: 16,
+                      height: 16,
+                      child: CircularProgressIndicator(
+                        strokeWidth: 1.8,
+                        color: scheme.onPrimary,
+                      ),
+                    )
+                  : const Icon(Icons.add_rounded, size: 19),
+              label: Text(importing ? '正在导入…' : '导入本地书籍'),
+            ),
+            TextButton.icon(
+              onPressed: importing ? null : onSample,
+              icon: const Icon(Icons.auto_stories_outlined, size: 17),
+              label: const Text('试读示例《茉莉与旧书页》'),
+            ),
+          ],
+        ),
+        const SizedBox(height: 22),
+        Wrap(
+          alignment: centered ? WrapAlignment.center : WrapAlignment.start,
+          crossAxisAlignment: WrapCrossAlignment.center,
+          spacing: 8,
+          runSpacing: 8,
+          children: [
+            _FeatureTag(label: 'TXT'),
+            _FeatureTag(label: 'EPUB'),
+            const SizedBox(width: 3),
+            Icon(
+              Icons.lock_outline_rounded,
+              size: 13,
+              color: scheme.onSurfaceVariant.withValues(alpha: 0.7),
+            ),
+            Text(
+              '纯本地 · 离线可用 · 无网络权限',
+              style: MoliType.sans(
+                fontSize: 11,
+                color: scheme.onSurfaceVariant,
+                letterSpacing: 0.3,
+              ),
+            ),
+          ],
+        ),
+      ],
+    );
+  }
+}
+
+class _FeatureTag extends StatelessWidget {
+  const _FeatureTag({required this.label});
+  final String label;
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 4),
+      decoration: BoxDecoration(
+        border: Border.all(color: scheme.outlineVariant),
+        borderRadius: BorderRadius.circular(6),
+      ),
+      child: Text(
+        label,
+        style: MoliType.overline.copyWith(
+          fontSize: 9,
+          letterSpacing: 1.5,
+          color: scheme.onSurfaceVariant,
+        ),
+      ),
+    );
+  }
+}
+
+class _CoverShowcase extends StatelessWidget {
+  const _CoverShowcase({required this.compact});
+
+  final bool compact;
+
+  @override
+  Widget build(BuildContext context) {
+    final w = compact ? 86.0 : 128.0;
+    final h = w * 1.5;
+    final dx = compact ? 60.0 : 93.0;
+    final dy = compact ? 11.0 : 17.0;
+    return SizedBox(
+      width: compact ? 270 : 390,
+      height: compact ? 170 : 292,
+      child: Stack(
+        alignment: Alignment.center,
+        clipBehavior: Clip.none,
+        children: [
+          Positioned(
+            bottom: compact ? 2 : 6,
+            child: Container(
+              width: w * 2.8,
+              height: w * 0.5,
+              decoration: BoxDecoration(
+                borderRadius: MoliRadius.pillBorder,
+                gradient: RadialGradient(
+                  colors: [
+                    MoliColors.accent.withValues(alpha: 0.16),
+                    MoliColors.accent.withValues(alpha: 0),
+                  ],
+                ),
+              ),
+            ),
+          ),
+          Transform.translate(
+            offset: Offset(-dx, dy),
+            child: Transform.rotate(
+              angle: -0.16,
+              alignment: Alignment.bottomCenter,
+              child: _sampleCover('夜航札记', '沈知白', 'sample-1', w, h),
+            ),
+          ),
+          Transform.translate(
+            offset: Offset(dx, dy + 2),
+            child: Transform.rotate(
+              angle: 0.15,
+              alignment: Alignment.bottomCenter,
+              child: _sampleCover('山海集', '青禾', 'sample-2', w, h),
+            ),
+          ),
+          Transform.translate(
+            offset: const Offset(0, -4),
+            child: Transform.rotate(
+              angle: 0.012,
+              child: _sampleCover('给未来的信', '林屿', 'sample-3', w, h),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _sampleCover(
+    String title,
+    String author,
+    String seed,
+    double w,
+    double h,
+  ) {
+    return SizedBox(
+      width: w,
+      height: h,
+      child: BookCover(
+        title: title,
+        author: author,
+        seed: seed,
+        borderRadius: BorderRadius.circular(compactRadius(w)),
+        shadows: [
+          BoxShadow(
+            color: MoliColors.accent.withValues(alpha: 0.24),
+            blurRadius: 24,
+            offset: const Offset(0, 14),
+            spreadRadius: -6,
+          ),
+        ],
+      ),
+    );
+  }
+
+  double compactRadius(double w) => w < 100 ? 7 : 11;
+}
+
+class _LoadingView extends StatelessWidget {
+  const _LoadingView();
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    return Padding(
+      padding: const EdgeInsets.only(top: 120),
+      child: Center(
+        child: Column(
+          children: [
+            const MoliMark(size: 48),
+            const SizedBox(height: 20),
+            SizedBox(
+              width: 18,
+              height: 18,
+              child: CircularProgressIndicator(
+                strokeWidth: 1.6,
+                color: scheme.onSurface.withValues(alpha: 0.7),
+              ),
+            ),
+            const SizedBox(height: 16),
+            Semantics(
+              liveRegion: true,
+              child: Text(
+                '正在整理书架…',
+                style: MoliType.serif(
+                  fontSize: 15,
+                  color: scheme.onSurfaceVariant,
+                  letterSpacing: 0.8,
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _ErrorView extends StatelessWidget {
+  const _ErrorView({required this.message, required this.onRetry});
+
+  final String message;
+  final VoidCallback onRetry;
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 110, horizontal: 24),
+      child: Column(
+        children: [
+          Icon(
+            Icons.error_outline_rounded,
+            size: 38,
+            color: scheme.onSurfaceVariant,
+          ),
+          const SizedBox(height: 16),
+          Semantics(
+            liveRegion: true,
+            child: Text(
+              '书架没能打开',
+              style: MoliType.serif(
+                fontSize: 24,
+                fontWeight: FontWeight.w700,
+                color: scheme.onSurface,
+              ),
+            ),
+          ),
+          const SizedBox(height: 10),
+          Text(
+            message,
+            textAlign: TextAlign.center,
+            style: MoliType.sans(
+              fontSize: 13,
+              color: scheme.onSurfaceVariant,
+              height: 1.6,
+            ),
+          ),
+          const SizedBox(height: 20),
+          FilledButton(onPressed: onRetry, child: const Text('再试一次')),
+        ],
+      ),
+    );
+  }
+}
+
+enum _ShelfImportChoice { file, source }
+
+/// The + FAB menu (1.1.0): choose a local book file or a book source
+/// before anything else happens. Deliberately the same sheet frame and
+/// tile styling as the shelf-tools sheet, so both sheets read as one
+/// family. Semantic colours only — day/night both covered.
+class _ShelfImportSheet extends StatelessWidget {
+  const _ShelfImportSheet();
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(20, 0, 20, 16),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Padding(
+            padding: const EdgeInsets.fromLTRB(4, 12, 4, 10),
+            child: Text(
+              '导入书籍',
+              style: MoliType.serif(
+                fontSize: 23,
+                fontWeight: FontWeight.w700,
+                color: scheme.onSurface,
+              ),
+            ),
+          ),
+          _ShelfImportTile(
+            key: const ValueKey('shelf-import-file'),
+            icon: Icons.file_open_outlined,
+            label: '导入文件',
+            hint: '从设备选择本地书籍文件',
+            onTap: () => Navigator.pop(context, _ShelfImportChoice.file),
+          ),
+          _ShelfImportTile(
+            key: const ValueKey('shelf-import-source'),
+            icon: Icons.hub_outlined,
+            label: '导入书源',
+            hint: '添加网络书源，或导入书源文件',
+            onTap: () => Navigator.pop(context, _ShelfImportChoice.source),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _ShelfImportTile extends StatelessWidget {
+  const _ShelfImportTile({
+    super.key,
+    required this.icon,
+    required this.label,
+    required this.hint,
+    required this.onTap,
+  });
+
+  final IconData icon;
+  final String label;
+  final String hint;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 8),
+      child: Material(
+        color: scheme.surfaceContainerLow.withValues(alpha: 0.9),
+        borderRadius: BorderRadius.circular(18),
+        clipBehavior: Clip.antiAlias,
+        child: ListTile(
+          minTileHeight: 64,
+          leading: Icon(icon, color: scheme.primary),
+          title: Text(
+            label,
+            style: MoliType.sans(
+              fontSize: 16,
+              fontWeight: FontWeight.w600,
+              color: scheme.onSurface,
+            ),
+          ),
+          subtitle: Text(
+            hint,
+            style: MoliType.sans(
+              fontSize: 12.5,
+              color: scheme.onSurfaceVariant,
+            ),
+          ),
+          trailing: Icon(
+            Icons.chevron_right_rounded,
+            color: scheme.onSurfaceVariant,
+          ),
+          onTap: onTap,
+        ),
+      ),
+    );
+  }
+}

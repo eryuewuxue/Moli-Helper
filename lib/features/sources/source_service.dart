@@ -1,0 +1,347 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:typed_data';
+
+import 'package:crypto/crypto.dart';
+import 'package:drift/drift.dart' show Value;
+
+import '../../data/database.dart';
+import '../../data/library_repository.dart';
+import '../../import/epub_parser.dart';
+import 'book_source.dart';
+import 'legado_engine.dart';
+import 'source_http.dart';
+import 'source_store.dart';
+
+/// Extra metadata for an online book, stored in app_settings under
+/// `online_meta:<bookId>` (no schema migration; rides along with backups).
+class OnlineBookMeta {
+  const OnlineBookMeta({
+    required this.sourceUrl,
+    required this.bookUrl,
+    required this.tocUrl,
+    this.sourceName = '',
+    this.kind = '',
+    this.lastChapter = '',
+    this.intro = '',
+    this.coverUrl = '',
+    this.wordCountText = '',
+    this.chapterCount = 0,
+  });
+
+  final String sourceUrl;
+  final String bookUrl;
+  final String tocUrl;
+  final String sourceName;
+  final String kind;
+  final String lastChapter;
+  final String intro;
+  final String coverUrl;
+  final String wordCountText;
+  final int chapterCount;
+
+  static String settingKey(String bookId) => 'online_meta:$bookId';
+
+  Map<String, dynamic> toJson() => <String, dynamic>{
+    'sourceUrl': sourceUrl,
+    'bookUrl': bookUrl,
+    'tocUrl': tocUrl,
+    'sourceName': sourceName,
+    'kind': kind,
+    'lastChapter': lastChapter,
+    'intro': intro,
+    'coverUrl': coverUrl,
+    'wordCountText': wordCountText,
+    'chapterCount': chapterCount,
+  };
+
+  static OnlineBookMeta? tryParse(String? raw) {
+    if (raw == null || raw.trim().isEmpty) return null;
+    try {
+      final m = jsonDecode(raw);
+      if (m is! Map) return null;
+      final sourceUrl = (m['sourceUrl'] ?? '').toString();
+      final bookUrl = (m['bookUrl'] ?? '').toString();
+      if (sourceUrl.isEmpty || bookUrl.isEmpty) return null;
+      return OnlineBookMeta(
+        sourceUrl: sourceUrl,
+        bookUrl: bookUrl,
+        tocUrl: (m['tocUrl'] ?? '').toString(),
+        sourceName: (m['sourceName'] ?? '').toString(),
+        kind: (m['kind'] ?? '').toString(),
+        lastChapter: (m['lastChapter'] ?? '').toString(),
+        intro: (m['intro'] ?? '').toString(),
+        coverUrl: (m['coverUrl'] ?? '').toString(),
+        wordCountText: (m['wordCountText'] ?? '').toString(),
+        chapterCount: (m['chapterCount'] is num)
+            ? (m['chapterCount'] as num).toInt()
+            : 0,
+      );
+    } catch (_) {
+      return null;
+    }
+  }
+}
+
+String onlineBookId(String sourceUrl, String bookUrl) {
+  final digest = md5.convert(utf8.encode('$sourceUrl|$bookUrl')).toString();
+  return 'online_$digest';
+}
+
+int parseChineseCount(String text) {
+  final t = text.replaceAll(',', '').trim();
+  final m = RegExp(r'([0-9]+(?:\.[0-9]+)?)\s*(万|亿)?').firstMatch(t);
+  if (m == null) return 0;
+  final n = double.tryParse(m.group(1) ?? '') ?? 0;
+  final unit = m.group(2);
+  if (unit == '万') return (n * 10000).round();
+  if (unit == '亿') return (n * 100000000).round();
+  return n.round();
+}
+
+/// Bridges the Legado source engine with the local library (1.1.0).
+class SourceService {
+  SourceService(this.repository);
+
+  static SourceService? _shared;
+
+  /// App-wide service bound to [repository]; UI screens use this so the
+  /// engine cache (and its QuickJS runtimes) is shared.
+  static SourceService instanceFor(LibraryRepository repository) {
+    final existing = _shared;
+    if (existing != null && identical(existing.repository, repository)) {
+      return existing;
+    }
+    final service = SourceService(repository);
+    _shared = service;
+    return service;
+  }
+
+  final LibraryRepository repository;
+  final Map<String, LegadoEngine> _engines = <String, LegadoEngine>{};
+  final Map<String, BookSource> _engineSources = <String, BookSource>{};
+
+  LegadoEngine engineFor(BookSource source) {
+    final cached = _engines[source.key];
+    if (cached != null && identical(_engineSources[source.key], source)) {
+      return cached;
+    }
+    cached?.dispose();
+    final engine = LegadoEngine(
+      source,
+      readVariable: () =>
+          BookSourceStore.instance.variable(source.bookSourceUrl),
+      writeVariable: (value) {
+        unawaited(
+          BookSourceStore.instance.setVariable(source.bookSourceUrl, value),
+        );
+      },
+    );
+    _engines[source.key] = engine;
+    _engineSources[source.key] = source;
+    return engine;
+  }
+
+  // ------------------------------------------------------------- discovery
+
+  Future<List<SourceBookItem>> search(
+    BookSource source,
+    String keyword, {
+    int page = 1,
+  }) => engineFor(source).search(keyword, page: page);
+
+  Future<List<SourceCategory>> exploreCategories(BookSource source) =>
+      engineFor(source).exploreCategories();
+
+  Future<List<SourceCategory>> selectCategory(
+    BookSource source,
+    SourceCategory category,
+    String value,
+  ) => engineFor(source).selectCategory(category, value);
+
+  Future<List<SourceBookItem>> exploreList(
+    BookSource source,
+    SourceCategory category,
+    int page,
+  ) => engineFor(source).exploreList(category, page);
+
+  Future<SourceBookInfo> bookInfo(BookSource source, String bookUrl) =>
+      engineFor(source).bookInfo(bookUrl);
+
+  Future<List<SourceChapterItem>> chapters(
+    BookSource source,
+    SourceBookInfo info,
+  ) => engineFor(source).chapters(info);
+
+  // ------------------------------------------------------------- shelf ops
+
+  Future<OnlineBookMeta?> metaFor(String bookId) async =>
+      OnlineBookMeta.tryParse(
+        await repository.getSetting(OnlineBookMeta.settingKey(bookId)),
+      );
+
+  Future<Book?> findOnlineBook(String sourceUrl, String bookUrl) async {
+    final id = onlineBookId(sourceUrl, bookUrl);
+    return repository.getBook(id);
+  }
+
+  /// Adds one search/explore result to the shelf (fetching its detail +
+  /// full table of contents first). Returns the local book id.
+  Future<String> addToShelf(BookSource source, SourceBookItem item) async {
+    final id = onlineBookId(source.bookSourceUrl, item.bookUrl);
+    final existing = await repository.getBook(id);
+    if (existing != null) return id;
+
+    final engine = engineFor(source);
+    final info = await engine.bookInfo(item.bookUrl);
+    final toc = await engine.chapters(info);
+    if (toc.isEmpty) {
+      throw SourceRuleException('这个书源没有返回目录，暂时无法加入书架');
+    }
+    final now = DateTime.now().millisecondsSinceEpoch;
+    final title = info.name.trim().isEmpty ? item.title : info.name.trim();
+    final author = info.author.trim().isEmpty ? item.author.trim() : info.author.trim();
+    final meta = OnlineBookMeta(
+      sourceUrl: source.bookSourceUrl,
+      bookUrl: item.bookUrl,
+      tocUrl: info.tocUrl,
+      sourceName: source.bookSourceName,
+      kind: info.kind.trim().isEmpty ? item.kind : info.kind.trim(),
+      lastChapter: info.lastChapter,
+      intro: info.intro.trim().isEmpty ? item.intro : info.intro.trim(),
+      coverUrl: info.coverUrl.trim().isEmpty ? item.coverUrl : info.coverUrl.trim(),
+      wordCountText: info.wordCount.trim().isEmpty ? item.wordCount : info.wordCount.trim(),
+      chapterCount: toc.length,
+    );
+    await repository.db.transaction(() async {
+      await repository.db.into(repository.db.books).insert(
+        BooksCompanion.insert(
+          id: id,
+          title: title.isEmpty ? '未命名' : title,
+          author: Value(author.isEmpty ? '佚名' : author),
+          format: 'online',
+          fileName: source.bookSourceName,
+          totalWords: Value(parseChineseCount(meta.wordCountText)),
+          addedAt: now,
+          sourcePath: Value(item.bookUrl),
+          sourceBytes: const Value(0),
+        ),
+      );
+      final rows = <ChaptersCompanion>[];
+      for (var i = 0; i < toc.length; i++) {
+        rows.add(
+          ChaptersCompanion.insert(
+            bookId: id,
+            idx: i,
+            title: toc[i].title,
+            blocksJson: '',
+            locator: Value(toc[i].locator),
+            kind: const Value('chapter'),
+          ),
+        );
+      }
+      for (var start = 0; start < rows.length; start += 200) {
+        final end = (start + 200).clamp(0, rows.length);
+        final chunk = rows.sublist(start, end);
+        await repository.db.batch((batch) => batch.insertAll(repository.db.chapters, chunk));
+      }
+      await repository.db.into(repository.db.appSettings).insertOnConflictUpdate(
+        AppSettingsCompanion(
+          key: Value(OnlineBookMeta.settingKey(id)),
+          value: Value(jsonEncode(meta.toJson())),
+        ),
+      );
+    });
+    await _tryCacheCover(id, source, meta.coverUrl);
+    return id;
+  }
+
+  Future<void> _tryCacheCover(String bookId, BookSource source, String coverUrl) async {
+    if (coverUrl.trim().isEmpty) return;
+    try {
+      final res = await SourceHttp.request(coverUrl, headers: source.header);
+      final bytes = res.bytes;
+      if (bytes == null || bytes.length < 128 || bytes.length > 4 * 1024 * 1024) {
+        return;
+      }
+      var mime = (res.contentType ?? '').split(';').first.trim().toLowerCase();
+      if (!mime.startsWith('image/')) {
+        final lower = coverUrl.toLowerCase();
+        if (lower.contains('.png')) {
+          mime = 'image/png';
+        } else if (lower.contains('.webp')) {
+          mime = 'image/webp';
+        } else if (lower.contains('.gif')) {
+          mime = 'image/gif';
+        } else {
+          mime = 'image/jpeg';
+        }
+      }
+      final db = repository.db;
+      final assetId = await db
+          .into(db.bookAssets)
+          .insert(
+            BookAssetsCompanion.insert(
+              bookId: bookId,
+              mimeType: mime,
+              bytes: bytes,
+            ),
+          );
+      await (db.update(db.books)..where((t) => t.id.equals(bookId))).write(
+        BooksCompanion(coverAssetId: Value(assetId)),
+      );
+    } catch (_) {
+      // Cover is a nicety; the generated fallback cover is fine.
+    }
+  }
+
+  /// Called by LibraryRepository.loadChapterContent for online books.
+  Future<LoadedChapterContent> loadChapter(Book book, Chapter chapter) async {
+    final meta = await metaFor(book.id);
+    if (meta == null) {
+      throw SourceRuleException('找不到这本书的书源信息，请从书源重新加入书架');
+    }
+    final source = BookSourceStore.instance.byUrl(meta.sourceUrl);
+    if (source == null) {
+      throw SourceRuleException('这本书的书源已被删除，请重新导入书源后再试');
+    }
+    final locator = chapter.locator;
+    if (locator == null || locator.isEmpty) {
+      throw SourceRuleException('章节地址缺失');
+    }
+    final html = await engineFor(source).chapterContent(locator);
+    if (html.trim().isEmpty) {
+      throw SourceRuleException('这一章没有取到正文，请稍后点刷新重试');
+    }
+    final assets = <int, Uint8List>{};
+    var nextAssetId = 1;
+    final blocks = htmlToContentBlocks(
+      html,
+      docDir: meta.bookUrl,
+      ensureAsset: (String url, {String? mimeHint}) => null,
+      ensureBytesAsset: (Uint8List data, String mimeHint) {
+        final id = nextAssetId++;
+        assets[id] = data;
+        return (id: id, mimeType: mimeHint.trim().isEmpty ? 'image/png' : mimeHint.trim().toLowerCase());
+      },
+    );
+    if (blocks.isEmpty) {
+      throw SourceRuleException('这一章没有可显示的正文，请稍后点刷新重试');
+    }
+    return LoadedChapterContent(
+      blocks: blocks,
+      assets: assets,
+      fonts: const [],
+      fixedLayout: false,
+    );
+  }
+
+  /// One-line description for a source result (kind · 作者 · 字数).
+  static String summarize(SourceBookItem item) {
+    final parts = <String>[];
+    if (item.author.trim().isNotEmpty) parts.add(item.author.trim());
+    if (item.kind.trim().isNotEmpty) parts.add(item.kind.trim());
+    if (item.wordCount.trim().isNotEmpty) parts.add(item.wordCount.trim());
+    return parts.join(' · ');
+  }
+}

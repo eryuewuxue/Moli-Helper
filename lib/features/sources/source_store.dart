@@ -1,0 +1,190 @@
+import 'dart:convert';
+
+import 'package:flutter/foundation.dart';
+
+import '../../data/library_repository.dart';
+import 'book_source.dart';
+
+class BookSourceImportOutcome {
+  const BookSourceImportOutcome({required this.added, required this.updated});
+
+  final int added;
+  final int updated;
+
+  int get total => added + updated;
+  String get summary {
+    if (total == 0) return '没有可导入的书源';
+    if (added == 0) return '已更新 $updated 个书源';
+    if (updated == 0) return '已导入 $added 个书源';
+    return '已导入 $added 个书源，更新 $updated 个';
+  }
+}
+
+/// Persisted list of book sources plus per-source runtime variables.
+///
+/// Stored in app_settings (no schema migration) so it rides along with the
+/// existing full backup. A single app-wide instance is shared by settings,
+/// discovery, search and the reader.
+class BookSourceStore extends ChangeNotifier {
+  BookSourceStore._();
+
+  static final BookSourceStore instance = BookSourceStore._();
+
+  static const sourcesKey = 'book_sources_v1';
+  static const variablesKey = 'book_source_variables_v1';
+
+  LibraryRepository? _repository;
+  List<BookSource> _sources = <BookSource>[];
+  Map<String, String> _variables = <String, String>{};
+  bool _loaded = false;
+
+  List<BookSource> get all => List.unmodifiable(_sources);
+  List<BookSource> get enabledSources =>
+      _sources.where((s) => s.enabled).toList(growable: false);
+  List<BookSource> get searchableSources => _sources
+      .where((s) => s.enabled && s.hasSearch)
+      .toList(growable: false);
+  List<BookSource> get exploreSources => _sources
+      .where((s) => s.enabled && s.enabledExplore)
+      .toList(growable: false);
+  bool get loaded => _loaded;
+  bool get isEmpty => _sources.isEmpty;
+
+  LibraryRepository? get repository => _repository;
+
+  Future<void> bind(LibraryRepository repository) async {
+    _repository = repository;
+    await reload();
+  }
+
+  Future<void> reload() async {
+    final repo = _repository;
+    if (repo == null) return;
+    final raw = await repo.getSetting(sourcesKey);
+    final list = <BookSource>[];
+    if (raw != null && raw.trim().isNotEmpty) {
+      try {
+        final decoded = jsonDecode(raw);
+        if (decoded is List) {
+          for (final item in decoded) {
+            if (item is Map) list.add(BookSource(Map<String, dynamic>.from(item)));
+          }
+        }
+      } catch (_) {
+        // Corrupt settings must never brick the settings screen; treat as empty.
+      }
+    }
+    _sources = list;
+    final varsRaw = await repo.getSetting(variablesKey);
+    final vars = <String, String>{};
+    if (varsRaw != null && varsRaw.trim().isNotEmpty) {
+      try {
+        final decoded = jsonDecode(varsRaw);
+        if (decoded is Map) {
+          for (final e in decoded.entries) {
+            vars[e.key.toString()] = e.value.toString();
+          }
+        }
+      } catch (_) {}
+    }
+    _variables = vars;
+    _loaded = true;
+    notifyListeners();
+  }
+
+  Future<void> _persist() async {
+    final repo = _repository;
+    if (repo == null) return;
+    await repo.setSetting(
+      sourcesKey,
+      jsonEncode([for (final s in _sources) s.raw]),
+    );
+    notifyListeners();
+  }
+
+  Future<void> _persistVariables() async {
+    final repo = _repository;
+    if (repo == null) return;
+    await repo.setSetting(variablesKey, jsonEncode(_variables));
+  }
+
+  BookSource? byUrl(String url) {
+    for (final s in _sources) {
+      if (s.bookSourceUrl == url) return s;
+    }
+    return null;
+  }
+
+  /// Parses [text] as a book source export and merges it into the store.
+  Future<BookSourceImportOutcome> importText(String text) async {
+    final incoming = BookSource.parseJson(text);
+    final existing = <String, int>{
+      for (var i = 0; i < _sources.length; i++) _sources[i].key: i,
+    };
+    var added = 0;
+    var updated = 0;
+    for (final s in incoming) {
+      final idx = existing[s.key];
+      if (idx == null) {
+        _sources.add(s);
+        existing[s.key] = _sources.length - 1;
+        added++;
+      } else {
+        _sources[idx] = s;
+        updated++;
+      }
+    }
+    if (added + updated > 0) await _persist();
+    return BookSourceImportOutcome(added: added, updated: updated);
+  }
+
+  Future<void> addSource(BookSource source) async {
+    final idx = _sources.indexWhere((s) => s.key == source.key);
+    if (idx >= 0) {
+      _sources[idx] = source;
+    } else {
+      _sources.add(source);
+    }
+    await _persist();
+  }
+
+  Future<void> remove(BookSource source) async {
+    _sources.removeWhere((s) => s.key == source.key);
+    _variables.remove(source.bookSourceUrl);
+    await _persist();
+    await _persistVariables();
+  }
+
+  Future<void> setEnabled(BookSource source, bool enabled) async {
+    final idx = _sources.indexWhere((s) => s.key == source.key);
+    if (idx < 0) return;
+    _sources[idx] = _sources[idx].copyWith({'enabled': enabled});
+    await _persist();
+  }
+
+  Future<void> setExploreEnabled(BookSource source, bool enabled) async {
+    final idx = _sources.indexWhere((s) => s.key == source.key);
+    if (idx < 0) return;
+    _sources[idx] = _sources[idx].copyWith({'enabledExplore': enabled});
+    await _persist();
+  }
+
+  String exportJson({Iterable<BookSource>? only}) {
+    final list = only == null ? _sources : only.toList();
+    return const JsonEncoder.withIndent('  ')
+        .convert([for (final s in list) s.raw]);
+  }
+
+  // ---- per-source variables (Legado source.getVariable / setVariable) ----
+
+  String? variable(String sourceUrl) => _variables[sourceUrl];
+
+  Future<void> setVariable(String sourceUrl, String? value) async {
+    if (value == null) {
+      _variables.remove(sourceUrl);
+    } else {
+      _variables[sourceUrl] = value;
+    }
+    await _persistVariables();
+  }
+}

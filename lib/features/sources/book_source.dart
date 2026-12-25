@@ -1,0 +1,135 @@
+import 'dart:convert';
+
+/// A Legado (阅读) book source definition.
+///
+/// We keep the original JSON map intact (so round-tripping an import/export
+/// never loses fields written by other Legado clients) and expose the small,
+/// stable subset of fields the in-app engine understands.
+class BookSource {
+  BookSource(this.raw);
+
+  final Map<String, dynamic> raw;
+
+  String _s(String key) => (raw[key] ?? '').toString().trim();
+
+  String get bookSourceName => _s('bookSourceName');
+
+  /// Legado allows a trailing "##note" comment on the URL. It is not part of
+  /// the address.
+  String get rawBookSourceUrl => _s('bookSourceUrl');
+  String get bookSourceUrl => rawBookSourceUrl.split('##').first.trim();
+  String get comment {
+    final i = rawBookSourceUrl.indexOf('##');
+    return i < 0 ? '' : rawBookSourceUrl.substring(i + 2).trim();
+  }
+
+  String get bookSourceGroup => _s('bookSourceGroup');
+  int get bookSourceType => raw['bookSourceType'] is num
+      ? (raw['bookSourceType'] as num).toInt()
+      : 0;
+  bool get isTextSource => bookSourceType == 0;
+  bool get enabled => raw['enabled'] != false;
+  bool get enabledExplore => raw['enabledExplore'] == true && exploreUrl.isNotEmpty;
+  bool get hasSearch => searchUrl.isNotEmpty;
+
+  String get searchUrl => _s('searchUrl');
+  String get exploreUrl => _s('exploreUrl');
+  String get jsLib => (raw['jsLib'] ?? '').toString();
+
+  Map<String, String> get header {
+    final h = raw['header'];
+    if (h is Map) {
+      return {
+        for (final e in h.entries)
+          if (e.key.toString().trim().isNotEmpty)
+            e.key.toString().trim(): e.value.toString(),
+      };
+    }
+    if (h is String && h.trim().startsWith('{')) {
+      try {
+        final decoded = jsonDecode(h);
+        if (decoded is Map) {
+          return {
+            for (final e in decoded.entries)
+              e.key.toString(): e.value.toString(),
+          };
+        }
+      } catch (_) {}
+    }
+    return const {};
+  }
+
+  static const Map<String, String> _ruleGroups = {
+    'search': 'ruleSearch',
+    'explore': 'ruleExplore',
+    'bookInfo': 'ruleBookInfo',
+    'toc': 'ruleToc',
+    'content': 'ruleContent',
+  };
+
+  Map<String, dynamic>? _group(String group) {
+    final g = raw[group] ?? raw[_ruleGroups[group] ?? ''];
+    return g is Map ? Map<String, dynamic>.from(g) : null;
+  }
+
+  String rule(String group, String field) {
+    final g = _group(group);
+    return g == null ? '' : (g[field] ?? '').toString();
+  }
+
+  Map<String, dynamic> ruleMap(String group) {
+    return _group(group) ?? const {};
+  }
+
+  /// The identity used for de-duplicating imports: the URL without comment.
+  String get key => bookSourceUrl.isEmpty ? bookSourceName : bookSourceUrl;
+
+  Map<String, dynamic> toJson() => raw;
+
+  /// A copy with field overrides applied (used for enable toggles).
+  BookSource copyWith(Map<String, dynamic> overrides) =>
+      BookSource({...raw, ...overrides});
+
+  static List<BookSource> parseJson(String text) {
+    final trimmed = text.replaceFirst('\uFEFF', '').trim();
+    if (trimmed.isEmpty) {
+      throw const FormatException('书源文件为空');
+    }
+    final List<dynamic> list;
+    if (trimmed.startsWith('[')) {
+      final decoded = jsonDecode(trimmed);
+      if (decoded is! List) throw const FormatException('不是有效的书源 JSON');
+      list = decoded;
+    } else if (trimmed.startsWith('{')) {
+      final decoded = jsonDecode(trimmed);
+      if (decoded is List) {
+        list = decoded;
+      } else if (decoded is Map && decoded.containsKey('bookSourceUrl')) {
+        list = [decoded];
+      } else if (decoded is Map) {
+        // Some exports wrap the array in an object.
+        final inner = decoded['sources'] ?? decoded['data'] ?? decoded['bookSources'];
+        if (inner is List) {
+          list = inner;
+        } else {
+          throw const FormatException('不是有效的书源 JSON');
+        }
+      } else {
+        throw const FormatException('不是有效的书源 JSON');
+      }
+    } else {
+      throw const FormatException('不是有效的书源 JSON');
+    }
+    final out = <BookSource>[];
+    for (final item in list) {
+      if (item is! Map) continue;
+      final map = Map<String, dynamic>.from(item);
+      if ((map['bookSourceUrl'] ?? '').toString().trim().isEmpty) continue;
+      out.add(BookSource(map));
+    }
+    if (out.isEmpty) {
+      throw const FormatException('没有找到可用的书源（缺少 bookSourceUrl）');
+    }
+    return out;
+  }
+}

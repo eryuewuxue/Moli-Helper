@@ -1,0 +1,763 @@
+import 'package:flutter/material.dart';
+import 'package:provider/provider.dart';
+
+import '../../core/app_theme.dart';
+import '../../data/library_repository.dart';
+import '../../widgets/book_cover.dart';
+import '../../widgets/moli_page_route.dart';
+import '../../widgets/moli_snackbar.dart';
+import '../reader/reader_screen.dart';
+import '../sources/book_source.dart';
+import '../sources/legado_engine.dart';
+import '../sources/source_book_detail_screen.dart';
+import '../sources/source_service.dart';
+import '../sources/source_store.dart';
+import 'library_controller.dart';
+import 'search_history.dart';
+
+/// A standalone search page. It searches the local shelf and (by default) all
+/// enabled book sources. Every scope is checked on first open; tapping a
+/// scope chip toggles it, long-pressing a source chip searches only it.
+class ShelfSearchScreen extends StatefulWidget {
+  const ShelfSearchScreen({super.key});
+
+  @override
+  State<ShelfSearchScreen> createState() => _ShelfSearchScreenState();
+}
+
+class _ShelfSearchScreenState extends State<ShelfSearchScreen> {
+  final _queryController = TextEditingController();
+  final _focusNode = FocusNode();
+  String _query = '';
+  String _submittedQuery = '';
+
+  bool _scopeInitialized = false;
+  bool _searchShelf = true;
+  final Set<String> _selectedSourceKeys = <String>{};
+  final Set<String> _seenSourceKeys = <String>{};
+
+  int _generation = 0;
+  bool _onlineLoading = false;
+  final Map<String, List<SourceBookItem>> _onlineResults =
+      <String, List<SourceBookItem>>{};
+  final Map<String, String> _onlineErrors = <String, String>{};
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) _focusNode.requestFocus();
+    });
+  }
+
+  @override
+  void dispose() {
+    _generation++;
+    _queryController.dispose();
+    _focusNode.dispose();
+    super.dispose();
+  }
+
+  /// Newly imported sources default to selected, matching the initial
+  /// "search everything" state of the page.
+  void _syncScopeSeen(List<BookSource> sources) {
+    for (final source in sources) {
+      if (_seenSourceKeys.add(source.key)) {
+        _selectedSourceKeys.add(source.key);
+      }
+    }
+  }
+
+  void _submit(String raw) {
+    final term = raw.trim();
+    if (term.isEmpty) return;
+    SearchHistoryStore.instance.add(term);
+    setState(() {
+      _query = term;
+      _submittedQuery = term;
+    });
+    _runOnlineSearch(term);
+  }
+
+  void _clearOnline() {
+    _generation++;
+    _onlineLoading = false;
+    _onlineResults.clear();
+    _onlineErrors.clear();
+  }
+
+  String _friendlyError(Object error) {
+    final message = error.toString();
+    for (final prefix in const [
+      'SourceHttpException: ',
+      'SourceRuleException: ',
+      'LegadoJsException: ',
+      'FormatException: ',
+    ]) {
+      if (message.startsWith(prefix)) {
+        return message.substring(prefix.length).trim();
+      }
+    }
+    return '搜索失败，请稍后重试';
+  }
+
+  Future<void> _runOnlineSearch(String term) async {
+    final library = context.read<LibraryController>();
+    final sources = BookSourceStore.instance.searchableSources
+        .where((s) => _selectedSourceKeys.contains(s.key))
+        .toList(growable: false);
+    final generation = ++_generation;
+    if (sources.isEmpty) {
+      setState(() {
+        _onlineLoading = false;
+        _onlineResults.clear();
+        _onlineErrors.clear();
+      });
+      return;
+    }
+    setState(() {
+      _onlineLoading = true;
+      _onlineResults.clear();
+      _onlineErrors.clear();
+    });
+    final service = SourceService.instanceFor(library.repository);
+    final results = <String, List<SourceBookItem>>{};
+    final errors = <String, String>{};
+    await Future.wait(
+      sources.map((source) async {
+        try {
+          results[source.key] = await service.search(source, term);
+        } catch (error) {
+          errors[source.key] = _friendlyError(error);
+        }
+      }),
+    );
+    if (!mounted || generation != _generation) return;
+    setState(() {
+      _onlineLoading = false;
+      _onlineResults.addAll(results);
+      _onlineErrors.addAll(errors);
+    });
+  }
+
+  Future<void> _removeHistoryTerm(BuildContext context, String term) async {
+    showMoliSnackBar(context, '已删除「$term」');
+    await SearchHistoryStore.instance.remove(term);
+  }
+
+  void _open(BookShelfItem item, LibraryController controller) {
+    SearchHistoryStore.instance.add(_queryController.text);
+    Navigator.of(context).push(
+      MoliPageRoute<void>(
+        builder: (_) =>
+            ReaderScreen(book: item.book, repository: controller.repository),
+      ),
+    );
+  }
+
+  void _openSourceBook(BookSource source, SourceBookItem item, LibraryController controller) {
+    Navigator.of(context).push(
+      MoliPageRoute<void>(
+        builder: (_) => SourceBookDetailScreen(source: source, item: item),
+      ),
+    );
+  }
+
+  Widget _history(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    return ListenableBuilder(
+      listenable: SearchHistoryStore.instance,
+      builder: (context, _) {
+        final terms = SearchHistoryStore.instance.terms;
+        return Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              children: [
+                Text(
+                  '历史搜索',
+                  style: MoliType.sans(
+                    fontSize: 16,
+                    fontWeight: FontWeight.w700,
+                    color: scheme.onSurface,
+                  ),
+                ),
+                const Spacer(),
+                if (terms.isNotEmpty)
+                  TextButton(
+                    key: const ValueKey('shelf-search-clear-all'),
+                    onPressed: () => SearchHistoryStore.instance.clear(),
+                    child: const Text('清空全部'),
+                  ),
+              ],
+            ),
+            if (terms.isEmpty)
+              Padding(
+                padding: const EdgeInsets.only(top: 16),
+                child: Text(
+                  '还没有搜索记录',
+                  style: MoliType.sans(
+                    fontSize: 14,
+                    color: scheme.onSurfaceVariant,
+                  ),
+                ),
+              )
+            else
+              Wrap(
+                spacing: 8,
+                runSpacing: 8,
+                children: [
+                  for (final term in terms)
+                    InkWell(
+                      key: ValueKey('shelf-search-history-$term'),
+                      borderRadius: BorderRadius.circular(999),
+                      onTap: () {
+                        _queryController.text = term;
+                        _queryController.selection = TextSelection.collapsed(
+                          offset: term.length,
+                        );
+                        _submit(term);
+                      },
+                      onLongPress: () => _removeHistoryTerm(context, term),
+                      child: Container(
+                        constraints: const BoxConstraints(maxWidth: 230),
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 13,
+                          vertical: 8,
+                        ),
+                        decoration: BoxDecoration(
+                          color: scheme.surfaceContainerHighest.withValues(
+                            alpha: 0.72,
+                          ),
+                          borderRadius: BorderRadius.circular(999),
+                        ),
+                        child: Text(
+                          term,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: MoliType.sans(
+                            fontSize: 13.5,
+                            color: scheme.onSurface,
+                          ),
+                        ),
+                      ),
+                    ),
+                ],
+              ),
+          ],
+        );
+      },
+    );
+  }
+
+  Widget _scopeChip({
+    required String keyName,
+    required String label,
+    required bool selected,
+    required VoidCallback onTap,
+    VoidCallback? onLongPress,
+    String? tooltip,
+  }) {
+    final scheme = Theme.of(context).colorScheme;
+    final accent = MoliSemanticColors.of(context).accent;
+    final chip = FilterChip(
+      key: ValueKey(keyName),
+      label: Text(label, maxLines: 1, overflow: TextOverflow.ellipsis),
+      selected: selected,
+      onSelected: (_) => onTap(),
+      showCheckmark: true,
+      checkmarkColor: accent,
+      selectedColor: MoliSemanticColors.of(context).accentSoft,
+      labelStyle: MoliType.sans(
+        fontSize: 13,
+        color: selected ? accent : scheme.onSurfaceVariant,
+        fontWeight: selected ? FontWeight.w700 : FontWeight.w500,
+      ),
+      visualDensity: VisualDensity.compact,
+      materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
+    );
+    Widget child = onLongPress == null
+        ? chip
+        : GestureDetector(onLongPress: onLongPress, child: chip);
+    if (tooltip != null) child = Tooltip(message: tooltip, child: child);
+    return Padding(padding: const EdgeInsets.only(right: 8), child: child);
+  }
+
+  Widget _scopeRow(List<BookSource> sources) {
+    final scheme = Theme.of(context).colorScheme;
+    final allSelected = _searchShelf &&
+        sources.every((s) => _selectedSourceKeys.contains(s.key));
+    return Padding(
+      padding: const EdgeInsets.only(top: 12),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.center,
+        children: [
+          Text(
+            '范围',
+            style: MoliType.sans(
+              fontSize: 12,
+              fontWeight: FontWeight.w700,
+              color: scheme.onSurfaceVariant,
+              letterSpacing: 0.5,
+            ),
+          ),
+          const SizedBox(width: 10),
+          Expanded(
+            child: SingleChildScrollView(
+              scrollDirection: Axis.horizontal,
+              child: Row(
+                children: [
+                  _scopeChip(
+                    keyName: 'shelf-search-scope-all',
+                    label: '全选',
+                    selected: allSelected,
+                    tooltip: '书架 + 全部书源',
+                    onTap: () => setState(() {
+                      _searchShelf = true;
+                      _selectedSourceKeys.addAll(sources.map((s) => s.key));
+                    }),
+                  ),
+                  _scopeChip(
+                    keyName: 'shelf-search-scope-shelf',
+                    label: '书架',
+                    selected: _searchShelf,
+                    tooltip: '搜索本机书架',
+                    onTap: () => setState(() => _searchShelf = !_searchShelf),
+                  ),
+                  for (final source in sources)
+                    _scopeChip(
+                      keyName: 'shelf-search-scope-source-${source.key}',
+                      label: source.bookSourceName.isEmpty
+                          ? '未命名书源'
+                          : source.bookSourceName,
+                      selected: _selectedSourceKeys.contains(source.key),
+                      tooltip: '点击切换；长按仅搜这个书源',
+                      onTap: () => setState(() {
+                        if (_selectedSourceKeys.contains(source.key)) {
+                          _selectedSourceKeys.remove(source.key);
+                        } else {
+                          _selectedSourceKeys.add(source.key);
+                        }
+                      }),
+                      onLongPress: () => setState(() {
+                        _searchShelf = false;
+                        _selectedSourceKeys
+                          ..clear()
+                          ..add(source.key);
+                      }),
+                    ),
+                ],
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _sectionHeader(String title, String trailing) {
+    final scheme = Theme.of(context).colorScheme;
+    return Padding(
+      padding: const EdgeInsets.only(top: 4, bottom: 10),
+      child: Row(
+        children: [
+          Text(
+            title,
+            style: MoliType.serif(
+              fontSize: 17,
+              fontWeight: FontWeight.w700,
+              color: scheme.onSurface,
+            ),
+          ),
+          const SizedBox(width: 8),
+          Text(
+            trailing,
+            style: MoliType.sans(
+              fontSize: 12,
+              color: scheme.onSurfaceVariant,
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _shelfTile(BookShelfItem item, LibraryController controller) {
+    final scheme = Theme.of(context).colorScheme;
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 10),
+      child: Material(
+        color: scheme.surfaceContainerLow.withValues(alpha: 0.88),
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(18),
+          side: BorderSide(
+            color: scheme.outlineVariant.withValues(alpha: 0.5),
+          ),
+        ),
+        child: InkWell(
+          borderRadius: BorderRadius.circular(18),
+          onTap: () => _open(item, controller),
+          child: Padding(
+            padding: const EdgeInsets.all(11),
+            child: Row(
+              children: [
+                SizedBox(
+                  width: 42,
+                  height: 58,
+                  child: BookCover(
+                    title: item.book.title,
+                    author: item.book.author,
+                    seed: item.book.id,
+                    imageBytes: controller.coverFor(item),
+                    borderRadius: BorderRadius.circular(6),
+                  ),
+                ),
+                const SizedBox(width: 13),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        item.book.title,
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                        style: MoliType.serif(
+                          fontSize: 17,
+                          fontWeight: FontWeight.w700,
+                          color: scheme.onSurface,
+                        ),
+                      ),
+                      const SizedBox(height: 5),
+                      Text(
+                        '${item.book.author} · ${(item.fraction * 100).round()}%',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: MoliType.sans(
+                          fontSize: 12.5,
+                          color: scheme.onSurfaceVariant,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+                Icon(
+                  Icons.chevron_right_rounded,
+                  color: scheme.onSurfaceVariant,
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _sourceCover(SourceBookItem item) {
+    final scheme = Theme.of(context).colorScheme;
+    if (item.coverUrl.trim().isEmpty) {
+      return _coverFallback(scheme);
+    }
+    return ClipRRect(
+      borderRadius: BorderRadius.circular(6),
+      child: Image.network(
+        item.coverUrl,
+        width: 42,
+        height: 58,
+        fit: BoxFit.cover,
+        errorBuilder: (_, _, _) => _coverFallback(scheme),
+      ),
+    );
+  }
+
+  Widget _coverFallback(ColorScheme scheme) {
+    return Container(
+      width: 42,
+      height: 58,
+      decoration: BoxDecoration(
+        color: scheme.surfaceContainerHighest,
+        borderRadius: BorderRadius.circular(6),
+      ),
+      child: Icon(Icons.menu_book_rounded, size: 20, color: scheme.onSurfaceVariant),
+    );
+  }
+
+  Widget _sourceTile(BookSource source, SourceBookItem item, LibraryController controller) {
+    final scheme = Theme.of(context).colorScheme;
+    final meta = [
+      if (item.author.trim().isNotEmpty) item.author.trim(),
+      if (item.kind.trim().isNotEmpty) item.kind.trim(),
+      if (item.wordCount.trim().isNotEmpty) item.wordCount.trim(),
+    ].join(' · ');
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 10),
+      child: Material(
+        color: scheme.surfaceContainerLow.withValues(alpha: 0.88),
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(18),
+          side: BorderSide(
+            color: scheme.outlineVariant.withValues(alpha: 0.5),
+          ),
+        ),
+        child: InkWell(
+          borderRadius: BorderRadius.circular(18),
+          onTap: () => _openSourceBook(source, item, controller),
+          child: Padding(
+            padding: const EdgeInsets.all(11),
+            child: Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                _sourceCover(item),
+                const SizedBox(width: 13),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        item.title,
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                        style: MoliType.serif(
+                          fontSize: 17,
+                          fontWeight: FontWeight.w700,
+                          color: scheme.onSurface,
+                        ),
+                      ),
+                      if (meta.isNotEmpty) ...[
+                        const SizedBox(height: 4),
+                        Text(
+                          meta,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: MoliType.sans(
+                            fontSize: 12.5,
+                            color: scheme.onSurfaceVariant,
+                          ),
+                        ),
+                      ],
+                      if (item.intro.trim().isNotEmpty) ...[
+                        const SizedBox(height: 4),
+                        Text(
+                          item.intro.trim(),
+                          maxLines: 2,
+                          overflow: TextOverflow.ellipsis,
+                          style: MoliType.sans(
+                            fontSize: 12.5,
+                            height: 1.45,
+                            color: scheme.onSurfaceVariant,
+                          ),
+                        ),
+                      ],
+                    ],
+                  ),
+                ),
+                Icon(
+                  Icons.chevron_right_rounded,
+                  color: scheme.onSurfaceVariant,
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _results(BuildContext context, LibraryController controller) {
+    final scheme = Theme.of(context).colorScheme;
+    final q = _query.toLowerCase();
+    final sources = BookSourceStore.instance.searchableSources
+        .where((s) => _selectedSourceKeys.contains(s.key))
+        .toList(growable: false);
+    final shelfMatches = _searchShelf
+        ? controller.allItems
+            .where(
+              (item) =>
+                  item.book.title.toLowerCase().contains(q) ||
+                  item.book.author.toLowerCase().contains(q),
+            )
+            .toList()
+        : <BookShelfItem>[];
+    final onlineShown = sources.isNotEmpty && _submittedQuery == _query;
+    final onlineCount = onlineShown
+        ? _onlineResults.values.fold<int>(0, (n, list) => n + list.length)
+        : 0;
+    final hasAny = shelfMatches.isNotEmpty || onlineCount > 0;
+    if (!hasAny && !_onlineLoading && !onlineShown) {
+      return Padding(
+        padding: const EdgeInsets.only(top: 64),
+        child: Center(
+          child: Text(
+            '没有找到「$_query」',
+            style: MoliType.sans(fontSize: 15, color: scheme.onSurfaceVariant),
+          ),
+        ),
+      );
+    }
+    final children = <Widget>[];
+    if (shelfMatches.isNotEmpty) {
+      children.add(_sectionHeader('书架', '${shelfMatches.length} 本'));
+      for (final item in shelfMatches) {
+        children.add(_shelfTile(item, controller));
+      }
+    }
+    if (onlineShown) {
+      if (_onlineLoading) {
+        children.add(
+          Padding(
+            padding: const EdgeInsets.symmetric(vertical: 14),
+            child: Row(
+              children: [
+                const SizedBox(
+                  width: 16,
+                  height: 16,
+                  child: CircularProgressIndicator(strokeWidth: 2),
+                ),
+                const SizedBox(width: 10),
+                Text(
+                  '正在搜索书源…',
+                  style: MoliType.sans(
+                    fontSize: 13,
+                    color: scheme.onSurfaceVariant,
+                  ),
+                ),
+              ],
+            ),
+          ),
+        );
+      }
+      for (final source in sources) {
+        final list = _onlineResults[source.key];
+        final error = _onlineErrors[source.key];
+        if (error != null) {
+          children.add(
+            Padding(
+              padding: const EdgeInsets.only(top: 8, bottom: 8),
+              child: Text(
+                '${source.bookSourceName.isEmpty ? '书源' : source.bookSourceName}：$error',
+                style: MoliType.sans(
+                  fontSize: 13,
+                  color: scheme.error,
+                ),
+              ),
+            ),
+          );
+        } else if (list != null && list.isNotEmpty) {
+          children.add(_sectionHeader(
+            source.bookSourceName.isEmpty ? '书源' : source.bookSourceName,
+            '${list.length} 本 · 在线',
+          ));
+          for (final item in list) {
+            children.add(_sourceTile(source, item, controller));
+          }
+        }
+      }
+    }
+    if (children.isEmpty) {
+      return Padding(
+        padding: const EdgeInsets.only(top: 64),
+        child: Center(
+          child: Text(
+            '没有找到「$_query」',
+            style: MoliType.sans(fontSize: 15, color: scheme.onSurfaceVariant),
+          ),
+        ),
+      );
+    }
+    return ListView(
+      padding: const EdgeInsets.only(top: 14, bottom: 32),
+      children: children,
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final controller = context.watch<LibraryController>();
+    final scheme = Theme.of(context).colorScheme;
+    return Scaffold(
+      backgroundColor: scheme.surface,
+      body: SafeArea(
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(18, 8, 18, 0),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Row(
+                children: [
+                  IconButton(
+                    tooltip: '返回',
+                    onPressed: () => Navigator.of(context).pop(),
+                    icon: const Icon(Icons.arrow_back_rounded),
+                  ),
+                  Expanded(
+                    child: TextField(
+                      controller: _queryController,
+                      focusNode: _focusNode,
+                      textInputAction: TextInputAction.search,
+                      onSubmitted: _submit,
+                      onChanged: (value) {
+                        final q = value.trim();
+                        setState(() => _query = q);
+                        if (q.isEmpty) {
+                          _clearOnline();
+                          setState(() => _submittedQuery = '');
+                        }
+                      },
+                      decoration: InputDecoration(
+                        hintText: '搜索书名或作者',
+                        prefixIcon: const Icon(Icons.search_rounded),
+                        suffixIcon: _query.isEmpty
+                            ? null
+                            : IconButton(
+                                tooltip: '清除',
+                                onPressed: () {
+                                  _queryController.clear();
+                                  _clearOnline();
+                                  setState(() {
+                                    _query = '';
+                                    _submittedQuery = '';
+                                  });
+                                },
+                                icon: const Icon(Icons.close_rounded),
+                              ),
+                        filled: true,
+                        fillColor: scheme.surfaceContainerHighest.withValues(
+                          alpha: 0.66,
+                        ),
+                        contentPadding: const EdgeInsets.symmetric(
+                          horizontal: 10,
+                          vertical: 12,
+                        ),
+                        border: OutlineInputBorder(
+                          borderRadius: BorderRadius.circular(18),
+                          borderSide: BorderSide.none,
+                        ),
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+              ListenableBuilder(
+                listenable: BookSourceStore.instance,
+                builder: (context, _) {
+                  final sources = BookSourceStore.instance.searchableSources;
+                  if (!_scopeInitialized && sources.isNotEmpty) {
+                    _scopeInitialized = true;
+                  }
+                  _syncScopeSeen(sources);
+                  if (sources.isEmpty) return const SizedBox.shrink();
+                  return _scopeRow(sources);
+                },
+              ),
+              const SizedBox(height: 16),
+              Expanded(
+                child: _query.isEmpty
+                    ? _history(context)
+                    : _results(context, controller),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}

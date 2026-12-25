@@ -1,0 +1,166 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <!-- Share-card 存图 to the gallery (1.0.22): Android 10+ saves
+         through MediaStore with no permission at all; only
+         Android 9 and below need WRITE_EXTERNAL_STORAGE, asked
+         at runtime when the user taps 存图. maxSdkVersion keeps
+         the permission off modern installs entirely. -->
+    <uses-permission
+        android:name="android.permission.WRITE_EXTERNAL_STORAGE"
+        android:maxSdkVersion="28" />
+    <!-- 1.1.0 在线书源：只在用户添加/搜索/阅读在线书源时访问网络。
+         本地书籍的导入与离线阅读完全不联网。 -->
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <!-- Predictive back opt-in (Android 14+): without this the
+         system sends no back-gesture events and the edge swipe
+         cannot preview the previous page. Consumed by the
+         framework PredictiveBackPageTransitionsBuilder (theme);
+         sheets/dialogs claim no gesture and pop through the
+         framework. On older Android it is ignored and back
+         stays a plain pop. -->
+    <application
+        android:label="茉莉"
+        android:name="${applicationName}"
+        android:icon="@mipmap/ic_launcher"
+        android:enableOnBackInvokedCallback="true"
+        android:allowBackup="false"
+        android:usesCleartextTraffic="true"
+        android:largeHeap="true">
+        <!-- allowBackup=false: books/progress are local-only; cloud
+             backup would silently copy the library off-device.
+             largeHeap kept for now (1.0.5 evaluation): import budgets
+             bound peak heap (eager EPUB <=128MB decompressed, TXT
+             <=100MB, lazy EPUB per-chapter), but a max-size TXT parse
+             in its isolate still peaks at several times the file size,
+             which the standard heap cap on low-end devices cannot
+             absorb. Revisit once chapter-streaming insert lands. -->
+        <activity
+            android:name=".MainActivity"
+            android:exported="true"
+            android:launchMode="singleTop"
+            android:taskAffinity=""
+            android:theme="@style/LaunchTheme"
+            android:configChanges="orientation|keyboardHidden|keyboard|screenSize|smallestScreenSize|locale|layoutDirection|fontScale|screenLayout|density|uiMode"
+            android:hardwareAccelerated="true"
+            android:windowSoftInputMode="adjustResize">
+            <!-- Specifies an Android theme to apply to this Activity as soon as
+                 the Android process has started. This theme is visible to the user
+                 while the Flutter UI initializes. After that, this theme continues
+                 to determine the Window background behind the Flutter UI. -->
+            <meta-data
+              android:name="io.flutter.embedding.android.NormalTheme"
+              android:resource="@style/NormalTheme"
+              />
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN"/>
+                <category android:name="android.intent.category.LAUNCHER"/>
+            </intent-filter>
+            <!-- Open a supported local book from file managers / WeChat
+                 (content:// only): "打开方式" lists 茉莉. Runtime
+                 validates the final display name, never the MIME alone. -->
+            <intent-filter android:label="茉莉">
+                <action android:name="android.intent.action.VIEW"/>
+                <category android:name="android.intent.category.DEFAULT"/>
+                <data android:scheme="content"/>
+                <data android:mimeType="text/plain"/>
+                <data android:mimeType="application/epub+zip"/>
+                <data android:mimeType="text/markdown"/>
+                <data android:mimeType="text/x-markdown"/>
+                <data android:mimeType="application/x-mobipocket-ebook"/>
+                <data android:mimeType="application/vnd.amazon.ebook"/>
+                <data android:mimeType="application/vnd.amazon.mobi8-ebook"/>
+                <data android:mimeType="application/x-mobi8-ebook"/>
+                <data android:mimeType="application/x-azw3"/>
+            </intent-filter>
+            <!-- Many document providers hand out a generic octet-stream
+                 and a sanitized content URI without a filename suffix.
+                 Such URIs cannot satisfy pathPattern, so list the app for
+                 this MIME too; queueIncomingSaves validates DISPLAY_NAME
+                 and rejects every unsupported file before asking to save. -->
+            <intent-filter android:label="茉莉">
+                <action android:name="android.intent.action.VIEW"/>
+                <category android:name="android.intent.category.DEFAULT"/>
+                <data android:scheme="content"/>
+                <data android:mimeType="application/octet-stream"/>
+            </intent-filter>
+            <!-- The older extension-specific filters are kept for readers
+                 and sources that rely on these exact path patterns. -->
+            <intent-filter android:label="茉莉">
+                <action android:name="android.intent.action.VIEW"/>
+                <category android:name="android.intent.category.DEFAULT"/>
+                <data android:scheme="content"/>
+                <data android:host="*"/>
+                <data android:mimeType="application/octet-stream"/>
+                <data android:pathPattern=".*\\.txt"/>
+                <data android:pathPattern=".*\\.epub"/>
+                <data android:pathPattern=".*\\..*\\.txt"/>
+                <data android:pathPattern=".*\\..*\\.epub"/>
+                <data android:pathPattern=".*\\..*\\..*\\.txt"/>
+                <data android:pathPattern=".*\\..*\\..*\\.epub"/>
+                <!-- Uppercase / capitalised extensions (pathPattern is
+                     case-sensitive; common variants only). -->
+                <data android:pathPattern=".*\\.TXT"/>
+                <data android:pathPattern=".*\\.EPUB"/>
+                <data android:pathPattern=".*\\..*\\.TXT"/>
+                <data android:pathPattern=".*\\..*\\.EPUB"/>
+                <data android:pathPattern=".*\\..*\\..*\\.TXT"/>
+                <data android:pathPattern=".*\\..*\\..*\\.EPUB"/>
+                <data android:pathPattern=".*\\.Txt"/>
+                <data android:pathPattern=".*\\.Epub"/>
+                <data android:pathPattern=".*\\..*\\.Txt"/>
+                <data android:pathPattern=".*\\..*\\.Epub"/>
+            </intent-filter>
+            <!-- Share a book to 茉莉. -->
+            <intent-filter android:label="茉莉">
+                <action android:name="android.intent.action.SEND"/>
+                <action android:name="android.intent.action.SEND_MULTIPLE"/>
+                <category android:name="android.intent.category.DEFAULT"/>
+                <data android:mimeType="text/plain"/>
+                <data android:mimeType="application/epub+zip"/>
+                <data android:mimeType="text/markdown"/>
+                <data android:mimeType="text/x-markdown"/>
+                <data android:mimeType="application/x-mobipocket-ebook"/>
+                <data android:mimeType="application/vnd.amazon.ebook"/>
+                <data android:mimeType="application/vnd.amazon.mobi8-ebook"/>
+                <data android:mimeType="application/x-mobi8-ebook"/>
+                <data android:mimeType="application/x-azw3"/>
+                <data android:mimeType="application/octet-stream"/>
+            </intent-filter>
+        </activity>
+        <service
+            android:name=".TtsPlaybackService"
+            android:exported="false"
+            android:foregroundServiceType="mediaPlayback"
+            android:stopWithTask="false" />
+        <!-- Don't delete the meta-data below.
+             This is used by the Flutter tool to generate GeneratedPluginRegistrant.java -->
+        <meta-data
+            android:name="flutterEmbedding"
+            android:value="2" />
+    </application>
+    <!-- Required to query activities that can process text, see:
+         https://developer.android.com/training/package-visibility and
+         https://developer.android.com/reference/android/content/Intent#ACTION_PROCESS_TEXT.
+
+         In particular, this is used by the Flutter engine in io.flutter.plugin.text.ProcessTextPlugin. -->
+    <queries>
+        <intent>
+            <action android:name="android.intent.action.TTS_SERVICE" />
+        </intent>
+        <intent>
+            <action android:name="android.intent.action.PROCESS_TEXT"/>
+            <data android:mimeType="text/plain"/>
+        </intent>
+        <!-- Dictionary lookup (MainActivity ACTION_DEFINE): without
+             this, Android 11+ package visibility hides third-party
+             dictionary apps, resolveActivity returns null, and the
+             feature always degrades to copy / in-book search. The
+             intent carries only EXTRA_TEXT (no data/type), so the
+             query declares the action alone to match it. -->
+        <intent>
+            <action android:name="android.intent.action.DEFINE"/>
+        </intent>
+    </queries>
+</manifest>

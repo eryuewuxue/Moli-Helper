@@ -1,0 +1,468 @@
+/// Legado JS compatibility prelude evaluated inside QuickJS before a
+/// source's jsLib. Kept as a raw string: avoid editing unless you also
+/// update the Java shim tests (test/legado_js_test.dart).
+const String legadoJsPrelude = r'''
+
+// Moli Legado JS compatibility prelude (QuickJS).
+// Provides the Rhino/Java bits that typical Legado jsLib snippets rely on:
+// JavaImporter/with(), java.lang.String/StringBuilder/Integer, BigInteger,
+// MessageDigest (MD5), Base64, RSA public-key decryption, ByteArrayOutputStream,
+// java.getString / java.log / java.refreshExplore and source.getVariable.
+// No strict mode: jsLib uses with(javaImport).
+
+function __moliB64Decode(s) {
+  s = String(s).replace(/-/g, '+').replace(/_/g, '/').replace(/[^A-Za-z0-9+/=]/g, '');
+  var chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+  var out = [];
+  var buf = 0, bits = 0;
+  for (var i = 0; i < s.length; i++) {
+    var c = s.charAt(i);
+    if (c === '=') break;
+    var v = chars.indexOf(c);
+    if (v < 0) continue;
+    buf = (buf << 6) | v;
+    bits += 6;
+    if (bits >= 8) {
+      bits -= 8;
+      out.push((buf >> bits) & 255);
+      buf = buf & ((1 << bits) - 1);
+    }
+  }
+  return out;
+}
+
+var __moliB64Chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+function __moliB64Encode(bytes) {
+  var s = '';
+  for (var i = 0; i < bytes.length; i += 3) {
+    var b0 = bytes[i] & 255;
+    var b1 = i + 1 < bytes.length ? bytes[i + 1] & 255 : 0;
+    var b2 = i + 2 < bytes.length ? bytes[i + 2] & 255 : 0;
+    s += __moliB64Chars.charAt(b0 >> 2);
+    s += __moliB64Chars.charAt(((b0 & 3) << 4) | (b1 >> 4));
+    s += i + 1 < bytes.length ? __moliB64Chars.charAt(((b1 & 15) << 2) | (b2 >> 6)) : '=';
+    s += i + 2 < bytes.length ? __moliB64Chars.charAt(b2 & 63) : '=';
+  }
+  return s;
+}
+
+function __moliUtf8Encode(str) {
+  str = String(str);
+  var out = [];
+  for (var i = 0; i < str.length; i++) {
+    var c = str.charCodeAt(i);
+    if (c < 0x80) out.push(c);
+    else if (c < 0x800) out.push(0xC0 | (c >> 6), 0x80 | (c & 63));
+    else if (c >= 0xD800 && c <= 0xDBFF && i + 1 < str.length) {
+      var c2 = str.charCodeAt(i + 1);
+      if (c2 >= 0xDC00 && c2 <= 0xDFFF) {
+        var cp = 0x10000 + ((c - 0xD800) << 10) + (c2 - 0xDC00);
+        i++;
+        out.push(0xF0 | (cp >> 18), 0x80 | ((cp >> 12) & 63), 0x80 | ((cp >> 6) & 63), 0x80 | (cp & 63));
+      } else out.push(0xEF, 0xBF, 0xBD);
+    } else out.push(0xE0 | (c >> 12), 0x80 | ((c >> 6) & 63), 0x80 | (c & 63));
+  }
+  return out;
+}
+
+function __moliUtf8Decode(bytes) {
+  var out = '';
+  var i = 0, n = bytes.length;
+  while (i < n) {
+    var c = bytes[i++] & 255;
+    if (c < 128) out += String.fromCharCode(c);
+    else if (c >= 0xC0 && c < 0xE0 && i < n) {
+      out += String.fromCharCode(((c & 31) << 6) | (bytes[i++] & 63));
+    } else if (c >= 0xE0 && c < 0xF0 && i + 1 < n) {
+      var c1 = bytes[i++] & 63, c2 = bytes[i++] & 63;
+      out += String.fromCharCode(((c & 15) << 12) | (c1 << 6) | c2);
+    } else if (c >= 0xF0 && i + 2 < n) {
+      var b1 = bytes[i++] & 63, b2 = bytes[i++] & 63, b3 = bytes[i++] & 63;
+      var cp = (((c & 7) << 18) | (b1 << 12) | (b2 << 6) | b3) - 0x10000;
+      out += String.fromCharCode(0xD800 + (cp >> 10), 0xDC00 + (cp & 1023));
+    } else out += String.fromCharCode(0xFFFD);
+  }
+  return out;
+}
+
+function __moliDecodeBytes(bytes, enc) {
+  enc = String(enc || 'UTF-8').toUpperCase();
+  if (enc.indexOf('8859') >= 0 || enc === 'LATIN1' || enc === 'ASCII') {
+    var s = '';
+    for (var i = 0; i < bytes.length; i++) s += String.fromCharCode(bytes[i] & 255);
+    return s;
+  }
+  return __moliUtf8Decode(bytes);
+}
+
+// --- Java-ish String: new java.lang.String(bytes, enc) returns a boxed String.
+function __moliJString(v, enc) {
+  if (v instanceof Array) return new String(__moliDecodeBytes(v, enc));
+  return new String(v === undefined || v === null ? '' : String(v));
+}
+if (typeof String.prototype.getBytes !== 'function') {
+  String.prototype.getBytes = function (enc) {
+    enc = String(enc || 'UTF-8').toUpperCase();
+    var s = this.valueOf();
+    if (enc.indexOf('8859') >= 0 || enc === 'LATIN1' || enc === 'ASCII') {
+      var out = [];
+      for (var i = 0; i < s.length; i++) out.push(s.charCodeAt(i) & 255);
+      return out;
+    }
+    return __moliUtf8Encode(s);
+  };
+}
+
+function __moliStringBuilder(init) { this._s = init === undefined || init === null ? '' : String(init); }
+__moliStringBuilder.prototype.append = function (v) { this._s += String(v); return this; };
+__moliStringBuilder.prototype.reverse = function () {
+  var a = this._s.split('');
+  this._s = a.reverse().join('');
+  return this;
+};
+__moliStringBuilder.prototype.toString = function () { return new __moliJavaString(this._s); };
+__moliStringBuilder.prototype.valueOf = function () { return this._s; };
+__moliStringBuilder.prototype.length = function () { return this._s.length; };
+
+// Java String values returned by StringBuilder#toString / Integer.toHexString
+// are occasionally used with Java-style methods such as .length(). Plain JS
+// strings cannot carry a length() method without breaking `.length` accesses,
+// so those Java-originating values are wrapped (valueOf/toJSON keep them
+// string-compatible everywhere else).
+function __moliJavaString(v) {
+  this._v = v instanceof __moliJavaString ? v._v : String(v);
+}
+__moliJavaString.prototype.toString = function () { return this._v; };
+__moliJavaString.prototype.valueOf = function () { return this._v; };
+__moliJavaString.prototype.toJSON = function () { return this._v; };
+__moliJavaString.prototype.length = function () { return this._v.length; };
+__moliJavaString.prototype.charAt = function (i) { return this._v.charAt(i); };
+__moliJavaString.prototype.substring = function (a, b) {
+  return new __moliJavaString(b === undefined ? this._v.substring(a) : this._v.substring(a, b));
+};
+__moliJavaString.prototype.indexOf = function (x, from) {
+  return this._v.indexOf(String(x), from === undefined ? 0 : from);
+};
+__moliJavaString.prototype.trim = function () { return new __moliJavaString(this._v.trim()); };
+__moliJavaString.prototype.equals = function (o) { return this._v === String(o); };
+
+var __moliInteger = {
+  toHexString: function (n) { return new __moliJavaString((Number(n) >>> 0).toString(16)); },
+  parseInt: function (s, radix) { return parseInt(s, radix || 10); },
+  MAX_VALUE: 2147483647,
+  MIN_VALUE: -2147483648,
+  valueOf: function (n) { return Number(n); }
+};
+
+// The bundled QuickJS is compiled without native BigInt, so this is a small
+// decimal-string implementation covering what Legado jsLib code uses:
+// add/subtract/multiply/pow/divide/mod/compareTo/toString/intValue.
+function __moliBigStrip(s) {
+  s = String(s).replace(/^\+/, '').trim();
+  if (s === '' || s === '-') return '0';
+  var neg = s.charAt(0) === '-';
+  if (neg) s = s.substring(1);
+  s = s.replace(/^0+/, '');
+  if (s === '') return '0';
+  return neg ? '-' + s : s;
+}
+function __moliBigAbs(s) { return s.charAt(0) === '-' ? s.substring(1) : s; }
+function __moliBigCompareAbs(a, b) {
+  if (a.length !== b.length) return a.length < b.length ? -1 : 1;
+  return a < b ? -1 : (a > b ? 1 : 0);
+}
+function __moliBigAddAbs(a, b) {
+  var r = [], carry = 0, i = a.length - 1, j = b.length - 1;
+  while (i >= 0 || j >= 0 || carry) {
+    var s = carry + (i >= 0 ? +a.charAt(i) : 0) + (j >= 0 ? +b.charAt(j) : 0);
+    r.push(s % 10); carry = ~~(s / 10); i--; j--;
+  }
+  return r.reverse().join('') || '0';
+}
+// Requires a >= b (both non-negative decimal strings).
+function __moliBigSubAbs(a, b) {
+  var r = [], borrow = 0, i = a.length - 1, j = b.length - 1;
+  while (i >= 0) {
+    var s = +a.charAt(i) - (j >= 0 ? +b.charAt(j) : 0) - borrow;
+    if (s < 0) { s += 10; borrow = 1; } else borrow = 0;
+    r.push(s); i--; j--;
+  }
+  var out = r.reverse().join('').replace(/^0+/, '');
+  return out === '' ? '0' : out;
+}
+function __moliBigMulAbs(a, b) {
+  if (a === '0' || b === '0') return '0';
+  var r = [], i, j;
+  for (i = 0; i < a.length + b.length; i++) r.push(0);
+  for (i = a.length - 1; i >= 0; i--) {
+    for (j = b.length - 1; j >= 0; j--) {
+      var t = r[i + j + 1] + (+a.charAt(i)) * (+b.charAt(j));
+      r[i + j + 1] = t % 10;
+      r[i + j] += ~~(t / 10);
+    }
+  }
+  for (i = r.length - 1; i > 0; i--) { r[i - 1] += ~~(r[i] / 10); r[i] %= 10; }
+  var out = r.join('').replace(/^0+/, '');
+  return out === '' ? '0' : out;
+}
+function __moliBigDivModAbs(a, b) {
+  if (b === '0') throw new Error('BigInteger division by zero');
+  var q = '', r = '0';
+  for (var i = 0; i < a.length; i++) {
+    r = r === '0' ? a.charAt(i) : r + a.charAt(i);
+    r = r.replace(/^0+/, '') || '0';
+    var d = 0;
+    while (__moliBigCompareAbs(r, b) >= 0) { r = __moliBigSubAbs(r, b); d++; }
+    q += d;
+  }
+  q = q.replace(/^0+/, '') || '0';
+  return [q, r];
+}
+
+function __moliBigInteger(v) {
+  if (v instanceof __moliBigInteger) this._v = v._v;
+  else this._v = __moliBigStrip(v);
+}
+__moliBigInteger.ZERO = new __moliBigInteger(0);
+__moliBigInteger.ONE = new __moliBigInteger(1);
+__moliBigInteger.valueOf = function (v) { return new __moliBigInteger(v); };
+function __moliBigVal(x) { return x instanceof __moliBigInteger ? x._v : __moliBigStrip(x); }
+__moliBigInteger.prototype.add = function (o) {
+  var a = this._v, b = __moliBigVal(o), an = a.charAt(0) === '-', bn = b.charAt(0) === '-';
+  a = __moliBigAbs(a); b = __moliBigAbs(b);
+  var res;
+  if (an === bn) res = __moliBigAddAbs(a, b);
+  else if (__moliBigCompareAbs(a, b) >= 0) res = __moliBigSubAbs(a, b);
+  else res = __moliBigSubAbs(b, a);
+  if (an && res !== '0') return new __moliBigInteger('-' + res);
+  return new __moliBigInteger(res);
+};
+__moliBigInteger.prototype.subtract = function (o) {
+  var b = __moliBigVal(o);
+  if (b.charAt(0) === '-') b = b.substring(1); else if (b !== '0') b = '-' + b;
+  return this.add(new __moliBigInteger(b));
+};
+__moliBigInteger.prototype.multiply = function (o) {
+  var a = this._v, b = __moliBigVal(o), neg = (a.charAt(0) === '-') !== (b.charAt(0) === '-');
+  var res = __moliBigMulAbs(__moliBigAbs(a), __moliBigAbs(b));
+  return new __moliBigInteger(neg && res !== '0' ? '-' + res : res);
+};
+__moliBigInteger.prototype.divide = function (o) {
+  var a = this._v, b = __moliBigVal(o), neg = (a.charAt(0) === '-') !== (b.charAt(0) === '-');
+  var q = __moliBigDivModAbs(__moliBigAbs(a), __moliBigAbs(b))[0];
+  return new __moliBigInteger(neg && q !== '0' ? '-' + q : q);
+};
+__moliBigInteger.prototype.mod = function (o) {
+  var r = __moliBigDivModAbs(__moliBigAbs(this._v), __moliBigAbs(__moliBigVal(o)))[1];
+  return new __moliBigInteger(this._v.charAt(0) === '-' && r !== '0' ? '-' + r : r);
+};
+__moliBigInteger.prototype.pow = function (e) {
+  var n = Number(e), result = new __moliBigInteger(1), base = new __moliBigInteger(this._v);
+  while (n > 0) {
+    if (n % 2 === 1) result = result.multiply(base);
+    n = ~~(n / 2);
+    if (n > 0) base = base.multiply(base);
+  }
+  return result;
+};
+__moliBigInteger.prototype.toString = function () { return this._v; };
+__moliBigInteger.prototype.valueOf = function () { return this._v; };
+__moliBigInteger.prototype.toJSON = function () { return this._v; };
+__moliBigInteger.prototype.intValue = function () { return Number(this._v); };
+__moliBigInteger.prototype.compareTo = function (o) {
+  var a = this._v, b = __moliBigVal(o);
+  if (a === b) return 0;
+  var an = a.charAt(0) === '-', bn = b.charAt(0) === '-';
+  if (an !== bn) return an ? -1 : 1;
+  var c = __moliBigCompareAbs(__moliBigAbs(a), __moliBigAbs(b));
+  return an ? -c : c;
+};
+
+function __moliBytesToHex(b) {
+  var s = '';
+  for (var i = 0; i < b.length; i++) {
+    var h = (b[i] & 255).toString(16);
+    s += h.length < 2 ? '0' + h : h;
+  }
+  return s;
+}
+
+var __moliMessageDigest = {
+  getInstance: function (alg) {
+    var buf = [];
+    return {
+      update: function (b) { for (var i = 0; i < b.length; i++) buf.push(b[i] & 255); },
+      digest: function () {
+        // Host values round-trip via strings: QuickJS list returns from Dart
+        // are not JS arrays in this binding, so return hex and rebuild here.
+        var hex = __hostMd5Hex(__moliBytesToHex(buf));
+        var out = [];
+        for (var i = 0; i < hex.length; i += 2) out.push(parseInt(hex.substr(i, 2), 16));
+        return out;
+      },
+      reset: function () { buf = []; }
+    };
+  }
+};
+
+function __moliX509EncodedKeySpec(bytes) { this.bytes = bytes; }
+var __moliKeyFactory = {
+  getInstance: function (alg) {
+    return { generatePublic: function (ks) { return { __spki: ks.bytes }; } };
+  }
+};
+var __moliCipher = {
+  DECRYPT_MODE: 2,
+  ENCRYPT_MODE: 1,
+  getInstance: function (trans) {
+    var key = null;
+    return {
+      init: function (mode, k) { key = k; },
+      doFinal: function (bytes) {
+        var plain = __hostRsaDecrypt(__moliB64Encode(key.__spki), __moliB64Encode(bytes));
+        return __moliUtf8Encode(plain);
+      }
+    };
+  }
+};
+
+function __moliByteArrayOutputStream() { this._buf = []; }
+__moliByteArrayOutputStream.prototype.write = function (arr) {
+  for (var i = 0; i < arr.length; i++) this._buf.push(arr[i] & 255);
+};
+__moliByteArrayOutputStream.prototype.toByteArray = function () { return this._buf.slice(); };
+__moliByteArrayOutputStream.prototype.size = function () { return this._buf.length; };
+
+var __moliArrays = {
+  copyOfRange: function (arr, from, to) { return arr.slice(from, to); },
+  copyOf: function (arr, len) { var r = arr.slice(0, len); while (r.length < len) r.push(0); return r; }
+};
+
+// --- JSONPath (subset) used by java.getString('$.a.b')
+function __moliJsonPath(data, path) {
+  var p = String(path || '').trim();
+  if (p.indexOf('@') === 0) p = '$' + p.substring(1);
+  if (p === '' || p === '$') return data;
+  if (p.indexOf('$.') !== 0 && p.indexOf('$[') !== 0 && p.indexOf('$..') !== 0) p = '$.' + p;
+  var cur = [data];
+  var i = 1;
+  while (i < p.length) {
+    if (p.substr(i, 2) === '..') {
+      var j = i + 2;
+      while (j < p.length && p.charAt(j) !== '.' && p.charAt(j) !== '[') j++;
+      var key2 = p.substring(i + 2, j);
+      i = j;
+      var found = [];
+      (function walk(node) {
+        if (node === null || node === undefined) return;
+        if (typeof node === 'object') {
+          if (!Array.isArray(node) && Object.prototype.hasOwnProperty.call(node, key2)) found.push(node[key2]);
+          if (Array.isArray(node)) { for (var z = 0; z < node.length; z++) walk(node[z]); }
+          else { for (var kk in node) walk(node[kk]); }
+        }
+      })(cur.length === 1 ? cur[0] : cur);
+      cur = found;
+      continue;
+    }
+    if (p.charAt(i) === '.') {
+      i++;
+      var j2 = i;
+      while (j2 < p.length && p.charAt(j2) !== '.' && p.charAt(j2) !== '[') j2++;
+      var key = p.substring(i, j2);
+      i = j2;
+      if (key === '') continue;
+      var next = [];
+      for (var a = 0; a < cur.length; a++) {
+        var v = cur[a];
+        if (v !== null && v !== undefined && typeof v === 'object' && !Array.isArray(v) && Object.prototype.hasOwnProperty.call(v, key)) next.push(v[key]);
+      }
+      cur = next;
+    } else if (p.charAt(i) === '[') {
+      var e = p.indexOf(']', i);
+      if (e < 0) break;
+      var sel = p.substring(i + 1, e).trim();
+      i = e + 1;
+      var next2 = [];
+      if (sel === '*') {
+        for (var b = 0; b < cur.length; b++) {
+          var vv = cur[b];
+          if (Array.isArray(vv)) { for (var t = 0; t < vv.length; t++) next2.push(vv[t]); }
+          else if (vv !== null && vv !== undefined) next2.push(vv);
+        }
+      } else if (sel.charAt(0) === "'" || sel.charAt(0) === '"') {
+        var q = sel.substring(1, sel.length - 1);
+        for (var c = 0; c < cur.length; c++) {
+          var v3 = cur[c];
+          if (v3 !== null && typeof v3 === 'object' && Object.prototype.hasOwnProperty.call(v3, q)) next2.push(v3[q]);
+        }
+      } else {
+        var idx = parseInt(sel, 10);
+        for (var d = 0; d < cur.length; d++) {
+          var v4 = cur[d];
+          if (Array.isArray(v4) && idx >= 0 && idx < v4.length) next2.push(v4[idx]);
+        }
+      }
+      cur = next2;
+    } else i++;
+  }
+  if (cur.length === 0) return null;
+  return cur[0];
+}
+
+// --- Namespace objects mirroring the Java packages.
+var Packages = { java: {}, javax: {}, android: { util: {} } };
+Packages.java.lang = { String: __moliJString, StringBuilder: __moliStringBuilder, Integer: __moliInteger };
+Packages.java.lang.__classes = { String: __moliJString, StringBuilder: __moliStringBuilder, Integer: __moliInteger };
+Packages.java.security = { MessageDigest: __moliMessageDigest, KeyFactory: __moliKeyFactory };
+Packages.java.security.__classes = { MessageDigest: __moliMessageDigest, KeyFactory: __moliKeyFactory };
+Packages.java.math = { BigInteger: __moliBigInteger };
+Packages.java.math.__classes = { BigInteger: __moliBigInteger };
+Packages.java.security.spec = { X509EncodedKeySpec: __moliX509EncodedKeySpec };
+Packages.java.security.spec.__classes = { X509EncodedKeySpec: __moliX509EncodedKeySpec };
+Packages.javax.crypto = { Cipher: __moliCipher };
+Packages.javax.crypto.__classes = { Cipher: __moliCipher };
+Packages.java.io = { ByteArrayOutputStream: __moliByteArrayOutputStream };
+Packages.java.io.__classes = { ByteArrayOutputStream: __moliByteArrayOutputStream };
+Packages.java.util = { Arrays: __moliArrays };
+Packages.java.util.__classes = { Arrays: __moliArrays };
+Packages.android.util = Packages.android.util;
+Packages.android.util.Base64 = {
+  decode: function (s) { return __moliB64Decode(s); },
+  encodeToString: function (bytes, flags) { return __moliB64Encode(bytes); },
+  NO_WRAP: 2, DEFAULT: 0
+};
+
+function JavaImporter() { this._imported = []; }
+JavaImporter.prototype.importPackage = function () {
+  for (var i = 0; i < arguments.length; i++) {
+    var pkg = arguments[i];
+    if (!pkg || !pkg.__classes) continue;
+    for (var k in pkg.__classes) {
+      if (Object.prototype.hasOwnProperty.call(pkg.__classes, k)) this[k] = pkg.__classes[k];
+    }
+  }
+  return this;
+};
+
+var java = Packages.java;
+var android = Packages.android;
+java.lang.String = __moliJString;
+java.lang.StringBuilder = __moliStringBuilder;
+java.lang.Integer = __moliInteger;
+java.security.MessageDigest = __moliMessageDigest;
+java.security.KeyFactory = __moliKeyFactory;
+java.math.BigInteger = __moliBigInteger;
+java.security.spec.X509EncodedKeySpec = __moliX509EncodedKeySpec;
+java.io.ByteArrayOutputStream = __moliByteArrayOutputStream;
+java.util.Arrays = __moliArrays;
+java.log = function () { try { console.log.apply(console, arguments); } catch (e) {} };
+java.getString = function (path) { return __moliJsonPath(globalThis.result, String(path)); };
+java.refreshExplore = function () { globalThis.__moliRefreshExplore = true; };
+java.ajax = function (url) { throw new Error('此版本暂不支持在 JS 中使用 java.ajax，请使用普通请求规则'); };
+java.getVariable = function (k) { return __hostGetVariable(); };
+
+var source = {
+  getVariable: function () { return __hostGetVariable(); },
+  setVariable: function (v) { __hostSetVariable(v === undefined || v === null ? '' : String(v)); }
+};
+''';

@@ -1,0 +1,592 @@
+import 'dart:math' as math;
+
+import 'package:flutter/material.dart';
+
+import '../../core/app_theme.dart';
+import '../../data/library_repository.dart';
+import '../../widgets/moli_sheet.dart';
+import 'tts_engine.dart';
+
+/// Full-screen reading-voice controls. It deliberately uses the same soft
+/// paper, ink and blue accent as the bookshelf instead of a separate player UI.
+class TtsScreen extends StatefulWidget {
+  const TtsScreen({
+    super.key,
+    required this.repository,
+    required this.book,
+    required this.chapterIndex,
+  });
+
+  final LibraryRepository repository;
+  final Book book;
+  final int chapterIndex;
+
+  @override
+  State<TtsScreen> createState() => _TtsScreenState();
+}
+
+class _TtsScreenState extends State<TtsScreen> {
+  final TtsReadingController _controller = TtsReadingController.instance;
+  double? _dragValue;
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _controller.start(
+        repository: widget.repository,
+        book: widget.book,
+        chapterIndex: widget.chapterIndex,
+      );
+    });
+  }
+
+  Future<void> _openVoices() async {
+    final chosen = await showMoliSheet<String>(
+      context: context,
+      builder: (sheetContext) => Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          const Padding(
+            padding: EdgeInsets.fromLTRB(24, 4, 24, 8),
+            child: Text(
+              '选择声音',
+              style: TextStyle(fontSize: 22, fontWeight: FontWeight.w800),
+            ),
+          ),
+          ListTile(
+            key: const ValueKey('tts-voice-system-default'),
+            leading: const Icon(Icons.record_voice_over_rounded),
+            title: const Text('系统默认'),
+            trailing: const Icon(Icons.check_rounded),
+            onTap: () => Navigator.of(sheetContext).pop(''),
+          ),
+          const SizedBox(height: 12),
+        ],
+      ),
+    );
+    if (chosen != null && mounted) {
+      await _controller.setVoice(chosen);
+    }
+  }
+
+  String _voiceLabel() {
+    return '系统默认音色';
+  }
+
+  Future<void> _togglePlayback() async {
+    final controller = _controller;
+    if (controller.loading || controller.state == 'preparing') return;
+    if (controller.isSpeaking) {
+      await controller.pause();
+    } else if (controller.isPaused) {
+      await controller.resume();
+    } else if (controller.state == 'error') {
+      await controller.retry();
+    } else {
+      await controller.resume();
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = MoliSemanticColors.of(context);
+    final scheme = Theme.of(context).colorScheme;
+    final dark = Theme.of(context).brightness == Brightness.dark;
+    return Scaffold(
+      backgroundColor: colors.paper,
+      body: DecoratedBox(
+        decoration: BoxDecoration(
+          gradient: LinearGradient(
+            begin: Alignment.topLeft,
+            end: Alignment.bottomRight,
+            colors: [
+              colors.paper,
+              Color.alphaBlend(
+                (dark ? colors.accent : const Color(0xFF4F8EF7)).withValues(
+                  alpha: 0.10,
+                ),
+                colors.paper,
+              ),
+              colors.paper,
+            ],
+          ),
+        ),
+        child: SafeArea(
+          child: ListenableBuilder(
+            listenable: _controller,
+            builder: (context, _) {
+              return LayoutBuilder(
+                builder: (context, constraints) {
+                  return SingleChildScrollView(
+                    padding: const EdgeInsets.fromLTRB(22, 10, 22, 24),
+                    child: ConstrainedBox(
+                      constraints: BoxConstraints(
+                        minHeight: constraints.maxHeight - 34,
+                      ),
+                      child: Center(
+                        child: ConstrainedBox(
+                          constraints: const BoxConstraints(maxWidth: 560),
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.stretch,
+                            children: [
+                              _buildHeader(context, colors),
+                              const SizedBox(height: 12),
+                              Text(
+                                widget.book.title,
+                                maxLines: 2,
+                                overflow: TextOverflow.ellipsis,
+                                style: TextStyle(
+                                  color: colors.ink,
+                                  fontSize: 27,
+                                  height: 1.2,
+                                  fontWeight: FontWeight.w800,
+                                ),
+                              ),
+                              const SizedBox(height: 18),
+                              _buildReadingCard(colors, scheme),
+                              const SizedBox(height: 22),
+                              _buildPlaybackRow(colors, scheme),
+                              const SizedBox(height: 20),
+                              _buildSpeedRow(colors, scheme),
+                              const SizedBox(height: 12),
+                              _buildVoiceAndNext(colors),
+                            ],
+                          ),
+                        ),
+                      ),
+                    ),
+                  );
+                },
+              );
+            },
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildHeader(BuildContext context, MoliSemanticColors colors) {
+    return Row(
+      children: [
+        IconButton(
+          tooltip: '返回',
+          onPressed: () => Navigator.of(context).maybePop(),
+          style: IconButton.styleFrom(
+            backgroundColor: colors.card,
+            foregroundColor: colors.ink,
+            minimumSize: const Size(48, 48),
+          ),
+          icon: const Icon(Icons.arrow_back_rounded),
+        ),
+        const SizedBox(width: 12),
+        Expanded(
+          child: Text(
+            '朗读',
+            style: TextStyle(
+              color: colors.ink,
+              fontSize: 20,
+              fontWeight: FontWeight.w800,
+            ),
+          ),
+        ),
+        if (_controller.isActive ||
+            _controller.state == 'loading' ||
+            _controller.state == 'completed')
+          TextButton.icon(
+            onPressed: _controller.stop,
+            icon: const Icon(Icons.stop_circle_outlined),
+            label: const Text('停止'),
+          ),
+      ],
+    );
+  }
+
+  Widget _buildReadingCard(MoliSemanticColors colors, ColorScheme scheme) {
+    final controller = _controller;
+    final count = controller.chunkCount;
+    final current = (controller.chunkIndex + 1).clamp(1, math.max(1, count));
+    final sliderMax = math.max(1, count - 1).toDouble();
+    final sliderValue = (_dragValue ?? controller.chunkIndex.toDouble()).clamp(
+      0.0,
+      sliderMax,
+    );
+    return Container(
+      constraints: const BoxConstraints(minHeight: 290),
+      decoration: BoxDecoration(
+        borderRadius: BorderRadius.circular(30),
+        gradient: LinearGradient(
+          begin: Alignment.topLeft,
+          end: Alignment.bottomRight,
+          colors: [
+            colors.card,
+            Color.alphaBlend(
+              colors.accent.withValues(alpha: 0.09),
+              colors.card,
+            ),
+          ],
+        ),
+        border: Border.all(color: colors.hairline),
+        boxShadow: [
+          BoxShadow(
+            color: colors.accent.withValues(alpha: 0.08),
+            blurRadius: 28,
+            offset: const Offset(0, 12),
+          ),
+        ],
+      ),
+      padding: const EdgeInsets.fromLTRB(24, 22, 24, 16),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Container(
+                width: 34,
+                height: 34,
+                decoration: BoxDecoration(
+                  color: colors.accentSoft,
+                  borderRadius: BorderRadius.circular(12),
+                ),
+                child: Icon(
+                  Icons.graphic_eq_rounded,
+                  color: colors.accent,
+                  size: 21,
+                ),
+              ),
+              const SizedBox(width: 10),
+              Expanded(
+                child: Text(
+                  controller.chapterTitle.isEmpty
+                      ? '正在打开章节'
+                      : controller.chapterTitle,
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    color: colors.ink,
+                    fontSize: 16,
+                    height: 1.35,
+                    fontWeight: FontWeight.w700,
+                  ),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 20),
+          if (controller.loading || controller.state == 'preparing')
+            Expanded(
+              child: Center(
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    CircularProgressIndicator(color: colors.accent),
+                    const SizedBox(height: 16),
+                    Text(
+                      controller.loading ? '正在准备章节…' : '正在调起朗读…',
+                      style: TextStyle(color: colors.secondary, fontSize: 16),
+                    ),
+                  ],
+                ),
+              ),
+            )
+          else if (controller.state == 'error')
+            Expanded(
+              child: Center(
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Icon(
+                      Icons.record_voice_over_outlined,
+                      color: colors.secondary,
+                      size: 42,
+                    ),
+                    const SizedBox(height: 12),
+                    Text(
+                      controller.error.isEmpty ? '朗读暂时不可用' : controller.error,
+                      textAlign: TextAlign.center,
+                      style: TextStyle(
+                        color: colors.ink,
+                        fontSize: 17,
+                        height: 1.5,
+                      ),
+                    ),
+                    const SizedBox(height: 16),
+                    FilledButton.icon(
+                      onPressed: controller.retry,
+                      icon: const Icon(Icons.refresh_rounded),
+                      label: const Text('重试'),
+                    ),
+                  ],
+                ),
+              ),
+            )
+          else if (controller.state == 'completed')
+            Expanded(
+              child: Center(
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Icon(
+                      Icons.done_all_rounded,
+                      color: colors.accent,
+                      size: 42,
+                    ),
+                    const SizedBox(height: 12),
+                    Text(
+                      '本章已读完',
+                      style: TextStyle(
+                        color: colors.ink,
+                        fontSize: 20,
+                        fontWeight: FontWeight.w700,
+                      ),
+                    ),
+                    if (controller.canNextChapter) ...[
+                      const SizedBox(height: 16),
+                      OutlinedButton.icon(
+                        onPressed: controller.nextChapter,
+                        icon: const Icon(Icons.skip_next_rounded),
+                        label: const Text('下一章'),
+                      ),
+                    ],
+                  ],
+                ),
+              ),
+            )
+          else
+            Expanded(
+              child: SingleChildScrollView(
+                child: Text(
+                  controller.currentText ?? '',
+                  style: TextStyle(
+                    color: colors.ink,
+                    fontSize: 21,
+                    height: 1.8,
+                    fontWeight: FontWeight.w500,
+                  ),
+                ),
+              ),
+            ),
+          const SizedBox(height: 10),
+          if (count > 1)
+            SliderTheme(
+              data: SliderTheme.of(context).copyWith(
+                trackHeight: 3,
+                activeTrackColor: colors.accent,
+                inactiveTrackColor: colors.accent.withValues(alpha: 0.14),
+                thumbColor: colors.accent,
+                overlayColor: colors.accent.withValues(alpha: 0.12),
+                thumbShape: const RoundSliderThumbShape(enabledThumbRadius: 6),
+              ),
+              child: Slider(
+                min: 0,
+                max: sliderMax,
+                value: sliderValue,
+                onChanged: controller.loading
+                    ? null
+                    : (value) => setState(() => _dragValue = value),
+                onChangeEnd: (value) {
+                  setState(() => _dragValue = null);
+                  _controller.jumpToChunk(value.round());
+                },
+              ),
+            ),
+          if (count > 1)
+            Align(
+              alignment: Alignment.centerRight,
+              child: Text(
+                '$current / $count',
+                style: TextStyle(
+                  color: colors.secondary,
+                  fontSize: 12,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildPlaybackRow(MoliSemanticColors colors, ColorScheme scheme) {
+    final controller = _controller;
+    final busy = controller.loading || controller.state == 'preparing';
+    final IconData mainIcon;
+    if (controller.isSpeaking) {
+      mainIcon = Icons.pause_rounded;
+    } else if (controller.state == 'completed') {
+      mainIcon = Icons.replay_rounded;
+    } else {
+      mainIcon = Icons.play_arrow_rounded;
+    }
+    return Row(
+      mainAxisAlignment: MainAxisAlignment.center,
+      children: [
+        _RoundControlButton(
+          tooltip: '上一章',
+          icon: Icons.skip_previous_rounded,
+          onPressed: controller.canPreviousChapter && !busy
+              ? controller.previousChapter
+              : null,
+          colors: colors,
+        ),
+        const SizedBox(width: 28),
+        Semantics(
+          button: true,
+          label: controller.isSpeaking ? '暂停朗读' : '开始或继续朗读',
+          child: SizedBox(
+            width: 76,
+            height: 76,
+            child: FilledButton(
+              onPressed: busy ? null : _togglePlayback,
+              style: FilledButton.styleFrom(
+                shape: const CircleBorder(),
+                padding: EdgeInsets.zero,
+                backgroundColor: colors.accent,
+                foregroundColor: darkOnAccent(colors.accent),
+                disabledBackgroundColor: colors.accent.withValues(alpha: 0.35),
+              ),
+              child: busy
+                  ? SizedBox(
+                      width: 26,
+                      height: 26,
+                      child: CircularProgressIndicator(
+                        strokeWidth: 2.5,
+                        color: darkOnAccent(colors.accent),
+                      ),
+                    )
+                  : Icon(mainIcon, size: 42),
+            ),
+          ),
+        ),
+        const SizedBox(width: 28),
+        _RoundControlButton(
+          tooltip: '下一章',
+          icon: Icons.skip_next_rounded,
+          onPressed: controller.canNextChapter && !busy
+              ? controller.nextChapter
+              : null,
+          colors: colors,
+        ),
+      ],
+    );
+  }
+
+  Widget _buildSpeedRow(MoliSemanticColors colors, ColorScheme scheme) {
+    const options = [0.75, 1.0, 1.25, 1.5, 2.0];
+    return Row(
+      children: [
+        for (final option in options)
+          Expanded(
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 3),
+              child: ChoiceChip(
+                key: ValueKey('tts-speed-$option'),
+                label: SizedBox(
+                  width: double.infinity,
+                  child: Text(
+                    option == option.roundToDouble()
+                        ? '${option.toInt()}×'
+                        : '$option×',
+                    textAlign: TextAlign.center,
+                  ),
+                ),
+                labelStyle: TextStyle(
+                  fontSize: 14,
+                  fontWeight: FontWeight.w700,
+                  color: _controller.speed == option
+                      ? scheme.onPrimary
+                      : colors.ink,
+                ),
+                showCheckmark: false,
+                visualDensity: VisualDensity.compact,
+                selectedColor: colors.accent,
+                backgroundColor: colors.card,
+                side: BorderSide(color: colors.hairline),
+                padding: EdgeInsets.zero,
+                labelPadding: const EdgeInsets.symmetric(horizontal: 2),
+                onSelected: (_) => _controller.setSpeed(option),
+                selected: _controller.speed == option,
+              ),
+            ),
+          ),
+      ],
+    );
+  }
+
+  Widget _buildVoiceAndNext(MoliSemanticColors colors) {
+    final scheme = Theme.of(context).colorScheme;
+    return Column(
+      children: [
+        OutlinedButton.icon(
+          onPressed: _openVoices,
+          style: OutlinedButton.styleFrom(
+            minimumSize: const Size.fromHeight(54),
+            foregroundColor: colors.ink,
+            backgroundColor: colors.card,
+            side: BorderSide(color: colors.hairline),
+            shape: RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(18),
+            ),
+          ),
+          icon: Icon(Icons.record_voice_over_rounded, color: colors.accent),
+          label: Text(
+            _voiceLabel(),
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: const TextStyle(fontWeight: FontWeight.w700),
+          ),
+        ),
+        const SizedBox(height: 6),
+        SwitchListTile(
+          dense: true,
+          contentPadding: const EdgeInsets.symmetric(horizontal: 4),
+          activeThumbColor: scheme.onPrimary,
+          activeTrackColor: colors.accent,
+          title: Text(
+            '自动下一章',
+            style: TextStyle(color: colors.ink, fontWeight: FontWeight.w700),
+          ),
+          value: _controller.autoNext,
+          onChanged: _controller.setAutoNext,
+        ),
+      ],
+    );
+  }
+}
+
+Color darkOnAccent(Color background) {
+  return ThemeData.estimateBrightnessForColor(background) == Brightness.dark
+      ? Colors.white
+      : const Color(0xFF0B1C3F);
+}
+
+class _RoundControlButton extends StatelessWidget {
+  const _RoundControlButton({
+    required this.tooltip,
+    required this.icon,
+    required this.onPressed,
+    required this.colors,
+  });
+
+  final String tooltip;
+  final IconData icon;
+  final VoidCallback? onPressed;
+  final MoliSemanticColors colors;
+
+  @override
+  Widget build(BuildContext context) {
+    return IconButton(
+      tooltip: tooltip,
+      onPressed: onPressed,
+      icon: Icon(icon, size: 30),
+      style: IconButton.styleFrom(
+        minimumSize: const Size(56, 56),
+        backgroundColor: colors.card,
+        foregroundColor: colors.ink,
+        disabledForegroundColor: colors.secondary.withValues(alpha: 0.35),
+        side: BorderSide(color: colors.hairline),
+      ),
+    );
+  }
+}

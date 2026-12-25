@@ -1,0 +1,562 @@
+import 'dart:async';
+
+import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart';
+
+import '../../core/content_block.dart';
+import '../../data/library_repository.dart';
+
+@immutable
+class TtsVoiceInfo {
+  const TtsVoiceInfo({
+    required this.name,
+    required this.locale,
+    required this.online,
+    required this.installed,
+  });
+
+  final String name;
+  final String locale;
+  final bool online;
+  final bool installed;
+
+  String get languageLabel {
+    final tag = locale.toLowerCase().replaceAll('_', '-');
+    if (tag.startsWith('zh') ||
+        tag.startsWith('cmn') ||
+        tag.startsWith('yue')) {
+      return '中文';
+    }
+    if (tag.startsWith('en')) return 'English';
+    if (tag.startsWith('ja')) return '日本語';
+    if (tag.startsWith('ko')) return '한국어';
+    return locale;
+  }
+
+  String get label => '$languageLabel · ${online ? '在线音色' : '本地音色'}';
+
+  factory TtsVoiceInfo.fromMap(Object? value) {
+    final map = value is Map ? value : const <Object?, Object?>{};
+    return TtsVoiceInfo(
+      name: '${map['name'] ?? ''}',
+      locale: '${map['locale'] ?? ''}',
+      online: map['online'] == true,
+      installed: map['installed'] != false,
+    );
+  }
+}
+
+@immutable
+class SystemTtsStatus {
+  const SystemTtsStatus({
+    this.state = 'idle',
+    this.chunkIndex = 0,
+    this.chunkCount = 0,
+    this.error = '',
+    this.voices = const [],
+  });
+
+  final String state;
+  final int chunkIndex;
+  final int chunkCount;
+  final String error;
+  final List<TtsVoiceInfo> voices;
+
+  factory SystemTtsStatus.fromMap(Object? value) {
+    final map = value is Map ? value : const <Object?, Object?>{};
+    final rawVoices = map['voices'];
+    final voices = rawVoices is List
+        ? rawVoices
+              .map(TtsVoiceInfo.fromMap)
+              .where((voice) => voice.name.isNotEmpty)
+              .toList()
+        : const <TtsVoiceInfo>[];
+    return SystemTtsStatus(
+      state: '${map['state'] ?? 'idle'}',
+      chunkIndex: (map['chunkIndex'] as num?)?.toInt() ?? 0,
+      chunkCount: (map['chunkCount'] as num?)?.toInt() ?? 0,
+      error: '${map['error'] ?? ''}',
+      voices: voices,
+    );
+  }
+}
+
+/// Thin bridge to the Android playback service. All failures are surfaced to
+/// the controller, which keeps retry and platform fallbacks in the UI.
+class SystemTtsBridge {
+  const SystemTtsBridge();
+
+  static const MethodChannel _channel = MethodChannel('com.moli.reader/tts');
+
+  Future<void> prepare() => _channel.invokeMethod<void>('prepare');
+
+  Future<void> play({
+    required String title,
+    required String bookTitle,
+    required List<String> chunks,
+    required int index,
+    required double speed,
+    required String voice,
+  }) => _channel.invokeMethod<void>('play', {
+    'title': title,
+    'bookTitle': bookTitle,
+    'chunks': chunks,
+    'index': index,
+    'speed': speed,
+    'voice': voice,
+  });
+
+  Future<void> pause() => _channel.invokeMethod<void>('pause');
+
+  Future<void> resume() => _channel.invokeMethod<void>('resume');
+
+  Future<void> stop() => _channel.invokeMethod<void>('stop');
+
+  Future<void> setSpeed(double speed) =>
+      _channel.invokeMethod<void>('setSpeed', {'speed': speed});
+
+  Future<void> setVoice(String voice) =>
+      _channel.invokeMethod<void>('setVoice', {'voice': voice});
+
+  Future<void> jump(int index) =>
+      _channel.invokeMethod<void>('jump', {'index': index});
+
+  Future<SystemTtsStatus> status() async {
+    return SystemTtsStatus.fromMap(
+      await _channel.invokeMethod<Object?>('status'),
+    );
+  }
+}
+
+/// Splits chapter text on sentence boundaries, keeping each spoken chunk short
+/// enough for the platform engine to report progress and resume reliably.
+List<String> splitForSpeech(String text, {int limit = 260}) {
+  final normalized = text
+      .replaceAll('\r\n', '\n')
+      .replaceAll(RegExp(r'[ \t]+'), ' ')
+      .trim();
+  if (normalized.isEmpty) return const [];
+  final chunks = <String>[];
+  var buffer = StringBuffer();
+
+  void emit() {
+    final value = buffer.toString().trim();
+    if (value.isNotEmpty) chunks.add(value);
+    buffer = StringBuffer();
+  }
+
+  for (final paragraph in normalized.split('\n')) {
+    final line = paragraph.trim();
+    if (line.isEmpty) continue;
+    var sentence = StringBuffer();
+    void flushSentence() {
+      final value = sentence.toString().trim();
+      if (value.isEmpty) return;
+      sentence = StringBuffer();
+      if (buffer.length + value.length > limit) emit();
+      buffer.write(value);
+      if (buffer.length >= limit) emit();
+    }
+
+    for (final rune in line.runes) {
+      final character = String.fromCharCode(rune);
+      sentence.write(character);
+      if ('。！？；.!?;'.contains(character)) flushSentence();
+    }
+    flushSentence();
+    if (buffer.isNotEmpty) emit();
+  }
+  emit();
+  return chunks;
+}
+
+String ttsErrorText(Object error) {
+  if (error is PlatformException) {
+    final detail = error.message?.trim();
+    if (detail != null && detail.isNotEmpty) return detail;
+  }
+  if (error is MissingPluginException) return '当前设备不支持系统朗读';
+  final value = error.toString().replaceFirst('Exception: ', '').trim();
+  return value.isEmpty ? '朗读暂时不可用' : value;
+}
+
+/// One app-wide playback controller. It lives above routes, so a chapter keeps
+/// reading after the TTS page (or the whole screen) goes away, and advances to
+/// the next chapter while the app is in the background.
+class TtsReadingController extends ChangeNotifier {
+  TtsReadingController._();
+
+  static final TtsReadingController instance = TtsReadingController._();
+
+  final SystemTtsBridge _bridge = const SystemTtsBridge();
+  LibraryRepository? _repository;
+  Book? _book;
+  List<ChapterMeta> _chapters = const [];
+  List<String> _chunks = const [];
+  int _chapterPosition = 0;
+  int _chunkIndex = 0;
+  int _epoch = 0;
+  Timer? _poller;
+  bool _polling = false;
+  bool _advancing = false;
+
+  String state = 'idle';
+  String chapterTitle = '';
+  String error = '';
+  double speed = 1.0;
+  String voiceName = '';
+  bool autoNext = true;
+  List<TtsVoiceInfo> voices = const [];
+  bool loading = false;
+
+  Book? get book => _book;
+  List<ChapterMeta> get chapters => _chapters;
+  int get chapterPosition => _chapterPosition;
+  List<String> get chunks => _chunks;
+  int get chunkIndex => _chunkIndex;
+  int get chunkCount => _chunks.length;
+  ChapterMeta? get currentChapter =>
+      _chapterPosition >= 0 && _chapterPosition < _chapters.length
+      ? _chapters[_chapterPosition]
+      : null;
+  bool get canNextChapter => _chapterPosition + 1 < _chapters.length;
+  bool get canPreviousChapter => _chapterPosition > 0;
+  bool get isSpeaking => state == 'speaking';
+  bool get isPaused => state == 'paused';
+  bool get isActive =>
+      const {'speaking', 'paused', 'preparing', 'loading'}.contains(state);
+  String? get currentText => _chunkIndex >= 0 && _chunkIndex < _chunks.length
+      ? _chunks[_chunkIndex]
+      : null;
+
+  /// [chapterIndex] is the chapter number from [ChapterMeta.index].
+  Future<void> start({
+    required LibraryRepository repository,
+    required Book book,
+    required int chapterIndex,
+  }) async {
+    // Tapping the floating tag again while this book is active only returns to
+    // the page; it never restarts the current sentence.
+    final isSameBook = _book?.id == book.id;
+    if (isSameBook &&
+        const {'speaking', 'paused', 'preparing', 'loading'}.contains(state)) {
+      if (chapterIndex == currentChapter?.index) return;
+    }
+    final epoch = ++_epoch;
+    _stopPolling();
+    _repository = repository;
+    _book = book;
+    _advancing = false;
+    _chunks = const [];
+    _chunkIndex = 0;
+    _chapterPosition = 0;
+    loading = true;
+    error = '';
+    state = 'loading';
+    notifyListeners();
+    try {
+      final savedSpeed = double.tryParse(
+        await repository.getSetting('tts_speed_v1') ?? '',
+      );
+      if (savedSpeed != null && savedSpeed >= 0.5 && savedSpeed <= 2.5)
+        speed = savedSpeed;
+      final savedAuto = await repository.getSetting('tts_auto_next_v1');
+      if (savedAuto != null) autoNext = savedAuto == '1' || savedAuto == 'true';
+      // The voice picker intentionally exposes only the system default.
+      voiceName = '';
+      unawaited(repository.setSetting('tts_voice_v1', ''));
+      final metas = await repository.getChapterMetas(book.id);
+      if (epoch != _epoch) return;
+      _chapters = metas;
+      final requestedPosition = metas.indexWhere(
+        (meta) => meta.index == chapterIndex,
+      );
+      _chapterPosition = requestedPosition < 0 ? 0 : requestedPosition;
+      await _loadChapter(_chapterPosition, autoPlay: true);
+    } catch (exception) {
+      loading = false;
+      state = 'error';
+      error = ttsErrorText(exception);
+      notifyListeners();
+    }
+  }
+
+  Future<void> _loadChapter(int position, {bool autoPlay = true}) async {
+    final repository = _repository;
+    final book = _book;
+    if (repository == null ||
+        book == null ||
+        position < 0 ||
+        position >= _chapters.length)
+      return;
+    final epoch = ++_epoch;
+    _stopPolling();
+    loading = true;
+    error = '';
+    state = 'loading';
+    _advancing = false;
+    notifyListeners();
+    try {
+      var cursor = position;
+      List<String> spoken = const [];
+      while (cursor >= 0 && cursor < _chapters.length) {
+        final meta = _chapters[cursor];
+        final chapter = await repository.getChapter(book.id, meta.index);
+        if (epoch != _epoch) return;
+        if (chapter == null) {
+          cursor++;
+          continue;
+        }
+        final loaded = await repository.loadChapterContent(book, chapter);
+        if (epoch != _epoch) return;
+        final text = loaded.blocks
+            .where((block) => block.type != BlockType.divider)
+            .map((block) => block.text.trim())
+            .where((value) => value.isNotEmpty)
+            .join('\n');
+        spoken = splitForSpeech(text);
+        if (spoken.isNotEmpty) {
+          _chapterPosition = cursor;
+          chapterTitle = meta.title;
+          break;
+        }
+        cursor++;
+      }
+      if (epoch != _epoch) return;
+      if (spoken.isEmpty) {
+        loading = false;
+        state = 'error';
+        error = '本书没有可朗读的文字';
+        notifyListeners();
+        return;
+      }
+      _chunks = spoken;
+      _chunkIndex = 0;
+      loading = false;
+      if (autoPlay) {
+        await _playCurrent(epoch);
+      } else {
+        state = 'paused';
+        notifyListeners();
+      }
+    } catch (exception) {
+      if (epoch != _epoch) return;
+      loading = false;
+      state = 'error';
+      error = ttsErrorText(exception);
+      notifyListeners();
+    }
+  }
+
+  Future<void> _playCurrent(int epoch) async {
+    final repository = _repository;
+    final book = _book;
+    if (repository == null || book == null || _chunks.isEmpty) return;
+    state = 'preparing';
+    error = '';
+    notifyListeners();
+    try {
+      await _bridge.prepare();
+      if (epoch != _epoch) return;
+      await _bridge.play(
+        title: chapterTitle,
+        bookTitle: book.title,
+        chunks: _chunks,
+        index: _chunkIndex,
+        speed: speed,
+        voice: voiceName,
+      );
+      if (epoch != _epoch) return;
+      state = 'speaking';
+      loading = false;
+      notifyListeners();
+      _startPolling();
+      await _refreshStatus();
+    } catch (exception) {
+      if (epoch != _epoch) return;
+      loading = false;
+      state = 'error';
+      error = ttsErrorText(exception);
+      nowPlayingNotice(exception);
+      notifyListeners();
+    }
+  }
+
+  void nowPlayingNotice(Object error) {
+    debugPrint('TTS: ${ttsErrorText(error)}');
+  }
+
+  void _startPolling() {
+    _poller ??= Timer.periodic(
+      const Duration(milliseconds: 450),
+      (_) => unawaited(_refreshStatus()),
+    );
+  }
+
+  void _stopPolling() {
+    _poller?.cancel();
+    _poller = null;
+  }
+
+  Future<void> _refreshStatus() async {
+    if (_polling) return;
+    _polling = true;
+    try {
+      final status = await _bridge.status();
+      final changed =
+          status.voices.length != voices.length ||
+          status.error != error ||
+          status.chunkIndex != _chunkIndex ||
+          status.state != state;
+      if (status.voices.isNotEmpty) voices = status.voices;
+      final native = status.state;
+      if (native == 'speaking' || native == 'paused') {
+        state = native;
+        _chunkIndex = status.chunkIndex;
+        error = '';
+      } else if (native == 'preparing') {
+        state = 'preparing';
+      } else if (native == 'error') {
+        state = 'error';
+        error = status.error.isEmpty ? '朗读暂时不可用' : status.error;
+        _stopPolling();
+      } else if (native == 'completed') {
+        _chunkIndex = status.chunkIndex;
+        state = 'completed';
+        _stopPolling();
+        if (autoNext && canNextChapter && !_advancing) {
+          _advancing = true;
+          unawaited(_loadChapter(_chapterPosition + 1, autoPlay: true));
+        }
+      }
+      if (changed) notifyListeners();
+    } catch (exception) {
+      if (const {'speaking', 'paused', 'preparing'}.contains(state)) {
+        state = 'error';
+        error = ttsErrorText(exception);
+        _stopPolling();
+        notifyListeners();
+      }
+    } finally {
+      _polling = false;
+    }
+  }
+
+  Future<void> pause() async {
+    if (state != 'speaking') return;
+    state = 'paused';
+    notifyListeners();
+    try {
+      await _bridge.pause();
+    } catch (exception) {
+      state = 'error';
+      error = ttsErrorText(exception);
+      notifyListeners();
+    }
+  }
+
+  Future<void> resume() async {
+    if (state == 'paused') {
+      state = 'speaking';
+      notifyListeners();
+      try {
+        await _bridge.resume();
+      } catch (exception) {
+        state = 'error';
+        error = ttsErrorText(exception);
+        notifyListeners();
+      }
+    } else if (state == 'completed' || state == 'idle' || state == 'error') {
+      _chunkIndex = state == 'completed' ? 0 : _chunkIndex;
+      _epoch++;
+      _advancing = false;
+      await _playCurrent(_epoch);
+    }
+  }
+
+  Future<void> stop() async {
+    _epoch++;
+    _stopPolling();
+    state = 'idle';
+    _chunkIndex = 0;
+    loading = false;
+    error = '';
+    notifyListeners();
+    try {
+      await _bridge.stop();
+    } catch (_) {
+      // No active service means playback is already stopped.
+    }
+  }
+
+  Future<void> retry() async {
+    loading = true;
+    error = '';
+    state = 'loading';
+    notifyListeners();
+    _epoch++;
+    _advancing = false;
+    await _loadChapter(_chapterPosition, autoPlay: true);
+  }
+
+  Future<void> nextChapter() async {
+    if (!canNextChapter) return;
+    await _loadChapter(_chapterPosition + 1, autoPlay: true);
+  }
+
+  Future<void> previousChapter() async {
+    if (!canPreviousChapter) return;
+    await _loadChapter(_chapterPosition - 1, autoPlay: true);
+  }
+
+  Future<void> setSpeed(double value) async {
+    final next = value.clamp(0.5, 2.5).toDouble();
+    if (next == speed) return;
+    speed = next;
+    notifyListeners();
+    final repository = _repository;
+    if (repository != null)
+      unawaited(repository.setSetting('tts_speed_v1', '$next'));
+    try {
+      await _bridge.setSpeed(next);
+    } catch (exception) {
+      error = ttsErrorText(exception);
+      notifyListeners();
+    }
+  }
+
+  Future<void> setVoice(String name) async {
+    voiceName = name;
+    notifyListeners();
+    final repository = _repository;
+    if (repository != null)
+      unawaited(repository.setSetting('tts_voice_v1', name));
+    try {
+      await _bridge.setVoice(name);
+    } catch (exception) {
+      error = ttsErrorText(exception);
+      notifyListeners();
+    }
+  }
+
+  Future<void> setAutoNext(bool value) async {
+    autoNext = value;
+    notifyListeners();
+    final repository = _repository;
+    if (repository != null)
+      unawaited(repository.setSetting('tts_auto_next_v1', value ? '1' : '0'));
+  }
+
+  Future<void> jumpToChunk(int index) async {
+    if (_chunks.isEmpty) return;
+    _chunkIndex = index.clamp(0, _chunks.length - 1);
+    notifyListeners();
+    try {
+      await _bridge.jump(_chunkIndex);
+      if (const {'speaking', 'preparing'}.contains(state)) _startPolling();
+    } catch (exception) {
+      error = ttsErrorText(exception);
+      notifyListeners();
+    }
+  }
+}

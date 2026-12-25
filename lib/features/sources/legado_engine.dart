@@ -1,0 +1,708 @@
+import 'dart:convert';
+
+import 'book_source.dart';
+import 'legado_js.dart';
+import 'source_http.dart';
+
+/// A source rule or network step failed in a way worth showing to the user.
+class SourceRuleException implements Exception {
+  SourceRuleException(this.message);
+  final String message;
+  @override
+  String toString() => message;
+}
+
+/// Parsed Legado url,{json} request specification.
+class SourceUrlSpec {
+  SourceUrlSpec({
+    required this.url,
+    this.method = 'GET',
+    this.body,
+    this.headers = const <String, String>{},
+    this.charset,
+    this.optionsJson,
+  });
+
+  final String url;
+  final String method;
+  final String? body;
+  final Map<String, String> headers;
+  final String? charset;
+  final String? optionsJson;
+
+  String encode() => optionsJson == null ? url : '$url,$optionsJson';
+}
+
+class SourceBookItem {
+  const SourceBookItem({
+    required this.sourceUrl,
+    required this.title,
+    this.author = '',
+    this.coverUrl = '',
+    this.intro = '',
+    this.kind = '',
+    this.lastChapter = '',
+    this.wordCount = '',
+    this.bookUrl = '',
+  });
+
+  final String sourceUrl;
+  final String title;
+  final String author;
+  final String coverUrl;
+  final String intro;
+  final String kind;
+  final String lastChapter;
+  final String wordCount;
+  final String bookUrl;
+
+  String get dedupeKey => '$sourceUrl|$bookUrl';
+}
+
+class SourceCategory {
+  const SourceCategory({
+    required this.title,
+    this.url = '',
+    this.type = '',
+    this.chars = const <String>[],
+    this.defaultValue = '',
+    this.action = '',
+  });
+
+  final String title;
+  final String url;
+  final String type;
+  final List<String> chars;
+  final String defaultValue;
+  final String action;
+
+  bool get isSelect => type == 'select' || action.isNotEmpty;
+}
+
+class SourceBookInfo {
+  const SourceBookInfo({
+    required this.bookUrl,
+    required this.tocUrl,
+    required this.name,
+    this.author = '',
+    this.coverUrl = '',
+    this.intro = '',
+    this.kind = '',
+    this.lastChapter = '',
+    this.wordCount = '',
+  });
+
+  final String bookUrl;
+  final String tocUrl;
+  final String name;
+  final String author;
+  final String coverUrl;
+  final String intro;
+  final String kind;
+  final String lastChapter;
+  final String wordCount;
+}
+
+class SourceChapterItem {
+  const SourceChapterItem({
+    required this.title,
+    required this.locator,
+    this.updateTime = '',
+  });
+
+  final String title;
+  final String locator;
+  final String updateTime;
+}
+
+/// Evaluates one Legado book source: rule strings (JS, templates, JSONPath),
+/// HTTP requests with URL options, and the standard search/explore/bookInfo/
+/// toc/content pipeline.
+class LegadoEngine {
+  LegadoEngine(
+    this.source, {
+    String? Function()? readVariable,
+    void Function(String value)? writeVariable,
+  }) : _readVariable = readVariable ?? (() => null),
+       _writeVariable = writeVariable ?? ((_) {});
+
+  final BookSource source;
+  final String? Function() _readVariable;
+  final void Function(String value) _writeVariable;
+
+  LegadoJs? _js;
+
+  LegadoJs get js => _js ??= LegadoJs(
+    jsLib: source.jsLib,
+    sourceKey: source.key,
+    readVariable: _readVariable,
+    writeVariable: _writeVariable,
+  );
+
+  void dispose() {
+    _js?.dispose();
+    _js = null;
+  }
+
+  // --------------------------------------------------------------- URLs
+
+  String resolveUrl(String raw) {
+    final s = raw.trim();
+    if (s.isEmpty) return s;
+    if (s.startsWith('http://') || s.startsWith('https://')) return s;
+    final base = source.bookSourceUrl.trim();
+    if (s.startsWith('//')) {
+      final scheme = Uri.tryParse(base)?.scheme ?? 'https';
+      return '$scheme:$s';
+    }
+    try {
+      final b = Uri.parse(base.endsWith('/') ? base : '$base/');
+      return b.resolve(s).toString();
+    } catch (_) {
+      return s;
+    }
+  }
+
+  /// Splits a Legado URL (url,{json options}) into a request spec.
+  SourceUrlSpec parseUrlSpec(String raw) {
+    final text = raw.trim();
+    if (text.isEmpty) return SourceUrlSpec(url: '');
+    var urlPart = text;
+    String? optionsJson;
+    var options = <String, dynamic>{};
+    var idx = text.lastIndexOf(',{');
+    while (idx >= 0) {
+      final candidate = text.substring(idx + 1);
+      try {
+        final decoded = jsonDecode(candidate);
+        if (decoded is Map) {
+          options = Map<String, dynamic>.from(decoded);
+          optionsJson = candidate;
+          urlPart = text.substring(0, idx).trim();
+          break;
+        }
+      } catch (_) {}
+      idx = text.lastIndexOf(',{', idx - 1);
+    }
+    final method = (options['method'] ?? 'GET').toString().toUpperCase();
+    final headers = <String, String>{};
+    final rawHeaders = options['headers'];
+    if (rawHeaders is Map) {
+      for (final e in rawHeaders.entries) {
+        headers[e.key.toString()] = e.value.toString();
+      }
+    }
+    final type = options['type']?.toString();
+    if (type != null && type.isNotEmpty && !headers.containsKey('Content-Type')) {
+      if (type == 'text/plain' || type == 'json' || type == 'form') {
+        headers['Content-Type'] = type == 'json' ? 'application/json' : 'text/plain';
+      }
+    }
+    return SourceUrlSpec(
+      url: resolveUrl(urlPart),
+      method: method,
+      body: options['body']?.toString(),
+      headers: headers,
+      charset: options['charset']?.toString(),
+      optionsJson: optionsJson,
+    );
+  }
+
+  // ----------------------------------------------------------- rule values
+
+  String stringify(dynamic value) {
+    if (value == null) return '';
+    if (value is String) return value;
+    if (value is num || value is bool) return value.toString();
+    try {
+      return jsonEncode(value);
+    } catch (_) {
+      return value.toString();
+    }
+  }
+
+  /// Evaluates a rule (JS, template, JSONPath or literal).
+  dynamic evaluate(String rawRule, {dynamic result, Map<String, dynamic>? extra}) {
+    final text = rawRule.trim();
+    if (text.isEmpty) return null;
+    String? jsCode;
+    String? suffix;
+    if (text.startsWith('@js:')) {
+      jsCode = text.substring(4).trim();
+    } else if (text.startsWith('<js>')) {
+      final end = text.indexOf('</js>');
+      if (end >= 0) {
+        jsCode = text.substring(4, end);
+        suffix = text.substring(end + 5).trim();
+      }
+    }
+    if (jsCode != null) {
+      final bindings = <String, dynamic>{...?extra, 'result': result};
+      dynamic value = js.eval(jsCode, bindings: bindings);
+      if (suffix != null && suffix.isNotEmpty) value = _applySuffix(value, suffix);
+      return value;
+    }
+    if (text.contains('{{')) {
+      return _evaluateTemplate(text, result, extra);
+    }
+    if (text.startsWith(r'$') || text.startsWith('@')) {
+      final all = jsonPathAll(_maybeDecodeJson(result), text);
+      return all.isEmpty ? null : all.first;
+    }
+    if (text.contains('##')) {
+      return _applySuffix(text, text.substring(text.indexOf('##')));
+    }
+    return text;
+  }
+
+  String evalString(String rawRule, {dynamic result, Map<String, dynamic>? extra}) {
+    final v = evaluate(rawRule, result: result, extra: extra);
+    if (v == null) return '';
+    return stringify(v).trim();
+  }
+
+  List<dynamic> evalList(String rawRule, {dynamic result, Map<String, dynamic>? extra}) {
+    final text = rawRule.trim();
+    if ((text.startsWith(r'$') || text.startsWith('@')) &&
+        !text.startsWith('@js:') &&
+        !text.contains('{{') &&
+        !text.contains('##')) {
+      return jsonPathAll(_maybeDecodeJson(result), text);
+    }
+    var v = evaluate(rawRule, result: result, extra: extra);
+    if (v is String) {
+      final t = v.trim();
+      if (t.startsWith('[') || t.startsWith('{')) {
+        try {
+          v = jsonDecode(t);
+        } catch (_) {}
+      }
+    }
+    if (v is List) return v;
+    if (v is Map) return <dynamic>[v];
+    return const <dynamic>[];
+  }
+
+  dynamic _applySuffix(dynamic value, String suffix) {
+    final s = suffix.trim();
+    if (s.isEmpty) return value;
+    if (s.startsWith('##')) return _applyRegex(stringify(value), s);
+    var v = value;
+    if (s.startsWith(r'$') || s.startsWith('@')) {
+      if (v is String && (v.trim().startsWith('[') || v.trim().startsWith('{'))) {
+        try {
+          v = jsonDecode(v);
+        } catch (_) {}
+      }
+      return jsonPathAll(v, s);
+    }
+    return value;
+  }
+
+  dynamic _evaluateTemplate(String tpl, dynamic result, Map<String, dynamic>? extra) {
+    final out = StringBuffer();
+    var i = 0;
+    while (i < tpl.length) {
+      final start = tpl.indexOf('{{', i);
+      if (start < 0) {
+        out.write(tpl.substring(i));
+        break;
+      }
+      out.write(tpl.substring(i, start));
+      var j = start + 2;
+      var depth = 2;
+      while (j < tpl.length && depth > 0) {
+        final ch = tpl[j];
+        if (ch == '{') depth++;
+        if (ch == '}') depth--;
+        j++;
+      }
+      final expr = (depth == 0)
+          ? tpl.substring(start + 2, j - 2).trim()
+          : tpl.substring(start + 2).trim();
+      out.write(_templateExpr(expr, result, extra));
+      i = j;
+    }
+    return out.toString();
+  }
+
+  static dynamic _maybeDecodeJson(dynamic value) {
+    if (value is String) {
+      final t = value.trim();
+      if (t.startsWith('{') || t.startsWith('[')) {
+        try {
+          return jsonDecode(t);
+        } catch (_) {}
+      }
+    }
+    return value;
+  }
+
+  String _templateExpr(String expr, dynamic result, Map<String, dynamic>? extra) {
+    if (expr.isEmpty) return '';
+    if (expr.startsWith(r'$') || expr.startsWith('@')) {
+      final all = jsonPathAll(_maybeDecodeJson(result), expr);
+      return all.isEmpty ? '' : stringify(all.first);
+    }
+    try {
+      final bindings = <String, dynamic>{...?extra, 'result': result};
+      return stringify(js.eval(expr, bindings: bindings));
+    } catch (_) {
+      return '';
+    }
+  }
+
+  String _applyRegex(String text, String rule) {
+    final parts = rule.split('##');
+    var out = text;
+    for (var i = 1; i + 1 < parts.length; i += 2) {
+      final pattern = parts[i];
+      if (pattern.isEmpty) continue;
+      final repl = parts[i + 1];
+      try {
+        out = out.replaceAll(RegExp(pattern, dotAll: true, multiLine: true), repl);
+      } catch (_) {}
+    }
+    return out;
+  }
+
+  /// Applies ruleContent.replaceRegex (##pattern##replacement).
+  String applyReplaceRegex(String text) => _applyRegex(text, source.rule('content', 'replaceRegex'));
+
+  // ------------------------------------------------------------ JSONPath
+
+  static List<dynamic> jsonPathAll(dynamic root, String path) {
+    var p = path.trim();
+    if (p.isEmpty) return <dynamic>[root];
+    if (p.startsWith('@')) p = '\$${p.substring(1)}';
+    if (p == r'$') return <dynamic>[root];
+    if (!p.startsWith(r'$.') && !p.startsWith(r'$[') && !p.startsWith(r'$..')) {
+      p = '\$.$p';
+    }
+    var cur = <dynamic>[root];
+    var i = 1;
+    while (i < p.length && cur.isNotEmpty) {
+      if (p.startsWith('..', i)) {
+        var j = i + 2;
+        while (j < p.length && p[j] != '.' && p[j] != '[') {
+          j++;
+        }
+        final key = p.substring(i + 2, j);
+        i = j;
+        final found = <dynamic>[];
+        void walk(dynamic node) {
+          if (node is Map) {
+            if (node.containsKey(key)) found.add(node[key]);
+            for (final v in node.values) {
+              walk(v);
+            }
+          } else if (node is List) {
+            for (final v in node) {
+              walk(v);
+            }
+          }
+        }
+
+        for (final n in cur) {
+          walk(n);
+        }
+        cur = found;
+        continue;
+      }
+      if (p[i] == '.') {
+        i++;
+        var j = i;
+        while (j < p.length && p[j] != '.' && p[j] != '[') {
+          j++;
+        }
+        final key = p.substring(i, j);
+        i = j;
+        if (key.isEmpty) continue;
+        final next = <dynamic>[];
+        for (final v in cur) {
+          if (v is Map && v.containsKey(key)) next.add(v[key]);
+        }
+        cur = next;
+      } else if (p[i] == '[') {
+        final close = p.indexOf(']', i);
+        if (close < 0) break;
+        final sel = p.substring(i + 1, close).trim();
+        i = close + 1;
+        final next = <dynamic>[];
+        if (sel == '*') {
+          for (final v in cur) {
+            if (v is List) {
+              next.addAll(v);
+            } else if (v != null) {
+              next.add(v);
+            }
+          }
+        } else if (sel.startsWith('"') || sel.startsWith("'")) {
+          final key = sel.substring(1, sel.length - 1);
+          for (final v in cur) {
+            if (v is Map && v.containsKey(key)) next.add(v[key]);
+          }
+        } else {
+          final idx = int.tryParse(sel);
+          if (idx != null) {
+            for (final v in cur) {
+              if (v is List && idx >= 0 && idx < v.length) next.add(v[idx]);
+            }
+          }
+        }
+        cur = next;
+      } else {
+        i++;
+      }
+    }
+    return cur;
+  }
+
+  // ---------------------------------------------------------------- network
+
+  Future<String> _get(String url) async {
+    if (url.trim().isEmpty) throw SourceRuleException('书源规则缺少网址');
+    final res = await SourceHttp.request(url, headers: source.header);
+    return res.body;
+  }
+
+  // ------------------------------------------------------------- operations
+
+  Future<List<SourceBookItem>> search(String keyword, {int page = 1}) async {
+    if (source.searchUrl.trim().isEmpty) {
+      throw SourceRuleException('这个书源没有配置搜索规则');
+    }
+    final rawUrl = evalString(
+      source.searchUrl,
+      extra: {'key': keyword, 'page': page},
+    );
+    if (rawUrl.isEmpty) throw SourceRuleException('搜索链接生成失败');
+    final body = await _get(resolveUrl(rawUrl));
+    return _parseBookList('search', body);
+  }
+
+  List<SourceBookItem> _parseBookList(String group, String body) {
+    final listRule = source.rule(group, 'bookList');
+    if (listRule.trim().isEmpty) return const <SourceBookItem>[];
+    final list = evalList(listRule, result: body);
+    final out = <SourceBookItem>[];
+    for (final raw in list) {
+      if (raw is! Map) continue;
+      final item = Map<String, dynamic>.from(raw);
+      String f(String name) => evalString(source.rule(group, name), result: item);
+      final title = f('name');
+      if (title.isEmpty) continue;
+      final bookUrl = resolveUrl(f('bookUrl'));
+      if (bookUrl.isEmpty) continue;
+      out.add(
+        SourceBookItem(
+          sourceUrl: source.bookSourceUrl,
+          title: title,
+          author: f('author'),
+          coverUrl: resolveUrl(f('coverUrl')),
+          intro: f('intro'),
+          kind: f('kind'),
+          lastChapter: f('lastChapter'),
+          wordCount: f('wordCount'),
+          bookUrl: bookUrl,
+        ),
+      );
+    }
+    return out;
+  }
+
+  Future<List<SourceCategory>> exploreCategories() async {
+    final rule = source.exploreUrl;
+    if (rule.trim().isEmpty) return const <SourceCategory>[];
+    dynamic value = evaluate(rule);
+    if (value is String) {
+      final t = value.trim();
+      if (t.startsWith('[')) {
+        try {
+          value = jsonDecode(t);
+        } catch (_) {}
+      }
+    }
+    if (value is! List) return const <SourceCategory>[];
+    final out = <SourceCategory>[];
+    for (final raw in value) {
+      if (raw is! Map) continue;
+      final m = Map<String, dynamic>.from(raw);
+      final title = (m['title'] ?? '').toString().trim();
+      if (title.isEmpty) continue;
+      var chars = <String>[];
+      final rawChars = m['chars'];
+      if (rawChars is List) {
+        chars = rawChars.map((e) => e.toString()).toList(growable: false);
+      } else if (rawChars is String && rawChars.trim().isNotEmpty) {
+        chars = rawChars
+            .split(RegExp(r'[\n,，]'))
+            .map((e) => e.trim())
+            .where((e) => e.isNotEmpty)
+            .toList(growable: false);
+      }
+      out.add(
+        SourceCategory(
+          title: title,
+          url: (m['url'] ?? '').toString(),
+          type: (m['type'] ?? '').toString(),
+          chars: chars,
+          defaultValue: (m['default'] ?? '').toString(),
+          action: (m['action'] ?? '').toString(),
+        ),
+      );
+    }
+    return out;
+  }
+
+  /// Runs a select category action (e.g. 男频/女频) then returns the
+  /// refreshed category list.
+  Future<List<SourceCategory>> selectCategory(SourceCategory category, String value) async {
+    if (category.action.trim().isNotEmpty) {
+      js.refreshExploreRequested = false;
+      js.eval(category.action, bindings: {
+        'infoMap': <String, dynamic>{category.title: value},
+      });
+    }
+    return exploreCategories();
+  }
+
+  Future<List<SourceBookItem>> exploreList(SourceCategory category, int page) async {
+    if (category.url.trim().isEmpty) return const <SourceBookItem>[];
+    var raw = category.url.trim();
+    if (raw.contains('{{')) {
+      raw = stringify(evaluate(raw, extra: {'page': page})).trim();
+    }
+    final url = resolveUrl(raw);
+    if (url.isEmpty) return const <SourceBookItem>[];
+    final body = await _get(url);
+    return _parseBookList('explore', body);
+  }
+
+  Future<SourceBookInfo> bookInfo(String bookUrl) async {
+    final body = await _get(bookUrl);
+    dynamic data = body;
+    final initRule = source.rule('bookInfo', 'init');
+    if (initRule.trim().isNotEmpty) {
+      final v = evaluate(initRule, result: body);
+      if (v is String) {
+        final t = v.trim();
+        if (t.startsWith('{') || t.startsWith('[')) {
+          try {
+            data = jsonDecode(t);
+          } catch (_) {
+            data = v;
+          }
+        } else if (t.isNotEmpty) {
+          data = v;
+        }
+      } else if (v != null) {
+        data = v;
+      }
+    }
+    String f(String name) => evalString(source.rule('bookInfo', name), result: data);
+    final tocRaw = f('tocUrl');
+    return SourceBookInfo(
+      bookUrl: bookUrl,
+      tocUrl: resolveUrl(tocRaw.isEmpty ? bookUrl : tocRaw),
+      name: f('name'),
+      author: f('author'),
+      coverUrl: resolveUrl(f('coverUrl')),
+      intro: f('intro'),
+      kind: f('kind'),
+      lastChapter: f('lastChapter'),
+      wordCount: f('wordCount'),
+    );
+  }
+
+  Future<List<SourceChapterItem>> chapters(SourceBookInfo info) async {
+    final body = await _get(info.tocUrl);
+    final list = evalList(
+      source.rule('toc', 'chapterList'),
+      result: body,
+      extra: {
+        'book': <String, dynamic>{'tocUrl': info.tocUrl, 'bookUrl': info.bookUrl},
+      },
+    );
+    final out = <SourceChapterItem>[];
+    for (final raw in list) {
+      if (raw is! Map) continue;
+      final item = Map<String, dynamic>.from(raw);
+      final title = evalString(source.rule('toc', 'chapterName'), result: item);
+      final rawUrl = evalString(
+        source.rule('toc', 'chapterUrl'),
+        result: item,
+        extra: {
+          'book': <String, dynamic>{'tocUrl': info.tocUrl, 'bookUrl': info.bookUrl},
+        },
+      );
+      if (rawUrl.isEmpty) continue;
+      final spec = parseUrlSpec(rawUrl);
+      if (spec.url.isEmpty) continue;
+      final updateRule = source.rule('toc', 'updateTime');
+      var updateTime = '';
+      if (updateRule.trim().isNotEmpty) {
+        updateTime = evalString(updateRule, result: item);
+      }
+      out.add(
+        SourceChapterItem(
+          title: title.isEmpty ? '第 ${out.length + 1} 章' : title,
+          locator: spec.encode(),
+          updateTime: updateTime,
+        ),
+      );
+    }
+    return out;
+  }
+
+  /// Fetches + decrypts one chapter body (HTML text, before block parsing).
+  Future<String> chapterContent(String locator) async {
+    final spec = parseUrlSpec(locator);
+    if (spec.url.isEmpty) throw SourceRuleException('章节地址为空');
+    final headers = <String, String>{...source.header, ...spec.headers};
+    final res = await SourceHttp.request(
+      spec.url,
+      method: spec.method,
+      body: spec.body,
+      headers: headers,
+      charset: spec.charset,
+    );
+    final rule = source.rule('content', 'content');
+    String html;
+    if (rule.contains('hexToStr')) {
+      // 有的源（如连尚读书）正文接口把「hex 文本」换成了同字节的 base64 文本，
+      // 规则里的 hexToStr 仍按旧约定解码，于是整条规则空转。先用原样正文试一次，
+      // 空或失败再把响应字节 hex 化后重试，规则本身不用改。
+      try {
+        html = evalString(rule, result: res.body);
+      } on LegadoJsException {
+        html = '';
+      }
+      if (html.trim().isEmpty) {
+        try {
+          html = evalString(rule, result: _hexOfUtf8(res.body));
+        } on LegadoJsException catch (e) {
+          if (e.message.contains('RSA ')) {
+            throw SourceRuleException('这一章需要登录或购买后才能阅读，暂时无法获取正文');
+          }
+          rethrow;
+        }
+      }
+    } else {
+      html = evalString(rule, result: res.body);
+    }
+    final text = applyReplaceRegex(html);
+    if (text.trim().isEmpty) {
+      throw SourceRuleException('这个书源没有返回正文，可能需要登录或购买该章节');
+    }
+    return text;
+  }
+}
+
+String _hexOfUtf8(String body) {
+  final buf = StringBuffer();
+  for (final b in utf8.encode(body)) {
+    buf.write(b.toRadixString(16).padLeft(2, '0'));
+  }
+  return buf.toString();
+}
