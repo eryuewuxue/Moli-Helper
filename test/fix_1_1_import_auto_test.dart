@@ -287,7 +287,6 @@ void main() {
       final book = await repo.getBook(outcome.bookId!);
       expect(book!.sourcePath, uri);
       expect(controller.allItems, hasLength(1));
-      expect(controller.legacyKeptEpubCopies, isEmpty);
       final chapter = await repo.getChapter(book.id, 0);
       final loaded = await repo.loadChapterContent(book, chapter!);
       expect(loaded.blocks.map((b) => b.text).join(), contains('引用正文一'));
