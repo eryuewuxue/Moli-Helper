@@ -77,6 +77,26 @@ jobs:
           echo "build_number=$build_number" >> "$GITHUB_OUTPUT"
           echo "Prerelease ${version} (build ${build_number}); previous patch: ${max}"
 
+      - name: Configure preview signing
+        env:
+          PREVIEW_KEYSTORE_BASE64: ${{ secrets.PREVIEW_KEYSTORE_BASE64 }}
+          PREVIEW_KEYSTORE_PASSWORD: ${{ secrets.PREVIEW_KEYSTORE_PASSWORD }}
+        run: |
+          if [ -n "$PREVIEW_KEYSTORE_BASE64" ] && [ -n "$PREVIEW_KEYSTORE_PASSWORD" ]; then
+            mkdir -p "$RUNNER_TEMP/moli-signing"
+            echo "$PREVIEW_KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/moli-signing/moli-preview.jks"
+            cat > "$RUNNER_TEMP/moli-signing/keystore.properties" <<EOF
+          storeFile=$RUNNER_TEMP/moli-signing/moli-preview.jks
+          storePassword=$PREVIEW_KEYSTORE_PASSWORD
+          keyAlias=moli-preview
+          keyPassword=$PREVIEW_KEYSTORE_PASSWORD
+          EOF
+            echo "MOLI_KEYSTORE_PROPERTIES=$RUNNER_TEMP/moli-signing/keystore.properties" >> "$GITHUB_ENV"
+            echo "Preview signing configured (fixed keystore from Secrets)."
+          else
+            echo "Preview signing secrets not set; falling back to debug signing."
+          fi
+
       - name: Build prerelease APK
         run: |
           set -o pipefail
