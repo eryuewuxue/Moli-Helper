@@ -1,15 +1,19 @@
 import 'package:flutter/services.dart';
 
-/// Events from the mandatory save-first flow for third-party VIEW / SEND.
+/// Events from the default-directory flow for third-party VIEW / SEND.
 ///
-/// MainActivity opens the system save dialog (SAF ACTION_CREATE_DOCUMENT)
-/// before importing a book opened by another app. The user chooses the
-/// destination in their own storage; immediately after saving, persisted
-/// read access is taken for that document and the saved file is handed
-/// to the normal referenced-document importer. Nothing is copied into an
-/// app-private library. Cancellation, failed writes, and a location that
-/// cannot be authorized for long-term reading are reported here and in
-/// the native UI; none of those outcomes imports a book.
+/// MainActivity writes a book opened/shared by another app directly
+/// into the default third-party import directory (chosen once — on
+/// first import or in Settings — and held natively as a persisted SAF
+/// tree grant; see `features/library/import_dir.dart`). There is no
+/// per-book save dialog. Immediately after writing, persisted read
+/// access is taken for the written document and it is handed to the
+/// normal referenced-document importer. Nothing is copied into an
+/// app-private library. Cancellation (the one-time directory choice
+/// was dismissed), failed writes, and a directory that cannot be
+/// authorized for long-term reading are reported here and in the
+/// native UI; none of those outcomes imports a book. Event format
+/// is unchanged from the save-first flow.
 enum IncomingSaveEventKind { saved, cancelled, failed }
 
 class IncomingSaveEvent {

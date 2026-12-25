@@ -13,6 +13,7 @@ import android.os.Build
 import android.os.ParcelFileDescriptor
 import android.os.SystemClock
 import android.os.Environment
+import android.provider.DocumentsContract
 import android.provider.MediaStore
 import android.provider.OpenableColumns
 import android.system.ErrnoException
@@ -41,13 +42,13 @@ import java.util.concurrent.Executors
  * an app-private fallback copy.
  *
  * Files opened/shared from another app have only a transient sender
- * grant. They ALWAYS go through ACTION_CREATE_DOCUMENT first: the user
- * picks where to save their own copy, the source is streamed there,
- * and only that saved document (with its persistable read grant) is
- * delivered for import. Cancelling or failing the save imports
- * nothing. The saved document lives in the user's chosen location;
- * the app never silently copies the incoming file into private
- * storage.
+ * grant. They are written straight into the user's default import
+ * folder (a persisted ACTION_OPEN_DOCUMENT_TREE grant, see the
+ * import_dir channel); the first third-party import asks for that
+ * folder once, and cancelling — or any write failure — falls back
+ * to a copy under filesDir/incoming_books/ so the book still
+ * imports. Only the saved copy (tree document or internal file) is
+ * delivered for import, never the transient source URI.
  *
  * Limits: at most [maxPickCount] files per pick/share, at most
  * [maxFileBytes] per file and [maxBatchBytes] per batch. Picks are
@@ -63,15 +64,23 @@ import java.util.concurrent.Executors
 class MainActivity : FlutterActivity() {
     private val channelName = "com.moli.reader/native_files"
     private val pickRequest = 41371
-    private val saveRequest = 41372
-    private val folderAccessRequest = 41376
-    private val folderAccessPrefs = "moli_folder_access"
-    private val folderAccessUriKey = "tree_uri"
+    private val importDirRequest = 41376
+    // Same prefs/key the old folder-access gate used, so a folder the
+    // user already granted becomes the third-party import default.
+    private val importDirPrefs = "moli_folder_access"
+    private val importDirUriKey = "tree_uri"
 
-    private data class PendingSave(
+    /** One validated third-party source waiting to be written out. */
+    private data class IncomingSource(
         val uri: Uri,
         val displayName: String,
-        val mimeType: String
+        val size: Long
+    )
+
+    private data class TreeChild(
+        val documentId: String,
+        val name: String,
+        val size: Long?
     )
 
     // Fds handed to Dart by openFd, kept alive here until closeFd.
@@ -80,7 +89,6 @@ class MainActivity : FlutterActivity() {
 
     private var incomingChannel: MethodChannel? = null
     private var saveChannel: MethodChannel? = null
-    private var pendingFolderAccessResult: MethodChannel.Result? = null
 
     // Reader channel (1.0.9): volume-key page turns + keep screen
     // on, enabled by Dart only while the reader is visible.
@@ -98,10 +106,6 @@ class MainActivity : FlutterActivity() {
     private var pendingGalleryName: String = "茉莉-分享卡.png"
     private var pendingGalleryMimeType: String = "image/png"
     private val galleryPermissionRequest = 41373
-    // First-start permission prompt: answered in
-    // onRequestPermissionsResult after the reader taps 「进入茉莉」.
-    private val startupPermissionRequest = 41375
-    private var pendingStartupPermissionResult: MethodChannel.Result? = null
 
     companion object {
         // Pick/save state is process-static, not per-Activity: the
@@ -113,12 +117,13 @@ class MainActivity : FlutterActivity() {
         // Dart pickBooks() Future hanging forever (1.0.11).
         private var pendingResult: MethodChannel.Result? = null
         private var pendingResultEngine: FlutterEngine? = null
-        // The save dialog outlives an Activity recreation just like the
-        // system picker. Keep its queue/active item process-static so a
-        // recreated Activity still receives the result and continues
-        // with the remaining files.
-        private val saveQueue = ArrayDeque<PendingSave>()
-        private var activeSave: PendingSave? = null
+        // The import-folder picker outlives an Activity recreation
+        // just like the system picker. Keep the waiting Dart result
+        // and any third-party batch that triggered the picker
+        // process-static so a recreated Activity still receives the
+        // result and writes the batch (once, however many files).
+        private var pendingImportDirResult: MethodChannel.Result? = null
+        private var pendingIncomingBatch: MutableList<IncomingSource>? = null
 
         private const val TAG = "MoliImport"
         private const val maxPickCount = 50
@@ -309,60 +314,21 @@ class MainActivity : FlutterActivity() {
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
-        // First-start runtime permissions. Only permissions that are
-        // actually used on this Android version are requested:
-        // notifications on 13+, legacy external storage on 9 and below.
-        // API 29–32 need neither for SAF import or MediaStore image saves.
-        // Dart calls this once after the final welcome-button tap.
+        // Default folder for third-party (VIEW / SEND) imports.
+        // getImportDir reports the saved tree grant; pickImportDir
+        // always opens the folder picker so Settings can change it.
+        // Permissions are only requested at point of use (TTS
+        // prepare, gallery save), never at startup.
         MethodChannel(
             flutterEngine.dartExecutor.binaryMessenger,
-            "com.moli.reader/startup_permissions"
-        ).setMethodCallHandler { call, result ->
-            if (call.method != "request") {
-                result.notImplemented()
-                return@setMethodCallHandler
-            }
-            val required = ArrayList<String>()
-            if (Build.VERSION.SDK_INT >= 33) {
-                if (checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) !=
-                    PackageManager.PERMISSION_GRANTED
-                ) {
-                    required.add(android.Manifest.permission.POST_NOTIFICATIONS)
-                }
-            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M &&
-                Build.VERSION.SDK_INT <= Build.VERSION_CODES.P
-            ) {
-                if (checkSelfPermission(android.Manifest.permission.WRITE_EXTERNAL_STORAGE) !=
-                    PackageManager.PERMISSION_GRANTED
-                ) {
-                    required.add(android.Manifest.permission.WRITE_EXTERNAL_STORAGE)
-                }
-            }
-            if (required.isEmpty()) {
-                result.success(emptyMap<String, Boolean>())
-            } else if (pendingStartupPermissionResult != null) {
-                result.error(
-                    "permission_request_in_progress",
-                    "已经有一个权限请求正在进行",
-                    null
-                )
-            } else {
-                pendingStartupPermissionResult = result
-                requestPermissions(required.toTypedArray(), startupPermissionRequest)
-            }
-        }
-        // Folder grant gate (all supported Android versions): the final welcome button asks
-        // for one user-chosen folder through ACTION_OPEN_DOCUMENT_TREE.
-        // The tree URI is persisted in SharedPreferences, and the saved
-        // grant is rechecked on every launch so a revoked grant sends the
-        // reader back to the welcome gate instead of opening the shelf.
-        MethodChannel(
-            flutterEngine.dartExecutor.binaryMessenger,
-            "com.moli.reader/folder_access"
+            "com.moli.reader/import_dir"
         ).setMethodCallHandler { call, result ->
             when (call.method) {
-                "hasAccess" -> result.success(hasFolderAccess())
-                "request" -> requestFolderAccess(result)
+                "getImportDir" -> io.execute {
+                    val info = importDirInfo()
+                    runOnUiThread { result.success(info) }
+                }
+                "pickImportDir" -> pickImportDir(result)
                 else -> result.notImplemented()
             }
         }
@@ -933,19 +899,6 @@ class MainActivity : FlutterActivity() {
         grantResults: IntArray
     ) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
-        if (requestCode == startupPermissionRequest) {
-            val result = pendingStartupPermissionResult
-            pendingStartupPermissionResult = null
-            if (result != null) {
-                val answered = HashMap<String, Boolean>()
-                for (index in permissions.indices) {
-                    answered[permissions[index]] =
-                        grantResults.getOrNull(index) == PackageManager.PERMISSION_GRANTED
-                }
-                result.success(answered)
-            }
-            return
-        }
         if (requestCode != galleryPermissionRequest) return
         val result = pendingGalleryResult
         val bytes = pendingGalleryBytes
@@ -967,8 +920,7 @@ class MainActivity : FlutterActivity() {
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         when (requestCode) {
             pickRequest -> onPickResult(resultCode, data)
-            saveRequest -> onSaveResult(resultCode, data)
-            folderAccessRequest -> onFolderAccessResult(resultCode, data)
+            importDirRequest -> onImportDirResult(resultCode, data)
             else -> super.onActivityResult(requestCode, resultCode, data)
         }
     }
@@ -1289,8 +1241,9 @@ class MainActivity : FlutterActivity() {
     /**
      * Takes a persistable read permission for [uri]. Returns false when
      * the grant is not persistable (typical for VIEW/SEND shares, whose
-     * senders rarely offer it) — those files go through the save flow
-     * instead, and the saved document is referenced.
+     * senders rarely offer it) — those files are written into the
+     * default import folder instead, and the saved document is
+     * referenced through the tree grant.
      */
     private fun takePersistable(uri: Uri): Boolean {
         return try {
@@ -1316,49 +1269,117 @@ class MainActivity : FlutterActivity() {
         }
     }
 
-    /**
-     * Whether the folder grant required before entering the shelf is
-     * still usable. Every supported Android version uses a persisted
-     * SAF tree URI and checks the live persisted grants, so revocation
-     * in system settings is noticed on the next launch. Using SAF on
-     * older releases too avoids treating a deprecated broad storage
-     * permission as consent to a user-chosen folder.
-     */
-    private fun hasFolderAccess(): Boolean {
-        val saved = getSharedPreferences(folderAccessPrefs, Context.MODE_PRIVATE)
-            .getString(folderAccessUriKey, null)
-            ?: return false
-        val uri = try {
+    // ---- Default import folder (third-party VIEW / SEND) ----
+
+    private fun savedImportDirUri(): Uri? {
+        val saved = getSharedPreferences(importDirPrefs, Context.MODE_PRIVATE)
+            .getString(importDirUriKey, null) ?: return null
+        return try {
             Uri.parse(saved)
         } catch (error: Exception) {
-            Log.w(TAG, "saved folder URI unreadable", error)
-            return false
-        }
-        return try {
-            contentResolver.persistedUriPermissions.any {
-                it.uri == uri && it.isReadPermission && it.isWritePermission
-            }
-        } catch (error: Exception) {
-            Log.w(TAG, "folder grant query failed", error)
-            false
+            Log.w(TAG, "saved import folder URI unreadable", error)
+            null
         }
     }
 
-    /** Opens the system folder picker if the saved grant is missing/revoked. */
-    private fun requestFolderAccess(result: MethodChannel.Result) {
-        if (hasFolderAccess()) {
-            result.success(true)
-            return
+    /** Persisted read+write grant still held for this exact tree URI. */
+    private fun hasImportDirGrant(uri: Uri): Boolean = try {
+        contentResolver.persistedUriPermissions.any {
+            it.uri == uri && it.isReadPermission && it.isWritePermission
         }
-        if (pendingFolderAccessResult != null) {
+    } catch (error: Exception) {
+        Log.w(TAG, "import folder grant query failed", error)
+        false
+    }
+
+    private fun treeDocumentUri(treeUri: Uri): Uri =
+        DocumentsContract.buildDocumentUriUsingTree(
+            treeUri,
+            DocumentsContract.getTreeDocumentId(treeUri)
+        )
+
+    /** DISPLAY_NAME of one document, or null when it cannot be read. */
+    private fun queryDocumentDisplayName(uri: Uri): String? = try {
+        contentResolver.query(
+            uri,
+            arrayOf(DocumentsContract.Document.COLUMN_DISPLAY_NAME),
+            null,
+            null,
+            null
+        )?.use { cursor ->
+            if (!cursor.moveToFirst()) {
+                null
+            } else {
+                val column = cursor.getColumnIndex(
+                    DocumentsContract.Document.COLUMN_DISPLAY_NAME
+                )
+                if (column < 0) null else cursor.getString(column)
+            }
+        }?.takeIf { it.isNotBlank() }
+    } catch (error: Exception) {
+        Log.w(TAG, "document display name query failed", error)
+        null
+    }
+
+    private fun importDirDisplayName(treeUri: Uri): String =
+        queryDocumentDisplayName(treeDocumentUri(treeUri))
+            ?: Uri.decode(treeUri.lastPathSegment.orEmpty())
+                .substringAfterLast(':')
+                .substringAfterLast('/')
+                .ifBlank { "导入文件夹" }
+
+    /**
+     * {uri, name, valid} for Dart. valid means the persisted
+     * read+write grant is still held AND the tree root still
+     * answers a query (folder deleted / provider gone reads as
+     * invalid, so the next third-party import asks again).
+     * Binder work: call off the main thread.
+     */
+    private fun importDirInfo(): Map<String, Any> {
+        val uri = savedImportDirUri()
+            ?: return mapOf("uri" to "", "name" to "", "valid" to false)
+        val queriedName = queryDocumentDisplayName(treeDocumentUri(uri))
+        return mapOf(
+            "uri" to uri.toString(),
+            "name" to (queriedName ?: importDirDisplayName(uri)),
+            "valid" to (hasImportDirGrant(uri) && queriedName != null)
+        )
+    }
+
+    /** The saved tree URI when it can be written to right now. */
+    private fun validImportDirUri(): Uri? {
+        val uri = savedImportDirUri() ?: return null
+        if (!hasImportDirGrant(uri)) return null
+        // A revoked grant already failed above; a deleted folder
+        // keeps its grant but stops answering, so probe the root.
+        if (queryDocumentDisplayName(treeDocumentUri(uri)) == null) return null
+        return uri
+    }
+
+    /**
+     * Settings "change folder": always opens the tree picker.
+     * Success answers {uri, name, valid:true}, cancel answers null.
+     * If a third-party batch is already waiting on the picker, this
+     * call just joins that same picker instead of opening a second.
+     */
+    private fun pickImportDir(result: MethodChannel.Result) {
+        if (pendingImportDirResult != null) {
             result.error(
                 "folder_request_in_progress",
-                "已经有一个文件夹授权窗口正在进行",
+                "已经有一个文件夹选择窗口正在进行",
                 null
             )
             return
         }
-        pendingFolderAccessResult = result
+        pendingImportDirResult = result
+        if (pendingIncomingBatch == null && !launchImportDirPicker()) {
+            pendingImportDirResult = null
+            result.error("folder_picker_unavailable", "无法打开文件夹选择器", null)
+        }
+    }
+
+    /** Opens ACTION_OPEN_DOCUMENT_TREE; false when it cannot launch. */
+    private fun launchImportDirPicker(): Boolean {
         val intent = Intent(Intent.ACTION_OPEN_DOCUMENT_TREE).apply {
             addFlags(
                 Intent.FLAG_GRANT_READ_URI_PERMISSION or
@@ -1366,58 +1387,87 @@ class MainActivity : FlutterActivity() {
                     Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION or
                     Intent.FLAG_GRANT_PREFIX_URI_PERMISSION
             )
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                savedImportDirUri()?.let {
+                    putExtra(DocumentsContract.EXTRA_INITIAL_URI, it)
+                }
+            }
         }
-        try {
+        return try {
             @Suppress("DEPRECATION")
-            startActivityForResult(intent, folderAccessRequest)
+            startActivityForResult(intent, importDirRequest)
+            true
         } catch (error: Exception) {
-            pendingFolderAccessResult = null
-            Log.w(TAG, "folder picker launch failed", error)
-            result.error("folder_picker_unavailable", "无法打开文件夹选择器", null)
+            Log.w(TAG, "import folder picker launch failed", error)
+            false
         }
     }
 
     /**
-     * Persists the user's tree grant. A cancelled/failed picker, a
-     * provider that refuses persistable access, or a grant missing read
-     * or write access all return false so Dart stays on the welcome page.
+     * Folder-picker result, shared by Settings (pickImportDir) and
+     * a waiting third-party batch. A chosen folder is persisted as
+     * the new default and the batch is written into it; cancelling
+     * answers null to Dart and the batch falls back to app-internal
+     * storage so the shared books still import.
      */
-    private fun onFolderAccessResult(resultCode: Int, data: Intent?) {
-        val result = pendingFolderAccessResult
-        pendingFolderAccessResult = null
+    private fun onImportDirResult(resultCode: Int, data: Intent?) {
+        val result = pendingImportDirResult
+        pendingImportDirResult = null
+        val batch = pendingIncomingBatch
+        pendingIncomingBatch = null
         val uri = data?.data
         if (resultCode != Activity.RESULT_OK || uri == null) {
-            result?.success(false)
+            result?.success(null)
+            if (batch != null) {
+                io.execute { writeIncomingBatch(batch, null) }
+            }
             return
         }
-        try {
+        val retained = try {
             contentResolver.takePersistableUriPermission(
                 uri,
                 Intent.FLAG_GRANT_READ_URI_PERMISSION or
                     Intent.FLAG_GRANT_WRITE_URI_PERMISSION
             )
+            hasImportDirGrant(uri)
         } catch (error: Exception) {
-            Log.w(TAG, "folder persistable grant refused", error)
-            result?.success(false)
-            return
-        }
-        val retained = try {
-            contentResolver.persistedUriPermissions.any {
-                it.uri == uri && it.isReadPermission && it.isWritePermission
-            }
-        } catch (error: Exception) {
-            Log.w(TAG, "folder persistable grant verification failed", error)
+            Log.w(TAG, "import folder persistable grant refused", error)
             false
         }
         if (!retained) {
-            result?.success(false)
+            // Not persistable: do not pretend it is the default.
+            io.execute {
+                val name = importDirDisplayName(uri)
+                runOnUiThread {
+                    result?.success(
+                        mapOf(
+                            "uri" to uri.toString(),
+                            "name" to name,
+                            "valid" to false
+                        )
+                    )
+                }
+                if (batch != null) writeIncomingBatch(batch, null)
+            }
             return
         }
-        getSharedPreferences(folderAccessPrefs, Context.MODE_PRIVATE)
+        getSharedPreferences(importDirPrefs, Context.MODE_PRIVATE)
             .edit()
-            .putString(folderAccessUriKey, uri.toString())
+            .putString(importDirUriKey, uri.toString())
             .apply()
-        result?.success(true)
+        io.execute {
+            val name = importDirDisplayName(uri)
+            runOnUiThread {
+                result?.success(
+                    mapOf(
+                        "uri" to uri.toString(),
+                        "name" to name,
+                        "valid" to true
+                    )
+                )
+            }
+            if (batch != null) writeIncomingBatch(batch, uri)
+        }
     }
 
     /** Existence/readability/size of a referenced document. */
@@ -1630,7 +1680,7 @@ class MainActivity : FlutterActivity() {
         runOnUiThread { Toast.makeText(this, message, Toast.LENGTH_LONG).show() }
     }
 
-    /** The MIME offered to ACTION_CREATE_DOCUMENT for a supported book. */
+    /** The MIME used when creating a book document in the import folder. */
     private fun mimeForBookFileName(name: String): String {
         val lower = name.lowercase()
         return when {
@@ -1659,117 +1709,304 @@ class MainActivity : FlutterActivity() {
     }
 
     /**
-     * Saves each validated third-party source into a document the USER
-     * chooses, one at a time. No private fallback copy is made: if the
-     * user cancels the save, nothing is imported.
+     * File name safe to create inside a folder: path separators and
+     * other hostile characters are flattened (no traversal out of
+     * the chosen tree), leading dots dropped, length capped while
+     * keeping the book extension.
      */
-    private fun startNextSave() {
-        if (activeSave != null) return
-        val save = saveQueue.removeFirstOrNull() ?: return
-        activeSave = save
-        toast("请选择「${save.displayName}」的保存位置，保存后会自动导入")
-        val intent = Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
-            addCategory(Intent.CATEGORY_OPENABLE)
-            type = save.mimeType
-            putExtra(Intent.EXTRA_TITLE, save.displayName)
-            addFlags(
-                Intent.FLAG_GRANT_READ_URI_PERMISSION or
-                    Intent.FLAG_GRANT_WRITE_URI_PERMISSION or
-                    Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION
-            )
+    private fun sanitizeIncomingName(displayName: String): String {
+        var cleaned = safeName(displayName).trim().trimStart('.').trim()
+        if (!isSupportedBookFileName(cleaned.lowercase())) {
+            val ext = displayName.substringAfterLast('.', "")
+                .lowercase()
+                .filter { it.isLetterOrDigit() }
+            cleaned = if (ext.isEmpty()) "book.txt" else "book.$ext"
         }
-        try {
-            @Suppress("DEPRECATION")
-            startActivityForResult(intent, saveRequest)
+        if (cleaned.length > 180) {
+            val dot = cleaned.lastIndexOf('.')
+            val ext = if (dot > 0) cleaned.substring(dot) else ""
+            cleaned = cleaned.substring(0, 180 - ext.length).trim() + ext
+        }
+        return cleaned
+    }
+
+    /** Children of the tree root, grouped by lower-cased name. */
+    private fun listTreeChildren(treeUri: Uri): Map<String, List<TreeChild>> {
+        val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(
+            treeUri,
+            DocumentsContract.getTreeDocumentId(treeUri)
+        )
+        fun query(withSize: Boolean): Map<String, List<TreeChild>> {
+            val columns = if (withSize) {
+                arrayOf(
+                    DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+                    DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+                    DocumentsContract.Document.COLUMN_SIZE
+                )
+            } else {
+                arrayOf(
+                    DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+                    DocumentsContract.Document.COLUMN_DISPLAY_NAME
+                )
+            }
+            val grouped = HashMap<String, MutableList<TreeChild>>()
+            contentResolver.query(childrenUri, columns, null, null, null)
+                ?.use { cursor ->
+                    val idColumn = cursor.getColumnIndex(
+                        DocumentsContract.Document.COLUMN_DOCUMENT_ID
+                    )
+                    val nameColumn = cursor.getColumnIndex(
+                        DocumentsContract.Document.COLUMN_DISPLAY_NAME
+                    )
+                    val sizeColumn = cursor.getColumnIndex(
+                        DocumentsContract.Document.COLUMN_SIZE
+                    )
+                    while (cursor.moveToNext()) {
+                        if (idColumn < 0 || nameColumn < 0) break
+                        val documentId = cursor.getString(idColumn) ?: continue
+                        val name = cursor.getString(nameColumn) ?: continue
+                        val size = if (sizeColumn >= 0 &&
+                            !cursor.isNull(sizeColumn)
+                        ) {
+                            cursor.getLong(sizeColumn)
+                        } else {
+                            null
+                        }
+                        grouped.getOrPut(name.lowercase()) { ArrayList() }
+                            .add(TreeChild(documentId, name, size))
+                    }
+                } ?: throw IllegalStateException("无法读取导入文件夹")
+            return grouped
+        }
+        return try {
+            query(withSize = true)
         } catch (error: Exception) {
-            Log.w(TAG, "save-as picker launch failed", error)
-            activeSave = null
-            toast("无法打开保存位置选择器，请从书架手动导入")
-            reportSaveEvent("failed", save.displayName, "无法打开保存位置选择器")
-            startNextSave()
+            // A provider that rejects the SIZE column still lists
+            // names; without sizes, same-name files are renamed
+            // instead of reused.
+            Log.w(TAG, "tree children SIZE query failed, retrying", error)
+            query(withSize = false)
         }
     }
 
+    private fun incomingEntry(
+        path: String,
+        uri: String,
+        persistable: Boolean,
+        referenceable: Boolean,
+        name: String,
+        size: Long
+    ): Map<String, Any> = mapOf(
+        "path" to path,
+        "uri" to uri,
+        "persistable" to persistable,
+        "pending" to false,
+        "referenceable" to referenceable,
+        "name" to name,
+        "size" to size
+    )
+
     /**
-     * Receives the user's chosen destination, writes the source there
-     * with a hard cap, takes a persistable READ grant for THAT document,
-     * and only then queues it for import. Cancelled or ungrantable
-     * destinations never reach Dart's import list.
+     * Writes one source into the default import folder. A same-name
+     * file of the same size is reused as-is (re-sharing a book does
+     * not duplicate it); a same-name file of a different size keeps
+     * both by writing 名(1).ext, 名(2).ext, … The tree grant covers
+     * the child document, so the delivered entry is persistable and
+     * EPUB stays referenceable. Throws on any failure; the caller
+     * falls back to app-internal storage. IO thread only.
      */
-    private fun onSaveResult(resultCode: Int, data: Intent?) {
-        val save = activeSave ?: return
-        activeSave = null
-        val destination = data?.data
-        if (resultCode != Activity.RESULT_OK || destination == null) {
-            toast("已取消保存「${save.displayName}」，未导入")
-            reportSaveEvent("cancelled", save.displayName)
-            startNextSave()
-            return
+    private fun writeToImportDir(
+        source: IncomingSource,
+        treeUri: Uri
+    ): Map<String, Any> {
+        val sanitized = sanitizeIncomingName(source.displayName)
+        val sourceSize = source.size.takeIf { it > 0L } ?: querySize(source.uri)
+        val children = listTreeChildren(treeUri)
+        val dot = sanitized.lastIndexOf('.')
+        val stem = if (dot > 0) sanitized.substring(0, dot) else sanitized
+        val ext = if (dot > 0) sanitized.substring(dot) else ""
+        var candidate: String? = null
+        for (suffix in 0..999) {
+            val name = if (suffix == 0) sanitized else "$stem($suffix)$ext"
+            val existing = children[name.lowercase()].orEmpty()
+            if (existing.isEmpty()) {
+                candidate = name
+                break
+            }
+            val reusable = existing.firstOrNull {
+                sourceSize != null && sourceSize > 0L && it.size == sourceSize
+            }
+            if (reusable != null) {
+                val uri = DocumentsContract.buildDocumentUriUsingTree(
+                    treeUri,
+                    reusable.documentId
+                )
+                return incomingEntry(
+                    path = "",
+                    uri = uri.toString(),
+                    persistable = true,
+                    referenceable =
+                        reusable.name.lowercase().endsWith(".epub"),
+                    name = reusable.name,
+                    size = reusable.size ?: sourceSize ?: 0L
+                )
+            }
         }
-        io.execute {
-            try {
-                var total = 0L
-                val input = contentResolver.openInputStream(save.uri)
-                    ?: throw IllegalStateException("无法读取来源文件")
-                input.use { source ->
-                    val output = contentResolver.openOutputStream(destination, "wt")
-                        ?: throw IllegalStateException("无法打开保存位置")
-                    output.use { target ->
-                        val buffer = ByteArray(256 * 1024)
-                        while (true) {
-                            val read = source.read(buffer)
-                            if (read < 0) break
-                            total += read
-                            if (total > maxFileBytes) {
-                                throw IllegalStateException(
-                                    "文件太大了（超过 ${maxFileBytes / (1024 * 1024)} MB），请换一个不超过上限的文件"
-                                )
-                            }
-                            target.write(buffer, 0, read)
+        val targetName = candidate
+            ?: throw IllegalStateException("导入文件夹里同名文件太多")
+        val created = DocumentsContract.createDocument(
+            contentResolver,
+            treeDocumentUri(treeUri),
+            mimeForBookFileName(targetName),
+            targetName
+        ) ?: throw IllegalStateException("无法在导入文件夹里创建文件")
+        var total = 0L
+        try {
+            val input = contentResolver.openInputStream(source.uri)
+                ?: throw IllegalStateException("无法读取来源文件")
+            input.use { stream ->
+                val output = contentResolver.openOutputStream(created, "wt")
+                    ?: throw IllegalStateException("无法打开导入文件夹里的文件")
+                output.use { target ->
+                    val buffer = ByteArray(256 * 1024)
+                    while (true) {
+                        val read = stream.read(buffer)
+                        if (read < 0) break
+                        total += read
+                        if (total > maxFileBytes) {
+                            throw IllegalStateException(
+                                "文件太大了（超过 ${maxFileBytes / (1024 * 1024)} MB），请换一个不超过上限的文件"
+                            )
                         }
+                        target.write(buffer, 0, read)
                     }
                 }
-                if (total <= 0L) throw IllegalStateException("来源文件为空或无法读取")
-                if (!takePersistable(destination)) {
-                    val message =
-                        "已保存「${save.displayName}」，但该位置无法长期授权，未导入；请保存到本地存储文件夹后重试"
-                    Log.w(TAG, "save-as destination has no persistable read grant")
-                    toast(message)
-                    reportSaveEvent("failed", save.displayName, message)
-                    return@execute
-                }
-                val isEpub = save.displayName.lowercase().endsWith(".epub")
-                toast("已保存「${save.displayName}」，正在导入")
-                reportSaveEvent("saved", save.displayName)
-                deliverIncoming(
-                    listOf(
-                        mapOf(
-                            "path" to "",
-                            "uri" to destination.toString(),
-                            "persistable" to true,
-                            "pending" to false,
-                            "referenceable" to isEpub,
-                            "name" to save.displayName,
-                            "size" to total
-                        )
-                    )
-                )
-            } catch (error: Exception) {
-                Log.w(TAG, "save-as copy failed", error)
-                // ACTION_CREATE_DOCUMENT created this destination for the
-                // save; do not leave a truncated book behind.
-                try {
-                    contentResolver.delete(destination, null, null)
-                } catch (cleanupError: Exception) {
-                    Log.w(TAG, "save-as partial destination cleanup failed", cleanupError)
-                }
-                val detail = error.message?.takeIf { it.isNotBlank() } ?: "请更换位置后重试"
-                val message = "保存「${save.displayName}」失败：$detail"
-                toast(message)
-                reportSaveEvent("failed", save.displayName, message)
-            } finally {
-                runOnUiThread { startNextSave() }
             }
+            if (total <= 0L) throw IllegalStateException("来源文件为空或无法读取")
+        } catch (error: Exception) {
+            // Do not leave a truncated book in the user's folder.
+            try {
+                DocumentsContract.deleteDocument(contentResolver, created)
+            } catch (cleanupError: Exception) {
+                Log.w(TAG, "partial import-folder file cleanup failed", cleanupError)
+            }
+            throw error
+        }
+        // Some providers rename on create; report the real name.
+        val actualName = queryDocumentDisplayName(created)
+            ?.let { safeName(it).trim().trimStart('.').trim() }
+            ?.takeIf { it.isNotBlank() }
+            ?: targetName
+        return incomingEntry(
+            path = "",
+            uri = created.toString(),
+            persistable = true,
+            referenceable = actualName.lowercase().endsWith(".epub"),
+            name = actualName,
+            size = total
+        )
+    }
+
+    /**
+     * App-internal fallback copy under filesDir/incoming_books/
+     * with a unique file name. Not referenceable: Dart imports it
+     * from the path. Throws on failure. IO thread only.
+     */
+    private fun writeToInternalDir(source: IncomingSource): Map<String, Any> {
+        val dir = File(filesDir, "incoming_books").apply { mkdirs() }
+        if (!dir.isDirectory) throw IllegalStateException("无法创建应用内导入目录")
+        val sanitized = sanitizeIncomingName(source.displayName)
+        val dot = sanitized.lastIndexOf('.')
+        val stem = if (dot > 0) sanitized.substring(0, dot) else sanitized
+        val ext = if (dot > 0) sanitized.substring(dot) else ""
+        var destination = File(
+            dir,
+            "${stem}_${UUID.randomUUID().toString().take(8)}$ext"
+        )
+        while (destination.exists()) {
+            destination = File(
+                dir,
+                "${stem}_${UUID.randomUUID().toString().take(8)}$ext"
+            )
+        }
+        val total = try {
+            val copied = copyUriToFile(source.uri, destination, maxFileBytes)
+            if (copied <= 0L) throw IllegalStateException("来源文件为空或无法读取")
+            copied
+        } catch (error: Exception) {
+            destination.delete()
+            throw error
+        }
+        return incomingEntry(
+            path = destination.absolutePath,
+            uri = "",
+            persistable = false,
+            referenceable = false,
+            name = sanitized,
+            size = total
+        )
+    }
+
+    /**
+     * Writes a whole third-party batch: straight into the default
+     * import folder when [treeUri] is given, otherwise (no folder
+     * chosen, grant gone, or a folder write failed) into
+     * app-internal storage, so a shared book is never lost to a
+     * cancelled picker. Each finished file is delivered and
+     * reported on the incoming_save channel at once. IO thread only.
+     */
+    private fun writeIncomingBatch(
+        sources: List<IncomingSource>,
+        treeUri: Uri?
+    ) {
+        var savedToFolder = 0
+        var savedInternal = 0
+        var lastSavedName = ""
+        for (source in sources) {
+            var entry: Map<String, Any>? = null
+            var internal = false
+            if (treeUri != null) {
+                try {
+                    entry = writeToImportDir(source, treeUri)
+                } catch (error: Exception) {
+                    Log.w(TAG, "import-folder write failed, falling back", error)
+                }
+            }
+            if (entry == null) {
+                try {
+                    entry = writeToInternalDir(source)
+                    internal = true
+                } catch (error: Exception) {
+                    Log.w(TAG, "internal incoming copy failed", error)
+                    val detail = error.message?.takeIf { it.isNotBlank() }
+                        ?: "请从书架手动导入"
+                    val message =
+                        "保存「${source.displayName}」失败：$detail"
+                    toast(message)
+                    reportSaveEvent("failed", source.displayName, message)
+                    continue
+                }
+            }
+            deliverIncoming(listOf(entry))
+            val name = entry["name"] as? String ?: source.displayName
+            lastSavedName = name
+            if (internal) {
+                savedInternal++
+                reportSaveEvent("saved", name, "已保存到应用内")
+            } else {
+                savedToFolder++
+                reportSaveEvent("saved", name)
+            }
+        }
+        val saved = savedToFolder + savedInternal
+        when {
+            saved == 0 -> Unit
+            savedInternal == saved ->
+                toast("已保存到应用内，正在导入")
+            savedInternal > 0 ->
+                toast("已保存 $saved 本（$savedInternal 本在应用内），正在导入")
+            saved == 1 -> toast("已保存「$lastSavedName」，正在导入")
+            else -> toast("已保存 $saved 本，正在导入")
         }
     }
 
@@ -1828,9 +2065,11 @@ class MainActivity : FlutterActivity() {
         if (contentUris.size > maxPickCount) {
             toast("一次最多导入 $maxPickCount 本书，已只处理前 $maxPickCount 本")
         }
-        // VIEW / SEND grants are transient. Validate the sources, then
-        // make the user save every accepted book with ACTION_CREATE_DOCUMENT
-        // before any import. Dart receives only the saved document.
+        // VIEW / SEND grants are transient. Validate the sources,
+        // then write them into the default import folder; only the
+        // saved copy is delivered to Dart. With no usable default
+        // folder the user picks one once for the whole batch, and
+        // cancelling falls back to app-internal storage.
         val sources = contentUris.take(maxPickCount)
         prepareImportCandidates(
             sources,
@@ -1839,22 +2078,46 @@ class MainActivity : FlutterActivity() {
                 runOnUiThread { toast(message) }
             },
             onDone = { picked, failures ->
-                val pendingSaves = picked.mapNotNull { entry ->
+                val incoming = picked.mapNotNull { entry ->
                     val uri = entry["uri"] as? String ?: return@mapNotNull null
                     val name = entry["name"] as? String ?: return@mapNotNull null
-                    PendingSave(
+                    IncomingSource(
                         uri = Uri.parse(uri),
                         displayName = name,
-                        mimeType = mimeForBookFileName(name)
+                        size = (entry["size"] as? Number)?.toLong() ?: 0L
                     )
                 }
                 runOnUiThread {
                     failures.firstOrNull()?.let {
                         toast(it["error"] as? String ?: "所选文件无法导入")
                     }
-                    if (pendingSaves.isEmpty()) return@runOnUiThread
-                    saveQueue.addAll(pendingSaves)
-                    startNextSave()
+                }
+                if (incoming.isEmpty()) return@prepareImportCandidates
+                // Still on the IO thread: probing the saved grant
+                // and writing the batch are binder/file work.
+                val treeUri = validImportDirUri()
+                if (treeUri != null) {
+                    writeIncomingBatch(incoming, treeUri)
+                } else {
+                    runOnUiThread {
+                        val waiting = pendingIncomingBatch
+                        if (waiting != null) {
+                            // Picker already open for an earlier
+                            // batch: this one joins it, still a
+                            // single folder choice.
+                            waiting.addAll(incoming)
+                            return@runOnUiThread
+                        }
+                        pendingIncomingBatch = incoming.toMutableList()
+                        toast("选择第三方导入的保存文件夹")
+                        if (!launchImportDirPicker()) {
+                            val batch = pendingIncomingBatch
+                            pendingIncomingBatch = null
+                            if (batch != null) {
+                                io.execute { writeIncomingBatch(batch, null) }
+                            }
+                        }
+                    }
                 }
             }
         )

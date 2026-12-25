@@ -10,6 +10,7 @@ import '../../widgets/edge_blur_band.dart';
 import '../../widgets/moli_action_row.dart';
 import '../../widgets/moli_snackbar.dart';
 import 'backup_actions.dart';
+import 'import_dir.dart';
 import 'highlights_screen.dart';
 import '../../widgets/moli_page_route.dart';
 import '../sources/source_entry.dart';
@@ -70,6 +71,10 @@ class _SettingsScreenState extends State<SettingsScreen> {
 
   int _loadGeneration = 0;
 
+  /// 第三方导入目录（原生持有）；null = 未设置/平台缺失。
+  ImportDirInfo? _importDir;
+  bool _pickingImportDir = false;
+
   /// Scroll/blur suspension, same pattern as the shelf and
   /// stats roots: the bands drop their backdrop passes while
   /// content moves and fade back [_blurReturnDelay] after it
@@ -117,6 +122,9 @@ class _SettingsScreenState extends State<SettingsScreen> {
     // stored value is discarded.
     final generation = MoliAppearance.generation;
     final loadGeneration = ++_loadGeneration;
+    // 导入目录与外观并行读；通道缺失时 getImportDir 返回 null，
+    // 副标题按「未设置」展示，不阻断设置页。
+    final importDirFuture = getImportDir();
     try {
       final repo = widget.repository;
       final stored = await repo.getSetting(MoliAppearance.settingKey);
@@ -129,6 +137,29 @@ class _SettingsScreenState extends State<SettingsScreen> {
       // Defaults stay on screen; a settings read failure must not
       // take the root page down with it.
     }
+    final importDir = await importDirFuture;
+    if (!mounted || loadGeneration != _loadGeneration) return;
+    setState(() => _importDir = importDir);
+  }
+
+  Future<void> _pickImportDir() async {
+    if (_pickingImportDir) return;
+    _pickingImportDir = true;
+    try {
+      final picked = await pickImportDir();
+      // 取消选择（null）保持原目录，不打扰。
+      if (!mounted || picked == null) return;
+      setState(() => _importDir = picked);
+      showMoliSnackBar(context, '第三方导入目录已设为「${picked.name}」');
+    } finally {
+      _pickingImportDir = false;
+    }
+  }
+
+  String get _importDirSubtitle {
+    final dir = _importDir;
+    if (dir == null) return '未设置，首次导入时选择';
+    return dir.valid ? dir.name : '${dir.name}（授权已失效，请重新选择）';
   }
 
   void _setAppearance(MoliAppearanceMode mode) {
@@ -251,6 +282,14 @@ class _SettingsScreenState extends State<SettingsScreen> {
                   _Group(
                     title: '数据',
                     children: [
+                      MoliActionRow(
+                        key: const ValueKey('settings-import-dir'),
+                        showChevron: true,
+                        icon: Icons.folder_outlined,
+                        title: '第三方导入目录',
+                        subtitle: _importDirSubtitle,
+                        onTap: _pickImportDir,
+                      ),
                       MoliActionRow(
                         showChevron: true,
                         icon: Icons.backup_outlined,

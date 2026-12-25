@@ -231,6 +231,34 @@ class TtsReadingController extends ChangeNotifier {
   bool loading = false;
 
   Book? get book => _book;
+
+  /// 迷你播放条回听书页时需要；与 [book] 同生命周期。
+  LibraryRepository? get repository => _repository;
+
+  /// 截图/测试给单例播种迷你播放条状态（不触原生通道）；
+  /// 用完以 stop() 复位到 idle。
+  @visibleForTesting
+  void debugSeedMiniPlayer({
+    required Book book,
+    required String chapterTitle,
+    String state = 'speaking',
+    bool hasNextChapter = false,
+  }) {
+    _book = book;
+    _chapterPosition = 0;
+    _chapters = hasNextChapter
+        ? const [
+            ChapterMeta(index: 0, title: '第一章', wordCount: 0),
+            ChapterMeta(index: 1, title: '第二章', wordCount: 0),
+          ]
+        : const [];
+    this.chapterTitle = chapterTitle;
+    this.state = state;
+    loading = false;
+    error = '';
+    notifyListeners();
+  }
+
   List<ChapterMeta> get chapters => _chapters;
   int get chapterPosition => _chapterPosition;
   List<String> get chunks => _chunks;

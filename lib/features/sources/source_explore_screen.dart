@@ -1,7 +1,10 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 
 import '../../core/app_theme.dart';
+import '../../widgets/edge_blur_band.dart';
 import '../../widgets/moli_page_route.dart';
 import '../../widgets/moli_snackbar.dart';
 import '../library/book_detail_screen.dart';
@@ -61,6 +64,7 @@ class SourceExploreScreen extends StatefulWidget {
     this.switcherSources,
     this.onSourceSelected,
     this.bottomInset = 32,
+    this.blurEnabled = false,
   });
 
   final BookSource source;
@@ -70,6 +74,12 @@ class SourceExploreScreen extends StatefulWidget {
   final List<BookSource>? switcherSources;
   final ValueChanged<BookSource>? onSourceSelected;
   final double bottomInset;
+
+  /// Shell's half of the root-page blur contract (embedded
+  /// discover root only): false while another root is showing,
+  /// the root fade is running, or a pushed route is
+  /// transitioning — same gate as the stats/settings roots.
+  final bool blurEnabled;
 
   @override
   State<SourceExploreScreen> createState() => _SourceExploreScreenState();
@@ -94,6 +104,30 @@ class _SourceExploreScreenState extends State<SourceExploreScreen> {
   String? _booksError;
   int _generation = 0;
 
+  /// Scroll/blur suspension, same pattern as the shelf, stats
+  /// and settings roots: bands drop backdrop passes while the
+  /// book list moves, fade back [_blurReturnDelay] after it
+  /// settles. A notifier, so scroll rebuilds only the bands.
+  final _scrolling = ValueNotifier<bool>(false);
+  Timer? _blurReturnTimer;
+  static const _blurReturnDelay = Duration(milliseconds: 140);
+
+  bool _onScrollNotification(ScrollNotification notification) {
+    // Only the vertical book list suspends the bands; the
+    // horizontal source/category rails must not flicker them.
+    if (notification.metrics.axis != Axis.vertical) return false;
+    if (notification is ScrollStartNotification) {
+      _blurReturnTimer?.cancel();
+      _scrolling.value = true;
+    } else if (notification is ScrollEndNotification) {
+      _blurReturnTimer?.cancel();
+      _blurReturnTimer = Timer(_blurReturnDelay, () {
+        if (mounted) _scrolling.value = false;
+      });
+    }
+    return false; // observe only; never consume the notification
+  }
+
   @override
   void initState() {
     super.initState();
@@ -115,6 +149,8 @@ class _SourceExploreScreenState extends State<SourceExploreScreen> {
   @override
   void dispose() {
     _generation++;
+    _blurReturnTimer?.cancel();
+    _scrolling.dispose();
     _scroll.dispose();
     super.dispose();
   }
@@ -329,30 +365,47 @@ class _SourceExploreScreenState extends State<SourceExploreScreen> {
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
+    final insets = MediaQuery.paddingOf(context);
+    final content = Column(
+      children: [
+        // Embedded as the discover root, the source switcher
+        // row sits where the other roots' titles sit
+        // (insets.top+74 content padding + top:4 in _header),
+        // under a top blur band of the shelf's exact height.
+        if (widget.embedded) SizedBox(height: insets.top + 74),
+        _header(),
+        if (_loadingCategories)
+          const Expanded(child: Center(child: CircularProgressIndicator()))
+        else if (_categoriesError != null)
+          Expanded(child: _errorView(_categoriesError!, _init))
+        else ...[
+          if (_channelCategories.isNotEmpty) _channelBar(),
+          if (_normalCategories.isNotEmpty) _categoryBar(),
+          Divider(
+            height: 1,
+            color: scheme.outlineVariant.withValues(alpha: 0.4),
+          ),
+          Expanded(child: _booksArea()),
+        ],
+      ],
+    );
     return Scaffold(
       key: const ValueKey('source-explore-screen'),
       backgroundColor: scheme.surface,
-      body: SafeArea(
-        bottom: !widget.embedded,
-        child: Column(
-          children: [
-            _header(),
-            if (_loadingCategories)
-              const Expanded(child: Center(child: CircularProgressIndicator()))
-            else if (_categoriesError != null)
-              Expanded(child: _errorView(_categoriesError!, _init))
-            else ...[
-              if (_channelCategories.isNotEmpty) _channelBar(),
-              if (_normalCategories.isNotEmpty) _categoryBar(),
-              Divider(
-                height: 1,
-                color: scheme.outlineVariant.withValues(alpha: 0.4),
-              ),
-              Expanded(child: _booksArea()),
-            ],
-          ],
-        ),
-      ),
+      body: widget.embedded
+          ? Stack(
+              children: [
+                NotificationListener<ScrollNotification>(
+                  onNotification: _onScrollNotification,
+                  child: content,
+                ),
+                _DiscoverBlurBands(
+                  blurEnabled: widget.blurEnabled,
+                  scrolling: _scrolling,
+                ),
+              ],
+            )
+          : SafeArea(bottom: true, child: content),
     );
   }
 
@@ -380,7 +433,12 @@ class _SourceExploreScreenState extends State<SourceExploreScreen> {
     final semantic = MoliSemanticColors.of(context);
     final sources = _switcherSources();
     return Padding(
-      padding: EdgeInsets.fromLTRB(widget.embedded ? 14 : 6, 6, 8, 4),
+      padding: EdgeInsets.fromLTRB(
+        widget.embedded ? 14 : 6,
+        widget.embedded ? 4 : 6,
+        8,
+        4,
+      ),
       child: Row(
         children: [
           if (!widget.embedded)
@@ -884,15 +942,70 @@ class SourceExplorePickerScreen extends StatelessWidget {
 }
 
 /// The root Discover tab: source capsules switch one lazily loaded body.
+
+/// Top/bottom edge blur bands for the embedded discover root,
+/// at the shelf's exact heights (top insets+150, bottom
+/// insets+110); content melts under both, blur suspends while
+/// the book list scrolls. Pushed discovery (embedded: false)
+/// never shows them.
+class _DiscoverBlurBands extends StatelessWidget {
+  const _DiscoverBlurBands({required this.blurEnabled, this.scrolling});
+
+  final bool blurEnabled;
+  final ValueNotifier<bool>? scrolling;
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    final insets = MediaQuery.paddingOf(context);
+    Widget band({required bool fromTop, required bool scrollingNow}) {
+      return EdgeBlurBand(
+        fromTop: fromTop,
+        tint: scheme.surface,
+        isDark: isDark,
+        blurEnabled: !scrollingNow && blurEnabled,
+      );
+    }
+
+    Widget positioned({required bool fromTop}) {
+      final child = scrolling == null
+          ? band(fromTop: fromTop, scrollingNow: false)
+          : ValueListenableBuilder<bool>(
+              valueListenable: scrolling!,
+              builder: (context, scrollingNow, _) =>
+                  band(fromTop: fromTop, scrollingNow: scrollingNow),
+            );
+      return Positioned(
+        top: fromTop ? 0 : null,
+        bottom: fromTop ? null : 0,
+        left: 0,
+        right: 0,
+        height: fromTop ? insets.top + 150 : insets.bottom + 110,
+        child: child,
+      );
+    }
+
+    return Stack(
+      children: [positioned(fromTop: true), positioned(fromTop: false)],
+    );
+  }
+}
+
 class SourceDiscoverRoot extends StatefulWidget {
   const SourceDiscoverRoot({
     super.key,
     this.embedded = true,
     this.initialSourceKey,
+    this.blurEnabled = false,
   });
 
   final bool embedded;
   final String? initialSourceKey;
+
+  /// Root-page blur gate from the shell (tab 1 settled, no
+  /// route transition), same contract as stats/settings.
+  final bool blurEnabled;
 
   @override
   State<SourceDiscoverRoot> createState() => _SourceDiscoverRootState();
@@ -918,55 +1031,61 @@ class _SourceDiscoverRootState extends State<SourceDiscoverRoot> {
           return Scaffold(
             key: const ValueKey('source-discover-empty'),
             backgroundColor: scheme.surface,
-            body: SafeArea(
-              bottom: false,
-              child: Stack(
-                children: [
-                  if (!widget.embedded)
-                    Positioned(
-                      left: 6,
-                      top: 4,
-                      child: IconButton(
-                        tooltip: '返回',
-                        onPressed: () => Navigator.of(context).pop(),
-                        icon: const Icon(Icons.arrow_back_rounded),
+            body: Stack(
+              children: [
+                SafeArea(
+                  bottom: false,
+                  child: Stack(
+                    children: [
+                      if (!widget.embedded)
+                        Positioned(
+                          left: 6,
+                          top: 4,
+                          child: IconButton(
+                            tooltip: '返回',
+                            onPressed: () => Navigator.of(context).pop(),
+                            icon: const Icon(Icons.arrow_back_rounded),
+                          ),
+                        ),
+                      Center(
+                        child: Padding(
+                          padding: const EdgeInsets.fromLTRB(32, 24, 32, 120),
+                          child: Column(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Icon(
+                                Icons.travel_explore_rounded,
+                                size: 40,
+                                color: scheme.onSurfaceVariant,
+                              ),
+                              const SizedBox(height: 12),
+                              Text(
+                                '还没有可用的发现书源',
+                                style: MoliType.sans(
+                                  fontSize: 14,
+                                  color: scheme.onSurfaceVariant,
+                                ),
+                              ),
+                              const SizedBox(height: 6),
+                              Text(
+                                '在设置 → 书源管理中导入并开启书源的发现',
+                                textAlign: TextAlign.center,
+                                style: MoliType.sans(
+                                  fontSize: 12.5,
+                                  height: 1.5,
+                                  color: scheme.onSurfaceVariant,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
                       ),
-                    ),
-                  Center(
-                    child: Padding(
-                      padding: const EdgeInsets.fromLTRB(32, 24, 32, 120),
-                      child: Column(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          Icon(
-                            Icons.travel_explore_rounded,
-                            size: 40,
-                            color: scheme.onSurfaceVariant,
-                          ),
-                          const SizedBox(height: 12),
-                          Text(
-                            '还没有可用的发现书源',
-                            style: MoliType.sans(
-                              fontSize: 14,
-                              color: scheme.onSurfaceVariant,
-                            ),
-                          ),
-                          const SizedBox(height: 6),
-                          Text(
-                            '在设置 → 书源管理中导入并开启书源的发现',
-                            textAlign: TextAlign.center,
-                            style: MoliType.sans(
-                              fontSize: 12.5,
-                              height: 1.5,
-                              color: scheme.onSurfaceVariant,
-                            ),
-                          ),
-                        ],
-                      ),
-                    ),
+                    ],
                   ),
-                ],
-              ),
+                ),
+                if (widget.embedded)
+                  _DiscoverBlurBands(blurEnabled: widget.blurEnabled),
+              ],
             ),
           );
         }
@@ -986,6 +1105,7 @@ class _SourceDiscoverRootState extends State<SourceDiscoverRoot> {
           bottomInset:
               MediaQuery.paddingOf(context).bottom +
               (widget.embedded ? 112 : 28),
+          blurEnabled: widget.blurEnabled,
         );
       },
     );

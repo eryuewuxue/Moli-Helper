@@ -17,6 +17,7 @@ import '../../widgets/moli_mark.dart';
 import '../../widgets/moli_sheet.dart';
 import '../../widgets/moli_snackbar.dart';
 import '../reader/reader_screen.dart';
+import '../reader/tts_mini_player.dart';
 import '../sources/source_entry.dart';
 import '../sources/source_explore_screen.dart';
 import 'book_detail_screen.dart';
@@ -371,6 +372,11 @@ class _LibraryScreenState extends State<LibraryScreen> {
           _buildRootPages(context, controller),
           if (controller.importProgress != null)
             _ImportProgressCapsule(progress: controller.importProgress!),
+          // TTS 迷你播放条（纯 Dart，可拖动贴边）：自带定位的
+          // Stack 直子，默认底栏上方居中。推入的阅读/听书页
+          // 盖住 shell 时自动不可见，回到根页即出现；非播放
+          // 状态内部收缩为零尺寸，不占位、不拦触摸。
+          TtsMiniPlayer(repository: controller.repository),
           Positioned(
             left: 0,
             right: 0,
@@ -481,9 +487,14 @@ class _LibraryScreenState extends State<LibraryScreen> {
           ),
           _rootPage(
             1,
-            const KeyedSubtree(
-              key: ValueKey('root-discover'),
-              child: SourceDiscoverRoot(),
+            // Same route-transition blur gate as the stats root.
+            ListenableBuilder(
+              listenable: _routeTransitioning,
+              builder: (context, _) => SourceDiscoverRoot(
+                key: const ValueKey('root-discover'),
+                blurEnabled:
+                    _tab == 1 && _settledTab == 1 && !_routeTransitioning.value,
+              ),
             ),
           ),
           _rootPage(

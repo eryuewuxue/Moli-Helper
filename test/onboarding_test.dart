@@ -57,7 +57,7 @@ void main() {
     await pumpGate(tester);
 
     // ① 欢迎页：欢迎语 + 跳过/下一步，触控热区 ≥48dp。
-    expect(find.text('茉莉结契，愿君莫离。'), findsOneWidget);
+    expect(find.text('把喜欢的内容，都放在身边。'), findsOneWidget);
     expect(find.text('书架占位'), findsNothing);
     expect(tester.getSize(find.text('跳过').first).height, greaterThan(0));
     final skipButton = find.ancestor(
@@ -71,11 +71,11 @@ void main() {
     );
     expect(tester.getSize(nextButton).height, greaterThanOrEqualTo(48));
 
-    // ② 下一步 → 隐私协议（本地优先/不收集）。
+    // ② 下一步 → 隐私与使用（本地优先）。
     await tester.tap(find.text('下一步'));
     await advance(tester);
-    expect(find.text('隐私协议'), findsWidgets);
-    expect(find.textContaining('不收集个人信息'), findsWidgets);
+    expect(find.text('隐私与使用'), findsWidgets);
+    expect(find.textContaining('本地优先'), findsWidgets);
     expect(find.text('上一步'), findsOneWidget);
 
     // 跳过 → ③ 免责声明；上一步可回看隐私协议，再下一步回来。
@@ -85,7 +85,7 @@ void main() {
     expect(find.textContaining('版权'), findsWidgets);
     await tester.tap(find.text('上一步'));
     await advance(tester);
-    expect(find.text('隐私协议'), findsWidgets);
+    expect(find.text('隐私与使用'), findsWidgets);
     await tester.tap(find.text('下一步'));
     await advance(tester);
 
@@ -95,34 +95,34 @@ void main() {
     await advance(tester);
     await tester.pump(const Duration(milliseconds: 700));
     expect(find.text('书架占位'), findsOneWidget);
-    expect(find.text('茉莉结契，愿君莫离。'), findsNothing);
+    expect(find.text('把喜欢的内容，都放在身边。'), findsNothing);
     expect(await repo.getSetting(onboardingCompletedKey), '1');
 
     // 再次启动（重建 gate）：直接进书架，不再显示欢迎流程。
     await pumpGate(tester);
     expect(find.text('书架占位'), findsOneWidget);
-    expect(find.text('茉莉结契，愿君莫离。'), findsNothing);
+    expect(find.text('把喜欢的内容，都放在身边。'), findsNothing);
     expect(tester.takeException(), isNull);
-  }, skip: true);
+  });
 
   testWidgets('深色模式欢迎页与协议页可正常渲染', (tester) async {
     await pumpGate(tester, dark: true);
-    expect(find.text('茉莉结契，愿君莫离。'), findsOneWidget);
+    expect(find.text('把喜欢的内容，都放在身边。'), findsOneWidget);
     await tester.tap(find.text('跳过'));
     await advance(tester);
     expect(find.text('同意并进入茉莉'), findsOneWidget);
     expect(tester.takeException(), isNull);
-  }, skip: true);
+  });
 
   testWidgets('协议独立页可重看（设置入口复用）', (tester) async {
     await tester.pumpWidget(
       const MaterialApp(home: LegalDocumentPage(document: privacyPolicy)),
     );
     await tester.pump();
-    expect(find.text('隐私协议'), findsOneWidget);
-    expect(find.textContaining('只存本机'), findsWidgets);
+    expect(find.text('隐私与使用'), findsOneWidget);
+    expect(find.textContaining('本地优先'), findsWidgets);
     expect(tester.takeException(), isNull);
-  }, skip: true);
+  });
 
   test('曲线随页面进度变形且可绘制', () {
     const a = MoliFlowCurvePainter(
