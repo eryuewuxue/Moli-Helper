@@ -59,7 +59,9 @@ jobs:
             echo "::group::Build failure tail"
             tail -n 120 build.log
             echo "::endgroup::"
-            tail -n 40 build.log | sed 's/%/%25/g' | while IFS= read -r line; do echo "::error::$line"; done
+            MSG=$(grep -iE 'failure|what went wrong|error:|exception|failed|not found|no such|permission|unable|could not' build.log | tail -n 25 | sed 's/%/%25/g' | awk '{printf "%s%%0A", $0}')
+            echo "::error::BUILDLOG $MSG"
+            echo "::error::TAIL $(tail -n 15 build.log | sed 's/%/%25/g' | awk '{printf "%s%%0A", $0}')" 
             exit 1
           }
 
