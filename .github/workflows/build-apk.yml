@@ -1,0 +1,74 @@
+name: Build APK
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-apk-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Set up Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.50.4'
+          channel: stable
+          cache: true
+
+      - name: Flutter version
+        run: flutter --version
+
+      - name: Get dependencies
+        run: flutter pub get
+
+      - name: Analyze
+        run: flutter analyze lib test
+
+      - name: Build APK (release, debug-signed fallback)
+        run: flutter build apk --release --target-platform android-arm,android-arm64
+
+      - name: Rename APK
+        id: apk
+        run: |
+          VERSION=$(grep '^version:' pubspec.yaml | awk '{print $2}')
+          SRC=build/app/outputs/flutter-apk/app-release.apk
+          DST="moli-reader-${VERSION}-build${{ github.run_number }}.apk"
+          cp "$SRC" "$DST"
+          echo "name=$DST" >> "$GITHUB_OUTPUT"
+          ls -lh "$DST"
+          sha256sum "$DST"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: moli-reader-apk
+          path: ${{ steps.apk.outputs.name }}
+          retention-days: 90
+
+      - name: Publish to latest-build release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: latest-build
+          name: 最新构建 (build ${{ github.run_number }})
+          prerelease: true
+          body: |
+            茉莉阅读自动构建 APK（debug 签名，不能覆盖正式签名版安装）。
+            提交：${{ github.sha }}
+          files: ${{ steps.apk.outputs.name }}
