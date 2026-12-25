@@ -503,16 +503,29 @@ class _LibraryScreenState extends State<LibraryScreen> {
                 repository: controller.repository,
                 scrollController: _statsScrollController,
                 onGoShelf: () => _switchTab(0),
+                // 时长列表点书：与书架点书同一路径进阅读器。
+                onOpenBook: (bookId) {
+                  final item = controller.allItems
+                      .where((e) => e.book.id == bookId)
+                      .firstOrNull;
+                  if (item != null) _openReader(item);
+                },
               ),
             ),
           ),
           _rootPage(
             3,
-            SettingsScreen(
-              key: const ValueKey('root-settings'),
-              active: _tab == 3,
-              repository: controller.repository,
-              onDataChanged: () => controller.reload(),
+            // Same route-transition blur gate as the stats root.
+            ListenableBuilder(
+              listenable: _routeTransitioning,
+              builder: (context, _) => SettingsScreen(
+                key: const ValueKey('root-settings'),
+                active: _tab == 3,
+                blurEnabled:
+                    _tab == 3 && _settledTab == 3 && !_routeTransitioning.value,
+                repository: controller.repository,
+                onDataChanged: () => controller.reload(),
+              ),
             ),
           ),
         ],

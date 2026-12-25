@@ -247,12 +247,16 @@ List<List<DateTime>> statsHeatmapWeeks(DateTime today, {int weeks = 26}) {
 }
 
 /// Bar-chart scale top, in minutes, rounded up to the
-/// 15/30/60 tiers (then whole hours): a 42-minute best day
+/// 1/5/10/15/30/60 tiers (then whole hours) so a sub-minute
+/// day still gets a visible bar instead of a 15-minute scale: a 42-minute best day
 /// charts against 60, a 10-minute day against 15, so short
 /// sessions still read as bars instead of a flat line. An empty
 /// window keeps the 15-minute floor.
 int statsChartScaleMinutes(int maxSeconds) {
   final maxMinutes = (maxSeconds + 59) ~/ 60;
+  if (maxMinutes <= 1) return 1;
+  if (maxMinutes <= 5) return 5;
+  if (maxMinutes <= 10) return 10;
   if (maxMinutes <= 15) return 15;
   if (maxMinutes <= 30) return 30;
   if (maxMinutes <= 60) return 60;

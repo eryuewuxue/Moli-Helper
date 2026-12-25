@@ -144,8 +144,11 @@ void main() {
   });
 
   group('纯函数：柱图刻度与热力阶', () {
-    test('刻度向上取整 15/30/60 档，之后整小时', () {
-      expect(statsChartScaleMinutes(0), 15);
+    test('刻度向上取整 1/5/10/15/30/60 档，之后整小时', () {
+      expect(statsChartScaleMinutes(0), 1);
+      expect(statsChartScaleMinutes(30), 1);
+      expect(statsChartScaleMinutes(3 * 60), 5);
+      expect(statsChartScaleMinutes(8 * 60), 10);
       expect(statsChartScaleMinutes(14 * 60), 15);
       expect(statsChartScaleMinutes(15 * 60), 15);
       expect(statsChartScaleMinutes(15 * 60 + 1), 30);
@@ -274,6 +277,7 @@ void main() {
       WidgetTester tester, {
       LibraryRepository? repository,
       VoidCallback? onGoShelf,
+      ValueChanged<String>? onOpenBook,
       Size size = const Size(390, 844),
       double textScale = 1,
     }) async {
@@ -293,6 +297,7 @@ void main() {
           home: StatsScreen(
             repository: repository ?? repo,
             onGoShelf: onGoShelf,
+            onOpenBook: onOpenBook,
           ),
         ),
       );
@@ -309,48 +314,145 @@ void main() {
       await repo.setSetting('stats_finished_books', '2');
     }
 
-    testWidgets('全页：焦点卡/总览/趋势周月切换/拖动读值/热力/摘录/数据说明', (tester) async {
+    testWidgets('全页：等级卡/概览/趋势周月切换/拖动读值/时长/足迹', (tester) async {
       await seedReading();
       await pumpStats(tester);
 
       expect(find.text('阅读统计'), findsOneWidget);
-      expect(find.text('一分钟一页，都只记在这台设备上'), findsOneWidget);
-      expect(find.text('42分钟'), findsOneWidget);
-      expect(find.textContaining('连续阅读 3 天'), findsOneWidget);
-      expect(find.text('阅读总览'), findsOneWidget);
+      // Default profile + level card (600 分钟 = Lv.2, 距下一级 2小时…
+      // level span is 6h, in-level 4小时 → 距下一级 2小时).
+      expect(find.text('用户'), findsOneWidget);
+      expect(find.text('Lv.2 · 初读者'), findsOneWidget);
+      expect(find.text('Lv.2 / 1000'), findsOneWidget);
+      expect(find.text('距下一级 2小时'), findsOneWidget);
+      // 概览 2×2 + 摘录三等分.
+      expect(find.text('累计阅读'), findsOneWidget);
       expect(find.text('10小时'), findsOneWidget);
+      expect(find.text('读完书籍'), findsOneWidget);
       expect(find.text('2 本'), findsOneWidget);
-      // 阅读天数 (overview) and 最长连续 (heatmap) both read 3 天 here.
+      expect(find.text('阅读天数'), findsOneWidget);
+      expect(find.text('连续阅读'), findsOneWidget);
       expect(find.text('3 天'), findsWidgets);
-      // Week window contains all three seeded days only when they
-      // share a week; assert the description shape, not the sum.
+      expect(find.text('划线'), findsOneWidget);
+      expect(find.text('笔记'), findsOneWidget);
+      expect(find.text('书签'), findsOneWidget);
+      // 概览下方小字数据说明已删除。
+      expect(find.textContaining('不会随数据备份导出'), findsNothing);
+
+      // 趋势 tab: week window, then 30-day window with all seeded days.
+      await tester.tap(find.text('趋势'));
+      await tester.pump();
       final description = find.byKey(const ValueKey('stats-trend-description'));
       expect(tester.widget<Text>(description).data, startsWith('本周合计'));
-
-      // Switch to the 30-day window: all three days are inside.
       await tester.tap(find.text('月'));
       await tester.pump();
       expect(tester.widget<Text>(description).data, '近30天合计 2小时17分钟 · 日均 4分钟');
-
-      // Scrubbing the chart reads the day under the finger into
-      // the description line (right edge = today).
       final chart = find.byKey(const ValueKey('stats-trend-chart'));
       final rect = tester.getRect(chart);
       await tester.tapAt(Offset(rect.right - 2, rect.center.dy));
       await tester.pump();
       expect(tester.widget<Text>(description).data, contains('（今天） · 42分钟'));
 
-      await tester.scrollUntilVisible(find.text('阅读日历'), 200);
-      expect(find.text('最长连续'), findsOneWidget);
+      // 时长 tab: no per-book counters seeded → empty hint.
+      await tester.tap(find.text('时长'));
+      await tester.pump();
+      expect(find.text('还没有单书阅读时长'), findsOneWidget);
+
+      // 足迹 tab: heatmap + summary.
+      await tester.tap(find.text('足迹'));
+      await tester.pump();
       expect(find.text('少'), findsOneWidget);
       expect(find.text('多'), findsOneWidget);
-      await tester.scrollUntilVisible(find.text('摘录'), 200);
-      expect(find.text('划线'), findsOneWidget);
-      expect(find.text('笔记'), findsOneWidget);
-      expect(find.text('书签'), findsOneWidget);
-      await tester.scrollUntilVisible(find.text('数据说明'), 200);
-      expect(find.textContaining('不会随数据备份导出'), findsOneWidget);
-      expect(find.textContaining('每 30 秒记账一次'), findsOneWidget);
+      expect(find.text('本月阅读'), findsOneWidget);
+      expect(find.text('最长连续'), findsOneWidget);
+      expect(find.textContaining('最佳单日 ·'), findsOneWidget);
+      expect(find.text('近 15 周 · 每格一天'), findsOneWidget);
+      expect(find.text('点按格子，查看某一天的阅读时长'), findsOneWidget);
+      // Tap today's cell (last column, today's weekday row).
+      final heat = find.byKey(const ValueKey('stats-heatmap-chart'));
+      final heatRect = tester.getRect(heat);
+      final slot = heatRect.width / 15;
+      await tester.tapAt(
+        Offset(
+          heatRect.right - slot / 2,
+          heatRect.top + slot * (DateTime.now().weekday - 0.5),
+        ),
+      );
+      await tester.pump();
+      final selected = find.byKey(const ValueKey('stats-heatmap-selected'));
+      expect(tester.widget<Text>(selected).data, contains('（今天） · 42分钟'));
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets('时长页签：单书按时长降序，封面书名作者时长齐全，已删书跳过', (tester) async {
+      Future<void> addBook(String id, String title, String author) {
+        return db
+            .into(db.books)
+            .insert(
+              BooksCompanion.insert(
+                id: id,
+                title: title,
+                author: Value(author),
+                format: 'txt',
+                fileName: '$id.txt',
+                addedAt: 1,
+              ),
+            );
+      }
+
+      await addBook('b1', '短书', '甲');
+      const longTitle = '这是一本名字特别特别长的书长到一行根本放不下需要左右滑动才能看全名';
+      await addBook('b2', longTitle, '乙');
+      await repo.setSetting(statsBookSecondsKey('b1'), '${30 * 60}');
+      await repo.setSetting(statsBookSecondsKey('b2'), '${90 * 60}');
+      await repo.setSetting(statsBookSecondsKey('gone'), '${999 * 60}');
+      await repo.setSetting('stats_total_seconds', '${120 * 60}');
+      String? openedId;
+      await pumpStats(tester, onOpenBook: (id) => openedId = id);
+      await tester.tap(find.text('时长'));
+      await tester.pump();
+
+      expect(find.text(longTitle), findsWidgets);
+      expect(find.text('短书'), findsWidgets);
+      expect(find.text('乙'), findsWidgets);
+      expect(find.text('1小时30分钟'), findsOneWidget);
+      expect(find.text('30分钟'), findsOneWidget);
+      expect(find.text('75%'), findsOneWidget);
+      expect(find.text('25%'), findsOneWidget);
+      // Longest first.
+      expect(
+        tester.getTopLeft(find.text(longTitle).first).dy,
+        lessThan(tester.getTopLeft(find.text('短书').first).dy),
+      );
+      // 长书名限宽横向滑动：拖动书名不溢出、不误触打开。
+      final titleScroll = find.byKey(const ValueKey('stats-book-title-b2'));
+      expect(titleScroll, findsOneWidget);
+      await tester.drag(titleScroll, const Offset(-160, 0));
+      await tester.pump(const Duration(milliseconds: 300));
+      expect(openedId, isNull);
+      expect(tester.takeException(), isNull);
+      // 点整行进阅读：回调收到书籍 id。
+      await tester.tap(find.byKey(const ValueKey('stats-book-row-b2')));
+      await tester.pump();
+      expect(openedId, 'b2');
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets('编辑资料：改昵称选默认头像，保存后落库', (tester) async {
+      await seedReading();
+      await pumpStats(tester);
+      await tester.tap(find.byTooltip('编辑资料'));
+      await tester.pumpAndSettle();
+      expect(find.text('编辑资料'), findsWidgets);
+      expect(find.text('从相册导入头像'), findsOneWidget);
+      await tester.enterText(find.byType(TextField), '小茉');
+      await tester.tap(find.bySemanticsLabel('头像：猫'));
+      await tester.pump();
+      await tester.tap(find.text('保存'));
+      await tester.pumpAndSettle();
+      expect(find.text('小茉'), findsOneWidget);
+      expect(await repo.getSetting('stats_profile_name'), '小茉');
+      expect(await repo.getSetting('stats_profile_avatar'), 'cat');
       expect(tester.takeException(), isNull);
     });
 
@@ -358,6 +460,9 @@ void main() {
       var wentShelf = false;
       await pumpStats(tester, onGoShelf: () => wentShelf = true);
       expect(find.text('还没有阅读记录'), findsOneWidget);
+      expect(find.text('用户'), findsOneWidget);
+      expect(find.text('Lv.1 · 初读者'), findsOneWidget);
+      expect(find.text('概览'), findsOneWidget);
       expect(find.text('42分钟'), findsNothing);
       await tester.tap(find.text('去书架'));
       await tester.pump();
@@ -469,10 +574,12 @@ void main() {
 
       await tapTab(tester, '统计');
       expect(find.byType(StatsScreen), findsOneWidget);
-      // Focus card + 累计阅读 both read 42分钟 with this seed.
+      // 累计阅读 reads 42分钟 with this seed.
       expect(find.text('42分钟'), findsWidgets);
       expect(find.byTooltip('返回'), findsNothing);
       // Pick the month window, leave, come back: state survives.
+      await tester.tap(find.text('趋势'));
+      await tester.pump();
       await tester.tap(find.text('月'));
       await tester.pump();
       expect(find.textContaining('近30天合计'), findsOneWidget);

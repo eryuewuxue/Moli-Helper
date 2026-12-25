@@ -659,28 +659,24 @@ class _WelcomePage extends StatelessWidget {
                           width: width,
                           icon: Icons.auto_stories_rounded,
                           title: '阅读',
-                          subtitle: '电子书 · 文档 · 长文',
                           accent: semantic.accent,
                         ),
                         _WelcomeFeatureCard(
                           width: width,
                           icon: Icons.headphones_rounded,
                           title: '视听',
-                          subtitle: '音频 · 视频',
                           accent: const Color(0xFF2A7F7F),
                         ),
                         _WelcomeFeatureCard(
                           width: width,
                           icon: Icons.photo_library_outlined,
                           title: '漫画',
-                          subtitle: '图片阅读',
                           accent: const Color(0xFFD16A8A),
                         ),
                         _WelcomeFeatureCard(
                           width: width,
                           icon: Icons.hub_outlined,
                           title: '扩展',
-                          subtitle: '书源 · 订阅 · 小程序',
                           accent: const Color(0xFF8B6B2E),
                         ),
                       ],
@@ -688,13 +684,23 @@ class _WelcomePage extends StatelessWidget {
                   },
                 ),
                 const SizedBox(height: 18),
-                Row(
-                  mainAxisAlignment: MainAxisAlignment.center,
-                  children: [
-                    _legalLink(context, '《隐私与使用》', () => onOpenLegal(1)),
-                    Text('·', style: TextStyle(color: scheme.onSurfaceVariant)),
-                    _legalLink(context, '《免责声明》', () => onOpenLegal(2)),
-                  ],
+                // Full width so the Wrap's centre alignment is
+                // relative to the page, not its own shrink-wrapped
+                // width (the Column is start-aligned).
+                SizedBox(
+                  width: double.infinity,
+                  child: Wrap(
+                    alignment: WrapAlignment.center,
+                    crossAxisAlignment: WrapCrossAlignment.center,
+                    children: [
+                      _legalLink(context, '《隐私与使用》', () => onOpenLegal(1)),
+                      Text(
+                        '·',
+                        style: TextStyle(color: scheme.onSurfaceVariant),
+                      ),
+                      _legalLink(context, '《免责声明》', () => onOpenLegal(2)),
+                    ],
+                  ),
                 ),
               ],
             ),
@@ -723,24 +729,28 @@ class _WelcomeFeatureCard extends StatelessWidget {
     required this.width,
     required this.icon,
     required this.title,
-    required this.subtitle,
     required this.accent,
   });
 
   final double width;
   final IconData icon;
   final String title;
-  final String subtitle;
   final Color accent;
 
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
     final semantic = MoliSemanticColors.of(context);
+    // Icon + title only (subtitles removed), centered with
+    // the icon above the title; all four
+    // cards the same height, growing with the text scale so
+    // large fonts never clip the title.
+    final scaler = MediaQuery.textScalerOf(context);
+    final titleRowHeight = scaler.scale(19 * 1.2).clamp(32.0, 64.0);
     return Container(
       width: width,
-      height: 104,
-      padding: const EdgeInsets.fromLTRB(16, 14, 12, 12),
+      height: 18 + 40 + 10 + titleRowHeight + 18,
+      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 16),
       decoration: BoxDecoration(
         color: semantic.card.withValues(alpha: 0.94),
         borderRadius: BorderRadius.circular(22),
@@ -748,39 +758,28 @@ class _WelcomeFeatureCard extends StatelessWidget {
         boxShadow: MoliShadow.card(Theme.of(context).brightness),
       ),
       child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
+        mainAxisAlignment: MainAxisAlignment.center,
+        crossAxisAlignment: CrossAxisAlignment.center,
         children: [
-          Row(
-            children: [
-              Container(
-                width: 32,
-                height: 32,
-                decoration: BoxDecoration(
-                  color: accent.withValues(alpha: 0.12),
-                  borderRadius: BorderRadius.circular(10),
-                ),
-                child: Icon(icon, color: accent, size: 19),
-              ),
-              const SizedBox(width: 9),
-              Text(
-                title,
-                style: MoliType.serif(
-                  fontSize: 19,
-                  fontWeight: FontWeight.w700,
-                  color: scheme.onSurface,
-                ),
-              ),
-            ],
+          Container(
+            width: 40,
+            height: 40,
+            decoration: BoxDecoration(
+              color: accent.withValues(alpha: 0.12),
+              borderRadius: BorderRadius.circular(12),
+            ),
+            child: Icon(icon, color: accent, size: 22),
           ),
-          const Spacer(),
+          const SizedBox(height: 10),
           Text(
-            subtitle,
+            title,
             maxLines: 1,
-            overflow: TextOverflow.ellipsis,
-            style: MoliType.sans(
-              fontSize: 12.5,
-              fontWeight: FontWeight.w500,
-              color: scheme.onSurfaceVariant,
+            textAlign: TextAlign.center,
+            style: MoliType.serif(
+              fontSize: 19,
+              fontWeight: FontWeight.w700,
+              height: 1.2,
+              color: scheme.onSurface,
             ),
           ),
         ],
