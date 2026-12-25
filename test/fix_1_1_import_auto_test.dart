@@ -316,7 +316,7 @@ void main() {
       expect(book!.sourcePath, uri);
     });
 
-    test('系统拒绝持久授权：不弹窗阻断，自动回退复制并说明', () async {
+    test('系统拒绝持久授权：明确报错，不回退复制', () async {
       takeGranted = false;
       final epubFile = await writeEpub('被拒.epub');
       const uri = 'content://docs/epub-auto-refused';
@@ -329,12 +329,11 @@ void main() {
       final outcomes = await controller.pickAndImport();
 
       final outcome = outcomes.single;
-      expect(outcome.isSuccess, isTrue, reason: outcome.message);
+      expect(outcome.isSuccess, isFalse);
       expect(takeCalls, [uri]);
-      expect(outcome.message, contains('该位置无法长期授权'));
-      expect(outcome.message, contains('已改为读入书架'));
-      final book = await repo.getBook(outcome.bookId!);
-      expect(book!.sourcePath, isNull);
+      expect(outcome.message, contains('这个位置无法长期授权'));
+      expect(outcome.message, contains('本地存储文件夹后重新导入'));
+      expect(controller.allItems, isEmpty);
       expect(await epubFile.exists(), isTrue);
     });
 
