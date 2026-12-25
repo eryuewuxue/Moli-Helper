@@ -3,15 +3,15 @@ name: Build APK
 on:
   push:
     branches: [main]
-    tags: ['v*']
   workflow_dispatch:
 
 permissions:
   contents: write
 
 concurrency:
-  group: build-apk-${{ github.ref }}
-  cancel-in-progress: true
+  # 预发行编号必须串行递增；新提交排队，不能并行抢占同一个版本号。
+  group: moli-reader-prerelease
+  cancel-in-progress: false
 
 jobs:
   build:
@@ -52,10 +52,37 @@ jobs:
       - name: Analyze
         run: flutter analyze --no-fatal-infos --no-fatal-warnings lib test
 
+      - name: Reserve next prerelease version
+        id: version
+        shell: bash
+        run: |
+          set -euo pipefail
+          # 自动构建只产出预发行版：从 0.0.1 开始，每次成功构建递增 0.0.1。
+          # 这里只读取 v0.0.N 预发行标签；正式版版本号由维护者决定，绝不自动生成。
+          max=0
+          while IFS= read -r tag; do
+            [[ "$tag" =~ ^v0\.0\.([0-9]+)$ ]] || continue
+            patch="${BASH_REMATCH[1]}"
+            if (( 10#$patch > max )); then max=$((10#$patch)); fi
+          done < <(git ls-remote --tags origin 'refs/tags/v0.0.*' | sed -n 's#.*refs/tags/##p' | sed 's/\^{}//' | sort -u)
+          next=$((max + 1))
+          version="0.0.${next}"
+          base_code=$(sed -n 's/^version: .*+\([0-9][0-9]*\)$/\1/p' pubspec.yaml)
+          if [[ -z "$base_code" ]]; then echo "Cannot read source build number"; exit 1; fi
+          # 预发行 APK 的 versionName 使用独立的 0.0.N 编号；versionCode 随预览序号递增，
+          # 便于已经安装旧预发行构建的测试用户升级。它与正式版签名不同，不可互相覆盖。
+          build_number=$((base_code + next))
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "tag=v$version" >> "$GITHUB_OUTPUT"
+          echo "build_number=$build_number" >> "$GITHUB_OUTPUT"
+          echo "Prerelease ${version} (build ${build_number}); previous patch: ${max}"
+
       - name: Build APK (release, debug-signed fallback)
         run: |
           set -o pipefail
-          flutter build apk --release --target-platform android-arm,android-arm64 2>&1 | tee build.log || {
+          flutter build apk --release --target-platform android-arm,android-arm64 \
+            --build-name="${{ steps.version.outputs.version }}" \
+            --build-number="${{ steps.version.outputs.build_number }}" 2>&1 | tee build.log || {
             echo "::group::Build failure tail"
             tail -n 120 build.log
             echo "::endgroup::"
@@ -68,9 +95,9 @@ jobs:
       - name: Rename APK
         id: apk
         run: |
-          VERSION=$(grep '^version:' pubspec.yaml | awk '{print $2}')
+          VERSION="${{ steps.version.outputs.version }}"
           SRC=build/app/outputs/flutter-apk/app-release.apk
-          DST="moli-reader-${VERSION}-build${{ github.run_number }}.apk"
+          DST="moli-reader-preview-${VERSION}-build${{ github.run_number }}.apk"
           cp "$SRC" "$DST"
           echo "name=$DST" >> "$GITHUB_OUTPUT"
           ls -lh "$DST"
@@ -79,17 +106,22 @@ jobs:
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: moli-reader-apk
+          name: moli-reader-preview-${{ steps.version.outputs.version }}-apk
           path: ${{ steps.apk.outputs.name }}
           retention-days: 90
 
-      - name: Publish to latest-build release
+      - name: Publish immutable prerelease
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: latest-build
-          name: 最新构建 (build ${{ github.run_number }})
+          tag_name: ${{ steps.version.outputs.tag }}
+          name: 茉莉阅读预发行版 ${{ steps.version.outputs.version }}
           prerelease: true
+          make_latest: false
           body: |
-            茉莉阅读自动构建 APK（debug 签名，不能覆盖正式签名版安装）。
+            预发行版本：**${{ steps.version.outputs.version }}**（自动构建，不是正式版）
+
+            本 APK 由 GitHub Actions 自动构建，使用 Android debug 签名；不能覆盖正式签名版安装。
+            预发行编号从 0.0.1 起，每个新预发行递增 0.0.1；正式版版本号由项目维护者决定，不会由本工作流生成。
+
             提交：${{ github.sha }}
           files: ${{ steps.apk.outputs.name }}

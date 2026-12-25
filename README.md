@@ -37,6 +37,15 @@
 
 > 正式包与 1.0.35、Android Debug 签名不同，不能直接覆盖安装。请先备份应用内数据；更换签名安装前需要卸载旧版。
 
+## 版本与发布渠道
+
+- **正式版**：版本号由项目维护者决定，只在明确决定发布后使用正式发布签名构建并发布。自动化工作流不会把预发行构建提升为正式版，也不会擅自占用或递增正式版版本号。
+- **预发行版**：GitHub Releases 中标记为 `Pre-release` 的自动构建仅用于测试与尝鲜。预发行编号从 `0.0.1` 开始，每次新的自动预发行构建将末位加 `0.0.1`（`0.0.1`、`0.0.2`、`0.0.3`……），对应标签为 `v0.0.1`、`v0.0.2`、`v0.0.3`……。
+- **签名区别**：预发行 APK 由 GitHub Actions 使用 Android debug 签名构建，不适合作为正式发布包；正式版使用独立发布签名。两者签名身份不同，切换安装通常需要先备份并卸载。
+- **版本号区别**：预发行 APK 的 `versionName` 使用预发行编号（如 `0.0.1`），不会改变源码中的正式版本号。源码当前声明的版本是正式候选版本，二者不可混为一谈。
+
+详细约定见 [RELEASE_POLICY.md](RELEASE_POLICY.md)。
+
 ## 质量与构建
 
 开发环境：Flutter 3.50.4 / Dart 3.14.4、JDK 21、Android SDK 36、NDK 28.2.13676358。
@@ -55,7 +64,7 @@ flutter build apk --release --target-platform android-arm,android-arm64
 开发补充：
 
 - Windows 下运行 QuickJS 相关测试时，需要让测试进程能够找到 `quickjs_c_bridge.dll`（可通过 `PATH` 提供，无需提交到仓库）。
-- GitHub Actions `Build APK` 用于静态检查和 debug-signed 自动构建，不持有正式签名；正式安装包必须在可信本机环境中构建并验签。
+- GitHub Actions `Build APK` 仅用于静态检查和 debug-signed 的预发行自动构建，不持有正式签名；工作流不会发布正式版。正式安装包必须在可信本机环境中构建并验签。
 - 签名密钥、`keystore.properties`、构建缓存、日志及本机路径不得提交到仓库。
 
 ## 代码地图
