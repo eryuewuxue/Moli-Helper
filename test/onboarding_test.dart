@@ -90,8 +90,8 @@ void main() {
     await advance(tester);
 
     // 同意按钮文案明确；点击后进入书架且标记落盘。
-    expect(find.text('同意并开始阅读'), findsOneWidget);
-    await tester.tap(find.text('同意并开始阅读'));
+    expect(find.text('同意并进入茉莉'), findsOneWidget);
+    await tester.tap(find.text('同意并进入茉莉'));
     await advance(tester);
     await tester.pump(const Duration(milliseconds: 700));
     expect(find.text('书架占位'), findsOneWidget);
@@ -110,7 +110,7 @@ void main() {
     expect(find.text('茉莉结契，愿君莫离。'), findsOneWidget);
     await tester.tap(find.text('跳过'));
     await advance(tester);
-    expect(find.text('同意并开始阅读'), findsOneWidget);
+    expect(find.text('同意并进入茉莉'), findsOneWidget);
     expect(tester.takeException(), isNull);
   }, skip: true);
 

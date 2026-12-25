@@ -468,17 +468,31 @@ class LegadoEngine {
 
   // ------------------------------------------------------------- operations
 
-  Future<List<SourceBookItem>> search(String keyword, {int page = 1}) async {
-    if (source.searchUrl.trim().isEmpty) {
-      throw SourceRuleException('这个书源没有配置搜索规则');
+  /// One public source operation gets one cumulative JavaScript CPU budget,
+  /// shared by every per-item/per-chapter/fallback eval it performs.
+  Future<T> _withBudget<T>(Future<T> Function() action) async {
+    final js = this.js;
+    js.beginOperation();
+    try {
+      return await action();
+    } finally {
+      js.endOperation();
     }
-    final rawUrl = evalString(
-      source.searchUrl,
-      extra: {'key': keyword, 'page': page},
-    );
-    if (rawUrl.isEmpty) throw SourceRuleException('搜索链接生成失败');
-    final body = await _get(resolveUrl(rawUrl));
-    return _parseBookList('search', body);
+  }
+
+  Future<List<SourceBookItem>> search(String keyword, {int page = 1}) {
+    return _withBudget(() async {
+      if (source.searchUrl.trim().isEmpty) {
+        throw SourceRuleException('这个书源没有配置搜索规则');
+      }
+      final rawUrl = evalString(
+        source.searchUrl,
+        extra: {'key': keyword, 'page': page},
+      );
+      if (rawUrl.isEmpty) throw SourceRuleException('搜索链接生成失败');
+      final body = await _get(resolveUrl(rawUrl));
+      return _parseBookList('search', body);
+    });
   }
 
   List<SourceBookItem> _parseBookList(String group, String body) {
@@ -511,191 +525,203 @@ class LegadoEngine {
     return out;
   }
 
-  Future<List<SourceCategory>> exploreCategories() async {
-    final rule = source.exploreUrl;
-    if (rule.trim().isEmpty) return const <SourceCategory>[];
-    dynamic value = evaluate(rule);
-    if (value is String) {
-      final t = value.trim();
-      if (t.startsWith('[')) {
-        try {
-          value = jsonDecode(t);
-        } catch (_) {}
+  Future<List<SourceCategory>> exploreCategories() {
+    return _withBudget(() async {
+      final rule = source.exploreUrl;
+      if (rule.trim().isEmpty) return const <SourceCategory>[];
+      dynamic value = evaluate(rule);
+      if (value is String) {
+        final t = value.trim();
+        if (t.startsWith('[')) {
+          try {
+            value = jsonDecode(t);
+          } catch (_) {}
+        }
       }
-    }
-    if (value is! List) return const <SourceCategory>[];
-    final out = <SourceCategory>[];
-    for (final raw in value) {
-      if (raw is! Map) continue;
-      final m = Map<String, dynamic>.from(raw);
-      final title = (m['title'] ?? '').toString().trim();
-      if (title.isEmpty) continue;
-      var chars = <String>[];
-      final rawChars = m['chars'];
-      if (rawChars is List) {
-        chars = rawChars.map((e) => e.toString()).toList(growable: false);
-      } else if (rawChars is String && rawChars.trim().isNotEmpty) {
-        chars = rawChars
-            .split(RegExp(r'[\n,，]'))
-            .map((e) => e.trim())
-            .where((e) => e.isNotEmpty)
-            .toList(growable: false);
+      if (value is! List) return const <SourceCategory>[];
+      final out = <SourceCategory>[];
+      for (final raw in value) {
+        if (raw is! Map) continue;
+        final m = Map<String, dynamic>.from(raw);
+        final title = (m['title'] ?? '').toString().trim();
+        if (title.isEmpty) continue;
+        var chars = <String>[];
+        final rawChars = m['chars'];
+        if (rawChars is List) {
+          chars = rawChars.map((e) => e.toString()).toList(growable: false);
+        } else if (rawChars is String && rawChars.trim().isNotEmpty) {
+          chars = rawChars
+              .split(RegExp(r'[\n,，]'))
+              .map((e) => e.trim())
+              .where((e) => e.isNotEmpty)
+              .toList(growable: false);
+        }
+        out.add(
+          SourceCategory(
+            title: title,
+            url: (m['url'] ?? '').toString(),
+            type: (m['type'] ?? '').toString(),
+            chars: chars,
+            defaultValue: (m['default'] ?? '').toString(),
+            action: (m['action'] ?? '').toString(),
+          ),
+        );
       }
-      out.add(
-        SourceCategory(
-          title: title,
-          url: (m['url'] ?? '').toString(),
-          type: (m['type'] ?? '').toString(),
-          chars: chars,
-          defaultValue: (m['default'] ?? '').toString(),
-          action: (m['action'] ?? '').toString(),
-        ),
-      );
-    }
-    return out;
+      return out;
+    });
   }
 
   /// Runs a select category action (e.g. 男频/女频) then returns the
   /// refreshed category list.
-  Future<List<SourceCategory>> selectCategory(SourceCategory category, String value) async {
-    if (category.action.trim().isNotEmpty) {
-      js.refreshExploreRequested = false;
-      js.eval(category.action, bindings: {
-        'infoMap': <String, dynamic>{category.title: value},
-      });
-    }
-    return exploreCategories();
+  Future<List<SourceCategory>> selectCategory(SourceCategory category, String value) {
+    return _withBudget(() async {
+      if (category.action.trim().isNotEmpty) {
+        js.refreshExploreRequested = false;
+        js.eval(category.action, bindings: {
+          'infoMap': <String, dynamic>{category.title: value},
+        });
+      }
+      return exploreCategories();
+    });
   }
 
-  Future<List<SourceBookItem>> exploreList(SourceCategory category, int page) async {
-    if (category.url.trim().isEmpty) return const <SourceBookItem>[];
-    var raw = category.url.trim();
-    if (raw.contains('{{')) {
-      raw = stringify(evaluate(raw, extra: {'page': page})).trim();
-    }
-    final url = resolveUrl(raw);
-    if (url.isEmpty) return const <SourceBookItem>[];
-    final body = await _get(url);
-    return _parseBookList('explore', body);
+  Future<List<SourceBookItem>> exploreList(SourceCategory category, int page) {
+    return _withBudget(() async {
+      if (category.url.trim().isEmpty) return const <SourceBookItem>[];
+      var raw = category.url.trim();
+      if (raw.contains('{{')) {
+        raw = stringify(evaluate(raw, extra: {'page': page})).trim();
+      }
+      final url = resolveUrl(raw);
+      if (url.isEmpty) return const <SourceBookItem>[];
+      final body = await _get(url);
+      return _parseBookList('explore', body);
+    });
   }
 
-  Future<SourceBookInfo> bookInfo(String bookUrl) async {
-    final body = await _get(bookUrl);
-    dynamic data = body;
-    final initRule = source.rule('bookInfo', 'init');
-    if (initRule.trim().isNotEmpty) {
-      final v = evaluate(initRule, result: body);
-      if (v is String) {
-        final t = v.trim();
-        if (t.startsWith('{') || t.startsWith('[')) {
-          try {
-            data = jsonDecode(t);
-          } catch (_) {
+  Future<SourceBookInfo> bookInfo(String bookUrl) {
+    return _withBudget(() async {
+      final body = await _get(bookUrl);
+      dynamic data = body;
+      final initRule = source.rule('bookInfo', 'init');
+      if (initRule.trim().isNotEmpty) {
+        final v = evaluate(initRule, result: body);
+        if (v is String) {
+          final t = v.trim();
+          if (t.startsWith('{') || t.startsWith('[')) {
+            try {
+              data = jsonDecode(t);
+            } catch (_) {
+              data = v;
+            }
+          } else if (t.isNotEmpty) {
             data = v;
           }
-        } else if (t.isNotEmpty) {
+        } else if (v != null) {
           data = v;
         }
-      } else if (v != null) {
-        data = v;
       }
-    }
-    String f(String name) => evalString(source.rule('bookInfo', name), result: data);
-    final tocRaw = f('tocUrl');
-    return SourceBookInfo(
-      bookUrl: bookUrl,
-      tocUrl: resolveUrl(tocRaw.isEmpty ? bookUrl : tocRaw),
-      name: f('name'),
-      author: f('author'),
-      coverUrl: resolveUrl(f('coverUrl')),
-      intro: f('intro'),
-      kind: f('kind'),
-      lastChapter: f('lastChapter'),
-      wordCount: f('wordCount'),
-    );
+      String f(String name) => evalString(source.rule('bookInfo', name), result: data);
+      final tocRaw = f('tocUrl');
+      return SourceBookInfo(
+        bookUrl: bookUrl,
+        tocUrl: resolveUrl(tocRaw.isEmpty ? bookUrl : tocRaw),
+        name: f('name'),
+        author: f('author'),
+        coverUrl: resolveUrl(f('coverUrl')),
+        intro: f('intro'),
+        kind: f('kind'),
+        lastChapter: f('lastChapter'),
+        wordCount: f('wordCount'),
+      );
+    });
   }
 
-  Future<List<SourceChapterItem>> chapters(SourceBookInfo info) async {
-    final body = await _get(info.tocUrl);
-    final list = evalList(
-      source.rule('toc', 'chapterList'),
-      result: body,
-      extra: {
-        'book': <String, dynamic>{'tocUrl': info.tocUrl, 'bookUrl': info.bookUrl},
-      },
-    );
-    final out = <SourceChapterItem>[];
-    for (final raw in list) {
-      if (raw is! Map) continue;
-      final item = Map<String, dynamic>.from(raw);
-      final title = evalString(source.rule('toc', 'chapterName'), result: item);
-      final rawUrl = evalString(
-        source.rule('toc', 'chapterUrl'),
-        result: item,
+  Future<List<SourceChapterItem>> chapters(SourceBookInfo info) {
+    return _withBudget(() async {
+      final body = await _get(info.tocUrl);
+      final list = evalList(
+        source.rule('toc', 'chapterList'),
+        result: body,
         extra: {
           'book': <String, dynamic>{'tocUrl': info.tocUrl, 'bookUrl': info.bookUrl},
         },
       );
-      if (rawUrl.isEmpty) continue;
-      final spec = parseUrlSpec(rawUrl);
-      if (spec.url.isEmpty) continue;
-      final updateRule = source.rule('toc', 'updateTime');
-      var updateTime = '';
-      if (updateRule.trim().isNotEmpty) {
-        updateTime = evalString(updateRule, result: item);
+      final out = <SourceChapterItem>[];
+      for (final raw in list) {
+        if (raw is! Map) continue;
+        final item = Map<String, dynamic>.from(raw);
+        final title = evalString(source.rule('toc', 'chapterName'), result: item);
+        final rawUrl = evalString(
+          source.rule('toc', 'chapterUrl'),
+          result: item,
+          extra: {
+            'book': <String, dynamic>{'tocUrl': info.tocUrl, 'bookUrl': info.bookUrl},
+          },
+        );
+        if (rawUrl.isEmpty) continue;
+        final spec = parseUrlSpec(rawUrl);
+        if (spec.url.isEmpty) continue;
+        final updateRule = source.rule('toc', 'updateTime');
+        var updateTime = '';
+        if (updateRule.trim().isNotEmpty) {
+          updateTime = evalString(updateRule, result: item);
+        }
+        out.add(
+          SourceChapterItem(
+            title: title.isEmpty ? '第 ${out.length + 1} 章' : title,
+            locator: spec.encode(),
+            updateTime: updateTime,
+          ),
+        );
       }
-      out.add(
-        SourceChapterItem(
-          title: title.isEmpty ? '第 ${out.length + 1} 章' : title,
-          locator: spec.encode(),
-          updateTime: updateTime,
-        ),
-      );
-    }
-    return out;
+      return out;
+    });
   }
 
   /// Fetches + decrypts one chapter body (HTML text, before block parsing).
-  Future<String> chapterContent(String locator) async {
-    final spec = parseUrlSpec(locator);
-    if (spec.url.isEmpty) throw SourceRuleException('章节地址为空');
-    final headers = <String, String>{...source.header, ...spec.headers};
-    final res = await SourceHttp.request(
-      spec.url,
-      method: spec.method,
-      body: spec.body,
-      headers: headers,
-      charset: spec.charset,
-    );
-    final rule = source.rule('content', 'content');
-    String html;
-    if (rule.contains('hexToStr')) {
-      // 有的源（如连尚读书）正文接口把「hex 文本」换成了同字节的 base64 文本，
-      // 规则里的 hexToStr 仍按旧约定解码，于是整条规则空转。先用原样正文试一次，
-      // 空或失败再把响应字节 hex 化后重试，规则本身不用改。
-      try {
-        html = evalString(rule, result: res.body);
-      } on LegadoJsException {
-        html = '';
-      }
-      if (html.trim().isEmpty) {
+  Future<String> chapterContent(String locator) {
+    return _withBudget(() async {
+      final spec = parseUrlSpec(locator);
+      if (spec.url.isEmpty) throw SourceRuleException('章节地址为空');
+      final headers = <String, String>{...source.header, ...spec.headers};
+      final res = await SourceHttp.request(
+        spec.url,
+        method: spec.method,
+        body: spec.body,
+        headers: headers,
+        charset: spec.charset,
+      );
+      final rule = source.rule('content', 'content');
+      String html;
+      if (rule.contains('hexToStr')) {
+        // 有的源（如连尚读书）正文接口把「hex 文本」换成了同字节的 base64 文本，
+        // 规则里的 hexToStr 仍按旧约定解码，于是整条规则空转。先用原样正文试一次，
+        // 空或失败再把响应字节 hex 化后重试，规则本身不用改。
         try {
-          html = evalString(rule, result: _hexOfUtf8(res.body));
-        } on LegadoJsException catch (e) {
-          if (e.message.contains('RSA ')) {
-            throw SourceRuleException('这一章需要登录或购买后才能阅读，暂时无法获取正文');
-          }
-          rethrow;
+          html = evalString(rule, result: res.body);
+        } on LegadoJsException {
+          html = '';
         }
+        if (html.trim().isEmpty) {
+          try {
+            html = evalString(rule, result: _hexOfUtf8(res.body));
+          } on LegadoJsException catch (e) {
+            if (e.message.contains('RSA ')) {
+              throw SourceRuleException('这一章需要登录或购买后才能阅读，暂时无法获取正文');
+            }
+            rethrow;
+          }
+        }
+      } else {
+        html = evalString(rule, result: res.body);
       }
-    } else {
-      html = evalString(rule, result: res.body);
-    }
-    final text = applyReplaceRegex(html);
-    if (text.trim().isEmpty) {
-      throw SourceRuleException('这个书源没有返回正文，可能需要登录或购买该章节');
-    }
-    return text;
+      final text = applyReplaceRegex(html);
+      if (text.trim().isEmpty) {
+        throw SourceRuleException('这个书源没有返回正文，可能需要登录或购买该章节');
+      }
+      return text;
+    });
   }
 }
 

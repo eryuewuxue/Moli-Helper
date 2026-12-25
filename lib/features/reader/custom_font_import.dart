@@ -160,6 +160,7 @@ final Set<String> _registeredFontIds = {};
 Future<bool> registerCustomFont(
   CustomReaderFont font, {
   Directory? directory,
+  void Function(String id)? onRegistered,
 }) async {
   if (_registeredFontIds.contains(font.id)) return true;
   try {
@@ -174,6 +175,7 @@ Future<bool> registerCustomFont(
       ..addFont(Future.value(ByteData.sublistView(bytes)));
     await loader.load();
     _registeredFontIds.add(font.id);
+    onRegistered?.call(font.id);
     return true;
   } catch (_) {
     return false;
@@ -185,10 +187,15 @@ Future<bool> registerCustomFont(
 Future<List<String>> registerAllCustomFonts(
   ReaderSettings settings, {
   Directory? directory,
+  void Function(String id)? onRegistered,
 }) async {
   final missing = <String>[];
   for (final font in settings.customFonts) {
-    if (!await registerCustomFont(font, directory: directory)) {
+    if (!await registerCustomFont(
+      font,
+      directory: directory,
+      onRegistered: onRegistered,
+    )) {
       missing.add(font.id);
     }
   }

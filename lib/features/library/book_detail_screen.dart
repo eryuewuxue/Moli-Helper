@@ -1,6 +1,7 @@
-import 'dart:typed_data';
+import 'dart:async';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:provider/provider.dart';
 
 import '../../core/app_theme.dart';
@@ -9,6 +10,10 @@ import '../../core/reader_settings.dart';
 import '../../data/library_repository.dart';
 import '../reader/contents_sheet.dart';
 import '../reader/reader_screen.dart';
+import '../sources/book_source.dart';
+import '../sources/legado_engine.dart';
+import '../sources/source_service.dart';
+import '../sources/source_store.dart';
 import '../../widgets/book_cover.dart';
 import '../../widgets/floating_button.dart';
 import '../../widgets/moli_action_row.dart';
@@ -17,6 +22,33 @@ import '../../widgets/moli_sheet.dart';
 import '../../widgets/moli_snackbar.dart';
 import 'library_controller.dart';
 import '../../widgets/moli_page_route.dart';
+
+typedef OnlineBookInfoLoader = Future<SourceBookInfo> Function(
+  BookSource source,
+  String bookUrl,
+);
+typedef OnlineBookCoverLoader = Future<Uint8List?> Function(
+  BookSource source,
+  String coverUrl,
+);
+
+/// Keeps source-engine errors readable without leaking implementation class
+/// names into the detail page. Unknown exceptions deliberately stay generic.
+String sourceDetailErrorMessage(Object error) {
+  final message = error.toString().trim();
+  for (final prefix in const [
+    'SourceHttpException: ',
+    'SourceRuleException: ',
+    'LegadoJsException: ',
+    'FormatException: ',
+  ]) {
+    if (message.startsWith(prefix)) {
+      final readable = message.substring(prefix.length).trim();
+      if (readable.isNotEmpty) return readable;
+    }
+  }
+  return '加载失败，请稍后重试';
+}
 
 /// Human word count for the detail page: exact under 1万， one
 /// decimal of 万 above that, 未知 when the import recorded none.
@@ -72,15 +104,33 @@ class BookDetailScreen extends StatefulWidget {
     required this.bookId,
     required this.onRead,
     this.onReadChapter,
-  });
+  }) : source = null,
+       item = null,
+       onlineInfoLoader = null,
+       onlineCoverLoader = null;
 
-  final String bookId;
+  /// The one detail page for every format. `.online` is used by search and
+  /// explore results before a book has reached the shelf: the result snapshot
+  /// renders immediately while the full source details load in the background.
+  /// Once added, the same page watches the shelf item and all offline actions
+  /// (progress, contents, edit, pin, delete) become available.
+  const BookDetailScreen.online({
+    super.key,
+    required this.source,
+    required this.item,
+    this.onlineInfoLoader,
+    this.onlineCoverLoader,
+  }) : bookId = null,
+       onRead = null,
+       onReadChapter = null;
+
+  final String? bookId;
 
   /// Opens the reader for the (freshest) shelf item, replacing
   /// this page in the route stack (1.0.14): the caller uses
   /// a plain push (1.0.17), so back from the reader returns
   /// here; this page must NOT pop itself first.
-  final ValueChanged<BookShelfItem> onRead;
+  final ValueChanged<BookShelfItem>? onRead;
 
   /// Opens the reader at a chapter picked from this page's 目录
   /// (1.0.16). Optional: when the caller does not wire it, this
@@ -94,6 +144,13 @@ class BookDetailScreen extends StatefulWidget {
     int? offset,
   })?
   onReadChapter;
+  final BookSource? source;
+  final SourceBookItem? item;
+
+  /// Optional seams keep source loading testable without touching the network
+  /// or replacing the real service in production.
+  final OnlineBookInfoLoader? onlineInfoLoader;
+  final OnlineBookCoverLoader? onlineCoverLoader;
 
   @override
   State<BookDetailScreen> createState() => _BookDetailScreenState();
@@ -102,6 +159,15 @@ class BookDetailScreen extends StatefulWidget {
 class _BookDetailScreenState extends State<BookDetailScreen> {
   BookDetailStats? _stats;
   bool _busy = false;
+  bool _adding = false;
+
+  SourceBookInfo? _onlineInfo;
+  OnlineBookMeta? _onlineMeta;
+  BookSource? _onlineSource;
+  String? _onlineError;
+  bool _onlineLoading = false;
+  Uint8List? _remoteCoverBytes;
+  int _onlineLoadToken = 0;
 
   /// True while the 目录 chapter metas load, so a double tap (or a
   /// tap on 阅读 mid-load) cannot stack a sheet over the reader.
@@ -111,23 +177,237 @@ class _BookDetailScreenState extends State<BookDetailScreen> {
   void initState() {
     super.initState();
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (mounted) _loadStats();
+      if (!mounted) return;
+      if (widget.source != null) {
+        unawaited(_loadStats());
+        unawaited(_loadRemoteInfo());
+      } else {
+        unawaited(_loadStats());
+        unawaited(_restoreOnlineBook());
+      }
     });
   }
 
+  String? get _bookId {
+    if (widget.bookId != null) return widget.bookId;
+    final source = widget.source ?? _onlineSource;
+    final seed = widget.item;
+    if (source == null || seed == null) return null;
+    return onlineBookId(source.bookSourceUrl, seed.bookUrl);
+  }
+
   Future<void> _loadStats() async {
-    if (!mounted) return;
     final controller = context.read<LibraryController>();
+    final bookId = _itemOf(controller)?.book.id;
+    if (!mounted || bookId == null) return;
     try {
-      final stats = await controller.repository.bookDetailStats(widget.bookId);
-      if (mounted) setState(() => _stats = stats);
+      final stats = await controller.repository.bookDetailStats(bookId);
+      if (mounted &&
+          _itemOf(context.read<LibraryController>())?.book.id == bookId) {
+        setState(() => _stats = stats);
+      }
     } catch (_) {
       // Stats are informative only; the page works without them.
     }
   }
 
   BookShelfItem? _itemOf(LibraryController controller) =>
-      controller.allItems.where((e) => e.book.id == widget.bookId).firstOrNull;
+      controller.allItems.where((e) => e.book.id == _bookId).firstOrNull;
+
+  /// Existing online shelf books keep their full source metadata beside the
+  /// local row. Restore it at once, then refresh from the source in the
+  /// background; an offline or broken source never hides the cached details.
+  Future<void> _restoreOnlineBook() async {
+    final controller = context.read<LibraryController>();
+    final item = _itemOf(controller);
+    if (item == null || item.book.format != 'online') return;
+    final service = SourceService.instanceFor(controller.repository);
+    OnlineBookMeta? meta;
+    try {
+      meta = await service.metaFor(item.book.id);
+    } catch (_) {
+      // The cached metadata is optional; the shelf row still identifies a source.
+    }
+    if (!mounted) return;
+    if (meta != null) setState(() => _onlineMeta = meta);
+    final sourceUrl = meta?.sourceUrl ?? item.book.sourcePath ?? '';
+    final source = BookSourceStore.instance.byUrl(sourceUrl);
+    if (source == null) return;
+    await _loadRemoteInfo(
+      source: source,
+      bookUrl: meta?.bookUrl ?? item.book.sourcePath ?? '',
+    );
+  }
+
+  String _firstNonEmpty(Iterable<String?> values, String fallback) {
+    for (final value in values) {
+      final text = value?.trim() ?? '';
+      if (text.isNotEmpty) return text;
+    }
+    return fallback;
+  }
+
+  Future<void> _loadRemoteInfo({BookSource? source, String? bookUrl}) async {
+    final effectiveSource = source ?? _onlineSource ?? widget.source;
+    final controller = context.read<LibraryController>();
+    final item = _itemOf(controller);
+    final effectiveUrl = _firstNonEmpty([
+      bookUrl,
+      widget.item?.bookUrl,
+      _onlineMeta?.bookUrl,
+      widget.source == null ? item?.book.sourcePath : null,
+    ], '');
+    if (effectiveSource == null || effectiveUrl.isEmpty) return;
+    final token = ++_onlineLoadToken;
+    if (mounted) {
+      setState(() {
+        _onlineSource = effectiveSource;
+        _onlineLoading = true;
+        _onlineError = null;
+      });
+    }
+    try {
+      final service = SourceService.instanceFor(controller.repository);
+      final info = widget.onlineInfoLoader != null
+          ? await widget.onlineInfoLoader!(effectiveSource, effectiveUrl)
+          : await service.bookInfo(effectiveSource, effectiveUrl);
+      if (!mounted || token != _onlineLoadToken) return;
+      final currentItem = _itemOf(context.read<LibraryController>());
+      setState(() {
+        _onlineInfo = info;
+        _onlineSource = effectiveSource;
+        _onlineLoading = false;
+      });
+      final needsCover =
+          currentItem == null ||
+          controller.coverFor(currentItem) == null ||
+          widget.source != null;
+      if (needsCover) {
+        unawaited(
+          _loadRemoteCover(
+            effectiveSource,
+            _firstNonEmpty([
+              info.coverUrl,
+              _onlineMeta?.coverUrl,
+              widget.item?.coverUrl,
+            ], ''),
+            token,
+          ),
+        );
+      }
+      if (currentItem != null) unawaited(_loadStats());
+    } catch (error) {
+      if (!mounted || token != _onlineLoadToken) return;
+      setState(() {
+        _onlineLoading = false;
+        _onlineError = sourceDetailErrorMessage(error);
+      });
+    }
+  }
+
+  Future<void> _loadRemoteCover(
+    BookSource source,
+    String coverUrl,
+    int token,
+  ) async {
+    if (coverUrl.trim().isEmpty) return;
+    Uint8List? bytes;
+    try {
+      bytes = widget.onlineCoverLoader != null
+          ? await widget.onlineCoverLoader!(source, coverUrl)
+          : await SourceService.instanceFor(
+              context.read<LibraryController>().repository,
+            ).fetchCoverBytes(source, coverUrl);
+    } catch (_) {
+      bytes = null;
+    }
+    if (!mounted || token != _onlineLoadToken || bytes == null) return;
+    setState(() => _remoteCoverBytes = bytes);
+  }
+
+  Future<void> _retryOnline() async {
+    if (_onlineLoading) return;
+    if (widget.source != null) {
+      await _loadRemoteInfo();
+      return;
+    }
+    final controller = context.read<LibraryController>();
+    final item = _itemOf(controller);
+    final meta = _onlineMeta;
+    final sourceUrl = meta?.sourceUrl ?? item?.book.sourcePath ?? '';
+    final source = _onlineSource ?? BookSourceStore.instance.byUrl(sourceUrl);
+    if (source == null) {
+      if (mounted) {
+        showMoliSnackBar(context, '书源已不存在，请回到来源页重新打开。', isError: true);
+      }
+      return;
+    }
+    await _loadRemoteInfo(
+      source: source,
+      bookUrl: meta?.bookUrl ?? item?.book.sourcePath ?? '',
+    );
+  }
+
+  Future<void> _readItem(BookShelfItem item) async {
+    final onRead = widget.onRead;
+    if (onRead != null) {
+      onRead(item);
+      return;
+    }
+    await _openReaderDirect(item);
+  }
+
+  Future<void> _openReaderDirect(BookShelfItem item) async {
+    final controller = context.read<LibraryController>();
+    hideMoliSnackBar(context);
+    await Navigator.of(context).push<void>(
+      MoliPageRoute<void>(
+        builder: (_) => ReaderScreen(
+          book: item.book,
+          repository: controller.repository,
+          onReselectSource: () => controller.rebindBookSource(item.book.id),
+        ),
+      ),
+    );
+    try {
+      await controller.reload();
+    } catch (_) {
+      // Shelf refresh is best-effort once the reader has closed.
+    }
+    if (mounted) await _loadStats();
+  }
+
+  Future<void> _addToShelf() async {
+    final source = _onlineSource ?? widget.source;
+    final seed = widget.item;
+    if (_adding || _onlineLoading || source == null || seed == null) return;
+    final controller = context.read<LibraryController>();
+    setState(() {
+      _adding = true;
+      _onlineError = null;
+    });
+    try {
+      await SourceService.instanceFor(controller.repository)
+          .addToShelf(source, seed);
+      await controller.reload();
+      if (!mounted) return;
+      final added = _itemOf(controller);
+      setState(() => _adding = false);
+      final title =
+          added?.book.title ??
+          _firstNonEmpty([_onlineInfo?.name, seed.title], '未命名');
+      showMoliSnackBar(context, '已加入书架《$title》');
+      if (added != null) await _readItem(added);
+    } catch (error) {
+      if (!mounted) return;
+      final message = sourceDetailErrorMessage(error);
+      setState(() {
+        _adding = false;
+        _onlineError = message;
+      });
+      showMoliSnackBar(context, message, isError: true);
+    }
+  }
 
   Future<void> _edit() async {
     final controller = context.read<LibraryController>();
@@ -177,12 +457,15 @@ class _BookDetailScreenState extends State<BookDetailScreen> {
       builder: (_) => _BookActionsSheet(
         item: item,
         pinned: controller.isPinned(item.book.id),
+        isOnline: item.book.format == 'online',
       ),
     );
     if (!mounted || action == null) return;
     switch (action) {
       case 'read':
-        widget.onRead(item);
+        await _readItem(item);
+      case 'refresh':
+        await _retryOnline();
       case 'edit':
         await _edit();
       case 'pin':
@@ -345,7 +628,7 @@ class _BookDetailScreenState extends State<BookDetailScreen> {
     final scheme = Theme.of(context).colorScheme;
     final semantic = MoliSemanticColors.of(context);
     final item = _itemOf(controller);
-    if (item == null) {
+    if (item == null && widget.source == null) {
       // Deleted elsewhere while open: leave quietly.
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (mounted && Navigator.of(context).canPop()) {
@@ -354,10 +637,52 @@ class _BookDetailScreenState extends State<BookDetailScreen> {
       });
       return Scaffold(backgroundColor: scheme.surface);
     }
-    final book = item.book;
+    final book = item?.book;
+    final info = _onlineInfo;
+    final meta = _onlineMeta;
+    final seed = widget.item;
+    final sourceName = _firstNonEmpty([
+      widget.source?.bookSourceName,
+      meta?.sourceName,
+      book?.fileName,
+    ], '在线书源');
+    final title = _firstNonEmpty([book?.title, info?.name, seed?.title], '未命名');
+    final author = _firstNonEmpty([
+      book?.author,
+      info?.author,
+      seed?.author,
+    ], '佚名');
+    final format = book?.format ?? 'online';
+    final intro = _firstNonEmpty([info?.intro, meta?.intro, seed?.intro], '');
+    final kind = _firstNonEmpty([info?.kind, meta?.kind, seed?.kind], '');
+    final lastChapter = _firstNonEmpty([
+      info?.lastChapter,
+      meta?.lastChapter,
+      seed?.lastChapter,
+    ], '');
+    final wordCount = _firstNonEmpty([
+      info?.wordCount,
+      meta?.wordCountText,
+      seed?.wordCount,
+    ], '');
+    final onlineBookUrl = _firstNonEmpty([
+      meta?.bookUrl,
+      seed?.bookUrl,
+      widget.source == null ? book?.sourcePath : null,
+    ], '');
+    final coverSeed =
+        book?.id ??
+        'online_${widget.source?.bookSourceUrl ?? ''}_${seed?.bookUrl ?? ''}';
+    final coverBytes =
+        (item == null ? null : controller.coverFor(item)) ?? _remoteCoverBytes;
+    final displayWordCount = book != null && book.totalWords > 0
+        ? formatWordCount(book.totalWords)
+        : (wordCount.isEmpty ? '字数未知' : wordCount);
     final stats = _stats;
-    final percent = (item.fraction * 100).round();
-    final status = item.isFinished
+    final percent = ((item?.fraction ?? 0) * 100).round();
+    final status = item == null
+        ? '在线预览'
+        : item.isFinished
         ? '已读完'
         : item.isUnread
         ? '还未开始'
@@ -383,16 +708,23 @@ class _BookDetailScreenState extends State<BookDetailScreen> {
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.stretch,
                     children: [
-                      // Editorial masthead (1.1.0): one open
-                      // composition — cover + overline/title/author —
-                      // instead of a centred stack of boxed cards.
                       _DetailHero(
-                        title: book.title,
-                        author: book.author,
-                        format: book.format,
-                        coverSeed: book.id,
-                        coverBytes: controller.coverFor(item),
+                        title: title,
+                        author: author,
+                        overline: widget.source != null || format == 'online'
+                            ? '在线书源 · $sourceName'
+                            : '本地藏书 · ${format.toUpperCase()}',
+                        coverSeed: coverSeed,
+                        coverBytes: coverBytes,
                       ),
+                      if (_onlineLoading || _onlineError != null) ...[
+                        const SizedBox(height: 20),
+                        _OnlineSyncNotice(
+                          loading: _onlineLoading,
+                          error: _onlineError,
+                          onRetry: _retryOnline,
+                        ),
+                      ],
                       const SizedBox(height: 26),
                       Divider(
                         height: 1,
@@ -400,62 +732,88 @@ class _BookDetailScreenState extends State<BookDetailScreen> {
                         color: semantic.hairline,
                       ),
                       const SizedBox(height: 18),
-                      _ReadingProgress(
-                        item: item,
-                        status: status,
-                        chapterTitle: stats?.currentChapterTitle,
-                      ),
-                      const SizedBox(height: 22),
-                      _StatsStrip(
-                        tiles: [
-                          ('字数', formatWordCount(book.totalWords)),
-                          (
-                            '章节',
-                            stats == null ? '…' : '${stats.chapterCount} 章',
-                          ),
-                          ('进度', item.isUnread ? '未读' : '$percent%'),
-                          (
-                            '划线',
-                            stats == null ? '…' : '${stats.highlightCount} 条',
-                          ),
-                          ('笔记', stats == null ? '…' : '${stats.noteCount} 条'),
-                          (
-                            '书签',
-                            stats == null ? '…' : '${stats.bookmarkCount} 个',
-                          ),
-                        ],
-                      ),
-                      const SizedBox(height: 18),
-                      // Open text rows instead of another card: a
-                      // direct 书签 entry into the shared contents
-                      // sheet (tab 1) and a short path to editing.
-                      _DetailTextLink(
-                        key: const ValueKey('detail-bookmarks-link'),
-                        icon: Icons.bookmark_border_rounded,
-                        label: '查看书签',
-                        onTap: _busy
-                            ? null
-                            : () => _openToc(item, initialTab: 1),
-                      ),
-                      Divider(
-                        height: 1,
-                        thickness: 0.8,
-                        color: semantic.hairline,
-                      ),
-                      _DetailTextLink(
-                        key: const ValueKey('detail-edit-link'),
-                        icon: Icons.edit_outlined,
-                        label: '编辑书籍',
-                        onTap: _busy ? null : _edit,
-                      ),
-                      const SizedBox(height: 20),
-                      Divider(
-                        height: 1,
-                        thickness: 0.8,
-                        color: semantic.hairline,
-                      ),
-                      const SizedBox(height: 18),
-                      _DetailColophon(book: book),
+                      if (item != null) ...[
+                        _ReadingProgress(
+                          item: item,
+                          status: status,
+                          chapterTitle: stats?.currentChapterTitle,
+                        ),
+                        const SizedBox(height: 22),
+                        _StatsStrip(
+                          tiles: [
+                            ('字数', displayWordCount),
+                            (
+                              '章节',
+                              stats == null ? '…' : '${stats.chapterCount} 章',
+                            ),
+                            ('进度', item.isUnread ? '未读' : '$percent%'),
+                            (
+                              '划线',
+                              stats == null ? '…' : '${stats.highlightCount} 条',
+                            ),
+                            (
+                              '笔记',
+                              stats == null ? '…' : '${stats.noteCount} 条',
+                            ),
+                            (
+                              '书签',
+                              stats == null ? '…' : '${stats.bookmarkCount} 个',
+                            ),
+                          ],
+                        ),
+                      ] else ...[
+                        _OnlinePreviewStatus(sourceName: sourceName),
+                        const SizedBox(height: 20),
+                        _StatsStrip(
+                          tiles: [
+                            ('字数', displayWordCount),
+                            ('书源', sourceName),
+                            ('状态', '未加入'),
+                          ],
+                        ),
+                      ],
+                      if (widget.source != null || format == 'online') ...[
+                        const SizedBox(height: 24),
+                        _OnlineOverview(
+                          intro: intro,
+                          kind: kind,
+                          lastChapter: lastChapter,
+                          sourceName: sourceName,
+                          bookUrl: onlineBookUrl,
+                          loading:
+                              _onlineLoading && info == null && intro.isEmpty,
+                        ),
+                      ],
+                      if (item != null) ...[
+                        const SizedBox(height: 18),
+                        _DetailTextLink(
+                          key: const ValueKey('detail-bookmarks-link'),
+                          icon: Icons.bookmark_border_rounded,
+                          label: '查看书签',
+                          onTap: _busy || _adding
+                              ? null
+                              : () => _openToc(item, initialTab: 1),
+                        ),
+                        Divider(
+                          height: 1,
+                          thickness: 0.8,
+                          color: semantic.hairline,
+                        ),
+                        _DetailTextLink(
+                          key: const ValueKey('detail-edit-link'),
+                          icon: Icons.edit_outlined,
+                          label: '编辑书籍',
+                          onTap: _busy || _adding ? null : _edit,
+                        ),
+                        const SizedBox(height: 20),
+                        Divider(
+                          height: 1,
+                          thickness: 0.8,
+                          color: semantic.hairline,
+                        ),
+                        const SizedBox(height: 18),
+                        _DetailColophon(book: book!),
+                      ],
                     ],
                   ),
                 ),
@@ -485,21 +843,41 @@ class _BookDetailScreenState extends State<BookDetailScreen> {
                           // ellipsise instead of overflowing on a
                           // narrow screen at large font scales.
                           constraints: const BoxConstraints(maxWidth: 180),
-                          child: _DetailCapsuleButton(
-                            key: const ValueKey('detail-toc-button'),
-                            icon: Icons.list_rounded,
-                            label: '目录',
-                            onPressed: _busy ? null : () => _openToc(item),
-                          ),
+                          child: item == null
+                              ? _DetailCapsuleButton(
+                                  key: const ValueKey('detail-refresh-button'),
+                                  icon: Icons.refresh_rounded,
+                                  label: _onlineLoading ? '刷新中' : '刷新',
+                                  onPressed: _onlineLoading || _adding
+                                      ? null
+                                      : _retryOnline,
+                                )
+                              : _DetailCapsuleButton(
+                                  key: const ValueKey('detail-toc-button'),
+                                  icon: Icons.list_rounded,
+                                  label: '目录',
+                                  onPressed: _busy || _adding
+                                      ? null
+                                      : () => _openToc(item),
+                                ),
                         ),
                         const SizedBox(width: 12),
                         Expanded(
                           child: _DetailCapsuleButton(
                             key: const ValueKey('detail-read-button'),
                             icon: Icons.chrome_reader_mode_outlined,
-                            label: item.isUnread ? '开始阅读' : '继续阅读',
+                            label: item == null
+                                ? (_adding ? '正在加入…' : '加入书架并阅读')
+                                : (item.isUnread ? '开始阅读' : '继续阅读'),
                             filled: true,
-                            onPressed: _busy ? null : () => widget.onRead(item),
+                            onPressed:
+                                _busy ||
+                                    _adding ||
+                                    (item == null && _onlineLoading)
+                                ? null
+                                : item == null
+                                ? _addToShelf
+                                : () => _readItem(item),
                           ),
                         ),
                       ],
@@ -543,9 +921,15 @@ class _BookDetailScreenState extends State<BookDetailScreen> {
                           ),
                           const Spacer(),
                           MoliFloatingButton(
-                            icon: Icons.more_horiz_rounded,
-                            tooltip: '书籍功能',
-                            onPressed: _busy ? null : () => _showActions(item),
+                            icon: item == null
+                                ? Icons.refresh_rounded
+                                : Icons.more_horiz_rounded,
+                            tooltip: item == null ? '刷新书源详情' : '书籍功能',
+                            onPressed: item == null
+                                ? (_onlineLoading ? null : _retryOnline)
+                                : (_busy || _adding
+                                      ? null
+                                      : () => _showActions(item)),
                           ),
                         ],
                       ),
@@ -662,14 +1046,14 @@ class _DetailHero extends StatelessWidget {
   const _DetailHero({
     required this.title,
     required this.author,
-    required this.format,
+    required this.overline,
     required this.coverSeed,
     required this.coverBytes,
   });
 
   final String title;
   final String author;
-  final String format;
+  final String overline;
   final String coverSeed;
   final Uint8List? coverBytes;
 
@@ -704,7 +1088,7 @@ class _DetailHero extends StatelessWidget {
           : CrossAxisAlignment.start,
       children: [
         Text(
-          '本地藏书 · ${format.toUpperCase()}',
+          overline,
           textAlign: align,
           maxLines: 1,
           overflow: TextOverflow.ellipsis,
@@ -1046,6 +1430,303 @@ class _DetailTextLink extends StatelessWidget {
   }
 }
 
+/// Status of an online search/explore result that is not on the shelf yet.
+/// It shares the shelf page's reading-progress slot without pretending that a
+/// reading position exists before the book is added.
+class _OnlinePreviewStatus extends StatelessWidget {
+  const _OnlinePreviewStatus({required this.sourceName});
+
+  final String sourceName;
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    final semantic = MoliSemanticColors.of(context);
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Row(
+          crossAxisAlignment: CrossAxisAlignment.baseline,
+          textBaseline: TextBaseline.alphabetic,
+          children: [
+            Expanded(
+              child: Text(
+                '书架状态',
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: MoliType.sans(
+                  fontSize: 11.5,
+                  fontWeight: FontWeight.w600,
+                  letterSpacing: 1.6,
+                  height: 1.3,
+                  color: scheme.onSurfaceVariant,
+                ),
+              ),
+            ),
+            const SizedBox(width: 12),
+            Text(
+              '在线预览',
+              style: MoliType.sans(
+                fontSize: 14,
+                fontWeight: FontWeight.w600,
+                color: semantic.accent,
+              ),
+            ),
+          ],
+        ),
+        const SizedBox(height: 10),
+        Text(
+          '来自 $sourceName · 加入书架后可同步进度、书签、划线与笔记。',
+          style: MoliType.serif(
+            fontSize: 13.5,
+            height: 1.6,
+            color: scheme.onSurfaceVariant,
+          ),
+        ),
+      ],
+    );
+  }
+}
+
+/// Inline source fetch feedback. The snapshot stays readable throughout, and a
+/// failure offers a retry here instead of replacing the whole page.
+class _OnlineSyncNotice extends StatelessWidget {
+  const _OnlineSyncNotice({
+    required this.loading,
+    required this.error,
+    required this.onRetry,
+  });
+
+  final bool loading;
+  final String? error;
+  final VoidCallback onRetry;
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    if (error != null) {
+      return Container(
+        key: const ValueKey('detail-online-error'),
+        padding: const EdgeInsets.fromLTRB(14, 12, 10, 4),
+        decoration: BoxDecoration(
+          color: scheme.errorContainer.withValues(alpha: 0.55),
+          borderRadius: BorderRadius.circular(12),
+          border: Border.all(color: scheme.error.withValues(alpha: 0.3)),
+        ),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Icon(Icons.cloud_off_rounded, size: 19, color: scheme.error),
+                const SizedBox(width: 9),
+                Expanded(
+                  child: Text(
+                    error!,
+                    style: MoliType.sans(
+                      fontSize: 13,
+                      height: 1.5,
+                      color: scheme.onErrorContainer,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+            Align(
+              alignment: Alignment.centerRight,
+              child: TextButton(
+                key: const ValueKey('detail-online-retry'),
+                onPressed: onRetry,
+                child: const Text('重试'),
+              ),
+            ),
+          ],
+        ),
+      );
+    }
+    return Padding(
+      key: const ValueKey('detail-online-loading'),
+      padding: const EdgeInsets.symmetric(vertical: 4),
+      child: Row(
+        children: [
+          SizedBox(
+            width: 15,
+            height: 15,
+            child: CircularProgressIndicator(
+              strokeWidth: 2,
+              color: scheme.primary,
+            ),
+          ),
+          const SizedBox(width: 10),
+          Expanded(
+            child: Text(
+              loading ? '正在从书源获取完整详情…' : '正在同步书源详情…',
+              style: MoliType.sans(
+                fontSize: 12.5,
+                height: 1.5,
+                color: scheme.onSurfaceVariant,
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+/// The common online-information block. Search/explore snapshots and shelf
+/// books both use it; the shelf-only reading data stays in the shared page.
+class _OnlineOverview extends StatelessWidget {
+  const _OnlineOverview({
+    required this.intro,
+    required this.kind,
+    required this.lastChapter,
+    required this.sourceName,
+    required this.bookUrl,
+    required this.loading,
+  });
+
+  final String intro;
+  final String kind;
+  final String lastChapter;
+  final String sourceName;
+  final String bookUrl;
+  final bool loading;
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    final semantic = MoliSemanticColors.of(context);
+    final blurb = intro.trim();
+    return Column(
+      key: const ValueKey('detail-online-overview'),
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        if (kind.trim().isNotEmpty) ...[
+          Align(
+            alignment: Alignment.centerLeft,
+            child: Container(
+              padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 5),
+              decoration: BoxDecoration(
+                borderRadius: MoliRadius.pillBorder,
+                border: Border.all(color: semantic.hairline),
+                color: semantic.card,
+              ),
+              child: Text(
+                kind.trim(),
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: MoliType.sans(
+                  fontSize: 11.5,
+                  fontWeight: FontWeight.w600,
+                  letterSpacing: 0.5,
+                  color: semantic.accent,
+                ),
+              ),
+            ),
+          ),
+          const SizedBox(height: 20),
+        ],
+        Text(
+          '内容简介',
+          style: MoliType.overline.copyWith(color: scheme.onSurfaceVariant),
+        ),
+        const SizedBox(height: 10),
+        if (blurb.isNotEmpty)
+          SelectableText(
+            blurb,
+            style: MoliType.serif(
+              fontSize: 15,
+              height: 1.9,
+              color: scheme.onSurface.withValues(alpha: 0.9),
+            ),
+          )
+        else
+          Text(
+            loading ? '正在获取内容简介…' : '暂无简介',
+            style: MoliType.sans(
+              fontSize: 13,
+              height: 1.6,
+              color: scheme.onSurfaceVariant,
+            ),
+          ),
+        const SizedBox(height: 22),
+        Divider(height: 1, thickness: 0.8, color: semantic.hairline),
+        const SizedBox(height: 16),
+        if (lastChapter.trim().isNotEmpty) ...[
+          _OnlineFact(label: '最新章节', value: lastChapter.trim()),
+          const SizedBox(height: 14),
+        ],
+        _OnlineFact(label: '书源', value: sourceName),
+        if (bookUrl.trim().isNotEmpty) ...[
+          const SizedBox(height: 14),
+          _OnlineFact(
+            label: '原文网址',
+            value: bookUrl.trim(),
+            onCopy: () async {
+              await Clipboard.setData(ClipboardData(text: bookUrl.trim()));
+              if (context.mounted) showMoliSnackBar(context, '已复制原文网址');
+            },
+          ),
+        ],
+      ],
+    );
+  }
+}
+
+class _OnlineFact extends StatelessWidget {
+  const _OnlineFact({required this.label, required this.value, this.onCopy});
+
+  final String label;
+  final String value;
+  final VoidCallback? onCopy;
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Row(
+          children: [
+            Expanded(
+              child: Text(
+                label,
+                style: MoliType.sans(
+                  fontSize: 11.5,
+                  fontWeight: FontWeight.w600,
+                  letterSpacing: 1.2,
+                  height: 1.5,
+                  color: scheme.onSurfaceVariant,
+                ),
+              ),
+            ),
+            if (onCopy != null)
+              IconButton(
+                key: const ValueKey('detail-copy-source-url'),
+                onPressed: onCopy,
+                tooltip: '复制原文网址',
+                visualDensity: VisualDensity.compact,
+                iconSize: 17,
+                color: scheme.onSurfaceVariant,
+                icon: const Icon(Icons.copy_rounded),
+              ),
+          ],
+        ),
+        SelectableText(
+          value,
+          style: MoliType.sans(
+            fontSize: 13,
+            height: 1.65,
+            color: scheme.onSurface.withValues(alpha: 0.86),
+          ),
+        ),
+      ],
+    );
+  }
+}
+
 /// Colophon-style book file facts (1.1.0). The local model has no
 /// blurb/description field, so the page closes with real archive
 /// facts rather than invented prose: file name, added date, and
@@ -1327,10 +2008,15 @@ class _EditBookSheetState extends State<_EditBookSheet> {
 /// long-press drawer except 书籍详情 (this page itself). Pops with
 /// the chosen action string; see [_BookDetailScreenState].
 class _BookActionsSheet extends StatelessWidget {
-  const _BookActionsSheet({required this.item, required this.pinned});
+  const _BookActionsSheet({
+    required this.item,
+    required this.pinned,
+    this.isOnline = false,
+  });
 
   final BookShelfItem item;
   final bool pinned;
+  final bool isOnline;
 
   @override
   Widget build(BuildContext context) {
@@ -1375,6 +2061,12 @@ class _BookActionsSheet extends StatelessWidget {
             label: Text(item.isUnread ? '开始阅读' : '继续阅读'),
           ),
           const SizedBox(height: MoliSpace.sm),
+          if (isOnline)
+            MoliActionRow(
+              icon: Icons.refresh_rounded,
+              title: '刷新书源详情',
+              onTap: () => Navigator.of(context).pop('refresh'),
+            ),
           MoliActionRow(
             icon: Icons.edit_outlined,
             title: '编辑书名 / 作者 / 封面',

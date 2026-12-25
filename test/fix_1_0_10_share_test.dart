@@ -18,9 +18,12 @@ void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
   group('selection boxes: no long thin line before paragraphs', () {
-    List<Rect> boxesFor(ContentBlock block) {
+    List<Rect> boxesFor(
+      ContentBlock block, {
+      int firstLineIndent = 2,
+    }) {
       final styles = ReaderStyles(
-        settings: const ReaderSettings(),
+        settings: ReaderSettings(firstLineIndent: firstLineIndent),
         palette: readingPalettes.first,
       );
       final built = styles.buildSpan(block, 0, block.text.length);
@@ -81,7 +84,12 @@ void main() {
     });
 
     test('TXT U+3000 indent paragraph has no sliver to begin with', () {
-      final raw = boxesFor(const ContentBlock.paragraph(text));
+      // With reader indentation off, TXT leading U+3000 glyphs belong to
+      // the text itself and must not create a reader-owned sliver box.
+      final raw = boxesFor(
+        const ContentBlock.paragraph(text),
+        firstLineIndent: 0,
+      );
       expect(raw.where((b) => b.height <= 1.01), isEmpty);
       expect(sanitizeSelectionBoxes(raw), raw);
     });

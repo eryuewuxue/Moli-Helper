@@ -41,9 +41,8 @@ class BookSourceStore extends ChangeNotifier {
   List<BookSource> get all => List.unmodifiable(_sources);
   List<BookSource> get enabledSources =>
       _sources.where((s) => s.enabled).toList(growable: false);
-  List<BookSource> get searchableSources => _sources
-      .where((s) => s.enabled && s.hasSearch)
-      .toList(growable: false);
+  List<BookSource> get searchableSources =>
+      _sources.where((s) => s.enabled && s.hasSearch).toList(growable: false);
   List<BookSource> get exploreSources => _sources
       .where((s) => s.enabled && s.enabledExplore)
       .toList(growable: false);
@@ -67,7 +66,8 @@ class BookSourceStore extends ChangeNotifier {
         final decoded = jsonDecode(raw);
         if (decoded is List) {
           for (final item in decoded) {
-            if (item is Map) list.add(BookSource(Map<String, dynamic>.from(item)));
+            if (item is Map)
+              list.add(BookSource(Map<String, dynamic>.from(item)));
           }
         }
       } catch (_) {
@@ -167,6 +167,28 @@ class BookSourceStore extends ChangeNotifier {
     if (idx < 0) return;
     _sources[idx] = _sources[idx].copyWith({'enabledExplore': enabled});
     await _persist();
+  }
+
+  /// Moves a source to the first position in the persisted source list.
+  Future<bool> moveTop(BookSource source) async {
+    final idx = _sources.indexWhere((s) => s.key == source.key);
+    if (idx < 0) return false;
+    if (idx == 0) return true;
+    final item = _sources.removeAt(idx);
+    _sources.insert(0, item);
+    await _persist();
+    return true;
+  }
+
+  /// Moves a source to the last position in the persisted source list.
+  Future<bool> moveBottom(BookSource source) async {
+    final idx = _sources.indexWhere((s) => s.key == source.key);
+    if (idx < 0) return false;
+    if (idx == _sources.length - 1) return true;
+    final item = _sources.removeAt(idx);
+    _sources.add(item);
+    await _persist();
+    return true;
   }
 
   String exportJson({Iterable<BookSource>? only}) {

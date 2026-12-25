@@ -99,7 +99,13 @@ void main() {
     await tester.pumpAndSettle();
 
     expect(find.byKey(const ValueKey('source-explore-screen')), findsOneWidget);
-    expect(find.text('发现 · 2 个分类'), findsOneWidget);
+    expect(find.text('发现 · 2 个分类'), findsNothing);
+    expect(
+      find.byKey(const ValueKey('source-explore-switcher')),
+      findsOneWidget,
+    );
+    expect(find.byKey(const ValueKey('source-explore-search')), findsOneWidget);
+    expect(find.text('测试书源'), findsOneWidget);
     expect(
       find.byKey(const ValueKey('source-explore-channel-频道-男频')),
       findsOneWidget,
@@ -225,4 +231,3 @@ void main() {
     expect(find.textContaining('还没有可用的发现书源'), findsOneWidget);
   });
 }
-

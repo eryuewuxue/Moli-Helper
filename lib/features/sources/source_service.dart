@@ -200,7 +200,9 @@ class SourceService {
     }
     final now = DateTime.now().millisecondsSinceEpoch;
     final title = info.name.trim().isEmpty ? item.title : info.name.trim();
-    final author = info.author.trim().isEmpty ? item.author.trim() : info.author.trim();
+    final author = info.author.trim().isEmpty
+        ? item.author.trim()
+        : info.author.trim();
     final meta = OnlineBookMeta(
       sourceUrl: source.bookSourceUrl,
       bookUrl: item.bookUrl,
@@ -209,24 +211,30 @@ class SourceService {
       kind: info.kind.trim().isEmpty ? item.kind : info.kind.trim(),
       lastChapter: info.lastChapter,
       intro: info.intro.trim().isEmpty ? item.intro : info.intro.trim(),
-      coverUrl: info.coverUrl.trim().isEmpty ? item.coverUrl : info.coverUrl.trim(),
-      wordCountText: info.wordCount.trim().isEmpty ? item.wordCount : info.wordCount.trim(),
+      coverUrl: info.coverUrl.trim().isEmpty
+          ? item.coverUrl
+          : info.coverUrl.trim(),
+      wordCountText: info.wordCount.trim().isEmpty
+          ? item.wordCount
+          : info.wordCount.trim(),
       chapterCount: toc.length,
     );
     await repository.db.transaction(() async {
-      await repository.db.into(repository.db.books).insert(
-        BooksCompanion.insert(
-          id: id,
-          title: title.isEmpty ? '未命名' : title,
-          author: Value(author.isEmpty ? '佚名' : author),
-          format: 'online',
-          fileName: source.bookSourceName,
-          totalWords: Value(parseChineseCount(meta.wordCountText)),
-          addedAt: now,
-          sourcePath: Value(item.bookUrl),
-          sourceBytes: const Value(0),
-        ),
-      );
+      await repository.db
+          .into(repository.db.books)
+          .insert(
+            BooksCompanion.insert(
+              id: id,
+              title: title.isEmpty ? '未命名' : title,
+              author: Value(author.isEmpty ? '佚名' : author),
+              format: 'online',
+              fileName: source.bookSourceName,
+              totalWords: Value(parseChineseCount(meta.wordCountText)),
+              addedAt: now,
+              sourcePath: Value(item.bookUrl),
+              sourceBytes: const Value(0),
+            ),
+          );
       final rows = <ChaptersCompanion>[];
       for (var i = 0; i < toc.length; i++) {
         rows.add(
@@ -243,26 +251,46 @@ class SourceService {
       for (var start = 0; start < rows.length; start += 200) {
         final end = (start + 200).clamp(0, rows.length);
         final chunk = rows.sublist(start, end);
-        await repository.db.batch((batch) => batch.insertAll(repository.db.chapters, chunk));
+        await repository.db.batch(
+          (batch) => batch.insertAll(repository.db.chapters, chunk),
+        );
       }
-      await repository.db.into(repository.db.appSettings).insertOnConflictUpdate(
-        AppSettingsCompanion(
-          key: Value(OnlineBookMeta.settingKey(id)),
-          value: Value(jsonEncode(meta.toJson())),
-        ),
-      );
+      await repository.db
+          .into(repository.db.appSettings)
+          .insertOnConflictUpdate(
+            AppSettingsCompanion(
+              key: Value(OnlineBookMeta.settingKey(id)),
+              value: Value(jsonEncode(meta.toJson())),
+            ),
+          );
     });
     await _tryCacheCover(id, source, meta.coverUrl);
     return id;
   }
 
-  Future<void> _tryCacheCover(String bookId, BookSource source, String coverUrl) async {
-    if (coverUrl.trim().isEmpty) return;
+  /// Fetches a remote cover with the source's headers and the same guarded
+  /// transport used by chapters. Detail pages use this for previews that are
+  /// not on the shelf yet; failures simply leave the generated cover visible.
+  Future<Uint8List?> fetchCoverBytes(BookSource source, String coverUrl) async {
+    return (await _downloadCover(source, coverUrl))?.bytes;
+  }
+
+  Future<({Uint8List bytes, String mime})?> _downloadCover(
+    BookSource source,
+    String coverUrl,
+  ) async {
+    if (coverUrl.trim().isEmpty) return null;
     try {
-      final res = await SourceHttp.request(coverUrl, headers: source.header);
+      final res = await SourceHttp.request(
+        coverUrl,
+        headers: source.header,
+        maxBytes: 4 * 1024 * 1024,
+      );
       final bytes = res.bytes;
-      if (bytes == null || bytes.length < 128 || bytes.length > 4 * 1024 * 1024) {
-        return;
+      if (bytes == null ||
+          bytes.length < 128 ||
+          bytes.length > 4 * 1024 * 1024) {
+        return null;
       }
       var mime = (res.contentType ?? '').split(';').first.trim().toLowerCase();
       if (!mime.startsWith('image/')) {
@@ -277,6 +305,22 @@ class SourceService {
           mime = 'image/jpeg';
         }
       }
+      return (bytes: bytes, mime: mime);
+    } catch (_) {
+      return null;
+    }
+  }
+
+  Future<void> _tryCacheCover(
+    String bookId,
+    BookSource source,
+    String coverUrl,
+  ) async {
+    final downloaded = await _downloadCover(source, coverUrl);
+    if (downloaded == null) return;
+    final bytes = downloaded.bytes;
+    final mime = downloaded.mime;
+    try {
       final db = repository.db;
       final assetId = await db
           .into(db.bookAssets)
@@ -322,7 +366,12 @@ class SourceService {
       ensureBytesAsset: (Uint8List data, String mimeHint) {
         final id = nextAssetId++;
         assets[id] = data;
-        return (id: id, mimeType: mimeHint.trim().isEmpty ? 'image/png' : mimeHint.trim().toLowerCase());
+        return (
+          id: id,
+          mimeType: mimeHint.trim().isEmpty
+              ? 'image/png'
+              : mimeHint.trim().toLowerCase(),
+        );
       },
     );
     if (blocks.isEmpty) {

@@ -3,6 +3,7 @@ import 'dart:typed_data';
 
 import 'package:crypto/crypto.dart' as crypto;
 
+import '../../third_party/quickjs/js_eval_result.dart';
 import '../../third_party/quickjs/quickjs_runtime2.dart';
 import 'legado_js_prelude.dart';
 
@@ -34,8 +35,24 @@ class LegadoJs {
   final String? Function() readVariable;
   final void Function(String value) writeVariable;
 
+  /// Upper bound for one guarded source operation (search, TOC, content …).
+  static const int executionTimeoutMs = 15000;
+
+  /// QuickJS heap limit. Host-side decoded objects and Dart CPU work are not
+  /// part of the JS heap, so this is a sandbox layer rather than an RPC cap.
+  static const int memoryLimitBytes = 64 * 1024 * 1024;
+  static const String _timeoutMessage =
+      '书源 JavaScript 执行超时（单次操作预算 15 秒）';
+
   QuickJsRuntime2? _rt;
   final Set<String> _boundNames = <String>{};
+
+  // Several eval() calls (one per field/chapter) share this budget while the
+  // engine is inside one public operation. Zero depth means direct callers
+  // (unit tests, host setup) keep the per-evaluation QuickJS timeout.
+  int _budgetDepth = 0;
+  int _budgetRemainingMicros = executionTimeoutMs * 1000;
+  final Stopwatch _evalWatch = Stopwatch();
 
   /// Set by `java.refreshExplore()` inside a select action: the explore URL
   /// rule should be re-evaluated so the category list reflects new state.
@@ -43,13 +60,66 @@ class LegadoJs {
 
   bool get isOpen => _rt != null;
 
+  /// Share [executionTimeoutMs] of synchronous JavaScript CPU across all
+  /// evaluations until the matching [endOperation].
+  void beginOperation() {
+    if (_budgetDepth == 0) {
+      _budgetRemainingMicros = executionTimeoutMs * 1000;
+      _rt?.setExecutionTimeout(executionTimeoutMs);
+    }
+    _budgetDepth++;
+  }
+
+  void endOperation() {
+    if (_budgetDepth == 0) return;
+    _budgetDepth--;
+    if (_budgetDepth == 0) {
+      _budgetRemainingMicros = executionTimeoutMs * 1000;
+      _rt?.setExecutionTimeout(null);
+    }
+  }
+
+  JsEvalResult _evaluate(String code) {
+    final rt = _rt!;
+    final budgeted = _budgetDepth > 0;
+    if (budgeted) {
+      if (_budgetRemainingMicros <= 0) {
+        throw LegadoJsException(_timeoutMessage);
+      }
+      // Ceiling: native timeout is measured in whole milliseconds.
+      rt.setExecutionTimeout((_budgetRemainingMicros + 999) ~/ 1000);
+    }
+    _evalWatch
+      ..reset()
+      ..start();
+    late final JsEvalResult res;
+    try {
+      res = rt.evaluate(code);
+    } finally {
+      _evalWatch.stop();
+      if (budgeted) {
+        _budgetRemainingMicros -= _evalWatch.elapsedMicroseconds;
+        if (_budgetRemainingMicros < 0) _budgetRemainingMicros = 0;
+      }
+    }
+    final interrupted = res.isError &&
+        res.stringResult.toLowerCase().contains('interrupted');
+    if (interrupted || (budgeted && _budgetRemainingMicros <= 0 && res.isError)) {
+      _budgetRemainingMicros = 0;
+      throw LegadoJsException(_timeoutMessage);
+    }
+    return res;
+  }
+
   void _open() {
     if (_rt != null) return;
-    final rt = QuickJsRuntime2(timeout: 15000);
+    final rt = QuickJsRuntime2(
+      timeout: executionTimeoutMs,
+      memoryLimit: memoryLimitBytes,
+    );
     _rt = rt;
-    final setter = rt
-        .evaluate('(name, fn) => { globalThis[name] = fn; }')
-        .rawResult;
+    final setter =
+        _evaluate('(name, fn) => { globalThis[name] = fn; }').rawResult;
     if (setter is! JSInvokable) {
       throw LegadoJsException('QuickJS 宿主函数初始化失败');
     }
@@ -87,8 +157,7 @@ class LegadoJs {
   }
 
   Map<String, dynamic>? _runRaw(String code) {
-    final rt = _rt!;
-    final res = rt.evaluate(code);
+    final res = _evaluate(code);
     if (res.isError) return {'ok': false, 'error': res.stringResult};
     return null;
   }
@@ -116,7 +185,7 @@ class LegadoJs {
     }
     _boundNames.addAll(names);
     if (buf.isNotEmpty) {
-      final r = _rt!.evaluate(buf.toString());
+      final r = _evaluate(buf.toString());
       if (r.isError) {
         throw LegadoJsException('绑定变量失败: ${r.stringResult}');
       }
@@ -132,7 +201,7 @@ class LegadoJs {
         'if (__moliV instanceof String || (typeof __moliJavaString !== "undefined" && __moliV instanceof __moliJavaString)) __moliV = String(__moliV); '
         'return JSON.stringify({ok:true, value: (__moliV === undefined ? null : __moliV)}, function(k, v){ return typeof v === "bigint" ? v.toString() : v; }); '
         '} catch (e) { return JSON.stringify({ok:false, error: String((e && e.message) || e) + "\\n" + String((e && e.stack) || "")}); } })()';
-    final res = _rt!.evaluate(wrapped);
+    final res = _evaluate(wrapped);
     if (res.isError) {
       throw LegadoJsException(res.stringResult);
     }
@@ -145,7 +214,7 @@ class LegadoJs {
       throw LegadoJsException('${decoded['error']}');
     }
     if (_rt != null) {
-      final flag = _rt!.evaluate('globalThis.__moliRefreshExplore === true');
+      final flag = _evaluate('globalThis.__moliRefreshExplore === true');
       if (flag.rawResult == true) refreshExploreRequested = true;
     }
     return (decoded as Map)['value'];

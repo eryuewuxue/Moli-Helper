@@ -4,6 +4,38 @@ import 'package:flutter/material.dart';
 
 import 'app_theme.dart' show MoliColors;
 
+// Persisted numbers are untrusted input: JSON can carry a non-finite double,
+// and `clamp` alone lets NaN through. Keep all recovery paths finite first.
+double _finiteClamp(Object? value, double fallback, double min, double max) {
+  if (value is! num) return fallback;
+  final d = value.toDouble();
+  if (!d.isFinite) return fallback;
+  return d.clamp(min, max).toDouble();
+}
+
+double? _finiteOptionalClamp(Object? value, double min, double max) {
+  if (value is! num) return null;
+  final d = value.toDouble();
+  if (!d.isFinite) return null;
+  return d.clamp(min, max).toDouble();
+}
+
+int _boundedInt(Object? value, int fallback, int min, int max) {
+  if (value is! num) return fallback;
+  final d = value.toDouble();
+  if (!d.isFinite) return fallback;
+  if (d <= min) return min;
+  if (d >= max) return max;
+  return d.floor();
+}
+
+int? _argbOrNull(Object? value) {
+  if (value is! num) return null;
+  final d = value.toDouble();
+  if (!d.isFinite || d < 0 || d > 0xFFFFFFFF) return null;
+  return d.floor();
+}
+
 /// Reading palettes stay deliberately quiet: ink, paper and mist.
 /// The default is pure white + black to match the app's monochrome identity.
 ///
@@ -25,6 +57,8 @@ class ReadingPalette {
     required this.divider,
     this.accent = MoliColors.accent,
     required this.brightness,
+    this.usesResolvedInk = false,
+    this.isTransitioning = false,
   });
 
   final String id;
@@ -43,19 +77,41 @@ class ReadingPalette {
   final Color accent;
   final Brightness brightness;
 
+  /// True when [text] and [secondary] already are the effective ink
+  /// for this palette (a resolved custom background, or a colour
+  /// animation frame). Raw light palettes leave this false so callers
+  /// keep consulting [ReaderSettings.effectiveTextColor].
+  ///
+  /// This is deliberately UI state, not a persisted setting: the
+  /// stored palette remains the three built-in light choices.
+  final bool usesResolvedInk;
+
+  /// True only for frames produced by the day/night colour animation.
+  /// [isDark] follows the target immediately; custom info colours
+  /// must wait until the animated background has reached that target.
+  final bool isTransitioning;
+
   bool get isDark => brightness == Brightness.dark;
 
-  ReadingPalette copyWith({Color? accent}) => ReadingPalette(
+  ReadingPalette copyWith({
+    Color? accent,
+    Color? text,
+    Color? secondary,
+    bool? usesResolvedInk,
+    bool? isTransitioning,
+  }) => ReadingPalette(
     id: id,
     name: name,
     description: description,
     background: background,
     surface: surface,
-    text: text,
-    secondary: secondary,
+    text: text ?? this.text,
+    secondary: secondary ?? this.secondary,
     divider: divider,
     accent: accent ?? this.accent,
     brightness: brightness,
+    usesResolvedInk: usesResolvedInk ?? this.usesResolvedInk,
+    isTransitioning: isTransitioning ?? this.isTransitioning,
   );
 }
 
@@ -402,7 +458,7 @@ class CustomReaderBackground {
       id: id,
       name: name ?? this.name,
       fileName: fileName,
-      opacity: (opacity ?? this.opacity).clamp(0.1, 1.0),
+      opacity: _finiteClamp(opacity ?? this.opacity, 0.8, 0.1, 1.0),
       textColorArgb: clearTextColor
           ? null
           : (textColorArgb ?? this.textColorArgb),
@@ -433,11 +489,9 @@ class CustomReaderBackground {
       id: id,
       name: name is String && name.isNotEmpty ? name : '自定义背景',
       fileName: fileName,
-      opacity: opacity is num ? opacity.toDouble().clamp(0.1, 1.0) : 0.8,
-      textColorArgb: textColor is num ? textColor.toInt() : null,
-      averageLuminance: raw['averageLuminance'] is num
-          ? (raw['averageLuminance'] as num).toDouble().clamp(0.0, 1.0)
-          : null,
+      opacity: _finiteClamp(opacity, 0.8, 0.1, 1.0),
+      textColorArgb: _argbOrNull(textColor),
+      averageLuminance: _finiteOptionalClamp(raw['averageLuminance'], 0.0, 1.0),
     );
   }
 
@@ -1224,6 +1278,7 @@ class ReaderSettings {
     // A custom background id that no longer has a record (deleted,
     // or a backup from a device that had it) clears itself.
     final nextBackgrounds = customBackgrounds ?? this.customBackgrounds;
+    const defaults = ReaderSettings();
     var nextBackgroundId = clearCustomBackgroundId
         ? null
         : (customBackgroundId ?? this.customBackgroundId);
@@ -1234,55 +1289,84 @@ class ReaderSettings {
     return ReaderSettings(
       paletteId: normalizePaletteId(paletteId ?? this.paletteId),
       fontId: normalizeReaderFontId(fontId ?? this.fontId),
-      fontSize: (fontSize ?? this.fontSize).clamp(minFontSize, maxFontSize),
-      lineHeight: (lineHeight ?? this.lineHeight).clamp(
+      fontSize: _finiteClamp(
+        fontSize ?? this.fontSize,
+        defaults.fontSize,
+        minFontSize,
+        maxFontSize,
+      ),
+      lineHeight: _finiteClamp(
+        lineHeight ?? this.lineHeight,
+        defaults.lineHeight,
         minLineHeight,
         maxLineHeight,
       ),
-      letterSpacing: (letterSpacing ?? this.letterSpacing).clamp(
+      letterSpacing: _finiteClamp(
+        letterSpacing ?? this.letterSpacing,
+        defaults.letterSpacing,
         minLetterSpacing,
         maxLetterSpacing,
       ),
-      paragraphSpacing: (paragraphSpacing ?? this.paragraphSpacing).clamp(
+      paragraphSpacing: _finiteClamp(
+        paragraphSpacing ?? this.paragraphSpacing,
+        defaults.paragraphSpacing,
         0.0,
         maxParagraphSpacing,
       ),
-      firstLineIndent: (firstLineIndent ?? this.firstLineIndent).clamp(0, 4),
+      firstLineIndent: _boundedInt(
+        firstLineIndent ?? this.firstLineIndent,
+        defaults.firstLineIndent,
+        0,
+        4,
+      ),
       justify: justify ?? this.justify,
       showHeader: showHeader ?? this.showHeader,
       showFooter: showFooter ?? this.showFooter,
       showDividers: nextHeaderDivider && nextFooterDivider,
       marginTop: clearMargins || clearMarginTop
           ? null
-          : (marginTop ?? this.marginTop)?.clamp(0.0, maxMargin),
+          : _finiteOptionalClamp(marginTop ?? this.marginTop, 0.0, maxMargin),
       marginBottom: clearMargins || clearMarginBottom
           ? null
-          : (marginBottom ?? this.marginBottom)?.clamp(0.0, maxMargin),
+          : _finiteOptionalClamp(
+              marginBottom ?? this.marginBottom,
+              0.0,
+              maxMargin,
+            ),
       marginLeft: clearMargins || clearMarginLeft
           ? null
-          : (marginLeft ?? this.marginLeft)?.clamp(0.0, maxMargin),
+          : _finiteOptionalClamp(marginLeft ?? this.marginLeft, 0.0, maxMargin),
       marginRight: clearMargins || clearMarginRight
           ? null
-          : (marginRight ?? this.marginRight)?.clamp(0.0, maxMargin),
+          : _finiteOptionalClamp(
+              marginRight ?? this.marginRight,
+              0.0,
+              maxMargin,
+            ),
       titleAlign:
           const ['left', 'center', 'hidden', 'right'].contains(titleAlign)
           ? titleAlign!
           : this.titleAlign,
       titleFontSize: clearTitleFontSize
           ? null
-          : (titleFontSize ?? this.titleFontSize)?.clamp(
+          : _finiteOptionalClamp(
+              titleFontSize ?? this.titleFontSize,
               minTitleFontSize,
               maxTitleFontSize,
             ),
       pageTurnMode: pageTurnMode ?? this.pageTurnMode,
       brightnessMode: brightnessMode ?? this.brightnessMode,
-      brightnessValue: (brightnessValue ?? this.brightnessValue).clamp(
+      brightnessValue: _finiteClamp(
+        brightnessValue ?? this.brightnessValue,
+        defaults.brightnessValue,
         0.0,
         1.0,
       ),
       keepScreenOn: keepScreenOn ?? this.keepScreenOn,
       volumeKeyTurn: volumeKeyTurn ?? this.volumeKeyTurn,
-      autoTurnSeconds: (autoTurnSeconds ?? this.autoTurnSeconds).clamp(
+      autoTurnSeconds: _boundedInt(
+        autoTurnSeconds ?? this.autoTurnSeconds,
+        defaults.autoTurnSeconds,
         0,
         maxAutoTurnSeconds,
       ),
@@ -1294,46 +1378,69 @@ class ReaderSettings {
       customBackgroundId: nextBackgroundId,
       showHeaderDivider: nextHeaderDivider,
       showFooterDivider: nextFooterDivider,
-      headerMarginTop: (headerMarginTop ?? this.headerMarginTop).clamp(
+      headerMarginTop: _finiteClamp(
+        headerMarginTop ?? this.headerMarginTop,
+        defaults.headerMarginTop,
         0.0,
         maxMargin,
       ),
-      headerMarginBottom: (headerMarginBottom ?? this.headerMarginBottom).clamp(
+      headerMarginBottom: _finiteClamp(
+        headerMarginBottom ?? this.headerMarginBottom,
+        defaults.headerMarginBottom,
         0.0,
         maxMargin,
       ),
       headerMarginLeft: clearHeaderSideMargins || clearHeaderMarginLeft
           ? null
-          : (headerMarginLeft ?? this.headerMarginLeft)?.clamp(0.0, maxMargin),
-      headerMarginRight: clearHeaderSideMargins || clearHeaderMarginRight
-          ? null
-          : (headerMarginRight ?? this.headerMarginRight)?.clamp(
+          : _finiteOptionalClamp(
+              headerMarginLeft ?? this.headerMarginLeft,
               0.0,
               maxMargin,
             ),
-      footerMarginTop: (footerMarginTop ?? this.footerMarginTop).clamp(
+      headerMarginRight: clearHeaderSideMargins || clearHeaderMarginRight
+          ? null
+          : _finiteOptionalClamp(
+              headerMarginRight ?? this.headerMarginRight,
+              0.0,
+              maxMargin,
+            ),
+      footerMarginTop: _finiteClamp(
+        footerMarginTop ?? this.footerMarginTop,
+        defaults.footerMarginTop,
         0.0,
         maxMargin,
       ),
-      footerMarginBottom: (footerMarginBottom ?? this.footerMarginBottom).clamp(
+      footerMarginBottom: _finiteClamp(
+        footerMarginBottom ?? this.footerMarginBottom,
+        defaults.footerMarginBottom,
         0.0,
         maxMargin,
       ),
       footerMarginLeft: clearFooterSideMargins || clearFooterMarginLeft
           ? null
-          : (footerMarginLeft ?? this.footerMarginLeft)?.clamp(0.0, maxMargin),
+          : _finiteOptionalClamp(
+              footerMarginLeft ?? this.footerMarginLeft,
+              0.0,
+              maxMargin,
+            ),
       footerMarginRight: clearFooterSideMargins || clearFooterMarginRight
           ? null
-          : (footerMarginRight ?? this.footerMarginRight)?.clamp(
+          : _finiteOptionalClamp(
+              footerMarginRight ?? this.footerMarginRight,
               0.0,
               maxMargin,
             ),
       titleMarginTop: clearTitleMargins || clearTitleMarginTop
           ? null
-          : (titleMarginTop ?? this.titleMarginTop)?.clamp(0.0, maxTitleMargin),
+          : _finiteOptionalClamp(
+              titleMarginTop ?? this.titleMarginTop,
+              0.0,
+              maxTitleMargin,
+            ),
       titleMarginBottom: clearTitleMargins || clearTitleMarginBottom
           ? null
-          : (titleMarginBottom ?? this.titleMarginBottom)?.clamp(
+          : _finiteOptionalClamp(
+              titleMarginBottom ?? this.titleMarginBottom,
               0.0,
               maxTitleMargin,
             ),
@@ -1343,20 +1450,24 @@ class ReaderSettings {
       footerLeft: footerLeft ?? this.footerLeft,
       footerCenter: footerCenter ?? this.footerCenter,
       footerRight: footerRight ?? this.footerRight,
-      headerFontSize: (headerFontSize ?? this.headerFontSize).clamp(
+      headerFontSize: _finiteClamp(
+        headerFontSize ?? this.headerFontSize,
+        defaults.headerFontSize,
         minInfoFontSize,
         maxInfoFontSize,
       ),
-      footerFontSize: (footerFontSize ?? this.footerFontSize).clamp(
+      footerFontSize: _finiteClamp(
+        footerFontSize ?? this.footerFontSize,
+        defaults.footerFontSize,
         minInfoFontSize,
         maxInfoFontSize,
       ),
       infoTextColorArgb: clearInfoTextColor
           ? null
-          : (infoTextColorArgb ?? this.infoTextColorArgb),
+          : _argbOrNull(infoTextColorArgb ?? this.infoTextColorArgb),
       infoDividerColorArgb: clearInfoDividerColor
           ? null
-          : (infoDividerColorArgb ?? this.infoDividerColorArgb),
+          : _argbOrNull(infoDividerColorArgb ?? this.infoDividerColorArgb),
       tocDescending: tocDescending ?? this.tocDescending,
     );
   }
@@ -1421,9 +1532,17 @@ class ReaderSettings {
   factory ReaderSettings.fromJson(Map<String, dynamic> json) {
     const defaults = ReaderSettings();
     final legacy = json['_v'] == null;
-    double? numOrNull(Object? v) => v is num ? v.toDouble() : null;
-    double numOr(Object? v, double fallback) =>
-        v is num ? v.toDouble() : fallback;
+    double? numOrNull(Object? v) {
+      if (v is! num) return null;
+      final d = v.toDouble();
+      return d.isFinite ? d : null;
+    }
+
+    double numOr(Object? v, double fallback) {
+      final d = numOrNull(v);
+      return d ?? fallback;
+    }
+
     bool boolOr(Object? v, bool fallback) => v is bool ? v : fallback;
     String stringOr(Object? v, String fallback) => v is String ? v : fallback;
     // Pre-1.0.10 backups only carry the combined divider switch;
@@ -1456,9 +1575,12 @@ class ReaderSettings {
       paragraphSpacing: legacy
           ? defaults.paragraphSpacing
           : numOr(json['paragraphSpacing'], defaults.paragraphSpacing),
-      firstLineIndent: json['firstLineIndent'] is num
-          ? (json['firstLineIndent'] as num).toInt()
-          : defaults.firstLineIndent,
+      firstLineIndent: _boundedInt(
+        json['firstLineIndent'],
+        defaults.firstLineIndent,
+        0,
+        4,
+      ),
       justify: boolOr(json['justify'], defaults.justify),
       showHeader: boolOr(json['showHeader'], defaults.showHeader),
       showFooter: boolOr(json['showFooter'], defaults.showFooter),
@@ -1493,9 +1615,12 @@ class ReaderSettings {
       brightnessValue: numOr(json['brightnessValue'], defaults.brightnessValue),
       keepScreenOn: boolOr(json['keepScreenOn'], defaults.keepScreenOn),
       volumeKeyTurn: boolOr(json['volumeKeyTurn'], defaults.volumeKeyTurn),
-      autoTurnSeconds: json['autoTurnSeconds'] is num
-          ? (json['autoTurnSeconds'] as num).toInt()
-          : defaults.autoTurnSeconds,
+      autoTurnSeconds: _boundedInt(
+        json['autoTurnSeconds'],
+        defaults.autoTurnSeconds,
+        0,
+        maxAutoTurnSeconds,
+      ),
       sleepTimerMinutes: 0,
       fontWeightMode: ReaderFontWeightMode.fromId(
         json['fontWeightMode'] is String
@@ -1538,12 +1663,8 @@ class ReaderSettings {
       footerRight: stringOr(json['footerRight'], defaults.footerRight),
       headerFontSize: numOr(json['headerFontSize'], defaults.headerFontSize),
       footerFontSize: numOr(json['footerFontSize'], defaults.footerFontSize),
-      infoTextColorArgb: json['infoTextColorArgb'] is num
-          ? (json['infoTextColorArgb'] as num).toInt()
-          : null,
-      infoDividerColorArgb: json['infoDividerColorArgb'] is num
-          ? (json['infoDividerColorArgb'] as num).toInt()
-          : null,
+      infoTextColorArgb: _argbOrNull(json['infoTextColorArgb']),
+      infoDividerColorArgb: _argbOrNull(json['infoDividerColorArgb']),
       tocDescending: boolOr(json['tocDescending'], defaults.tocDescending),
     ).copyWith();
   }

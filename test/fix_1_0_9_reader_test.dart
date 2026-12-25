@@ -60,7 +60,7 @@ void main() {
 
     test('squeezed span measures narrower than unsqueezed text', () {
       final styles = ReaderStyles(
-        settings: const ReaderSettings(letterSpacing: 0),
+        settings: const ReaderSettings(letterSpacing: 0, firstLineIndent: 0),
         palette: readingPalettes.first,
       );
       double widthOf(String text) {

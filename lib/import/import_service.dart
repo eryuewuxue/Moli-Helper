@@ -381,6 +381,12 @@ class ImportService {
   /// leaves exactly that). An eager book is broken when it has no
   /// chapter rows at all.
   Future<String?> brokenReasonOf(Book book) async {
+    // Online books store their remote URL in sourcePath and fetch chapter
+    // content on demand. Treating that URL as a local file marks every
+    // online book as broken (and the full reconcile pass deletes those
+    // rows). Remote failures have their own retry UI; they are not a
+    // reason to destroy the shelf record.
+    if (book.format == 'online') return null;
     final sourcePath = book.sourcePath;
     if (sourcePath != null) {
       if (sourceAccess.isExternalReference(sourcePath)) {
@@ -452,7 +458,9 @@ class ImportService {
     for (final item in shelf) {
       final book = item.book;
       final sourcePath = book.sourcePath;
-      if (sourcePath != null && !sourceAccess.isExternalReference(sourcePath)) {
+      if (book.format != 'online' &&
+          sourcePath != null &&
+          !sourceAccess.isExternalReference(sourcePath)) {
         referenced.add(File(sourcePath).absolute.path);
       }
       final reason = await brokenReasonOf(book);

@@ -5,6 +5,17 @@ import 'dart:typed_data';
 
 import 'package:fast_gbk/fast_gbk.dart';
 
+import 'source_cookie_jar.dart';
+import 'source_network_guard.dart';
+
+export 'source_cookie_jar.dart' show SourceCookieJar;
+export 'source_network_guard.dart'
+    show
+        SourceConnector,
+        SourceHostResolver,
+        SourceNetworkBlocked,
+        SourceNetworkGuard;
+
 /// Raised for any transport-level failure (DNS, timeout, TLS, HTTP status).
 class SourceHttpException implements Exception {
   SourceHttpException(this.message);
@@ -22,6 +33,7 @@ class SourceHttpResult {
     this.contentType,
   });
 
+  /// The final URL after following redirects.
   final String url;
   final int statusCode;
   final String body;
@@ -32,53 +44,86 @@ class SourceHttpResult {
 }
 
 /// Minimal HTTP client for book sources (dart:io only — no extra package).
-/// Carries source headers, a simple in-memory cookie jar and charset
-/// detection (UTF-8 by default, GBK for legacy Chinese sites).
+/// Carries source headers, a cookie jar and charset detection (UTF-8 by default,
+/// GBK for legacy Chinese sites).
+///
+/// Every request is bounded by one overall [request] timeout and a response
+/// byte cap. Redirects are followed manually so each hop is revalidated by
+/// [networkGuard], cookies are stored for the hop that set them, downgrades and
+/// cross-origin credential forwarding are blocked.
 class SourceHttp {
   SourceHttp._();
+
+  static const int defaultMaxResponseBytes = 8 * 1024 * 1024;
+  static const int maxRedirects = 5;
+
+  /// Reassignable for tests (for example a resolver that permits a loopback
+  /// fixture server). Production uses system DNS and rejects non-public IPs.
+  static SourceNetworkGuard networkGuard = SourceNetworkGuard();
+
+  static final SourceCookieJar cookieJar = SourceCookieJar();
+
+  static String _directProxy(Uri uri) => 'DIRECT';
+
+  static Future<ConnectionTask<Socket>> _openConnection(
+    Uri uri,
+    String? proxyHost,
+    int? proxyPort,
+  ) => networkGuard.connect(uri);
 
   static final HttpClient _client = HttpClient()
     ..connectionTimeout = const Duration(seconds: 15)
     ..idleTimeout = const Duration(seconds: 10)
-    ..autoUncompress = true;
-
-  static final Map<String, String> _cookies = <String, String>{};
+    ..autoUncompress = true
+    ..findProxy = _directProxy
+    ..connectionFactory = _openConnection;
 
   static const Map<String, String> _defaultHeaders = <String, String>{
     'accept-language': 'zh-CN,zh;q=0.9,en;q=0.5',
   };
 
-  static String _cookieFor(Uri uri) {
-    final parts = <String>[];
-    final host = uri.host;
-    for (final entry in _cookies.entries) {
-      if (host.endsWith(entry.key) || entry.key.endsWith(host)) {
-        parts.add(entry.value);
-      }
-    }
-    return parts.join('; ');
+  static const Set<int> _redirectStatuses = <int>{301, 302, 303, 307, 308};
+
+  static const Set<String> _managedRequestHeaders = <String>{
+    'content-length',
+    'transfer-encoding',
+    'connection',
+    'proxy-connection',
+  };
+
+  static const Set<String> _sensitiveHeaders = <String>{
+    'authorization',
+    'proxy-authorization',
+    'cookie',
+    'host',
+  };
+
+  static const Set<String> _entityHeaders = <String>{
+    'content-type',
+    'content-length',
+    'transfer-encoding',
+    'content-encoding',
+  };
+
+  static Map<String, String> _withoutHeaders(
+    Map<String, String> headers,
+    Set<String> names,
+  ) {
+    return <String, String>{
+      for (final entry in headers.entries)
+        if (!names.contains(entry.key.toLowerCase())) entry.key: entry.value,
+    };
   }
 
-  static void _storeCookies(Uri uri, HttpHeaders headers) {
-    final setCookie = headers['set-cookie'];
-    if (setCookie == null || setCookie.isEmpty) return;
-    for (final raw in setCookie) {
-      final first = raw.split(';').first.trim();
-      final eq = first.indexOf('=');
-      if (eq <= 0) continue;
-      final name = first.substring(0, eq).trim();
-      final value = first.substring(eq + 1).trim();
-      final existing = _cookies[uri.host];
-      final map = <String, String>{};
-      if (existing != null && existing.isNotEmpty) {
-        for (final pair in existing.split('; ')) {
-          final i = pair.indexOf('=');
-          if (i > 0) map[pair.substring(0, i)] = pair.substring(i + 1);
-        }
-      }
-      map[name] = value;
-      _cookies[uri.host] = map.entries.map((e) => '${e.key}=${e.value}').join('; ');
+  static String _origin(Uri uri) =>
+      '${uri.scheme.toLowerCase()}://${uri.host.toLowerCase()}:${uri.port}';
+
+  static Duration _remaining(Stopwatch watch, Duration total) {
+    final left = total - watch.elapsed;
+    if (left <= Duration.zero) {
+      throw TimeoutException('book source request exceeded its total deadline');
     }
+    return left;
   }
 
   static String _decode(List<int> bytes, String? contentType) {
@@ -104,7 +149,55 @@ class SourceHttp {
     }
   }
 
+  /// Reads a response body against one fixed deadline and a hard byte cap.
+  /// Unlike `Stream.timeout`, the timer is not reset by each arriving chunk.
+  static Future<Uint8List> _readBody(
+    HttpClientResponse response,
+    Duration limit,
+    int maxBytes,
+  ) {
+    final completer = Completer<Uint8List>();
+    final builder = BytesBuilder(copy: false);
+    late final StreamSubscription<List<int>> subscription;
+    Timer? timer;
+    var settled = false;
+
+    void fail(Object error, [StackTrace? stackTrace]) {
+      if (settled) return;
+      settled = true;
+      timer?.cancel();
+      unawaited(subscription.cancel());
+      if (!completer.isCompleted) completer.completeError(error, stackTrace);
+    }
+
+    timer = Timer(limit, () {
+      fail(TimeoutException('book source response exceeded its overall deadline'));
+    });
+    subscription = response.listen(
+      (chunk) {
+        if (settled) return;
+        if (builder.length + chunk.length > maxBytes) {
+          fail(SourceHttpException('书源响应内容过大（上限 $maxBytes 字节）'));
+          return;
+        }
+        builder.add(chunk);
+      },
+      onError: (Object error, StackTrace stackTrace) => fail(error, stackTrace),
+      onDone: () {
+        if (settled) return;
+        settled = true;
+        timer?.cancel();
+        completer.complete(builder.takeBytes());
+      },
+      cancelOnError: true,
+    );
+    return completer.future;
+  }
+
   /// Sends one request. [headers] come from the source's `header` JSON.
+  ///
+  /// [timeout] is the total budget for DNS, connect, TLS, redirects and reading
+  /// the whole body. [maxBytes] bounds the decoded body of every response hop.
   static Future<SourceHttpResult> request(
     String url, {
     String method = 'GET',
@@ -112,6 +205,7 @@ class SourceHttp {
     Map<String, String> headers = const <String, String>{},
     String? charset,
     Duration timeout = const Duration(seconds: 25),
+    int maxBytes = defaultMaxResponseBytes,
   }) async {
     Uri uri;
     try {
@@ -122,41 +216,120 @@ class SourceHttp {
     if (uri.scheme != 'http' && uri.scheme != 'https') {
       throw SourceHttpException('不支持的网址：$url');
     }
+    if (maxBytes <= 0) {
+      throw ArgumentError.value(maxBytes, 'maxBytes', 'must be positive');
+    }
+    final watch = Stopwatch()..start();
+    var currentUri = uri;
+    var currentMethod = method.toUpperCase();
+    String? currentBody = body;
+    var carriedHeaders = Map<String, String>.from(headers);
+    var redirects = 0;
     try {
-      final req = await _client.openUrl(method.toUpperCase(), uri).timeout(timeout);
-      req.followRedirects = true;
-      req.maxRedirects = 5;
-      final h = <String, String>{..._defaultHeaders};
-      h.addAll(headers);
-      final cookie = _cookieFor(uri);
-      if (cookie.isNotEmpty) h['cookie'] = cookie;
-      h.forEach((k, v) => req.headers.set(k, v));
-      if (body != null) {
-        final bytes = _encodeBody(body, charset);
-        req.headers.contentLength = bytes.length;
-        req.add(bytes);
+      while (true) {
+        final encodedBody = currentBody == null ? null : _encodeBody(currentBody, charset);
+        final h = <String, String>{..._defaultHeaders};
+        String? explicitCookie;
+        carriedHeaders.forEach((key, value) {
+          final lower = key.toLowerCase();
+          if (_managedRequestHeaders.contains(lower)) return;
+          if (lower == 'cookie') {
+            explicitCookie = value;
+            return;
+          }
+          h[key] = value;
+        });
+        final jarCookie = cookieJar.headerFor(currentUri);
+        final cookieParts = <String>[
+          if (explicitCookie != null && explicitCookie!.trim().isNotEmpty) explicitCookie!.trim(),
+          if (jarCookie.isNotEmpty) jarCookie,
+        ];
+        if (cookieParts.isNotEmpty) h['cookie'] = cookieParts.join('; ');
+
+        final req = await _client
+            .openUrl(currentMethod, currentUri)
+            .timeout(_remaining(watch, timeout));
+        req.followRedirects = false;
+        req.maxRedirects = 0;
+        h.forEach((key, value) => req.headers.set(key, value));
+        if (encodedBody != null) {
+          req.headers.contentLength = encodedBody.length;
+          req.add(encodedBody);
+        }
+        HttpClientResponse res;
+        try {
+          res = await req.close().timeout(_remaining(watch, timeout));
+        } on TimeoutException {
+          // Do not leave a timed-out request holding a socket or continuing to
+          // download in the background.
+          req.abort();
+          rethrow;
+        }
+
+        // Store cookies for the URI that actually produced this response, before
+        // following any redirect (a redirect response may set cookies too).
+        final setCookies = res.headers['set-cookie'];
+        if (setCookies != null && setCookies.isNotEmpty) {
+          cookieJar.store(currentUri, setCookies);
+        }
+        final bytes = await _readBody(
+          res,
+          _remaining(watch, timeout),
+          maxBytes,
+        );
+        final status = res.statusCode;
+        final location = res.headers.value(HttpHeaders.locationHeader);
+
+        if (_redirectStatuses.contains(status) && location != null) {
+          if (redirects >= maxRedirects) {
+            throw SourceHttpException('网页重定向次数过多');
+          }
+          Uri next;
+          try {
+            next = currentUri.resolve(location.trim());
+          } catch (_) {
+            throw SourceHttpException('网页重定向地址格式不正确');
+          }
+          if (next.scheme != 'http' && next.scheme != 'https') {
+            throw SourceHttpException('出于安全考虑，不跟随到不支持的网址协议');
+          }
+          if (currentUri.scheme == 'https' && next.scheme == 'http') {
+            throw SourceHttpException('出于安全考虑，不跟随 HTTPS 到 HTTP 的重定向');
+          }
+          if (_origin(currentUri) != _origin(next)) {
+            // Never forward credentials to a different scheme/host/port.
+            carriedHeaders = _withoutHeaders(carriedHeaders, _sensitiveHeaders);
+          }
+          final switchToGet =
+              (status == 303 && currentMethod != 'HEAD') ||
+              ((status == 301 || status == 302) && currentMethod == 'POST');
+          if (switchToGet) {
+            currentMethod = 'GET';
+            currentBody = null;
+            carriedHeaders = _withoutHeaders(carriedHeaders, _entityHeaders);
+          }
+          currentUri = next;
+          redirects++;
+          continue;
+        }
+
+        if (status < 200 || status >= 300) {
+          throw SourceHttpException('书源接口返回 $status');
+        }
+        final contentType = res.headers.value(HttpHeaders.contentTypeHeader);
+        final text = _decode(bytes, contentType);
+        return SourceHttpResult(
+          url: currentUri.toString(),
+          statusCode: status,
+          body: text,
+          bytes: bytes,
+          contentType: contentType,
+        );
       }
-      final res = await req.close().timeout(timeout);
-      _storeCookies(uri, res.headers);
-      final builder = BytesBuilder(copy: false);
-      await for (final chunk in res.timeout(timeout)) {
-        builder.add(chunk);
-      }
-      final bytes = builder.takeBytes();
-      final contentType = res.headers.value(HttpHeaders.contentTypeHeader);
-      final text = _decode(bytes, contentType);
-      if (res.statusCode < 200 || res.statusCode >= 300) {
-        throw SourceHttpException('书源接口返回 ${res.statusCode}');
-      }
-      return SourceHttpResult(
-        url: uri.toString(),
-        statusCode: res.statusCode,
-        body: text,
-        bytes: bytes,
-        contentType: contentType,
-      );
     } on SourceHttpException {
       rethrow;
+    } on SourceNetworkBlocked catch (e) {
+      throw SourceHttpException(e.message);
     } on TimeoutException {
       throw SourceHttpException('网络请求超时，请检查网络后重试');
     } on HandshakeException {

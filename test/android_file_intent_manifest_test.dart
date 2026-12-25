@@ -85,6 +85,16 @@ void main() {
     expect(manifest, isNot(contains('android:mimeType="*/*"')));
   });
 
+  test('external opens stay in Moli own task instead of caller task', () {
+    expect(manifest, contains('android:launchMode="singleTask"'));
+    expect(
+      manifest,
+      contains('android:taskAffinity="com.moli.reader.moli_reader"'),
+    );
+    expect(manifest, isNot(contains('android:launchMode="singleTop"')));
+    expect(manifest, isNot(contains('android:taskAffinity=""')));
+  });
+
   test('native MIME fallback keeps new formats instead of turning them into TXT', () {
     final native = File(
       'android/app/src/main/kotlin/com/moli/reader/moli_reader/MainActivity.kt',

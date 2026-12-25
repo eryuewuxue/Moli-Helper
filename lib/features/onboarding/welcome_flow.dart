@@ -6,11 +6,13 @@ import '../../core/app_theme.dart';
 import '../../widgets/floating_button.dart';
 import '../../widgets/moli_mark.dart';
 import 'legal_documents.dart';
+import 'startup_permissions.dart';
 
 /// 首次启动欢迎 / 初始化流程。
 ///
 /// 页面顺序：① 欢迎（茉莉结契，愿君莫离）→ ② 隐私协议 → ③ 免责声明，
-/// 在最后一页点击「同意并开始阅读」后由 [OnboardingGate] 持久化标记并进入书架。
+/// 在最后一页点击「同意并开始阅读」后申请所需权限、持久化标记并进入书架；
+/// 权限被拒绝或系统通道不可用都不会阻断进入。
 /// 「跳过」直接前往最后一页确认同意，不绕过同意本身。
 ///
 /// 三页由一条连续的茉莉蓝贝塞尔曲线贯穿：曲线控制点按每页一组关键帧，
@@ -29,11 +31,15 @@ class OnboardingGate extends StatefulWidget {
     required this.isCompleted,
     required this.markCompleted,
     required this.child,
+    this.requestPermissions,
   });
 
   final Future<bool> Function() isCompleted;
   final Future<void> Function() markCompleted;
   final Widget child;
+
+  /// Optional test seam; defaults to the Android startup-permission bridge.
+  final Future<void> Function()? requestPermissions;
 
   @override
   State<OnboardingGate> createState() => _OnboardingGateState();
@@ -70,6 +76,14 @@ class _OnboardingGateState extends State<OnboardingGate> {
   }
 
   Future<void> _agree() async {
+    // Ask after the explicit tap on the final welcome button and before
+    // switching to the shelf. The permission request completes for both
+    // allow and deny, and failing to show it never traps the reader here.
+    try {
+      await (widget.requestPermissions ?? requestStartupPermissions)();
+    } catch (_) {
+      // Missing/unsupported permission UI must not block onboarding.
+    }
     try {
       await widget.markCompleted();
     } catch (_) {

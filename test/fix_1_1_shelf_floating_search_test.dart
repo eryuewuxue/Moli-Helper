@@ -134,26 +134,26 @@ void main() {
   const floatingKey = ValueKey('shelf-floating-search');
   const fabKey = ValueKey('shelf-import-button');
 
-  testWidgets('上滑后浮动搜索出现在 + 上方，点击进入搜索，回顶收起', (tester) async {
+  testWidgets('搜索固定在 + 上方：顶部也常显，点击进入搜索，滚动不影响位置', (tester) async {
     await seedBooks(12);
     await pumpShelf(tester);
 
     final floating = find.byKey(floatingKey);
-    expect(floating, findsNothing, reason: '未滚动时不应常显浮动搜索');
-    expect(find.byTooltip('搜索'), findsOneWidget, reason: '顶部原有搜索按钮保留');
-    expect(find.byTooltip('搜索（浮动）'), findsNothing);
+    expect(floating, findsOneWidget, reason: '搜索应固定在悬浮位置，不再等上滑才出现');
+    expect(find.byTooltip('书架工具'), findsOneWidget, reason: '顶部保留书架工具即可');
 
     final position = shelfPosition(tester);
     expect(position.maxScrollExtent, greaterThan(400));
+    final atTop = tester.getRect(floating);
 
     await tester.drag(find.byType(CustomScrollView), const Offset(0, -400));
     await tester.pumpAndSettle();
     expect(position.pixels, greaterThan(120));
     expect(floating, findsOneWidget);
-    expect(find.byTooltip('搜索（浮动）'), findsOneWidget);
 
     final floatingRect = tester.getRect(floating);
     final fabRect = tester.getRect(find.byKey(fabKey));
+    expect(floatingRect, atTop, reason: '滚动时仍在原悬浮位置');
     expect(floatingRect.width, 48);
     expect(floatingRect.height, 48);
     expect(floatingRect.center.dx, closeTo(fabRect.center.dx, 0.5));
@@ -166,17 +166,17 @@ void main() {
 
     Navigator.of(tester.element(find.byType(ShelfSearchScreen))).pop();
     await tester.pumpAndSettle();
-    expect(floating, findsOneWidget, reason: '返回书架仍停在中段滚动位，浮动搜索仍在');
+    expect(floating, findsOneWidget, reason: '返回后仍停在中段滚动位，搜索仍在');
 
     await tester.drag(find.byType(CustomScrollView), const Offset(0, 1200));
     await tester.pumpAndSettle();
     expect(position.pixels, 0);
-    expect(floating, findsNothing, reason: '回到顶部后浮动搜索收起');
-    expect(find.byTooltip('搜索'), findsOneWidget);
+    expect(floating, findsOneWidget, reason: '回到顶部搜索也不收起');
+    expect(tester.getRect(floating), atTop);
     expect(tester.takeException(), isNull);
   });
 
-  testWidgets('浮动搜索有迟滞：越过显示阈值才出现，回到顶部附近才收起', (tester) async {
+  testWidgets('搜索没有旧迟滞：任意滚动位置都可见', (tester) async {
     await seedBooks(12);
     await pumpShelf(tester);
     final floating = find.byKey(floatingKey);
@@ -184,7 +184,7 @@ void main() {
 
     position.jumpTo(110);
     await tester.pumpAndSettle();
-    expect(floating, findsNothing);
+    expect(floating, findsOneWidget);
 
     position.jumpTo(130);
     await tester.pumpAndSettle();
@@ -192,11 +192,11 @@ void main() {
 
     position.jumpTo(100);
     await tester.pumpAndSettle();
-    expect(floating, findsOneWidget, reason: '130 出现后，100 仍在收起阈值之上，不闪烁');
+    expect(floating, findsOneWidget);
 
     position.jumpTo(80);
     await tester.pumpAndSettle();
-    expect(floating, findsNothing);
+    expect(floating, findsOneWidget);
     expect(tester.takeException(), isNull);
   });
 

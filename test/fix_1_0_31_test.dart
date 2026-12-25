@@ -112,7 +112,7 @@ void main() {
     expect(src, contains("'layout-v12'"));
     final settings = File('lib/features/library/settings_screen.dart')
         .readAsStringSync();
-    expect(settings, contains("title: '日志'"));
+    expect(settings, contains("title: '复制诊断日志'"));
     expect(settings, contains('MoliDiagRing.export()'));
   });
 

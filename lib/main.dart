@@ -6,6 +6,7 @@ import 'package:provider/provider.dart';
 import 'app.dart';
 import 'core/app_theme.dart';
 import 'data/database.dart';
+import 'data/full_backup.dart';
 import 'data/library_repository.dart';
 import 'features/library/library_controller.dart';
 import 'features/library/search_history.dart';
@@ -43,6 +44,12 @@ Future<void> main() async {
     return;
   } catch (_) {
     // Handled downstream (shelf load error + retry).
+  }
+  try {
+    // Finish or roll back a full-backup restore that was killed midway.
+    await FullBackupService(repository).recoverInterruptedRestore();
+  } catch (error) {
+    debugPrint('[full-backup] interrupted restore recovery deferred: $error');
   }
   final controller = LibraryController(
     repository: repository,

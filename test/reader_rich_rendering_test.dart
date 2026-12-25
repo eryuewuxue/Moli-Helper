@@ -24,9 +24,10 @@ const _png1x1 =
 ReaderStyles _styles({
   bool dark = false,
   Map<String, String?> fonts = const {},
+  int firstLineIndent = 2,
 }) {
   return ReaderStyles(
-    settings: const ReaderSettings(),
+    settings: ReaderSettings(firstLineIndent: firstLineIndent),
     // 1.0.10: 墨夜 ('ink') palette deleted; night reading palette
     // comes from the semantic dark colours via readerPaletteFor.
     palette: dark
@@ -167,7 +168,8 @@ void main() {
           ),
         ],
       );
-      final built = _styles().buildSpan(block, 0, text.length);
+      final built = _styles(firstLineIndent: 0)
+          .buildSpan(block, 0, text.length);
       expect(_widgetSpans(built.span), hasLength(2));
       // Display collapses each widget run to one placeholder; mapping
       // returns block offsets so pagination anchors stay exact.
@@ -269,8 +271,14 @@ void main() {
       expect(styles.buildSpan(centered, 0, 2).plainText, '居中');
       const indented = ContentBlock.paragraph('缩进', firstLineIndentEm: 1.5);
       expect(styles.buildSpan(indented, 0, 2).plainText, '\uFFFC缩进');
-      const noIndent = ContentBlock.paragraph('无缩进', firstLineIndentEm: 0);
-      expect(styles.buildSpan(noIndent, 0, 3).plainText, '无缩进');
+      // A book's explicit text-indent:0 no longer removes the reader's
+      // body-paragraph indent: the first line always gets one measured gap.
+      const sourceZero = ContentBlock.paragraph(
+        '显式零',
+        firstLineIndentEm: 0,
+        align: ContentTextAlign.justify,
+      );
+      expect(styles.buildSpan(sourceZero, 0, 3).plainText, '\uFFFC显式零');
       const rtl = ContentBlock.paragraph(
         'مرحبا',
         rtl: true,

@@ -75,6 +75,7 @@ class _DartObject extends JSRef implements JSRefLeakable {
     _ctx = null;
     _obj = null;
     if (ctx == null) return;
+    markDestroyed();
     runtimeOpaques[jsGetRuntime(ctx)]?.removeRef(this);
     if (obj is JSRef) obj.free();
   }
@@ -135,6 +136,7 @@ class _JSObject extends JSRef {
     _val = null;
     _ctx = null;
     if (ctx == null || val == null) return;
+    markDestroyed();
     final rt = jsGetRuntime(ctx);
     runtimeOpaques[rt]?.removeRef(this);
     jsFreeValue(ctx, val);

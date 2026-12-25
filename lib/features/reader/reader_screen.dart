@@ -6,7 +6,7 @@ import 'dart:ui' as ui;
 import 'package:flutter/foundation.dart' show listEquals;
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
-import 'package:flutter/scheduler.dart' show SchedulerPhase;
+import 'package:flutter/scheduler.dart' show SchedulerBinding, SchedulerPhase;
 import 'package:flutter/semantics.dart' show CustomSemanticsAction;
 import 'package:flutter/rendering.dart' show RenderRepaintBoundary;
 import 'package:flutter/services.dart';
@@ -50,6 +50,169 @@ import 'text_selection.dart';
 import 'tts_screen.dart';
 import '../../widgets/moli_page_route.dart';
 export 'reader_menu_preferences.dart';
+
+// Persisted pagination is only a cache: decoded numbers are bounded before
+// they become indices, doubles or geometry. Actual chapter bounds are checked
+// again when a restored entry is first used.
+const double _persistedGeometryLimit = 1000000000;
+
+int? _persistedInt(Object? value, int min, int max) {
+  if (value is! num) return null;
+  final d = value.toDouble();
+  if (!d.isFinite || d < min || d > max || d != d.truncateToDouble()) {
+    return null;
+  }
+  return d.toInt();
+}
+
+double? _persistedDouble(
+  Object? value, {
+  double min = 0,
+  double max = _persistedGeometryLimit,
+}) {
+  if (value is! num) return null;
+  final d = value.toDouble();
+  if (!d.isFinite || d < min || d > max) return null;
+  return d;
+}
+
+PageFragment? _decodePersistedFragment(Object? raw) {
+  if (raw is! List || raw.length < 13) return null;
+  final blockIndex = _persistedInt(raw[0], 0, 0x7fffffff);
+  final typeIndex = _persistedInt(raw[1], 0, BlockType.values.length - 1);
+  final start = _persistedInt(raw[2], 0, 0x7fffffff);
+  final end = _persistedInt(raw[3], 0, 0x7fffffff);
+  final leadingGap = _persistedDouble(raw[4]);
+  final trailingGap = _persistedDouble(raw[5]);
+  final height = _persistedDouble(raw[6]);
+  final boxTop = _persistedInt(raw[7], 0, 1);
+  final boxBottom = _persistedInt(raw[8], 0, 1);
+  final tableRowStart = _persistedInt(raw[9], 0, 0x7fffffff);
+  final tableRowEnd = _persistedInt(raw[10], 0, 0x7fffffff);
+  final sliceOffset = _persistedDouble(raw[11]);
+  final sliceContentHeight = _persistedDouble(raw[12]);
+  final entireTable = raw.length > 13 ? _persistedInt(raw[13], 0, 1) : 0;
+  final tableFontShrink = raw.length > 14
+      ? _persistedDouble(raw[14], max: 100)
+      : 0.0;
+  final tableFitScale = raw.length > 15
+      ? _persistedDouble(raw[15], min: 1e-6, max: 100)
+      : 1.0;
+  final tableCanvasWidth = raw.length > 16 ? _persistedDouble(raw[16]) : 0.0;
+  if (blockIndex == null ||
+      typeIndex == null ||
+      start == null ||
+      end == null ||
+      leadingGap == null ||
+      trailingGap == null ||
+      height == null ||
+      boxTop == null ||
+      boxBottom == null ||
+      tableRowStart == null ||
+      tableRowEnd == null ||
+      sliceOffset == null ||
+      sliceContentHeight == null ||
+      entireTable == null ||
+      tableFontShrink == null ||
+      tableFitScale == null ||
+      tableCanvasWidth == null ||
+      start > end ||
+      tableRowStart > tableRowEnd) {
+    return null;
+  }
+  return PageFragment(
+    blockIndex: blockIndex,
+    type: BlockType.values[typeIndex],
+    start: start,
+    end: end,
+    leadingGap: leadingGap,
+    trailingGap: trailingGap,
+    height: height,
+    boxTop: boxTop != 0,
+    boxBottom: boxBottom != 0,
+    tableRowStart: tableRowStart,
+    tableRowEnd: tableRowEnd,
+    sliceOffset: sliceOffset,
+    sliceContentHeight: sliceContentHeight,
+    entireTable: entireTable != 0,
+    tableFontShrink: tableFontShrink,
+    tableFitScale: tableFitScale,
+    tableCanvasWidth: tableCanvasWidth,
+  );
+}
+
+ReaderPage? _decodePersistedPage(Object? raw) {
+  if (raw is! Map) return null;
+  final rawTitle = raw['t'];
+  final rawVolume = raw['v'];
+  if ((rawTitle != null && rawTitle is! String) ||
+      (rawVolume != null && rawVolume is! String)) {
+    return null;
+  }
+  final titleHeight = raw['th'] == null
+      ? 0.0
+      : _persistedDouble(raw['th'], max: _persistedGeometryLimit);
+  final rawFragments = raw['f'];
+  if (titleHeight == null || rawFragments is! List || rawFragments.isEmpty) {
+    return null;
+  }
+  final fragments = <PageFragment>[];
+  for (final rf in rawFragments) {
+    final fragment = _decodePersistedFragment(rf);
+    if (fragment == null) return null;
+    fragments.add(fragment);
+  }
+  return ReaderPage(
+    fragments: fragments,
+    chapterTitle: rawTitle as String?,
+    chapterTitleHeight: titleHeight,
+    volumeTitle: rawVolume as String?,
+  );
+}
+
+bool _persistedGeometryIsFinite(num value) =>
+    value.isFinite && value >= 0 && value <= _persistedGeometryLimit;
+
+/// Checks a restored cache entry against the chapter it claims to describe.
+/// A valid signature alone is not enough: persisted JSON is untrusted input.
+bool _persistedPagesMatchBlocks(
+  List<ReaderPage> pages,
+  List<ContentBlock> blocks,
+) {
+  if (pages.isEmpty || blocks.isEmpty) return false;
+  for (final page in pages) {
+    if (page.fragments.isEmpty ||
+        !_persistedGeometryIsFinite(page.chapterTitleHeight)) {
+      return false;
+    }
+    for (final f in page.fragments) {
+      if (f.blockIndex < 0 || f.blockIndex >= blocks.length) return false;
+      final block = blocks[f.blockIndex];
+      if (f.type != block.type ||
+          f.start < 0 ||
+          f.end < f.start ||
+          f.end > block.text.length ||
+          f.tableRowStart < 0 ||
+          f.tableRowEnd < f.tableRowStart ||
+          f.tableRowEnd > block.tableRows.length ||
+          !_persistedGeometryIsFinite(f.leadingGap) ||
+          !_persistedGeometryIsFinite(f.trailingGap) ||
+          !_persistedGeometryIsFinite(f.height) ||
+          !_persistedGeometryIsFinite(f.sliceOffset) ||
+          !_persistedGeometryIsFinite(f.sliceContentHeight) ||
+          !f.tableFontShrink.isFinite ||
+          f.tableFontShrink < 0 ||
+          f.tableFontShrink > 100 ||
+          !f.tableFitScale.isFinite ||
+          f.tableFitScale < 1e-6 ||
+          f.tableFitScale > 100 ||
+          !_persistedGeometryIsFinite(f.tableCanvasWidth)) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
 
 // ---------------------------------------------------------------------------
 // 1.0.9 reader-session settings & helpers.
@@ -120,7 +283,13 @@ ReadingPalette readerPaletteFor({
   required MoliSemanticColors semantic,
 }) {
   if (brightness != Brightness.dark && settings.customBackground != null) {
-    return settings.palette.copyWith(accent: semantic.accent);
+    final ink = settings.effectiveTextColor;
+    return settings.palette.copyWith(
+      accent: semantic.accent,
+      text: ink,
+      secondary: Color.lerp(ink, settings.palette.background, 0.38)!,
+      usesResolvedInk: true,
+    );
   }
   // 'auto' is not a stored palette id: the default is 'snow' and
   // normalizePaletteId maps 'auto' (and any unknown id) to 素白 on
@@ -927,6 +1096,7 @@ class _ReaderScreenState extends State<ReaderScreen>
   /// turn frame (1.0.4 full-image-page hitch). Capped to neighbours.
   final Map<int, Future<LoadedChapterContent>> _chapterContentCache = {};
   final Map<int, int> _chapterContentBytes = {};
+
   /// 1.1.0: the settled value behind each cached content future. Font
   /// stripping only rewrites the cache entry when it is still THIS
   /// loaded chapter, so an edit/refresh never resurrects stale text.
@@ -1175,6 +1345,10 @@ class _ReaderScreenState extends State<ReaderScreen>
   /// made entering a huge single-chapter TXT feel stuck. Keyed by the
   /// pagination signature (book + chapter + size + layout settings).
   static final Map<String, List<ReaderPage>> _paginationCache = {};
+
+  /// Entries read back from settings are checked against their chapter on
+  /// first use. Entries computed in this session never enter this set.
+  static final Set<String> _unverifiedPaginationSignatures = <String>{};
   PageController _pageController = PageController();
 
   // --- Vertical long scroll (1.0.21) -------------------------------------
@@ -2045,23 +2219,38 @@ class _ReaderScreenState extends State<ReaderScreen>
   /// so the chapter re-measures with the real glyph metrics while
   /// keeping the reading anchor. Missing files simply stay missing
   /// (the panel marks them); the fallback face keeps reading.
-  Future<void> _registerCustomFontsAfterSettingsLoad() async {
-    final settings = _settings;
-    if (settings.customFonts.isEmpty) return;
-    _fontsPending++;
-    try {
-      await registerAllCustomFonts(
-        settings,
-      ).timeout(const Duration(milliseconds: 800), onTimeout: () => <String>[]);
-    } finally {
-      _fontsPending--;
-    }
+  void _applyRegisteredFontMetrics() {
     if (!mounted || _disposed) return;
     setState(() {
       _fontVersion++;
       _paginatedSignature = null;
       _neighbourSnapshots.clear();
     });
+  }
+
+  Future<void> _registerCustomFontsAfterSettingsLoad() async {
+    final settings = _settings;
+    if (settings.customFonts.isEmpty) return;
+    var initialLoadFinished = false;
+    var lateRefreshApplied = false;
+    void onLateRegistered(String _) {
+      // Timely completion is handled once by the awaiting branch below.
+      if (!initialLoadFinished || lateRefreshApplied) return;
+      lateRefreshApplied = true;
+      _applyRegisteredFontMetrics();
+    }
+
+    _fontsPending++;
+    try {
+      await registerAllCustomFonts(
+        settings,
+        onRegistered: onLateRegistered,
+      ).timeout(const Duration(milliseconds: 800), onTimeout: () => <String>[]);
+    } finally {
+      _fontsPending--;
+    }
+    initialLoadFinished = true;
+    if (!lateRefreshApplied) _applyRegisteredFontMetrics();
   }
 
   /// Native -> Dart volume-key events. Returns whether the key was
@@ -3932,14 +4121,14 @@ class _ReaderScreenState extends State<ReaderScreen>
     final signature =
         '${_paginationSignature(chapterIndex, chapterId, contentWidth, contentHeight)}'
         '|${_blocksGeometryFingerprint(blocks)}';
-    var pages = _paginationCache.remove(signature);
+    final effective = _effectivePaginationInputs(chapterIndex, blocks);
+    var pages = _takeCachedPagination(signature, effective.blocks);
     if (pages == null) {
       final styles = ReaderStyles(
         settings: _settings,
         palette: _settings.palette,
         fontFamilies: _fontFamilies,
       );
-      final effective = _effectivePaginationInputs(chapterIndex, blocks);
       pages = paginateBlocks(
         blocks: effective.blocks,
         styles: styles,
@@ -3953,11 +4142,35 @@ class _ReaderScreenState extends State<ReaderScreen>
     return pages;
   }
 
+  /// Returns a trusted in-memory result, or validates a restored entry once
+  /// against the effective chapter blocks before using it. A bad entry is
+  /// evicted just like a corrupt persisted value would be on the next save.
+  List<ReaderPage>? _takeCachedPagination(
+    String signature,
+    List<ContentBlock> blocks,
+  ) {
+    final pages = _paginationCache[signature];
+    if (pages == null) return null;
+    if (_unverifiedPaginationSignatures.remove(signature) &&
+        !_persistedPagesMatchBlocks(pages, blocks)) {
+      _paginationCache.remove(signature);
+      _schedulePaginationCachePersist();
+      return null;
+    }
+    // LRU touch. Both callers reinsert; the synchronous caller also returns
+    // the list directly, so there is no window where it can disappear.
+    _paginationCache.remove(signature);
+    return pages;
+  }
+
   void _cachePagination(String signature, List<ReaderPage> pages) {
+    _unverifiedPaginationSignatures.remove(signature);
     _paginationCache.remove(signature);
     _paginationCache[signature] = pages;
     while (_paginationCache.length > 6) {
-      _paginationCache.remove(_paginationCache.keys.first);
+      final oldest = _paginationCache.keys.first;
+      _paginationCache.remove(oldest);
+      _unverifiedPaginationSignatures.remove(oldest);
     }
     _schedulePaginationCachePersist();
   }
@@ -4034,65 +4247,23 @@ class _ReaderScreenState extends State<ReaderScreen>
         final rawPages = entry.value;
         if (rawPages is! List) continue;
         final pages = <ReaderPage>[];
-        var valid = true;
         for (final rawPage in rawPages) {
-          if (rawPage is! Map) {
-            valid = false;
+          final page = _decodePersistedPage(rawPage);
+          if (page == null) {
+            pages.clear();
             break;
           }
-          final fragments = <PageFragment>[];
-          final rawFragments = rawPage['f'];
-          if (rawFragments is! List) {
-            valid = false;
-            break;
-          }
-          for (final rf in rawFragments) {
-            if (rf is! List || rf.length < 13) {
-              valid = false;
-              break;
-            }
-            double d(int i) => (rf[i] as num).toDouble();
-            int n(int i) => (rf[i] as num).toInt();
-            fragments.add(
-              PageFragment(
-                blockIndex: n(0),
-                type:
-                    BlockType.values[n(1)
-                        .clamp(0, BlockType.values.length - 1)],
-                start: n(2),
-                end: n(3),
-                leadingGap: d(4),
-                trailingGap: d(5),
-                height: d(6),
-                boxTop: n(7) != 0,
-                boxBottom: n(8) != 0,
-                tableRowStart: n(9),
-                tableRowEnd: n(10),
-                sliceOffset: d(11),
-                sliceContentHeight: d(12),
-                entireTable: rf.length > 13 && n(13) != 0,
-                tableFontShrink: rf.length > 14 ? d(14) : 0,
-                tableFitScale: rf.length > 15 ? d(15) : 1.0,
-                tableCanvasWidth: rf.length > 16 ? d(16) : 0,
-              ),
-            );
-          }
-          if (!valid) break;
-          pages.add(
-            ReaderPage(
-              fragments: fragments,
-              chapterTitle: rawPage['t'] as String?,
-              chapterTitleHeight: (rawPage['th'] as num?)?.toDouble() ?? 0,
-              volumeTitle: rawPage['v'] as String?,
-            ),
-          );
+          pages.add(page);
         }
-        if (valid && pages.isNotEmpty) {
+        if (pages.isNotEmpty) {
           _paginationCache[signature] = pages;
+          _unverifiedPaginationSignatures.add(signature);
         }
       }
       while (_paginationCache.length > 6) {
-        _paginationCache.remove(_paginationCache.keys.first);
+        final oldest = _paginationCache.keys.first;
+        _paginationCache.remove(oldest);
+        _unverifiedPaginationSignatures.remove(oldest);
       }
     } catch (_) {
       // A corrupt cache is a cache miss, never an error.
@@ -4132,7 +4303,8 @@ class _ReaderScreenState extends State<ReaderScreen>
     final signature =
         '${_paginationSignature(chapterIndex, chapterId, contentWidth, contentHeight)}'
         '|${_blocksGeometryFingerprint(blocks)}';
-    final cached = _paginationCache[signature];
+    final effective = _effectivePaginationInputs(chapterIndex, blocks);
+    final cached = _takeCachedPagination(signature, effective.blocks);
     if (cached != null) {
       _cachePagination(signature, cached);
       return cached;
@@ -4142,7 +4314,6 @@ class _ReaderScreenState extends State<ReaderScreen>
       palette: _settings.palette,
       fontFamilies: _fontFamilies,
     );
-    final effective = _effectivePaginationInputs(chapterIndex, blocks);
     final pages = await paginateBlocksChunked(
       blocks: effective.blocks,
       styles: styles,
@@ -4198,7 +4369,10 @@ class _ReaderScreenState extends State<ReaderScreen>
       _paginationSizeReady = false;
     }
 
-    if (!_paginationCache.containsKey(signature) && _chapterIsLarge(_blocks)) {
+    final needsTrustedPagination =
+        !_paginationCache.containsKey(signature) ||
+        _unverifiedPaginationSignatures.contains(signature);
+    if (needsTrustedPagination && _chapterIsLarge(_blocks)) {
       // Very large current chapter (1.0.16): measure in ~5ms
       // slices across frames instead of one synchronous burst
       // (the 1.0.5 one-frame deferral only moved the jank).
@@ -4216,76 +4390,76 @@ class _ReaderScreenState extends State<ReaderScreen>
       final blocks = _blocks;
       unawaited(() async {
         try {
-        final pages = await _paginateChapterChunked(
-          chapterIndex,
-          chapterId,
-          blocks,
-          contentWidth,
-          contentHeight,
-          isCancelled: () => generation != _paginationJobGeneration,
-          onPartial: (partial) {
-            // First screen early (1.0.19): only when nothing of
-            // this chapter is on screen yet and the provisional
-            // pages already cover the landing anchor. The final
-            // result replaces them with identical breaks
-            // (baseline grid: no justification pass, 1.0.32).
-            if (!mounted ||
-                _disposed ||
-                generation != _paginationJobGeneration ||
-                _paginatedSignature == signature) {
-              return;
-            }
-            final landing = _pendingLanding;
-            final target = landing != null
-                ? landing.pageIn(partial)
-                : findPageForAnchor(partial, _anchorBlock, _anchorOffset);
-            final last = partial.last;
-            final coversAnchor =
-                partial.length > target + 1 ||
-                last.fragments.isEmpty ||
-                last.fragments.last.blockIndex > _anchorBlock;
-            if (!coversAnchor) return;
-            if (_pages.isNotEmpty &&
-                _lastPaginationChapterKey == chapterKey &&
-                _pages.length >= partial.length) {
-              return;
-            }
-            // Chunked slices can run inside build (first slice);
-            // applying provisional pages must wait for frame end.
-            WidgetsBinding.instance.addPostFrameCallback((_) {
+          final pages = await _paginateChapterChunked(
+            chapterIndex,
+            chapterId,
+            blocks,
+            contentWidth,
+            contentHeight,
+            isCancelled: () => generation != _paginationJobGeneration,
+            onPartial: (partial) {
+              // First screen early (1.0.19): only when nothing of
+              // this chapter is on screen yet and the provisional
+              // pages already cover the landing anchor. The final
+              // result replaces them with identical breaks
+              // (baseline grid: no justification pass, 1.0.32).
               if (!mounted ||
                   _disposed ||
                   generation != _paginationJobGeneration ||
                   _paginatedSignature == signature) {
                 return;
               }
-              setState(() {
-                _pages = partial;
-                _pageIndex = target.clamp(0, partial.length - 1);
-                _recalculatePercent();
-              });
-              if (_pageController.hasClients) {
-                _pageController.jumpToPage(
-                  _controllerTargetForLocal(_pageIndex),
-                );
+              final landing = _pendingLanding;
+              final target = landing != null
+                  ? landing.pageIn(partial)
+                  : findPageForAnchor(partial, _anchorBlock, _anchorOffset);
+              final last = partial.last;
+              final coversAnchor =
+                  partial.length > target + 1 ||
+                  last.fragments.isEmpty ||
+                  last.fragments.last.blockIndex > _anchorBlock;
+              if (!coversAnchor) return;
+              if (_pages.isNotEmpty &&
+                  _lastPaginationChapterKey == chapterKey &&
+                  _pages.length >= partial.length) {
+                return;
               }
-            });
-          },
-        );
-        if (!mounted || _disposed || generation != _paginationJobGeneration) {
-          return;
-        }
-        _paginationJobSignature = null;
-        if (pages == null) return;
-        setState(() {
-          _applyPaginationResult(
-            pages,
-            signature: signature,
-            settingsKey: settingsKey,
-            sizeKey: sizeKey,
-            chapterKey: chapterKey,
+              // Chunked slices can run inside build (first slice);
+              // applying provisional pages must wait for frame end.
+              WidgetsBinding.instance.addPostFrameCallback((_) {
+                if (!mounted ||
+                    _disposed ||
+                    generation != _paginationJobGeneration ||
+                    _paginatedSignature == signature) {
+                  return;
+                }
+                setState(() {
+                  _pages = partial;
+                  _pageIndex = target.clamp(0, partial.length - 1);
+                  _recalculatePercent();
+                });
+                if (_pageController.hasClients) {
+                  _pageController.jumpToPage(
+                    _controllerTargetForLocal(_pageIndex),
+                  );
+                }
+              });
+            },
           );
-        });
+          if (!mounted || _disposed || generation != _paginationJobGeneration) {
+            return;
+          }
+          _paginationJobSignature = null;
+          if (pages == null) return;
+          setState(() {
+            _applyPaginationResult(
+              pages,
+              signature: signature,
+              settingsKey: settingsKey,
+              sizeKey: sizeKey,
+              chapterKey: chapterKey,
+            );
+          });
         } catch (error) {
           // 1.1.0 fallback: a throw inside chunked pagination used to leave
           // _paginationJobSignature set forever. _pages stayed empty, the
@@ -6371,8 +6545,7 @@ class _ReaderScreenState extends State<ReaderScreen>
       final lost =
           _activePointerId == event.pointer ||
           activeSince == null ||
-          DateTime.now().difference(activeSince) >
-              const Duration(seconds: 3);
+          DateTime.now().difference(activeSince) > const Duration(seconds: 3);
       if (lost) _resetPointerTracking();
     }
     // A fresh press always ends the previous long-press marker; on
@@ -7812,9 +7985,7 @@ class _ReaderScreenState extends State<ReaderScreen>
     final target = readerPaletteFor(
       settings: _settings,
       brightness: nextIsDark ? Brightness.dark : Brightness.light,
-      semantic: nextIsDark
-          ? MoliSemanticColors.dark
-          : MoliSemanticColors.light,
+      semantic: nextIsDark ? MoliSemanticColors.dark : MoliSemanticColors.light,
     );
     _paletteAnimFrom = _displayPalette ?? _settings.palette;
     _startPaletteAnimation(to: target);
@@ -8428,22 +8599,61 @@ class _ReaderScreenState extends State<ReaderScreen>
     // 正文文字不做黑→灰→白的线性插值：中段灰色既发灰又失去对比度。
     // 背景仍平滑过渡，文字始终采用当前背景上清晰的一端，形成利落的
     // “亮底深字 ↔ 暗底浅字”交接，而不是在中间长时间停留在灰字。
-    final useTargetText =
-        contrast(background, to.text) >= contrast(background, from.text);
-    final useTargetSecondary =
-        contrast(background, to.secondary) >=
-        contrast(background, from.secondary);
+    final fromContrast = contrast(background, from.text);
+    final toContrast = contrast(background, to.text);
+    final useTargetText = toContrast >= fromContrast;
+    var primary = useTargetText ? to.text : from.text;
+    // Both reading palettes can be gentler than pure black/white (for
+    // example 宣纸's warm brown ink fading into the night ink crosses a
+    // mid-ground where neither reaches 3.7:1). When that happens the
+    // body briefly borrows the extreme ink with the higher contrast
+    // instead of dwelling below the palette test's readability floor.
+    // This is still solid ink, never a grey linear text interpolation.
+    if (math.max(fromContrast, toContrast) < 3.7) {
+      const dark = Color(0xFF000000);
+      const light = Color(0xFFFFFFFF);
+      primary = contrast(background, light) >= contrast(background, dark)
+          ? light
+          : dark;
+    }
+    // Muted ink cannot simply stay on its old lightness curve: in the
+    // middle of a cross-fade both the daytime secondary and the night
+    // secondary sit too close to the mixed background. Derive it from
+    // the primary ink instead, dimming only as far as readable. Near
+    // either endpoint this meets the normal palette secondary; through
+    // the middle it stays closer to the body ink.
+    Color readableSecondary(Color ink) {
+      const preferredDim = 0.38;
+      const minimumContrast = 4.5;
+      final candidate = Color.lerp(ink, background, preferredDim)!;
+      if (contrast(background, candidate) >= minimumContrast) return candidate;
+      var lower = 0.0;
+      var upper = preferredDim;
+      for (var i = 0; i < 10; i++) {
+        final middle = (lower + upper) / 2;
+        final sample = Color.lerp(ink, background, middle)!;
+        if (contrast(background, sample) >= minimumContrast) {
+          lower = middle;
+        } else {
+          upper = middle;
+        }
+      }
+      return Color.lerp(ink, background, lower)!;
+    }
+
     return ReadingPalette(
       id: to.id,
       name: to.name,
       description: to.description,
       background: background,
       surface: mix(from.surface, to.surface),
-      text: useTargetText ? to.text : from.text,
-      secondary: useTargetSecondary ? to.secondary : from.secondary,
+      text: primary,
+      secondary: readableSecondary(primary),
       divider: mix(from.divider, to.divider),
       accent: mix(from.accent, to.accent),
       brightness: to.brightness,
+      usesResolvedInk: true,
+      isTransitioning: true,
     );
   }
 
@@ -9118,11 +9328,16 @@ class _ReaderScreenState extends State<ReaderScreen>
       // (1.0.16): during the day/night animation palette.id is
       // already the target's while ARGBs lerp every frame, and
       // keying on ARGB rebuilt every cached page per frame.
-      // _paletteCacheEpoch bumps at the midpoint and the end,
-      // so page text rebuilds twice per switch; background,
-      // chrome and menu colours (not page-cached) lerp freely.
+      // Primary ink is the one colour-sized exception: it hands over
+      // between the endpoint inks at peak contrast, not necessarily
+      // at the midpoint. Rebuild when it changes so cached pages do
+      // not keep dark ink after the ground has turned dark (or light
+      // ink after it has turned light). _paletteCacheEpoch still
+      // bumps at the midpoint and the end; background, chrome and
+      // menu colours (not page-cached) lerp freely.
       palette.id,
       palette.brightness,
+      palette.text,
       _paletteCacheEpoch,
       layout.width,
       layout.height,
@@ -10031,7 +10246,9 @@ class _ReaderScreenState extends State<ReaderScreen>
                                   onRefresh: _refreshCurrentPage,
                                 ),
                                 if (widget.book.format == 'online' &&
-                                    (widget.book.sourcePath ?? '').trim().isNotEmpty)
+                                    (widget.book.sourcePath ?? '')
+                                        .trim()
+                                        .isNotEmpty)
                                   _ReaderSourceUrlBar(
                                     palette: chromePalette,
                                     url: widget.book.sourcePath!.trim(),
@@ -10505,14 +10722,16 @@ class _ReaderPageChrome extends StatelessWidget {
     // ReaderSettings.effectiveInfoTextColor on the target palette.
     // 黑夜 ignores user-picked info colours too (1.0.13): one
     // dedicated night ink/divider, always readable.
-    final infoColor = palette.isDark
-        ? palette.secondary
-        : settings.infoTextColorArgb != null
+    // Derive from the palette actually being painted. In particular,
+    // night->day frames still have light-on-dark ink at the start; the
+    // settled daytime settings ink must not leak onto them. Custom
+    // info colours wait for a settled light palette, just as before.
+    final animated = palette.isDark || palette.isTransitioning;
+    final defaultInfoColor = Color.lerp(palette.secondary, palette.text, 0.38)!;
+    final infoColor = !animated && settings.infoTextColorArgb != null
         ? Color(settings.infoTextColorArgb!)
-        : Color.lerp(palette.secondary, settings.effectiveTextColor, 0.38)!;
-    final dividerColor = palette.isDark
-        ? palette.divider
-        : settings.infoDividerColorArgb != null
+        : defaultInfoColor;
+    final dividerColor = !animated && settings.infoDividerColorArgb != null
         ? Color(settings.infoDividerColorArgb!)
         : palette.divider;
     final headerStyle = MoliType.sans(
@@ -10599,6 +10818,64 @@ class _ReaderPageChrome extends StatelessWidget {
   }
 }
 
+/// One owned [ui.Image] shared by every cache key and mounted SVG widget
+/// that refers to it. The image is disposed exactly once, after it has
+/// left the raster cache and every widget lease has been returned.
+class _RasterCacheEntry {
+  _RasterCacheEntry(this.image);
+
+  final ui.Image image;
+  int cacheKeys = 0;
+  int leases = 0;
+  bool _disposed = false;
+  bool _disposeScheduled = false;
+
+  bool get isDisposed => _disposed;
+
+  _RasterLease acquire() {
+    assert(!_disposed, 'SVG raster acquired after disposal');
+    leases++;
+    return _RasterLease(this);
+  }
+
+  void _releaseLease() {
+    assert(leases > 0);
+    leases--;
+    _disposeIfUnused();
+  }
+
+  void _disposeIfUnused() {
+    if (_disposed || cacheKeys > 0 || leases > 0 || _disposeScheduled) return;
+    _disposeScheduled = true;
+    // A FutureBuilder may have been handed this image during the current
+    // frame but not built yet. Let that frame acquire its widget lease first;
+    // a lease keeps the image alive for as long as RawImage can paint it.
+    SchedulerBinding.instance.addPostFrameCallback((_) {
+      _disposeScheduled = false;
+      if (_disposed || cacheKeys > 0 || leases > 0) return;
+      _disposed = true;
+      _liveRasterEntries.remove(this);
+      image.dispose();
+    });
+    SchedulerBinding.instance.scheduleFrame();
+  }
+}
+
+class _RasterLease {
+  _RasterLease(this.entry);
+
+  final _RasterCacheEntry entry;
+  bool _released = false;
+
+  void release() {
+    if (_released) return;
+    _released = true;
+    entry._releaseLease();
+  }
+}
+
+final List<_RasterCacheEntry> _liveRasterEntries = <_RasterCacheEntry>[];
+
 /// SVG artwork with a pre-rasterized cache (1.0.16, reader heat
 /// fix): full-screen chapter backgrounds and body SVGs used to
 /// re-parse/re-rasterize through [SvgPicture] on every rebuild
@@ -10626,12 +10903,12 @@ class ReaderCachedSvgPicture extends StatefulWidget {
 
   static const _maxRasters = 12;
   static const _maxPictures = 8;
-  static final Map<String, Future<ui.Image?>> _rasters = {};
+  static final Map<String, Future<_RasterCacheEntry?>> _rasters = {};
 
   /// Completed rasters by the same key, so a repeat build paints
   /// the bitmap synchronously instead of flashing the placeholder
   /// for the one frame a [FutureBuilder] needs to resubscribe.
-  static final Map<String, ui.Image> _rasterImages = {};
+  static final Map<String, _RasterCacheEntry> _rasterImages = {};
   static final Map<String, Future<PictureInfo>> _pictures = {};
 
   /// Identity-keyed content hashes for byte sources: hashing a
@@ -10646,7 +10923,22 @@ class ReaderCachedSvgPicture extends StatefulWidget {
   static int get debugRasterCacheEntries => _rasters.length;
 
   @visibleForTesting
+  static int get debugResidentRasterImages => _rasterImages.length;
+
+  @visibleForTesting
+  static int get debugLiveRasterImageCount => _liveRasterEntries.length;
+
+  @visibleForTesting
+  static List<ui.Image> get debugRasterImages => [
+    for (final entry in _rasterImages.values) entry.image,
+  ];
+
+  @visibleForTesting
   static void debugClearCaches() {
+    for (final entry in _rasterImages.values) {
+      entry.cacheKeys = 0;
+      entry._disposeIfUnused();
+    }
     _rasters.clear();
     _rasterImages.clear();
     _pictures.clear();
@@ -10686,6 +10978,45 @@ class ReaderCachedSvgPicture extends StatefulWidget {
     }
   }
 
+  /// Registers the single owned entry for [image]. Identity, rather than
+  /// equality or a cache key, decides ownership so aliases can never cause
+  /// the same [ui.Image] handle to be disposed twice.
+  static _RasterCacheEntry _entryForImage(ui.Image image) {
+    for (final entry in _liveRasterEntries) {
+      if (!entry.isDisposed && identical(entry.image, image)) return entry;
+    }
+    final entry = _RasterCacheEntry(image);
+    _liveRasterEntries.add(entry);
+    return entry;
+  }
+
+  static void _putRasterEntry(String key, _RasterCacheEntry entry) {
+    final previous = _rasterImages[key];
+    if (identical(previous, entry)) return;
+    if (previous != null) _removeRasterKey(key);
+    _rasterImages[key] = entry;
+    entry.cacheKeys++;
+  }
+
+  static void _removeRasterKey(String key) {
+    final entry = _rasterImages.remove(key);
+    if (entry == null) return;
+    assert(entry.cacheKeys > 0);
+    entry.cacheKeys--;
+    entry._disposeIfUnused();
+  }
+
+  /// Bounds both completed images and in-flight/raster-placeholder entries.
+  /// Evicting an in-flight future only drops the cache's reference: its
+  /// result becomes widget-owned, or is disposed if nobody consumes it.
+  static void _trimRasters() {
+    while (_rasters.length > _maxRasters) {
+      final key = _rasters.keys.first;
+      _rasters.remove(key);
+      _removeRasterKey(key);
+    }
+  }
+
   Future<PictureInfo> _picture(String hash) {
     final cached = _pictures.remove(hash);
     if (cached != null) {
@@ -10717,7 +11048,7 @@ class ReaderCachedSvgPicture extends StatefulWidget {
     return '$hash|${bucketW}x$bucketH|${fit.name}|$dprBucket';
   }
 
-  Future<ui.Image?> _raster(String hash, Size logical, double dpr) {
+  Future<_RasterCacheEntry?> _raster(String hash, Size logical, double dpr) {
     final bucketW = math.max(64, (logical.width / 64).ceil() * 64);
     final bucketH = math.max(64, (logical.height / 64).ceil() * 64);
     final dprBucket = (dpr * 2).round() / 2;
@@ -10762,19 +11093,28 @@ class ReaderCachedSvgPicture extends StatefulWidget {
       canvas.drawPicture(info.picture);
       final picture = recorder.endRecording();
       try {
-        return await picture.toImage(widthPx, heightPx);
+        final image = await picture.toImage(widthPx, heightPx);
+        return _entryForImage(image);
       } finally {
         picture.dispose();
       }
     }();
     _rasters[key] = future;
-    _trim(_rasters, _maxRasters);
+    _trimRasters();
     unawaited(
       future.then<void>(
-        (image) {
-          if (image != null && identical(_rasters[key], future)) {
-            _rasterImages[key] = image;
-            _trim(_rasterImages, _maxRasters);
+        (entry) {
+          if (entry == null) {
+            if (identical(_rasters[key], future)) _rasters.remove(key);
+            return;
+          }
+          if (identical(_rasters[key], future)) {
+            _putRasterEntry(key, entry);
+          } else {
+            // The future was evicted while in flight. A FutureBuilder may
+            // still claim the result during the next frame; if not, the
+            // scheduled check disposes this otherwise unreferenced handle.
+            entry._disposeIfUnused();
           }
         },
         onError: (Object _) {
@@ -10790,10 +11130,11 @@ class ReaderCachedSvgPicture extends StatefulWidget {
 }
 
 class _ReaderCachedSvgPictureState extends State<ReaderCachedSvgPicture> {
-  Future<ui.Image?>? _future;
+  Future<_RasterCacheEntry?>? _future;
   String? _futureKey;
   Object? _hashSource;
   String? _hash;
+  _RasterLease? _rasterLease;
 
   String get _contentHash {
     final source = widget.svgText ?? widget.bytes!;
@@ -10802,6 +11143,37 @@ class _ReaderCachedSvgPictureState extends State<ReaderCachedSvgPicture> {
       _hash = widget._computeHash();
     }
     return _hash!;
+  }
+
+  /// Holds an image lease for exactly as long as this widget may still
+  /// paint it. Cache eviction can then safely drop its own reference.
+  ui.Image _holdRaster(_RasterCacheEntry entry) {
+    if (!identical(_rasterLease?.entry, entry)) {
+      final previous = _rasterLease;
+      _rasterLease = entry.acquire();
+      _releaseRasterAfterFrame(previous);
+    }
+    return entry.image;
+  }
+
+  void _dropRaster() {
+    final previous = _rasterLease;
+    if (previous == null) return;
+    _rasterLease = null;
+    _releaseRasterAfterFrame(previous);
+  }
+
+  void _releaseRasterAfterFrame(_RasterLease? lease) {
+    if (lease == null) return;
+    // RawImage still refers to the previous handle until the replacement
+    // widget has been mounted. Return the lease after that frame.
+    WidgetsBinding.instance.addPostFrameCallback((_) => lease.release());
+  }
+
+  @override
+  void dispose() {
+    _dropRaster();
+    super.dispose();
   }
 
   @override
@@ -10813,6 +11185,7 @@ class _ReaderCachedSvgPictureState extends State<ReaderCachedSvgPicture> {
         if (!width.isFinite || !height.isFinite || width <= 0 || height <= 0) {
           // Unbounded slot: fall back to the vector widget, which
           // sizes itself from the viewBox.
+          _dropRaster();
           final text = widget.svgText;
           return text != null
               ? SvgPicture.string(
@@ -10835,7 +11208,7 @@ class _ReaderCachedSvgPictureState extends State<ReaderCachedSvgPicture> {
         final ready = ReaderCachedSvgPicture._rasterImages[key];
         if (ready != null) {
           return RawImage(
-            image: ready,
+            image: _holdRaster(ready),
             fit: widget.fit,
             alignment: Alignment.center,
             filterQuality: FilterQuality.medium,
@@ -10845,14 +11218,20 @@ class _ReaderCachedSvgPictureState extends State<ReaderCachedSvgPicture> {
           _futureKey = key;
           _future = widget._raster(hash, size, dpr);
         }
-        return FutureBuilder<ui.Image?>(
+        return FutureBuilder<_RasterCacheEntry?>(
           future: _future,
           builder: (context, snapshot) {
-            if (snapshot.hasError) return widget.error;
-            final image = snapshot.data;
-            if (image == null) return widget.placeholder;
+            if (snapshot.hasError) {
+              _dropRaster();
+              return widget.error;
+            }
+            final entry = snapshot.data;
+            if (entry == null) {
+              _dropRaster();
+              return widget.placeholder;
+            }
             return RawImage(
-              image: image,
+              image: _holdRaster(entry),
               fit: widget.fit,
               alignment: Alignment.center,
               filterQuality: FilterQuality.medium,
@@ -10991,8 +11370,10 @@ class _ReaderPageView extends StatelessWidget {
     // so the page margins plus the header/footer bands left a sandwich of
     // empty background on all four sides around what the book declares as a
     // whole-screen plate. A page that is only that image is now drawn at the
-    // real page size (BoxFit.contain — no cropping, no transparent edge);
-    // pages that share the plate with text/caption keep the normal layout.
+    // real page size. An isolated plate covers the viewport (BoxFit.cover);
+    // otherwise a non-page-shaped illustration leaves the paper colour bars at
+    // its edges. Pages that share the plate with text/caption keep the normal
+    // contain layout so that no lettering is cropped away.
     final singleFragment = page.fragments.length == 1
         ? page.fragments.single
         : null;
@@ -11005,6 +11386,27 @@ class _ReaderPageView extends StatelessWidget {
         singleFragment.blockIndex >= 0 &&
         singleFragment.blockIndex < blocks.length &&
         (blocks[singleFragment.blockIndex].imageCaption?.trim() ?? '').isEmpty;
+    // CSS artwork covers (rather than being book-content illustrations) live
+    // on a background-role block. The importer marks these blocks fixedPage
+    // when the chapter is a designed page/plate. They are still painted only
+    // by the background layer below — never as a paginated image fragment —
+    // and must fill the viewport instead of appearing as a small contain-fit
+    // inset over another copy of themselves.
+    final fixedPageBackground = blocks.any(
+      (block) =>
+          block.type == BlockType.image &&
+          block.imageRole == 'background' &&
+          block.fixedPage,
+    );
+    // A chapter whose only content is a CSS full-page artwork (for example a
+    // badge or plain full-screen plate) paginates to an empty fallback page.
+    // Render that page as the artwork itself; a TOC-derived chapter title is
+    // metadata here, not lettering printed over the image.
+    final backgroundOnlyPage =
+        !splice &&
+        page.fragments.isEmpty &&
+        page.volumeTitle == null &&
+        fixedPageBackground;
     final Widget content;
     if (fullBleedImagePage) {
       content = _FragmentView(
@@ -11032,56 +11434,71 @@ class _ReaderPageView extends StatelessWidget {
         onTableLongPress: onTableLongPress,
         highlights: highlightsForBlock(singleFragment.blockIndex),
         pageHeight: layout.height,
+        bleedImage: true,
       );
     } else {
-    content = GestureDetector(
-      behavior: HitTestBehavior.opaque,
-      onLongPressStart: (details) => onLongPress(details.globalPosition),
-      onLongPressMoveUpdate: onLongPressMove == null
-          ? null
-          : (details) => onLongPressMove!(details.globalPosition),
-      onLongPressEnd: onLongPressEnd == null ? null : (_) => onLongPressEnd!(),
-      onLongPressCancel: onLongPressCancel,
-      child: Padding(
-        padding: EdgeInsets.fromLTRB(
-          layout.left,
-          splice ? 0 : layout.topPad,
-          layout.right,
-          splice ? 0 : layout.bottomPad,
-        ),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            if (!splice) SizedBox(height: layout.headerTotal),
-            SizedBox(
-              height: layout.contentHeight,
-              width: layout.contentWidth,
-              child: ClipRect(
-                child: _PageContent(
-                  // Scroll splice joins pages continuously: a box
-                  // crossing the splice must stay open there.
-                  // Paged modes close the frame at the page edge.
-                  closeBoxAtPageEdges: !splice,
-                  page: page,
-                  blocks: blocks,
-                  styles: styles,
-                  highlightsForBlock: highlightsForBlock,
-                  palette: palette,
-                  assets: assets,
-                  onLinkTap: onLinkTap,
-                  onImageLongPress: onImageLongPress,
-                  onTableLongPress: onTableLongPress,
+      content = GestureDetector(
+        behavior: HitTestBehavior.opaque,
+        onLongPressStart: (details) => onLongPress(details.globalPosition),
+        onLongPressMoveUpdate: onLongPressMove == null
+            ? null
+            : (details) => onLongPressMove!(details.globalPosition),
+        onLongPressEnd: onLongPressEnd == null
+            ? null
+            : (_) => onLongPressEnd!(),
+        onLongPressCancel: onLongPressCancel,
+        child: Padding(
+          padding: EdgeInsets.fromLTRB(
+            layout.left,
+            splice ? 0 : layout.topPad,
+            layout.right,
+            splice ? 0 : layout.bottomPad,
+          ),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              if (!splice) SizedBox(height: layout.headerTotal),
+              SizedBox(
+                height: layout.contentHeight,
+                width: layout.contentWidth,
+                child: ClipRect(
+                  child: _PageContent(
+                    // Scroll splice joins pages continuously: a box
+                    // crossing the splice must stay open there.
+                    // Paged modes close the frame at the page edge.
+                    closeBoxAtPageEdges: !splice,
+                    page: page,
+                    blocks: blocks,
+                    styles: styles,
+                    highlightsForBlock: highlightsForBlock,
+                    palette: palette,
+                    assets: assets,
+                    onLinkTap: onLinkTap,
+                    onImageLongPress: onImageLongPress,
+                    onTableLongPress: onTableLongPress,
+                  ),
                 ),
               ),
-            ),
-            if (!splice) SizedBox(height: layout.footerTotal),
-          ],
+              if (!splice) SizedBox(height: layout.footerTotal),
+            ],
+          ),
         ),
-      ),
-    );
+      );
     }
     final background = backgroundBytes;
     final backgroundSvg = backgroundSvgText;
+    if (fullBleedImagePage) {
+      final plate = blocks[singleFragment.blockIndex];
+      final plateBytes = plate.assetId == null ? null : assets[plate.assetId];
+      final samePlate = backgroundSvg != null
+          ? backgroundSvg == plate.svgText
+          : identical(background, plateBytes);
+      // Some chapters declare the same artwork as both the CSS page background
+      // and an inline plate. The paginator keeps only the inline fragment;
+      // painting the background too would duplicate it. Draw that sole
+      // fragment at full bleed instead.
+      if (samePlate) return content;
+    }
     // 1.1.0: EPUB chapter artwork is painted in BOTH palettes, in
     // its original colours. 1.0.13 skipped the plate at night (a
     // light plate under night ink was ~1.2:1), but that made the
@@ -11095,7 +11512,9 @@ class _ReaderPageView extends StatelessWidget {
         svgText: backgroundSvg,
         // 1.0.22: page plates contain-fit whole — cover
         // cropped decorative artwork and overflowed the page.
-        fit: BoxFit.contain,
+        fit: fullBleedImagePage || fixedPageBackground
+            ? BoxFit.cover
+            : BoxFit.contain,
         placeholder: ColoredBox(color: palette.background),
         error: ColoredBox(color: palette.background),
       );
@@ -11104,7 +11523,9 @@ class _ReaderPageView extends StatelessWidget {
         bytes: background,
         // 1.0.22: page plates contain-fit whole — cover
         // cropped decorative artwork and overflowed the page.
-        fit: BoxFit.contain,
+        fit: fullBleedImagePage || fixedPageBackground
+            ? BoxFit.cover
+            : BoxFit.contain,
         placeholder: ColoredBox(color: palette.background),
         error: ColoredBox(color: palette.background),
       );
@@ -11120,12 +11541,17 @@ class _ReaderPageView extends StatelessWidget {
         ),
         // 1.0.22: page plates contain-fit whole — cover
         // cropped decorative artwork and overflowed the page.
-        fit: BoxFit.contain,
+        fit: fullBleedImagePage || fixedPageBackground
+            ? BoxFit.cover
+            : BoxFit.contain,
         alignment: Alignment.center,
         gaplessPlayback: true,
         filterQuality: FilterQuality.medium,
         errorBuilder: (_, _, _) => ColoredBox(color: palette.background),
       );
+    }
+    if (backgroundOnlyPage) {
+      return SizedBox.expand(child: backgroundWidget);
     }
     return Stack(
       fit: StackFit.expand,
@@ -11850,6 +12276,7 @@ class _FragmentView extends StatelessWidget {
     this.highlights = const [],
     this.pageHeight = 0,
     this.suppressBackgroundIds = const {},
+    this.bleedImage = false,
   });
 
   final ContentBlock block;
@@ -11877,6 +12304,7 @@ class _FragmentView extends StatelessWidget {
   /// must not paint the same artwork again (stored chapters from
   /// before the importer reconciliation).
   final Set<int> suppressBackgroundIds;
+  final bool bleedImage;
 
   bool get _suppressBoxArtwork =>
       block.backgroundAssetId != null &&
@@ -12317,8 +12745,8 @@ class _FragmentView extends StatelessWidget {
             width: imageWidth,
             // Isolate the image layer so page-turn compositing never
             // repaints the decoded bitmap (pure-image page smoothness).
-            // _BlockImage fits contain, so fixed pages letterbox
-            // instead of cropping.
+            // Isolated full-page illustrations cover the viewport; every
+            // other image keeps _BlockImage's default contain fit.
             child: RepaintBoundary(
               child: _imageLongPressTarget(
                 context,
@@ -12328,6 +12756,7 @@ class _FragmentView extends StatelessWidget {
                   palette: palette,
                   displayWidth: imageWidth,
                   displayHeight: imageHeight,
+                  fit: bleedImage ? BoxFit.cover : BoxFit.contain,
                 ),
               ),
             ),
@@ -12411,6 +12840,7 @@ class _BlockImage extends StatelessWidget {
     required this.palette,
     this.displayWidth,
     this.displayHeight,
+    this.fit = BoxFit.contain,
   });
 
   final ContentBlock block;
@@ -12421,7 +12851,7 @@ class _BlockImage extends StatelessWidget {
   /// width in physical pixels (see imageDecodeWidth).
   final double? displayWidth;
   final double? displayHeight;
-  final BoxFit fit = BoxFit.contain;
+  final BoxFit fit;
 
   Widget _placeholder() => ColoredBox(
     color: palette.surface.withValues(alpha: 0.55),
@@ -14936,4 +15366,3 @@ class _ChapterEditDialogState extends State<_ChapterEditDialog> {
     );
   }
 }
-

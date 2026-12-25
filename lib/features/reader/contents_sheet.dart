@@ -326,8 +326,8 @@ class _ChaptersSheetState extends State<_ChaptersSheet> {
         SheetHeading(
           key: const ValueKey('toc-heading'),
           overline:
-              '共 $_chapterCount 章'
-              '${_hasVolumes ? ' · $_volumeCount 卷' : ''}',
+              'CONTENTS  ·  $_chapterCount CHAPTERS'
+              '${_hasVolumes ? '  ·  $_volumeCount VOLUMES' : ''}',
           title: '目录',
           trailing: OutlinedButton.icon(
             key: const ValueKey('toc-order-toggle'),
@@ -863,46 +863,48 @@ class _ReaderHighlightsPageState extends State<_ReaderHighlightsPage> {
     return Column(
       children: [
         Padding(
-          padding: const EdgeInsets.fromLTRB(14, 4, 14, 4),
-          child: CollectionCenteredRow(
-            key: const ValueKey('reader-highlights-info-row'),
-            children: [
-              if (!_selecting) ...[
-                Text(
-                  '${_items.length} 条',
-                  style: MoliType.sans(
-                    fontSize: 12.5,
-                    color: scheme.onSurfaceVariant,
+          padding: const EdgeInsets.fromLTRB(16, 4, 8, 4),
+          child: SingleChildScrollView(
+            scrollDirection: Axis.horizontal,
+            child: Row(
+              children: [
+                if (!_selecting) ...[
+                  Text(
+                    '${_items.length} 条',
+                    style: MoliType.sans(
+                      fontSize: 12.5,
+                      color: scheme.onSurfaceVariant,
+                    ),
                   ),
+                  const SizedBox(width: 24),
+                ],
+                MoliSelectionControls(
+                  selecting: _selecting,
+                  selectedCount: _selected.length,
+                  unit: '条',
+                  onSelectAll: () => setState(() {
+                    _selected
+                      ..clear()
+                      ..addAll(_items.map((h) => h.id));
+                  }),
+                  onInvert: () => setState(() {
+                    final inverted = invertSelectionIds(
+                      _items.map((h) => h.id).toSet(),
+                      _selected,
+                    );
+                    _selected
+                      ..clear()
+                      ..addAll(inverted);
+                  }),
+                  onShare: _shareChosen,
+                  onCancel: () => setState(() {
+                    _selected.clear();
+                    _selectMode = false;
+                  }),
+                  onStartSelect: () => setState(() => _selectMode = true),
                 ),
-                const SizedBox(width: 24),
               ],
-              MoliSelectionControls(
-                selecting: _selecting,
-                selectedCount: _selected.length,
-                unit: '条',
-                onSelectAll: () => setState(() {
-                  _selected
-                    ..clear()
-                    ..addAll(_items.map((h) => h.id));
-                }),
-                onInvert: () => setState(() {
-                  final inverted = invertSelectionIds(
-                    _items.map((h) => h.id).toSet(),
-                    _selected,
-                  );
-                  _selected
-                    ..clear()
-                    ..addAll(inverted);
-                }),
-                onShare: _shareChosen,
-                onCancel: () => setState(() {
-                  _selected.clear();
-                  _selectMode = false;
-                }),
-                onStartSelect: () => setState(() => _selectMode = true),
-              ),
-            ],
+            ),
           ),
         ),
         Expanded(

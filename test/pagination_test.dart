@@ -162,9 +162,14 @@ void main() {
     expect(total, original.length * 80);
   });
 
-  test('span text adds paragraph indentation only on the first fragment', () {
+  test('span text reserves the measured paragraph indent only on the first fragment', () {
     const p = ContentBlock.paragraph('第一段');
-    expect(styles.buildSpan(p, 0, 3).plainText, '\u3000\u3000第一段');
+    // A measured placeholder keeps the gap independent of glyph/font quirks.
+    expect(styles.buildSpan(p, 0, 3).plainText, '\uFFFC第一段');
+    expect(
+      styles.buildSpan(p, 0, 3).placeholderDimensions.single.size.width,
+      greaterThan(0),
+    );
     expect(styles.buildSpan(p, 1, 3).plainText, '一段');
     expect(
       styles.buildSpan(const ContentBlock.heading('标题'), 0, 2).plainText,

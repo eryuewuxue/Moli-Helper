@@ -4,14 +4,15 @@ import 'package:provider/provider.dart';
 import '../../core/app_theme.dart';
 import '../../data/library_repository.dart';
 import '../../widgets/book_cover.dart';
+import '../../widgets/moli_sheet.dart';
 import '../../widgets/moli_page_route.dart';
 import '../../widgets/moli_snackbar.dart';
 import '../reader/reader_screen.dart';
 import '../sources/book_source.dart';
 import '../sources/legado_engine.dart';
-import '../sources/source_book_detail_screen.dart';
 import '../sources/source_service.dart';
 import '../sources/source_store.dart';
+import 'book_detail_screen.dart';
 import 'library_controller.dart';
 import 'search_history.dart';
 
@@ -19,7 +20,10 @@ import 'search_history.dart';
 /// enabled book sources. Every scope is checked on first open; tapping a
 /// scope chip toggles it, long-pressing a source chip searches only it.
 class ShelfSearchScreen extends StatefulWidget {
-  const ShelfSearchScreen({super.key});
+  const ShelfSearchScreen({super.key, this.onlySource});
+
+  /// When set, this page is the source's own search: scope is fixed to it.
+  final BookSource? onlySource;
 
   @override
   State<ShelfSearchScreen> createState() => _ShelfSearchScreenState();
@@ -45,6 +49,12 @@ class _ShelfSearchScreenState extends State<ShelfSearchScreen> {
   @override
   void initState() {
     super.initState();
+    if (widget.onlySource != null) {
+      _searchShelf = false;
+      _selectedSourceKeys.add(widget.onlySource!.key);
+      _seenSourceKeys.add(widget.onlySource!.key);
+      _scopeInitialized = true;
+    }
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (mounted) _focusNode.requestFocus();
     });
@@ -61,6 +71,7 @@ class _ShelfSearchScreenState extends State<ShelfSearchScreen> {
   /// Newly imported sources default to selected, matching the initial
   /// "search everything" state of the page.
   void _syncScopeSeen(List<BookSource> sources) {
+    if (widget.onlySource != null) return;
     for (final source in sources) {
       if (_seenSourceKeys.add(source.key)) {
         _selectedSourceKeys.add(source.key);
@@ -103,9 +114,12 @@ class _ShelfSearchScreenState extends State<ShelfSearchScreen> {
 
   Future<void> _runOnlineSearch(String term) async {
     final library = context.read<LibraryController>();
-    final sources = BookSourceStore.instance.searchableSources
-        .where((s) => _selectedSourceKeys.contains(s.key))
-        .toList(growable: false);
+    final single = widget.onlySource;
+    final sources = single != null
+        ? <BookSource>[single]
+        : BookSourceStore.instance.searchableSources
+              .where((s) => _selectedSourceKeys.contains(s.key))
+              .toList(growable: false);
     final generation = ++_generation;
     if (sources.isEmpty) {
       setState(() {
@@ -155,10 +169,14 @@ class _ShelfSearchScreenState extends State<ShelfSearchScreen> {
     );
   }
 
-  void _openSourceBook(BookSource source, SourceBookItem item, LibraryController controller) {
+  void _openSourceBook(
+    BookSource source,
+    SourceBookItem item,
+    LibraryController controller,
+  ) {
     Navigator.of(context).push(
       MoliPageRoute<void>(
-        builder: (_) => SourceBookDetailScreen(source: source, item: item),
+        builder: (_) => BookDetailScreen.online(source: source, item: item),
       ),
     );
   }
@@ -283,75 +301,182 @@ class _ShelfSearchScreenState extends State<ShelfSearchScreen> {
     return Padding(padding: const EdgeInsets.only(right: 8), child: child);
   }
 
-  Widget _scopeRow(List<BookSource> sources) {
+  String _scopeSummary(List<BookSource> sources) {
+    final single = widget.onlySource;
+    if (single != null) {
+      return single.bookSourceName.trim().isEmpty
+          ? '当前书源'
+          : single.bookSourceName.trim();
+    }
+    final selected = sources
+        .where((source) => _selectedSourceKeys.contains(source.key))
+        .toList(growable: false);
+    if (selected.length == sources.length &&
+        _searchShelf &&
+        (sources.isNotEmpty || _searchShelf)) {
+      return sources.isEmpty && !_searchShelf ? '选择范围' : '全部范围';
+    }
+    if (!_searchShelf && selected.isEmpty) return '选择范围';
+    if (!_searchShelf && selected.length == 1) {
+      final name = selected.single.bookSourceName.trim();
+      return name.isEmpty ? '当前书源' : name;
+    }
+    final count = selected.length + (_searchShelf ? 1 : 0);
+    return count == 1
+        ? (_searchShelf ? '书架' : selected.single.bookSourceName)
+        : '$count 个范围';
+  }
+
+  Widget _scopeButton(List<BookSource> sources) {
     final scheme = Theme.of(context).colorScheme;
-    final allSelected = _searchShelf &&
-        sources.every((s) => _selectedSourceKeys.contains(s.key));
-    return Padding(
-      padding: const EdgeInsets.only(top: 12),
-      child: Row(
-        crossAxisAlignment: CrossAxisAlignment.center,
-        children: [
-          Text(
-            '范围',
-            style: MoliType.sans(
-              fontSize: 12,
-              fontWeight: FontWeight.w700,
-              color: scheme.onSurfaceVariant,
-              letterSpacing: 0.5,
-            ),
-          ),
-          const SizedBox(width: 10),
-          Expanded(
-            child: SingleChildScrollView(
-              scrollDirection: Axis.horizontal,
-              child: Row(
-                children: [
-                  _scopeChip(
-                    keyName: 'shelf-search-scope-all',
-                    label: '全选',
-                    selected: allSelected,
-                    tooltip: '书架 + 全部书源',
-                    onTap: () => setState(() {
-                      _searchShelf = true;
-                      _selectedSourceKeys.addAll(sources.map((s) => s.key));
-                    }),
-                  ),
-                  _scopeChip(
-                    keyName: 'shelf-search-scope-shelf',
-                    label: '书架',
-                    selected: _searchShelf,
-                    tooltip: '搜索本机书架',
-                    onTap: () => setState(() => _searchShelf = !_searchShelf),
-                  ),
-                  for (final source in sources)
-                    _scopeChip(
-                      keyName: 'shelf-search-scope-source-${source.key}',
-                      label: source.bookSourceName.isEmpty
-                          ? '未命名书源'
-                          : source.bookSourceName,
-                      selected: _selectedSourceKeys.contains(source.key),
-                      tooltip: '点击切换；长按仅搜这个书源',
-                      onTap: () => setState(() {
-                        if (_selectedSourceKeys.contains(source.key)) {
-                          _selectedSourceKeys.remove(source.key);
-                        } else {
-                          _selectedSourceKeys.add(source.key);
-                        }
-                      }),
-                      onLongPress: () => setState(() {
-                        _searchShelf = false;
-                        _selectedSourceKeys
-                          ..clear()
-                          ..add(source.key);
-                      }),
+    final semantic = MoliSemanticColors.of(context);
+    final label = _scopeSummary(sources);
+    return Material(
+      color: semantic.accentSoft,
+      shape: const StadiumBorder(),
+      clipBehavior: Clip.antiAlias,
+      child: InkWell(
+        key: const ValueKey('shelf-search-scope-button'),
+        onTap: () => _openScopeSheet(sources),
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(minHeight: 44, maxWidth: 116),
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 8),
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Icon(Icons.tune_rounded, size: 17, color: semantic.accent),
+                const SizedBox(width: 5),
+                Flexible(
+                  child: Text(
+                    label,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: MoliType.sans(
+                      fontSize: 13,
+                      fontWeight: FontWeight.w600,
+                      color: scheme.onSurface,
                     ),
-                ],
-              ),
+                  ),
+                ),
+              ],
             ),
           ),
-        ],
+        ),
       ),
+    );
+  }
+
+  Future<void> _openScopeSheet(List<BookSource> sources) async {
+    final scheme = Theme.of(context).colorScheme;
+    await showMoliSheet<void>(
+      context: context,
+      builder: (sheetContext) {
+        return StatefulBuilder(
+          builder: (context, setSheetState) {
+            void change(VoidCallback update) {
+              if (!mounted) return;
+              setState(update);
+              setSheetState(() {});
+            }
+
+            final allSelected =
+                _searchShelf &&
+                sources.every((s) => _selectedSourceKeys.contains(s.key));
+            return SafeArea(
+              top: false,
+              child: SingleChildScrollView(
+                padding: const EdgeInsets.fromLTRB(18, 4, 18, 24),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      '搜索范围',
+                      style: MoliType.serif(
+                        fontSize: 19,
+                        fontWeight: FontWeight.w700,
+                        color: scheme.onSurface,
+                      ),
+                    ),
+                    const SizedBox(height: 6),
+                    Text(
+                      widget.onlySource != null
+                          ? '这本书源内的单独搜索。'
+                          : '选择要搜索的书架或书源，可多选。',
+                      style: MoliType.sans(
+                        fontSize: 13,
+                        color: scheme.onSurfaceVariant,
+                      ),
+                    ),
+                    const SizedBox(height: 16),
+                    Wrap(
+                      spacing: 8,
+                      runSpacing: 8,
+                      children: [
+                        if (widget.onlySource == null)
+                          _scopeChip(
+                            keyName: 'shelf-search-scope-all',
+                            label: '全选',
+                            selected: allSelected,
+                            tooltip: '书架 + 全部书源',
+                            onTap: () => change(() {
+                              _searchShelf = true;
+                              _selectedSourceKeys.addAll(
+                                sources.map((s) => s.key),
+                              );
+                            }),
+                          ),
+                        if (widget.onlySource == null)
+                          _scopeChip(
+                            keyName: 'shelf-search-scope-shelf',
+                            label: '书架',
+                            selected: _searchShelf,
+                            tooltip: '搜索本机书架',
+                            onTap: () =>
+                                change(() => _searchShelf = !_searchShelf),
+                          ),
+                        for (final source
+                            in widget.onlySource != null
+                                ? <BookSource>[widget.onlySource!]
+                                : sources)
+                          _scopeChip(
+                            keyName: 'shelf-search-scope-source-${source.key}',
+                            label: source.bookSourceName.isEmpty
+                                ? '未命名书源'
+                                : source.bookSourceName,
+                            selected: _selectedSourceKeys.contains(source.key),
+                            tooltip: widget.onlySource != null
+                                ? '当前书源'
+                                : '点击切换；长按仅搜这个书源',
+                            onTap: widget.onlySource != null
+                                ? () {}
+                                : () => change(() {
+                                    if (_selectedSourceKeys.contains(
+                                      source.key,
+                                    )) {
+                                      _selectedSourceKeys.remove(source.key);
+                                    } else {
+                                      _selectedSourceKeys.add(source.key);
+                                    }
+                                  }),
+                            onLongPress: widget.onlySource != null
+                                ? null
+                                : () => change(() {
+                                    _searchShelf = false;
+                                    _selectedSourceKeys
+                                      ..clear()
+                                      ..add(source.key);
+                                  }),
+                          ),
+                      ],
+                    ),
+                  ],
+                ),
+              ),
+            );
+          },
+        );
+      },
     );
   }
 
@@ -372,10 +497,7 @@ class _ShelfSearchScreenState extends State<ShelfSearchScreen> {
           const SizedBox(width: 8),
           Text(
             trailing,
-            style: MoliType.sans(
-              fontSize: 12,
-              color: scheme.onSurfaceVariant,
-            ),
+            style: MoliType.sans(fontSize: 12, color: scheme.onSurfaceVariant),
           ),
         ],
       ),
@@ -390,9 +512,7 @@ class _ShelfSearchScreenState extends State<ShelfSearchScreen> {
         color: scheme.surfaceContainerLow.withValues(alpha: 0.88),
         shape: RoundedRectangleBorder(
           borderRadius: BorderRadius.circular(18),
-          side: BorderSide(
-            color: scheme.outlineVariant.withValues(alpha: 0.5),
-          ),
+          side: BorderSide(color: scheme.outlineVariant.withValues(alpha: 0.5)),
         ),
         child: InkWell(
           borderRadius: BorderRadius.circular(18),
@@ -477,11 +597,19 @@ class _ShelfSearchScreenState extends State<ShelfSearchScreen> {
         color: scheme.surfaceContainerHighest,
         borderRadius: BorderRadius.circular(6),
       ),
-      child: Icon(Icons.menu_book_rounded, size: 20, color: scheme.onSurfaceVariant),
+      child: Icon(
+        Icons.menu_book_rounded,
+        size: 20,
+        color: scheme.onSurfaceVariant,
+      ),
     );
   }
 
-  Widget _sourceTile(BookSource source, SourceBookItem item, LibraryController controller) {
+  Widget _sourceTile(
+    BookSource source,
+    SourceBookItem item,
+    LibraryController controller,
+  ) {
     final scheme = Theme.of(context).colorScheme;
     final meta = [
       if (item.author.trim().isNotEmpty) item.author.trim(),
@@ -494,9 +622,7 @@ class _ShelfSearchScreenState extends State<ShelfSearchScreen> {
         color: scheme.surfaceContainerLow.withValues(alpha: 0.88),
         shape: RoundedRectangleBorder(
           borderRadius: BorderRadius.circular(18),
-          side: BorderSide(
-            color: scheme.outlineVariant.withValues(alpha: 0.5),
-          ),
+          side: BorderSide(color: scheme.outlineVariant.withValues(alpha: 0.5)),
         ),
         child: InkWell(
           borderRadius: BorderRadius.circular(18),
@@ -565,17 +691,20 @@ class _ShelfSearchScreenState extends State<ShelfSearchScreen> {
   Widget _results(BuildContext context, LibraryController controller) {
     final scheme = Theme.of(context).colorScheme;
     final q = _query.toLowerCase();
-    final sources = BookSourceStore.instance.searchableSources
-        .where((s) => _selectedSourceKeys.contains(s.key))
-        .toList(growable: false);
+    final single = widget.onlySource;
+    final sources = single != null
+        ? <BookSource>[single]
+        : BookSourceStore.instance.searchableSources
+              .where((s) => _selectedSourceKeys.contains(s.key))
+              .toList(growable: false);
     final shelfMatches = _searchShelf
         ? controller.allItems
-            .where(
-              (item) =>
-                  item.book.title.toLowerCase().contains(q) ||
-                  item.book.author.toLowerCase().contains(q),
-            )
-            .toList()
+              .where(
+                (item) =>
+                    item.book.title.toLowerCase().contains(q) ||
+                    item.book.author.toLowerCase().contains(q),
+              )
+              .toList()
         : <BookShelfItem>[];
     final onlineShown = sources.isNotEmpty && _submittedQuery == _query;
     final onlineCount = onlineShown
@@ -634,18 +763,17 @@ class _ShelfSearchScreenState extends State<ShelfSearchScreen> {
               padding: const EdgeInsets.only(top: 8, bottom: 8),
               child: Text(
                 '${source.bookSourceName.isEmpty ? '书源' : source.bookSourceName}：$error',
-                style: MoliType.sans(
-                  fontSize: 13,
-                  color: scheme.error,
-                ),
+                style: MoliType.sans(fontSize: 13, color: scheme.error),
               ),
             ),
           );
         } else if (list != null && list.isNotEmpty) {
-          children.add(_sectionHeader(
-            source.bookSourceName.isEmpty ? '书源' : source.bookSourceName,
-            '${list.length} 本 · 在线',
-          ));
+          children.add(
+            _sectionHeader(
+              source.bookSourceName.isEmpty ? '书源' : source.bookSourceName,
+              '${list.length} 本 · 在线',
+            ),
+          );
           for (final item in list) {
             children.add(_sourceTile(source, item, controller));
           }
@@ -734,19 +862,21 @@ class _ShelfSearchScreenState extends State<ShelfSearchScreen> {
                       ),
                     ),
                   ),
+                  const SizedBox(width: 8),
+                  ListenableBuilder(
+                    listenable: BookSourceStore.instance,
+                    builder: (context, _) {
+                      final sources = widget.onlySource != null
+                          ? <BookSource>[widget.onlySource!]
+                          : BookSourceStore.instance.searchableSources;
+                      if (!_scopeInitialized && sources.isNotEmpty) {
+                        _scopeInitialized = true;
+                      }
+                      _syncScopeSeen(sources);
+                      return _scopeButton(sources);
+                    },
+                  ),
                 ],
-              ),
-              ListenableBuilder(
-                listenable: BookSourceStore.instance,
-                builder: (context, _) {
-                  final sources = BookSourceStore.instance.searchableSources;
-                  if (!_scopeInitialized && sources.isNotEmpty) {
-                    _scopeInitialized = true;
-                  }
-                  _syncScopeSeen(sources);
-                  if (sources.isEmpty) return const SizedBox.shrink();
-                  return _scopeRow(sources);
-                },
               ),
               const SizedBox(height: 16),
               Expanded(

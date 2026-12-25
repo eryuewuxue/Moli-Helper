@@ -24,17 +24,46 @@ class BookSource {
   }
 
   String get bookSourceGroup => _s('bookSourceGroup');
-  int get bookSourceType => raw['bookSourceType'] is num
-      ? (raw['bookSourceType'] as num).toInt()
-      : 0;
+  int get bookSourceType =>
+      raw['bookSourceType'] is num ? (raw['bookSourceType'] as num).toInt() : 0;
   bool get isTextSource => bookSourceType == 0;
   bool get enabled => raw['enabled'] != false;
-  bool get enabledExplore => raw['enabledExplore'] == true && exploreUrl.isNotEmpty;
+  bool get enabledExplore =>
+      raw['enabledExplore'] == true && exploreUrl.isNotEmpty;
   bool get hasSearch => searchUrl.isNotEmpty;
 
   String get searchUrl => _s('searchUrl');
   String get exploreUrl => _s('exploreUrl');
   String get jsLib => (raw['jsLib'] ?? '').toString();
+
+  /// Legado login metadata. Unknown fields stay untouched in [raw]; these
+  /// accessers only let the UI discover that a source ships a login panel.
+  String get loginUrl => _s('loginUrl');
+  String get loginUi {
+    final value = raw['loginUi'];
+    if (value == null) return '';
+    if (value is String) return value.trim();
+    try {
+      return jsonEncode(value);
+    } catch (_) {
+      return '';
+    }
+  }
+
+  String get loginUiConfig {
+    final value = raw['loginUiConfig'];
+    if (value == null) return '';
+    if (value is String) return value.trim();
+    try {
+      return jsonEncode(value);
+    } catch (_) {
+      return '';
+    }
+  }
+
+  /// Whether the source declares a login URL or a static login panel.
+  bool get supportsLogin =>
+      loginUrl.isNotEmpty || loginUi.isNotEmpty || loginUiConfig.isNotEmpty;
 
   Map<String, String> get header {
     final h = raw['header'];
@@ -108,7 +137,8 @@ class BookSource {
         list = [decoded];
       } else if (decoded is Map) {
         // Some exports wrap the array in an object.
-        final inner = decoded['sources'] ?? decoded['data'] ?? decoded['bookSources'];
+        final inner =
+            decoded['sources'] ?? decoded['data'] ?? decoded['bookSources'];
         if (inner is List) {
           list = inner;
         } else {

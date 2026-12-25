@@ -1,42 +1,33 @@
 import 'dart:convert';
-import 'dart:typed_data';
 
 import 'package:file_selector/file_selector.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 
 import '../../core/app_theme.dart';
 import '../../widgets/moli_dialog.dart';
 import '../../widgets/moli_page_route.dart';
+import '../../widgets/moli_sheet.dart';
 import '../../widgets/moli_snackbar.dart';
+import '../library/shelf_search_screen.dart';
 import 'book_source.dart';
-import 'source_entry.dart';
-import 'source_explore_screen.dart';
+import 'source_login_sheet.dart';
 import 'source_store.dart';
 
-/// 书源管理：启用/停用、删除、导出，以及网络/本地导入的入口 (1.1.0).
-class BookSourceManageScreen extends StatelessWidget {
-  const BookSourceManageScreen({super.key});
+enum BookSourceExportTarget { network, local }
 
-  Future<void> _export(BuildContext context) async {
-    final store = BookSourceStore.instance;
-    if (store.all.isEmpty) {
-      showMoliSnackBar(context, '还没有书源可以导出');
-      return;
-    }
-    try {
-      final location = await getSaveLocation(suggestedName: '茉莉书源.json');
-      if (location == null) return;
-      final text = store.exportJson();
-      await XFile.fromData(
-        Uint8List.fromList(utf8.encode(text)),
-        mimeType: 'application/json',
-        name: '茉莉书源.json',
-      ).saveTo(location.path);
-      if (context.mounted) showMoliSnackBar(context, '已导出 ${store.all.length} 个书源');
-    } catch (_) {
-      if (context.mounted) showMoliSnackBar(context, '书源导出失败，请重试', isError: true);
-    }
-  }
+typedef BookSourceLocalExport = Future<bool> Function(
+  BookSource source,
+  String json,
+);
+
+/// 书源管理：启用/停用，以及每本书源自己的排序、搜索、登录和导出操作。
+class BookSourceManageScreen extends StatelessWidget {
+  const BookSourceManageScreen({super.key, this.localExport});
+
+  /// Override for the native save dialog in widget tests. Returns whether the
+  /// user saved the file.
+  final BookSourceLocalExport? localExport;
 
   Future<void> _delete(BuildContext context, BookSource source) async {
     final ok = await showMoliDialog<bool>(
@@ -58,7 +49,115 @@ class BookSourceManageScreen extends StatelessWidget {
     );
     if (ok != true || !context.mounted) return;
     await BookSourceStore.instance.remove(source);
-    if (context.mounted) showMoliSnackBar(context, '已删除书源「${source.bookSourceName}」');
+    if (context.mounted) {
+      showMoliSnackBar(context, '已删除书源「${source.bookSourceName}」');
+    }
+  }
+
+  Future<void> _exportOne(BuildContext context, BookSource source) async {
+    final target = await showMoliSheet<BookSourceExportTarget>(
+      context: context,
+      builder: (_) => _BookSourceExportSheet(source: source),
+    );
+    if (target == null || !context.mounted) return;
+    if (target == BookSourceExportTarget.local) {
+      await _exportLocal(context, source);
+      return;
+    }
+    try {
+      final text = BookSourceStore.instance.exportJson(only: [source]);
+      await Clipboard.setData(ClipboardData(text: text));
+      if (context.mounted) {
+        showMoliSnackBar(context, '已复制书源「${source.bookSourceName}」的 JSON');
+      }
+    } catch (_) {
+      if (context.mounted) {
+        showMoliSnackBar(context, '复制书源失败，请重试', isError: true);
+      }
+    }
+  }
+
+  Future<void> _exportLocal(BuildContext context, BookSource source) async {
+    final store = BookSourceStore.instance;
+    if (!store.all.any((item) => item.key == source.key)) {
+      if (context.mounted) showMoliSnackBar(context, '该版本已不存在，请重新选择');
+      return;
+    }
+    try {
+      final text = store.exportJson(only: [source]);
+      final safeName = source.bookSourceName
+          .replaceAll(RegExp(r'[\\/:*?"<>|]'), '_')
+          .trim();
+      final fileName = '茉莉书源-${safeName.isEmpty ? '未命名' : safeName}.json';
+      final save = localExport;
+      final saved = save != null
+          ? await save(source, text)
+          : await _saveWithPicker(fileName, text);
+      if (!saved) return;
+      if (context.mounted) {
+        showMoliSnackBar(context, '已导出书源「${source.bookSourceName}」');
+      }
+    } catch (_) {
+      if (context.mounted) {
+        showMoliSnackBar(context, '导出书源失败，请重试', isError: true);
+      }
+    }
+  }
+
+  Future<bool> _saveWithPicker(String fileName, String text) async {
+    final location = await getSaveLocation(suggestedName: fileName);
+    if (location == null) return false;
+    await XFile.fromData(
+      Uint8List.fromList(utf8.encode(text)),
+      mimeType: 'application/json',
+      name: fileName,
+    ).saveTo(location.path);
+    return true;
+  }
+
+  Future<void> _handleAction(
+    BuildContext context,
+    BookSource source,
+    String action,
+  ) async {
+    final store = BookSourceStore.instance;
+    switch (action) {
+      case 'top':
+        await store.moveTop(source);
+        if (context.mounted) {
+          showMoliSnackBar(context, '已置顶「${source.bookSourceName}」');
+        }
+      case 'bottom':
+        await store.moveBottom(source);
+        if (context.mounted) {
+          showMoliSnackBar(context, '已置底「${source.bookSourceName}」');
+        }
+      case 'search':
+        if (!context.mounted) return;
+        await Navigator.of(context).push(
+          MoliPageRoute<void>(
+            builder: (_) => ShelfSearchScreen(onlySource: source),
+          ),
+        );
+      case 'login':
+        if (!context.mounted) return;
+        await showSourceLoginSheet(context, source);
+      case 'export':
+        await _exportOne(context, source);
+      case 'explore':
+        final enable = !source.enabledExplore;
+        await store.setExploreEnabled(source, enable);
+        if (context.mounted) {
+          showMoliSnackBar(
+            context,
+            enable
+                ? '已启用「${source.bookSourceName}」的发现'
+                : '已禁用「${source.bookSourceName}」的发现',
+          );
+        }
+      case 'delete':
+        await _delete(context, source);
+    }
   }
 
   @override
@@ -74,7 +173,7 @@ class BookSourceManageScreen extends StatelessWidget {
             return Column(
               children: [
                 Padding(
-                  padding: const EdgeInsets.fromLTRB(18, 8, 12, 0),
+                  padding: const EdgeInsets.fromLTRB(18, 8, 18, 0),
                   child: Row(
                     children: [
                       IconButton(
@@ -91,42 +190,6 @@ class BookSourceManageScreen extends StatelessWidget {
                             fontWeight: FontWeight.w700,
                             color: scheme.onSurface,
                           ),
-                        ),
-                      ),
-                      TextButton.icon(
-                        key: const ValueKey('source-manage-export'),
-                        onPressed: () => _export(context),
-                        icon: const Icon(Icons.ios_share_rounded, size: 18),
-                        label: const Text('导出'),
-                      ),
-                    ],
-                  ),
-                ),
-                Padding(
-                  padding: const EdgeInsets.fromLTRB(18, 12, 18, 4),
-                  child: Row(
-                    children: [
-                      Expanded(
-                        child: FilledButton.tonalIcon(
-                          key: const ValueKey('source-manage-network'),
-                          onPressed: () => openBookSourceImport(
-                            context,
-                            start: BookSourceImportStart.network,
-                          ),
-                          icon: const Icon(Icons.link_rounded, size: 18),
-                          label: const Text('网络导入'),
-                        ),
-                      ),
-                      const SizedBox(width: 10),
-                      Expanded(
-                        child: OutlinedButton.icon(
-                          key: const ValueKey('source-manage-local'),
-                          onPressed: () => openBookSourceImport(
-                            context,
-                            start: BookSourceImportStart.local,
-                          ),
-                          icon: const Icon(Icons.folder_open_rounded, size: 18),
-                          label: const Text('本地导入'),
                         ),
                       ),
                     ],
@@ -156,7 +219,7 @@ class BookSourceManageScreen extends StatelessWidget {
                                 ),
                                 const SizedBox(height: 8),
                                 Text(
-                                  '可以从网络链接或本地 JSON 文件导入书源',
+                                  '请先在设置中打开「导入书源」，添加网络或本地书源',
                                   textAlign: TextAlign.center,
                                   style: MoliType.sans(
                                     fontSize: 13.5,
@@ -171,15 +234,18 @@ class BookSourceManageScreen extends StatelessWidget {
                       : ListView.separated(
                           padding: const EdgeInsets.fromLTRB(18, 12, 18, 32),
                           itemCount: sources.length,
-                          separatorBuilder: (_, _) => const SizedBox(height: 10),
+                          separatorBuilder: (_, _) =>
+                              const SizedBox(height: 10),
                           itemBuilder: (context, index) {
                             final s = sources[index];
                             return Container(
-                              padding: const EdgeInsets.fromLTRB(14, 12, 6, 12),
+                              padding: const EdgeInsets.fromLTRB(14, 12, 4, 12),
                               decoration: BoxDecoration(
                                 borderRadius: BorderRadius.circular(16),
                                 border: Border.all(
-                                  color: scheme.outlineVariant.withValues(alpha: 0.55),
+                                  color: scheme.outlineVariant.withValues(
+                                    alpha: 0.55,
+                                  ),
                                 ),
                                 color: scheme.surfaceContainerLow,
                               ),
@@ -187,7 +253,8 @@ class BookSourceManageScreen extends StatelessWidget {
                                 children: [
                                   Expanded(
                                     child: Column(
-                                      crossAxisAlignment: CrossAxisAlignment.start,
+                                      crossAxisAlignment:
+                                          CrossAxisAlignment.start,
                                       children: [
                                         Text(
                                           s.bookSourceName,
@@ -211,57 +278,108 @@ class BookSourceManageScreen extends StatelessWidget {
                                         Wrap(
                                           spacing: 6,
                                           children: [
-                                            if (s.hasSearch) _tag(context, '搜索'),
-                                            if (s.enabledExplore) _tag(context, '发现'),
-                                            if (!s.enabled) _tag(context, '已停用'),
+                                            if (s.hasSearch)
+                                              _tag(context, '搜索'),
+                                            if (s.enabledExplore)
+                                              _tag(context, '发现'),
+                                            if (!s.enabled)
+                                              _tag(context, '已停用'),
                                           ],
                                         ),
-                                        if (s.enabled && s.enabledExplore) ...[
-                                          const SizedBox(height: 2),
-                                          TextButton.icon(
-                                            key: ValueKey(
-                                              'source-explore-entry-${s.key}',
-                                            ),
-                                            style: TextButton.styleFrom(
-                                              padding: const EdgeInsets.symmetric(
-                                                horizontal: 2,
-                                              ),
-                                              minimumSize: const Size(0, 32),
-                                              tapTargetSize:
-                                                  MaterialTapTargetSize.shrinkWrap,
-                                              visualDensity:
-                                                  VisualDensity.compact,
-                                            ),
-                                            onPressed: () => Navigator.of(context).push(
-                                              MoliPageRoute<void>(
-                                                builder: (_) =>
-                                                    SourceExploreScreen(source: s),
-                                              ),
-                                            ),
-                                            icon: const Icon(
-                                              Icons.travel_explore_rounded,
-                                              size: 16,
-                                            ),
-                                            label: const Text('发现'),
-                                          ),
-                                        ],
                                       ],
                                     ),
                                   ),
                                   Switch(
                                     key: ValueKey('source-enable-${s.key}'),
                                     value: s.enabled,
-                                    onChanged: (v) =>
-                                        BookSourceStore.instance.setEnabled(s, v),
+                                    onChanged: (v) => BookSourceStore.instance
+                                        .setEnabled(s, v),
                                   ),
-                                  IconButton(
-                                    key: ValueKey('source-delete-${s.key}'),
-                                    tooltip: '删除书源',
-                                    onPressed: () => _delete(context, s),
-                                    icon: Icon(
-                                      Icons.delete_outline_rounded,
-                                      color: scheme.error,
-                                    ),
+                                  PopupMenuButton<String>(
+                                    key: ValueKey('source-more-${s.key}'),
+                                    tooltip: '更多操作',
+                                    icon: const Icon(Icons.more_vert_rounded),
+                                    onSelected: (action) =>
+                                        _handleAction(context, s, action),
+                                    itemBuilder: (menuContext) => [
+                                      PopupMenuItem<String>(
+                                        key: ValueKey(
+                                          'source-action-top-${s.key}',
+                                        ),
+                                        value: 'top',
+                                        enabled: index > 0,
+                                        child: _menuRow(
+                                          Icons.vertical_align_top_rounded,
+                                          '置顶',
+                                        ),
+                                      ),
+                                      PopupMenuItem<String>(
+                                        key: ValueKey(
+                                          'source-action-bottom-${s.key}',
+                                        ),
+                                        value: 'bottom',
+                                        enabled: index < sources.length - 1,
+                                        child: _menuRow(
+                                          Icons.vertical_align_bottom_rounded,
+                                          '置底',
+                                        ),
+                                      ),
+                                      PopupMenuItem<String>(
+                                        key: ValueKey(
+                                          'source-action-search-${s.key}',
+                                        ),
+                                        value: 'search',
+                                        enabled: s.hasSearch,
+                                        child: _menuRow(
+                                          Icons.travel_explore_rounded,
+                                          '单源搜索',
+                                        ),
+                                      ),
+                                      PopupMenuItem<String>(
+                                        key: ValueKey(
+                                          'source-action-login-${s.key}',
+                                        ),
+                                        value: 'login',
+                                        child: _menuRow(
+                                          Icons.login_rounded,
+                                          '登录',
+                                        ),
+                                      ),
+                                      PopupMenuItem<String>(
+                                        key: ValueKey(
+                                          'source-action-export-${s.key}',
+                                        ),
+                                        value: 'export',
+                                        child: _menuRow(
+                                          Icons.ios_share_rounded,
+                                          '导出',
+                                        ),
+                                      ),
+                                      PopupMenuItem<String>(
+                                        key: ValueKey(
+                                          'source-action-explore-${s.key}',
+                                        ),
+                                        value: 'explore',
+                                        enabled: s.exploreUrl.isNotEmpty,
+                                        child: _menuRow(
+                                          s.enabledExplore
+                                              ? Icons.visibility_off_outlined
+                                              : Icons.visibility_outlined,
+                                          s.enabledExplore ? '禁用发现' : '启用发现',
+                                        ),
+                                      ),
+                                      PopupMenuItem<String>(
+                                        key: ValueKey(
+                                          'source-action-delete-${s.key}',
+                                        ),
+                                        value: 'delete',
+                                        child: _menuRow(
+                                          Icons.delete_outline_rounded,
+                                          '删除',
+                                          color: scheme.error,
+                                        ),
+                                      ),
+                                    ],
                                   ),
                                 ],
                               ),
@@ -287,6 +405,16 @@ class BookSourceManageScreen extends StatelessWidget {
     );
   }
 
+  Widget _menuRow(IconData icon, String label, {Color? color}) {
+    return Row(
+      children: [
+        Icon(icon, size: 19, color: color),
+        const SizedBox(width: 10),
+        Text(label, style: color == null ? null : TextStyle(color: color)),
+      ],
+    );
+  }
+
   Widget _tag(BuildContext context, String text) {
     final scheme = Theme.of(context).colorScheme;
     return Container(
@@ -298,6 +426,132 @@ class BookSourceManageScreen extends StatelessWidget {
       child: Text(
         text,
         style: MoliType.sans(fontSize: 10.5, color: scheme.onSurfaceVariant),
+      ),
+    );
+  }
+}
+
+class _BookSourceExportSheet extends StatelessWidget {
+  const _BookSourceExportSheet({required this.source});
+
+  final BookSource source;
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    return SafeArea(
+      top: false,
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(22, 8, 22, 24),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Text(
+              '导出书源',
+              textAlign: TextAlign.center,
+              style: MoliType.serif(
+                fontSize: 20,
+                fontWeight: FontWeight.w700,
+                color: scheme.onSurface,
+              ),
+            ),
+            const SizedBox(height: 5),
+            Text(
+              '「${source.bookSourceName}」',
+              textAlign: TextAlign.center,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: MoliType.sans(
+                fontSize: 13,
+                color: scheme.onSurfaceVariant,
+              ),
+            ),
+            const SizedBox(height: 18),
+            _ExportOption(
+              key: const ValueKey('source-export-network'),
+              icon: Icons.cloud_upload_outlined,
+              title: '网络导出',
+              subtitle: '自动复制书源 JSON，可直接粘贴发送',
+              onTap: () =>
+                  Navigator.of(context).pop(BookSourceExportTarget.network),
+            ),
+            const SizedBox(height: 10),
+            _ExportOption(
+              key: const ValueKey('source-export-local'),
+              icon: Icons.save_alt_rounded,
+              title: '本地导出',
+              subtitle: '选择一个位置，保存为 JSON 文件',
+              onTap: () =>
+                  Navigator.of(context).pop(BookSourceExportTarget.local),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _ExportOption extends StatelessWidget {
+  const _ExportOption({
+    super.key,
+    required this.icon,
+    required this.title,
+    required this.subtitle,
+    required this.onTap,
+  });
+
+  final IconData icon;
+  final String title;
+  final String subtitle;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    return Material(
+      color: scheme.surfaceContainerLow,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(16),
+        side: BorderSide(color: scheme.outlineVariant.withValues(alpha: 0.65)),
+      ),
+      clipBehavior: Clip.antiAlias,
+      child: InkWell(
+        onTap: onTap,
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(16, 14, 12, 14),
+          child: Row(
+            children: [
+              Icon(icon, color: scheme.primary, size: 24),
+              const SizedBox(width: 13),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      title,
+                      style: MoliType.sans(
+                        fontSize: 15,
+                        fontWeight: FontWeight.w700,
+                        color: scheme.onSurface,
+                      ),
+                    ),
+                    const SizedBox(height: 2),
+                    Text(
+                      subtitle,
+                      style: MoliType.sans(
+                        fontSize: 12,
+                        height: 1.45,
+                        color: scheme.onSurfaceVariant,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              Icon(Icons.chevron_right_rounded, color: scheme.onSurfaceVariant),
+            ],
+          ),
+        ),
       ),
     );
   }

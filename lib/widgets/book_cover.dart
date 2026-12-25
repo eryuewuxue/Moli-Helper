@@ -153,6 +153,7 @@ class BookCover extends StatelessWidget {
     this.imageBytes,
     this.borderRadius = const BorderRadius.all(Radius.circular(14)),
     this.shadows,
+    this.generatedEditionLabel,
   });
 
   final String title;
@@ -161,10 +162,16 @@ class BookCover extends StatelessWidget {
   final Uint8List? imageBytes;
   final BorderRadius borderRadius;
   final List<BoxShadow>? shadows;
+  final String? generatedEditionLabel;
 
   @override
   Widget build(BuildContext context) {
     final isDark = Theme.of(context).brightness == Brightness.dark;
+    final editionLabel =
+        generatedEditionLabel ??
+        (seed.startsWith('online_')
+            ? '在线书源 · ONLINE EDITION'
+            : '本地藏书 · LOCAL EDITION');
     final shadow =
         shadows ??
         [
@@ -215,6 +222,7 @@ class BookCover extends StatelessWidget {
                     title: title,
                     author: author,
                     seed: seed,
+                    editionLabel: editionLabel,
                   );
                   // Pre-rasterized at the same decode bucket the raster
                   // path uses (cacheWidth/cacheHeight dual limits), so
@@ -248,12 +256,21 @@ class BookCover extends StatelessWidget {
                   cacheHeight: cacheHeight,
                   filterQuality: FilterQuality.medium,
                   gaplessPlayback: true,
-                  errorBuilder: (_, _, _) =>
-                      _GeneratedCover(title: title, author: author, seed: seed),
+                  errorBuilder: (_, _, _) => _GeneratedCover(
+                    title: title,
+                    author: author,
+                    seed: seed,
+                    editionLabel: editionLabel,
+                  ),
                 );
               },
             )
-          : _GeneratedCover(title: title, author: author, seed: seed),
+          : _GeneratedCover(
+              title: title,
+              author: author,
+              seed: seed,
+              editionLabel: editionLabel,
+            ),
     );
 
     content = DecoratedBox(
@@ -273,12 +290,14 @@ class _GeneratedCover extends StatelessWidget {
     required this.title,
     required this.author,
     required this.seed,
+    required this.editionLabel,
     this.forceFull = false,
   });
 
   final String title;
   final String author;
   final String seed;
+  final String editionLabel;
   final bool forceFull;
 
   @override
@@ -304,6 +323,7 @@ class _GeneratedCover extends StatelessWidget {
                 title: title,
                 author: author,
                 seed: seed,
+                editionLabel: editionLabel,
                 forceFull: true,
               ),
             ),
@@ -443,7 +463,7 @@ class _GeneratedCover extends StatelessWidget {
         ),
         SizedBox(height: h * 0.012),
         Text(
-          '本地藏书 · LOCAL EDITION',
+          editionLabel,
           maxLines: 1,
           overflow: TextOverflow.clip,
           style: MoliType.sans(

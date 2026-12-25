@@ -18,6 +18,7 @@ import '../../widgets/moli_sheet.dart';
 import '../../widgets/moli_snackbar.dart';
 import '../reader/reader_screen.dart';
 import '../sources/source_entry.dart';
+import '../sources/source_explore_screen.dart';
 import 'book_detail_screen.dart';
 import 'book_file_picker.dart';
 import 'library_controller.dart';
@@ -57,23 +58,6 @@ class _LibraryScreenState extends State<LibraryScreen> {
   final _shelfScrolling = ValueNotifier<bool>(false);
   Timer? _blurReturnTimer;
   static const _blurReturnDelay = Duration(milliseconds: 140);
-
-  /// Scroll-driven floating search button (1.1.0). The top title row
-  /// (with its round search button) scrolls away with the shelf, so
-  /// once it is out of sight a round search button rises above the
-  /// bottom-right + FAB; it retracts again near the top. A notifier,
-  /// not setState, so crossing the threshold rebuilds only the button.
-  final _floatingSearchVisible = ValueNotifier<bool>(false);
-
-  /// Scroll offset at which the floating search appears: the header
-  /// row ends at insets.top + 74 (sliver padding) + 4 (row padding)
-  /// + 42 (round action) = insets.top + 120, so at this offset the
-  /// round search button has fully left the viewport.
-  static const _floatingSearchShowAfter = 120.0;
-
-  /// Hide threshold, 32dp earlier than the show threshold: a small
-  /// scroll jitter around the boundary must not flicker the button.
-  static const _floatingSearchHideBefore = 88.0;
 
   /// True while a pushed page/sheet/dialog is transitioning over
   /// the shell (push entrance, pop exit, predictive-back preview
@@ -142,20 +126,7 @@ class _LibraryScreenState extends State<LibraryScreen> {
     return false; // observe only; never consume the notification
   }
 
-  /// Keep the floating search button in sync with the shelf scroll
-  /// offset (hysteresis so it cannot chatter at the boundary).
-  void _onShelfScrollMetrics() {
-    if (!mounted || !_scrollController.hasClients) return;
-    final topInset = MediaQuery.paddingOf(context).top;
-    final offset = _scrollController.offset;
-    final wasVisible = _floatingSearchVisible.value;
-    final visible = wasVisible
-        ? offset > topInset + _floatingSearchHideBefore
-        : offset >= topInset + _floatingSearchShowAfter;
-    if (visible != wasVisible) _floatingSearchVisible.value = visible;
-  }
-
-  /// Root tab: 0 = 书架， 1 = 统计， 2 = 设置 (1.0.16; statistics
+  /// Root tab: 0 = 我的， 1 = 发现， 2 = 统计， 3 = 设置 (1.0.16; statistics
   /// was a settings card before). All pages stay mounted under
   /// one always-visible bottom bar (1.0.6) — stats and settings
   /// are sibling root pages, not pushed routes, so shelf
@@ -178,7 +149,6 @@ class _LibraryScreenState extends State<LibraryScreen> {
   @override
   void initState() {
     super.initState();
-    _scrollController.addListener(_onShelfScrollMetrics);
     WidgetsBinding.instance.addPostFrameCallback((_) async {
       if (!mounted) return;
       final controller = context.read<LibraryController>();
@@ -213,7 +183,6 @@ class _LibraryScreenState extends State<LibraryScreen> {
     _routeTransitioning.dispose();
     _blurReturnTimer?.cancel();
     _shelfScrolling.dispose();
-    _floatingSearchVisible.dispose();
     _scrollController.dispose();
     _statsScrollController.dispose();
     _searchController.dispose();
@@ -408,7 +377,7 @@ class _LibraryScreenState extends State<LibraryScreen> {
             bottom: 0,
             child: RepaintBoundary(
               child: MoliBottomBar(
-                // Three root pages （书架/统计/设置）: keep the
+                // Four root pages （我的/发现/统计/设置）: keep the
                 // capsule compact and centred rather than full
                 // width. Global highlights/bookmarks live in 设置.
                 maxWidth: MoliSpace.rootBarMaxWidth,
@@ -433,13 +402,21 @@ class _LibraryScreenState extends State<LibraryScreen> {
                   ),
                   MoliBottomBarItem(
                     icon: _tab == 1
+                        ? Icons.explore_rounded
+                        : Icons.explore_outlined,
+                    label: '发现',
+                    selected: _tab == 1,
+                    onTap: () => _switchTab(1),
+                  ),
+                  MoliBottomBarItem(
+                    icon: _tab == 2
                         ? Icons.insights_rounded
                         : Icons.insights_outlined,
                     label: '统计',
-                    selected: _tab == 1,
+                    selected: _tab == 2,
                     onTap: () {
-                      if (_tab != 1) {
-                        _switchTab(1);
+                      if (_tab != 2) {
+                        _switchTab(2);
                       } else if (_statsScrollController.hasClients) {
                         _statsScrollController.animateTo(
                           0,
@@ -450,12 +427,12 @@ class _LibraryScreenState extends State<LibraryScreen> {
                     },
                   ),
                   MoliBottomBarItem(
-                    icon: _tab == 2
+                    icon: _tab == 3
                         ? Icons.settings_rounded
                         : Icons.settings_outlined,
                     label: '设置',
-                    selected: _tab == 2,
-                    onTap: () => _switchTab(2),
+                    selected: _tab == 3,
+                    onTap: () => _switchTab(3),
                   ),
                 ],
               ),
@@ -466,7 +443,7 @@ class _LibraryScreenState extends State<LibraryScreen> {
     );
   }
 
-  /// The three sibling root pages （书架/统计/设置）, fading on switch.
+  /// The four sibling root pages （我的/发现/统计/设置）, fading on switch.
   ///
   /// 1.0.10 ghost fix + unified transition: the old simultaneous
   /// 250ms cross-fade let the shelf's continue card and sort
@@ -504,6 +481,13 @@ class _LibraryScreenState extends State<LibraryScreen> {
           ),
           _rootPage(
             1,
+            const KeyedSubtree(
+              key: ValueKey('root-discover'),
+              child: SourceDiscoverRoot(),
+            ),
+          ),
+          _rootPage(
+            2,
             // Route-transition gate (1.0.16): a pushed page/sheet
             // covering the stats root suspends its bands for the
             // transition window, same as the shelf bands.
@@ -511,11 +495,11 @@ class _LibraryScreenState extends State<LibraryScreen> {
               listenable: _routeTransitioning,
               builder: (context, _) => StatsScreen(
                 key: const ValueKey('root-stats'),
-                active: _tab == 1,
+                active: _tab == 2,
                 // Blur only at rest on the settled stats root,
                 // exactly as the shelf bands gate on tab 0.
                 blurEnabled:
-                    _tab == 1 && _settledTab == 1 && !_routeTransitioning.value,
+                    _tab == 2 && _settledTab == 2 && !_routeTransitioning.value,
                 repository: controller.repository,
                 scrollController: _statsScrollController,
                 onGoShelf: () => _switchTab(0),
@@ -523,10 +507,10 @@ class _LibraryScreenState extends State<LibraryScreen> {
             ),
           ),
           _rootPage(
-            2,
+            3,
             SettingsScreen(
               key: const ValueKey('root-settings'),
-              active: _tab == 2,
+              active: _tab == 3,
               repository: controller.repository,
               onDataChanged: () => controller.reload(),
               legacyCopies: controller.legacyKeptEpubCopies,
@@ -660,12 +644,6 @@ class _LibraryScreenState extends State<LibraryScreen> {
                                         ),
                                       ),
                                     ),
-                                    ShelfRoundAction(
-                                      tooltip: '搜索',
-                                      icon: Icons.search_rounded,
-                                      onTap: () => _openShelfSearch(context),
-                                    ),
-                                    const SizedBox(width: 8),
                                     ShelfRoundAction(
                                       tooltip: '书架工具',
                                       icon: Icons.widgets_rounded,
@@ -806,41 +784,16 @@ class _LibraryScreenState extends State<LibraryScreen> {
                   ),
                 ),
                 Positioned(
-                  // Floating search (1.1.0): appears only once the top
-                  // title row has scrolled out, directly above the +
-                  // FAB and right-aligned with it (both centres line up:
-                  // FAB is 56 wide, this is 48 wide, hence the +4), 12dp
-                  // above the FAB's top edge (112 + 56 + 12 = 180).
+                  // Search stays fixed above the + FAB and right-aligned
+                  // with it (both centres line up: FAB is 56 wide, this
+                  // is 48 wide, hence the +4).
                   right: math.max(horizontal, 18.0) + 4,
                   bottom: insets.bottom + 180,
-                  child: ValueListenableBuilder<bool>(
-                    valueListenable: _floatingSearchVisible,
-                    builder: (context, visible, _) => AnimatedSwitcher(
-                      duration: MoliMotion.normal,
-                      reverseDuration: MoliMotion.fast,
-                      switchInCurve: MoliMotion.curve,
-                      switchOutCurve: MoliMotion.curve,
-                      transitionBuilder: (child, animation) => FadeTransition(
-                        opacity: animation,
-                        child: ScaleTransition(
-                          scale: Tween<double>(
-                            begin: 0.88,
-                            end: 1,
-                          ).animate(animation),
-                          child: child,
-                        ),
-                      ),
-                      child: visible
-                          ? MoliFloatingButton(
-                              key: const ValueKey('shelf-floating-search'),
-                              icon: Icons.search_rounded,
-                              tooltip: '搜索（浮动）',
-                              onPressed: () => _openShelfSearch(context),
-                            )
-                          : const SizedBox.shrink(
-                              key: ValueKey('shelf-floating-search-hidden'),
-                            ),
-                    ),
+                  child: MoliFloatingButton(
+                    key: const ValueKey('shelf-floating-search'),
+                    icon: Icons.search_rounded,
+                    tooltip: '搜索',
+                    onPressed: () => _openShelfSearch(context),
                   ),
                 ),
                 Positioned(

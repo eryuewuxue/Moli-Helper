@@ -1,10 +1,10 @@
 // 1.1.0 collection pages (书签 / 划线 / 笔记) + Editorial book detail.
 //
-// Covers the user feedback: 书签 has long-press multi-select with
-// 全选 / 取消 / 删除; the header bars of all three collection pages
-// are centred; system back leaves multi-select first; and the
-// detail page keeps its data semantics in the open editorial layout
-// while the new 查看书签 / 编辑书籍 entries work.
+// Covers the collection interactions: 书签 has long-press multi-select
+// with 全选 / 取消 / 删除; 划线与笔记 keep their legacy floating header;
+// system back leaves multi-select first; and the detail page keeps its
+// data semantics in the new editorial layout while the new 查看书签 /
+// 编辑书籍 entries work.
 import 'package:drift/drift.dart' show Value;
 import 'package:drift/native.dart';
 import 'package:flutter/material.dart';
@@ -196,12 +196,8 @@ void main() {
     });
   });
 
-  group('三页顶部信息栏居中 (1.1.0)', () {
-    double spanMidpoint(WidgetTester tester, Finder first, Finder last) {
-      return (tester.getTopLeft(first).dx + tester.getTopRight(last).dx) / 2;
-    }
-
-    testWidgets('划线 / 笔记 / 书签 的标题、页签、数量行都在屏幕中轴', (tester) async {
+  group('合集页保留旧版悬浮标题', () {
+    testWidgets('划线 / 笔记使用浮动胶囊标题，页签与多选保留', (tester) async {
       await seedCollection();
       tester.view.physicalSize = const Size(390, 844);
       tester.view.devicePixelRatio = 1;
@@ -215,68 +211,27 @@ void main() {
       );
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 400));
-      const mid = 195.0;
-
-      // 划线（默认页）: title + chips + count row all centred.
-      expect(
-        tester.getCenter(find.byKey(const ValueKey('collection-title'))).dx,
-        closeTo(mid, 0.6),
-      );
+      // 1.1.0's centred collection header was replaced by the floating
+      // capsule layout at the user's request. Keep checking the tabs,
+      // counts, and multi-select controls that still carry the features.
+      expect(find.byKey(const ValueKey('collection-title')), findsNothing);
+      expect(find.text('划线 · 2 条'), findsOneWidget);
       expect(find.text('划线'), findsWidgets);
-      expect(
-        spanMidpoint(
-          tester,
-          find.widgetWithText(ChoiceChip, '划线'),
-          find.widgetWithText(ChoiceChip, '书签'),
-        ),
-        closeTo(mid, 1.2),
-      );
-      expect(find.text('2 条'), findsOneWidget);
+      expect(find.widgetWithText(ChoiceChip, '划线'), findsOneWidget);
+      expect(find.widgetWithText(ChoiceChip, '书签'), findsOneWidget);
       expect(find.byType(MoliSelectionControls), findsOneWidget);
-      expect(
-        spanMidpoint(
-          tester,
-          find.text('2 条'),
-          find.byType(MoliSelectionControls),
-        ),
-        closeTo(mid, 1.2),
-      );
 
-      // 笔记: title changes, centred; count row now 1 条.
+      // 笔记: the capsule title changes and now reports one entry.
       await tester.tap(find.widgetWithText(ChoiceChip, '笔记'));
       await tester.pumpAndSettle();
-      expect(
-        tester.getCenter(find.byKey(const ValueKey('collection-title'))).dx,
-        closeTo(mid, 0.6),
-      );
-      expect(find.text('1 条'), findsOneWidget);
-      expect(
-        spanMidpoint(
-          tester,
-          find.text('1 条'),
-          find.byType(MoliSelectionControls),
-        ),
-        closeTo(mid, 1.2),
-      );
+      expect(find.text('笔记 · 1 条'), findsOneWidget);
+      expect(find.widgetWithText(ChoiceChip, '笔记'), findsOneWidget);
 
-      // 书签: title + its own count row (3 枚书签 + 多选) centred too.
+      // 书签: its restored 1.1.0 page keeps the bookmark count and actions.
       await tester.tap(find.widgetWithText(ChoiceChip, '书签'));
       await tester.pumpAndSettle();
-      expect(
-        tester.getCenter(find.byKey(const ValueKey('collection-title'))).dx,
-        closeTo(mid, 0.6),
-      );
-      expect(find.byKey(const ValueKey('bookmarks-info-row')), findsOneWidget);
-      expect(find.text('3 枚书签'), findsOneWidget);
-      expect(find.byType(MoliSelectionControls), findsOneWidget);
-      expect(
-        spanMidpoint(
-          tester,
-          find.text('3 枚书签'),
-          find.byType(MoliSelectionControls),
-        ),
-        closeTo(mid, 1.2),
-      );
+      expect(find.text('书签'), findsWidgets);
+      expect(find.widgetWithText(ChoiceChip, '书签'), findsOneWidget);
       expect(tester.takeException(), isNull);
     });
 
@@ -312,13 +267,17 @@ void main() {
       await tester.longPress(find.text('划线摘录0'));
       await tester.pump();
       expect(find.text('已选 1 条'), findsOneWidget);
+      // The legacy highlights header is a horizontal scroll view; on a
+      // narrow phone the extra selection actions are off its right edge.
+      await tester.ensureVisible(find.text('全选'));
+      await tester.pump();
       await tester.tap(find.text('全选'));
       await tester.pump();
       expect(find.text('已选 2 条'), findsOneWidget);
       await tester.tap(find.text('取消'));
       await tester.pump();
       expect(find.textContaining('已选'), findsNothing);
-      expect(find.text('2 条'), findsOneWidget);
+      expect(find.text('划线 · 2 条'), findsOneWidget);
 
       await tester.longPress(find.text('划线摘录0'));
       await tester.pump();

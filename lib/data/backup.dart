@@ -571,6 +571,9 @@ Future<BackupImportResult> applyBackupJson(
 }) async {
   final backup = _parseBackup(jsonText, maxJsonChars: maxJsonChars);
   var skippedRows = 0;
+  // Unknown forward-compatible settings may be ignored, but malformed rows
+  // must never turn an "overwrite" restore into a partial wipe.
+  var overwriteUnsafeRows = 0;
 
   // Validate book rows up front; records may only reference listed,
   // valid books.
@@ -587,6 +590,7 @@ Future<BackupImportResult> applyBackupJson(
         (row['fileName'] != null &&
             _textOf(row['fileName'], backupMaxNameChars) == null)) {
       skippedRows++;
+      overwriteUnsafeRows++;
       continue;
     }
     backupBooks.add(row);
@@ -672,7 +676,10 @@ Future<BackupImportResult> applyBackupJson(
     for (final row in _rows(backup, 'progress')) {
       final localId = mapping[row['bookId']];
       if (localId == null) {
-        if (!unmatchedIds.contains(row['bookId'])) skippedRows++;
+        if (!unmatchedIds.contains(row['bookId'])) {
+          skippedRows++;
+          overwriteUnsafeRows++;
+        }
         continue;
       }
       final chapterIndex = _indexOf(row['chapterIndex'], _maxChapterIndex);
@@ -687,6 +694,7 @@ Future<BackupImportResult> applyBackupJson(
           (percent != null && (percent is! num || !percent.isFinite)) ||
           !progressSeen.add(localId)) {
         skippedRows++;
+        overwriteUnsafeRows++;
         continue;
       }
       final existing = existingProgress[localId];
@@ -725,7 +733,10 @@ Future<BackupImportResult> applyBackupJson(
     for (final row in _rows(backup, 'bookmarks')) {
       final localId = mapping[row['bookId']];
       if (localId == null) {
-        if (!unmatchedIds.contains(row['bookId'])) skippedRows++;
+        if (!unmatchedIds.contains(row['bookId'])) {
+          skippedRows++;
+          overwriteUnsafeRows++;
+        }
         continue;
       }
       final chapterIndex = _indexOf(row['chapterIndex'], _maxChapterIndex);
@@ -744,6 +755,7 @@ Future<BackupImportResult> applyBackupJson(
           chapterTitle == null ||
           excerpt == null) {
         skippedRows++;
+        overwriteUnsafeRows++;
         continue;
       }
       if (!bookmarkKeys.add('$localId|$chapterIndex|$blockIndex|$charOffset')) {
@@ -780,7 +792,10 @@ Future<BackupImportResult> applyBackupJson(
     for (final row in _rows(backup, 'highlights')) {
       final localId = mapping[row['bookId']];
       if (localId == null) {
-        if (!unmatchedIds.contains(row['bookId'])) skippedRows++;
+        if (!unmatchedIds.contains(row['bookId'])) {
+          skippedRows++;
+          overwriteUnsafeRows++;
+        }
         continue;
       }
       final chapterIndex = _indexOf(row['chapterIndex'], _maxChapterIndex);
@@ -804,6 +819,7 @@ Future<BackupImportResult> applyBackupJson(
           (row['note'] != null && note == null) ||
           (row['endBlockIndex'] != null && endBlockIndex == null)) {
         skippedRows++;
+        overwriteUnsafeRows++;
         continue;
       }
       // Normalise: same-block end is stored as NULL (unique-index key).
@@ -813,6 +829,7 @@ Future<BackupImportResult> applyBackupJson(
           : endBlockIndex > blockIndex;
       if (!validRange) {
         skippedRows++;
+        overwriteUnsafeRows++;
         continue;
       }
       final key =
@@ -858,6 +875,7 @@ Future<BackupImportResult> applyBackupJson(
         final value = _textOf(entry.value, backupMaxSettingValueChars);
         if (value == null) {
           skippedRows++;
+          overwriteUnsafeRows++;
           continue;
         }
         if (key == 'onboarding_completed_v1' && value != '1') continue;
@@ -962,6 +980,14 @@ Future<BackupImportResult> applyBackupJson(
               value: Value(jsonEncode(pending)),
             ),
           );
+    }
+    if (mode == BackupImportMode.overwrite && overwriteUnsafeRows > 0) {
+      // Throwing inside the transaction rolls back the deletes above, so
+      // a corrupt overwrite restores nothing and destroys nothing.
+      throw FormatException(
+        '备份中有 $overwriteUnsafeRows 条损坏或无法归属的记录，'
+        '已取消覆盖恢复，未做任何修改。',
+      );
     }
   });
 

@@ -1,5 +1,6 @@
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math';
 import 'dart:typed_data';
 
 import 'package:archive/archive.dart';
@@ -18,6 +19,8 @@ const fullBackupVersion = 1;
 const fullBackupDataFormat = 'moli-full-backup-data';
 const _manifestName = 'manifest.json';
 const _dataName = 'data.json';
+const _restoreJournalName = '.moli_restore_journal.json';
+const _restoreMarkerKey = '__moli_restore_committed__';
 
 /// Child-to-parent insert order. The same list reversed is the safe
 /// delete order while foreign keys are enabled.
@@ -67,7 +70,7 @@ class FullBackupSummary {
   final int bytes;
 
   String get restoreSummary =>
-      '$books 本书、$chapters 章、$bookmarks 个书签、${highlights} 条划线（$notes 条笔记）、$settings 项设置，共 $files 个文件';
+      '$books 本书、$chapters 章、$bookmarks 个书签、$highlights 条划线（$notes 条笔记）、$settings 项设置，共 $files 个文件';
 }
 
 /// Builds and restores [fullBackupFormat]. [documentsDirectory] is
@@ -84,6 +87,8 @@ class FullBackupService {
   AppDatabase get _db => repository.db;
 
   Future<Uint8List> exportZip() async {
+    // A killed restore must be settled before its database/files are read.
+    await recoverInterruptedRestore();
     final snapshot = await _capture();
     try {
       return ZipEncoder().encodeBytes(snapshot);
@@ -97,7 +102,12 @@ class FullBackupService {
     final rows = <String, List<Map<String, Object?>>>{};
     for (final table in _tables) {
       final result = await _db.customSelect('SELECT * FROM "$table"').get();
-      rows[table] = [for (final row in result) _encodeRow(row.data)];
+      rows[table] = [
+        for (final row in result)
+          if (!(table == 'app_settings' &&
+              row.data['key'] == _restoreMarkerKey))
+            _encodeRow(row.data),
+      ];
     }
 
     final files = <String, Uint8List>{};
@@ -127,12 +137,13 @@ class FullBackupService {
     final sources = <String, String>{};
     final bookRows = rows['books']!;
     for (final row in bookRows) {
-      final source = row['sourcePath'] as String?;
+      // Row map keys come straight from SQLite; they are snake_case.
+      final source = row['source_path'] as String?;
       if (source == null || source.isEmpty) continue;
       final id = row['id'] as String;
       final sourceName = _safeFileName(
         id,
-        row['fileName'] as String? ?? 'book.epub',
+        row['file_name'] as String? ?? 'book.epub',
       );
       String archivePath;
       if (repository.sourceAccess.isExternalReference(source)) {
@@ -200,6 +211,8 @@ class FullBackupService {
 
   Future<FullBackupSummary> restoreZip(Uint8List zipBytes) async {
     if (zipBytes.isEmpty) throw const FullBackupException('备份文件为空。');
+    final docs = await _documentsDirectory();
+    await _recoverJournal(docs);
     final entries = <String, Uint8List>{};
     try {
       final archive = ZipDecoder().decodeBytes(zipBytes, verify: true);
@@ -308,7 +321,7 @@ class FullBackupService {
     }
     for (final row in tables['books']!) {
       final id = row['id'] as String;
-      final sourcePath = row['sourcePath'];
+      final sourcePath = row['source_path'];
       final archivePath = sources[id];
       if (sourcePath is String && sourcePath.isNotEmpty) {
         if (archivePath == null ||
@@ -322,12 +335,14 @@ class FullBackupService {
       }
     }
 
-    final docs = await _documentsDirectory();
     final stamp = DateTime.now().microsecondsSinceEpoch;
     final staging = Directory(p.join(docs.path, '.moli_restore_new_$stamp'));
     final oldRoot = Directory(p.join(docs.path, '.moli_restore_old_$stamp'));
-    final movedOld = <String>[];
-    final movedNew = <String>[];
+    final journal = File(p.join(docs.path, _restoreJournalName));
+    final token = stamp.toRadixString(16) +
+        Random.secure().nextInt(0x7fffffff).toRadixString(16);
+    var journalWritten = false;
+    var committed = false;
     try {
       await staging.create(recursive: true);
       for (final dir in _managedDirs) {
@@ -358,7 +373,7 @@ class FullBackupService {
         } else {
           relative = _safeFileName(
             id,
-            row['fileName'] as String? ?? 'book.epub',
+            row['file_name'] as String? ?? 'book.epub',
           );
           final from = File(
             p.joinAll([staging.path, ...archivePath.split('/')]),
@@ -367,7 +382,7 @@ class FullBackupService {
           await to.parent.create(recursive: true);
           await from.rename(to.path);
         }
-        row['sourcePath'] = p.joinAll([
+        row['source_path'] = p.joinAll([
           restoredDocs,
           'moli_books',
           ...relative.split('/'),
@@ -375,17 +390,30 @@ class FullBackupService {
       }
 
       await oldRoot.create(recursive: true);
+      final backedUp = <String>[];
+      for (final dir in _managedDirs) {
+        if (await Directory(p.join(docs.path, dir)).exists()) {
+          backedUp.add(dir);
+        }
+      }
+      // Written before the first rename. If the process dies during the
+      // swap, the next launch uses this journal to finish or undo it.
+      await _writeRestoreJournal(
+        docs,
+        stamp: stamp,
+        token: token,
+        backedUp: backedUp,
+      );
+      journalWritten = true;
       for (final dir in _managedDirs) {
         final current = Directory(p.join(docs.path, dir));
         if (await current.exists()) {
           await current.rename(p.join(oldRoot.path, dir));
-          movedOld.add(dir);
         }
       }
       for (final dir in _managedDirs) {
         final staged = Directory(p.join(staging.path, dir));
         await staged.rename(p.join(docs.path, dir));
-        movedNew.add(dir);
       }
 
       await _db.transaction(() async {
@@ -403,6 +431,12 @@ class FullBackupService {
             ]);
           }
         }
+        // This marker commits together with the restored rows. Recovery
+        // uses it to distinguish a committed restore from a rolled-back one.
+        await _db.customStatement(
+          'INSERT OR REPLACE INTO app_settings ("key", "value") VALUES (?, ?)',
+          [_restoreMarkerKey, token],
+        );
         final violations = await _db
             .customSelect('PRAGMA foreign_key_check')
             .get();
@@ -410,6 +444,13 @@ class FullBackupService {
           throw const FullBackupException('备份数据校验失败，现有数据未改变。');
         }
       });
+      committed = true;
+      try {
+        await _finishCommittedRestore(docs, journal);
+      } catch (_) {
+        // The database and new files are both committed. Leave the journal
+        // in place so the next launch can retry deleting the old snapshot.
+      }
 
       final summary = _summary(tables, sources.length);
       return FullBackupSummary(
@@ -423,34 +464,161 @@ class FullBackupService {
         bytes: zipBytes.length,
       );
     } catch (error) {
-      // DB transaction rolled itself back. Put the old files back before
-      // surfacing the error so a failed restore never leaves a half state.
-      for (final dir in movedNew.reversed) {
-        final current = Directory(p.join(docs.path, dir));
-        if (await current.exists()) {
-          try {
-            await current.rename(p.join(staging.path, dir));
-          } catch (_) {}
+      if (committed) rethrow;
+      if (journalWritten) {
+        try {
+          // The SQLite transaction rolled back, so absence of the commit
+          // marker tells recovery to put every original directory back.
+          await _recoverJournal(docs);
+        } catch (_) {
+          // Never delete oldRoot here: it is now the only copy of the
+          // pre-restore library. Recovery will try again on next launch.
+          throw FullBackupException(
+            '恢复失败，且自动回滚未完成。原文件仍保存在 ${oldRoot.path}，'
+            '恢复日志为 ${journal.path}；请勿清理应用数据，重新启动应用会再次尝试恢复。',
+          );
         }
-      }
-      for (final dir in movedOld.reversed) {
-        final old = Directory(p.join(oldRoot.path, dir));
-        if (await old.exists()) {
-          try {
-            await old.rename(p.join(docs.path, dir));
-          } catch (_) {}
-        }
+      } else {
+        // No rename happened before the journal was durable.
+        try {
+          if (await staging.exists()) await staging.delete(recursive: true);
+        } catch (_) {}
+        try {
+          if (await oldRoot.exists()) await oldRoot.delete(recursive: true);
+        } catch (_) {}
       }
       if (error is FullBackupException) rethrow;
       throw const FullBackupException('恢复失败，现有数据未改变，请确认备份文件完整后重试。');
-    } finally {
+    }
+  }
+
+  /// Repairs an interrupted restore after process death. Safe to call on
+  /// every launch and before any export/restore.
+  Future<void> recoverInterruptedRestore() async {
+    final docs = await _documentsDirectory();
+    await _recoverJournal(docs);
+  }
+
+  Future<void> _writeRestoreJournal(
+    Directory docs, {
+    required int stamp,
+    required String token,
+    required List<String> backedUp,
+  }) async {
+    final journal = File(p.join(docs.path, _restoreJournalName));
+    if (await journal.exists()) {
+      throw const FullBackupException('检测到尚未完成的恢复操作，请重新启动应用后再试。');
+    }
+    final temporary = File('${journal.path}.tmp');
+    await temporary.writeAsString(
+      jsonEncode({
+        'version': 1,
+        'stamp': stamp,
+        'token': token,
+        'backedUp': backedUp,
+      }),
+      flush: true,
+    );
+    await temporary.rename(journal.path);
+  }
+
+  Future<bool> _restoreCommitMarkerExists(String token) async {
+    if (!RegExp(r'^[0-9a-f]{1,32}$').hasMatch(token)) return false;
+    final rows = await _db.customSelect(
+      'SELECT "value" FROM app_settings WHERE "key" = \'$_restoreMarkerKey\' LIMIT 1',
+    ).get();
+    return rows.length == 1 &&
+        rows.first.data['value'] is String &&
+        rows.first.data['value'] == token;
+  }
+
+  Future<void> _clearRestoreCommitMarker() async {
+    await _db.customStatement(
+      'DELETE FROM app_settings WHERE "key" = ?',
+      [_restoreMarkerKey],
+    );
+  }
+
+  Future<void> _recoverJournal(Directory docs) async {
+    final journal = File(p.join(docs.path, _restoreJournalName));
+    if (!await journal.exists()) {
+      // A crash after journal deletion can leave only the internal marker.
+      // It is never part of the user's settings.
       try {
-        if (await staging.exists()) await staging.delete(recursive: true);
+        await _clearRestoreCommitMarker();
       } catch (_) {}
+      return;
+    }
+    Map<String, dynamic> parsed;
+    try {
+      parsed = jsonDecode(await journal.readAsString()) as Map<String, dynamic>;
+    } catch (_) {
+      throw const FullBackupException('恢复日志已损坏，无法确认现有文件是否完整；请勿清理应用数据。');
+    }
+    final stamp = parsed['stamp'];
+    final token = parsed['token'];
+    final rawBackedUp = parsed['backedUp'];
+    if (parsed['version'] != 1 ||
+        stamp is! int ||
+        stamp < 0 ||
+        token is! String ||
+        rawBackedUp is! List ||
+        rawBackedUp.any((v) => v is! String || !_managedDirs.contains(v))) {
+      throw const FullBackupException('恢复日志格式不正确，无法安全恢复；请勿清理应用数据。');
+    }
+    final backedUp = rawBackedUp.cast<String>().toSet();
+    final staging = Directory(p.join(docs.path, '.moli_restore_new_$stamp'));
+    final oldRoot = Directory(p.join(docs.path, '.moli_restore_old_$stamp'));
+    final didCommit = await _restoreCommitMarkerExists(token);
+    if (didCommit) {
+      // All directory renames happen before the database commit. Thus the
+      // new directories are already live; discard only old/staging copies.
       try {
         if (await oldRoot.exists()) await oldRoot.delete(recursive: true);
+        if (await staging.exists()) await staging.delete(recursive: true);
+      } catch (_) {
+        throw const FullBackupException('恢复已提交，但清理旧文件失败；下次启动将继续清理。');
+      }
+      // Delete the journal first. A leftover marker is harmless and is
+      // cleared on the next launch; the reverse order could roll back a
+      // committed restore after a crash between those two operations.
+      await journal.delete();
+      try {
+        await _clearRestoreCommitMarker();
       } catch (_) {}
+      return;
     }
+
+    // Not committed: the transaction rolled back. Restore every original
+    // directory. Any failure leaves the journal and oldRoot intact.
+    for (final dir in _managedDirs.reversed) {
+      final target = Directory(p.join(docs.path, dir));
+      final old = Directory(p.join(oldRoot.path, dir));
+      final hadOriginal = backedUp.contains(dir);
+      if (hadOriginal && await old.exists()) {
+        if (await target.exists()) await target.delete(recursive: true);
+        await old.rename(target.path);
+      } else if (!hadOriginal && await target.exists()) {
+        // There was no original directory, so this can only be a new one.
+        await target.delete(recursive: true);
+      }
+    }
+    if (await staging.exists()) await staging.delete(recursive: true);
+    if (await oldRoot.exists()) await oldRoot.delete(recursive: true);
+    await journal.delete();
+  }
+
+  Future<void> _finishCommittedRestore(Directory docs, File journal) async {
+    final raw = jsonDecode(await journal.readAsString()) as Map<String, dynamic>;
+    final stamp = raw['stamp'] as int;
+    final oldRoot = Directory(p.join(docs.path, '.moli_restore_old_$stamp'));
+    final staging = Directory(p.join(docs.path, '.moli_restore_new_$stamp'));
+    if (await oldRoot.exists()) await oldRoot.delete(recursive: true);
+    if (await staging.exists()) await staging.delete(recursive: true);
+    await journal.delete();
+    try {
+      await _clearRestoreCommitMarker();
+    } catch (_) {}
   }
 
   FullBackupSummary _summary(

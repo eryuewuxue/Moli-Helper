@@ -8,6 +8,7 @@ import 'package:moli_reader/data/database.dart';
 import 'package:moli_reader/data/library_repository.dart';
 import 'package:moli_reader/features/library/settings_screen.dart';
 import 'package:moli_reader/features/sources/book_source.dart';
+import 'package:moli_reader/features/sources/source_login_sheet.dart';
 import 'package:moli_reader/features/sources/source_manage_screen.dart';
 import 'package:moli_reader/features/sources/source_store.dart';
 
@@ -141,6 +142,63 @@ void main() {
     expect(BookSourceStore.instance.isEmpty, isTrue);
   });
 
+  test('source ordering and single-source export persist without touching raw JSON', () async {
+    final store = BookSourceStore.instance;
+    await store.importText(
+      jsonEncode([
+        _source(name: '甲', url: 'https://a.example/source'),
+        {..._source(name: '乙', url: 'https://b.example/source'), 'vendorExtension': {'keep': true}},
+        _source(name: '丙', url: 'https://c.example/source'),
+      ]),
+    );
+    expect(store.all.map((s) => s.bookSourceName), ['甲', '乙', '丙']);
+
+    expect(await store.moveBottom(store.all.first), isTrue);
+    expect(store.all.map((s) => s.bookSourceName), ['乙', '丙', '甲']);
+    await store.bind(repo);
+    expect(store.all.map((s) => s.bookSourceName), ['乙', '丙', '甲']);
+
+    expect(await store.moveTop(store.all.last), isTrue);
+    expect(store.all.map((s) => s.bookSourceName), ['甲', '乙', '丙']);
+    await store.bind(repo);
+    expect(store.all.map((s) => s.bookSourceName), ['甲', '乙', '丙']);
+    expect(store.all[1].raw['vendorExtension'], {'keep': true});
+
+    final exported = jsonDecode(store.exportJson(only: [store.all[1]])) as List;
+    expect(exported, hasLength(1));
+    expect(exported.single['bookSourceName'], '乙');
+    expect(exported.single['vendorExtension'], {'keep': true});
+  });
+
+  test('static Legado login panels are parsed, dynamic ones are left unsupported', () {
+    final source = BookSource({
+      ..._source(),
+      'loginUrl': 'https://example.com/login',
+      'loginUiConfig': jsonEncode({
+        'fields': [
+          {'type': 'text', 'name': 'account', 'label': '账号'},
+          {'type': 'password', 'name': 'password', 'hint': '密码'},
+          {'type': 'button', 'name': '立即登录'},
+        ],
+      }),
+      'vendorExtension': {'keep': true},
+    });
+    expect(source.supportsLogin, isTrue);
+    expect(source.loginUrl, 'https://example.com/login');
+    final panel = parseSourceLoginPanel(source);
+    expect(panel.fields.map((f) => f.id), ['account', 'password']);
+    expect(panel.fields.last.obscure, isTrue);
+    expect(panel.submitLabel, '立即登录');
+    expect(source.raw['vendorExtension'], {'keep': true});
+
+    final dynamicLogin = BookSource({
+      ..._source(),
+      'loginUi': '// JavaScript-driven dialog',
+    });
+    expect(dynamicLogin.supportsLogin, isTrue);
+    expect(parseSourceLoginPanel(dynamicLogin).fields, isEmpty);
+  });
+
   testWidgets('settings exposes the book source group and opens management', (tester) async {
     tester.view.physicalSize = const Size(390, 844);
     tester.view.devicePixelRatio = 1.0;
@@ -167,13 +225,14 @@ void main() {
     );
     await tester.pump();
     expect(find.byKey(const ValueKey('settings-source-manage')), findsOneWidget);
-    expect(find.byKey(const ValueKey('settings-source-explore')), findsOneWidget);
-    expect(find.byKey(const ValueKey('settings-source-network')), findsOneWidget);
-    expect(find.byKey(const ValueKey('settings-source-local')), findsOneWidget);
+    expect(find.byKey(const ValueKey('settings-source-import')), findsOneWidget);
+    expect(find.byKey(const ValueKey('settings-source-explore')), findsNothing);
+    expect(find.byKey(const ValueKey('settings-source-network')), findsNothing);
+    expect(find.byKey(const ValueKey('settings-source-local')), findsNothing);
     expect(find.text('书源管理'), findsOneWidget);
-    expect(find.text('书源发现'), findsOneWidget);
-    expect(find.text('网络导入'), findsOneWidget);
-    expect(find.text('本地导入'), findsOneWidget);
+    expect(find.text('导入书源'), findsOneWidget);
+    expect(find.text('网络导入'), findsNothing);
+    expect(find.text('本地导入'), findsNothing);
 
     await tester.tap(find.byKey(const ValueKey('settings-source-manage')));
     await tester.pumpAndSettle();
@@ -181,7 +240,7 @@ void main() {
     expect(find.text('还没有书源'), findsOneWidget);
   });
 
-  testWidgets('source management toggles, deletes and shows explore entry', (tester) async {
+  testWidgets('source management toggles, opens actions and deletes', (tester) async {
     tester.view.physicalSize = const Size(390, 844);
     tester.view.devicePixelRatio = 1.0;
     addTearDown(tester.view.resetPhysicalSize);
@@ -197,15 +256,21 @@ void main() {
     expect(find.text('测试书源'), findsOneWidget);
     expect(find.text(key), findsOneWidget);
     expect(find.text('共 1 个书源 · 开启后可用于书架搜索与发现'), findsOneWidget);
-    expect(find.byKey(const ValueKey('source-explore-entry-$key')), findsOneWidget);
+    expect(find.byKey(const ValueKey('source-explore-entry-$key')), findsNothing);
+    expect(find.byKey(const ValueKey('source-manage-export')), findsNothing);
+    expect(find.byKey(const ValueKey('source-delete-$key')), findsNothing);
+    expect(find.byKey(const ValueKey('source-more-$key')), findsOneWidget);
 
     await tester.tap(find.byKey(const ValueKey('source-enable-$key')));
     await tester.pump();
     expect(BookSourceStore.instance.all.single.enabled, isFalse);
     expect(find.text('已停用'), findsOneWidget);
-    expect(find.byKey(const ValueKey('source-explore-entry-$key')), findsNothing);
-
-    await tester.tap(find.byKey(const ValueKey('source-delete-$key')));
+    await tester.tap(find.byKey(const ValueKey('source-more-$key')));
+    await tester.pumpAndSettle();
+    for (final label in ['置顶', '置底', '单源搜索', '登录', '导出', '禁用发现', '删除']) {
+      expect(find.text(label), findsOneWidget, reason: label);
+    }
+    await tester.tap(find.byKey(const ValueKey('source-action-delete-$key')));
     await tester.pumpAndSettle();
     expect(find.text('删除书源'), findsOneWidget);
     await tester.tap(find.widgetWithText(FilledButton, '删除'));

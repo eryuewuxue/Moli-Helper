@@ -143,13 +143,21 @@ class StorageMigration {
             if (after != before) (id, before, after),
         ];
         if (changed.isNotEmpty) {
+          final applied = <(int, String, String)>[];
           await _db.transaction(() async {
-            for (final (id, _, after) in changed) {
-              await (_db.update(_db.chapters)..where((t) => t.id.equals(id)))
+            for (final (id, before, after) in changed) {
+              // Compare-and-swap against the exact plaintext we sent to
+              // the isolate. Compression can take time; the reader may
+              // have saved an edit meanwhile. Never replace that newer
+              // content with a stale compression result.
+              final rows = await (_db.update(
+                _db.chapters,
+              )..where((t) => t.id.equals(id) & t.blocksJson.equals(before)))
                   .write(ChaptersCompanion(blocksJson: Value(after)));
+              if (rows == 1) applied.add((id, before, after));
             }
           });
-          for (final (_, before, after) in changed) {
+          for (final (_, before, after) in applied) {
             compressed++;
             bytesBefore += storedChapterBytes(before);
             bytesAfter += storedChapterBytes(after);

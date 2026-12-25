@@ -1,0 +1,234 @@
+import 'dart:io';
+
+/// One stored cookie. Identity follows RFC 6265: (name, domain, path).
+class _StoredCookie {
+  _StoredCookie({
+    required this.name,
+    required this.value,
+    required this.domain,
+    required this.hostOnly,
+    required this.path,
+    required this.secure,
+    required this.httpOnly,
+    required this.expiresAt,
+    required this.created,
+  });
+
+  final String name;
+  final String value;
+  final String domain;
+  final bool hostOnly;
+  final String path;
+  final bool secure;
+  final bool httpOnly;
+
+  /// Null for a session cookie.
+  DateTime? expiresAt;
+  final int created;
+
+  String get key => '$name\n$domain\n$path';
+}
+
+/// Small dependency-free RFC 6265-style cookie jar.
+///
+/// * Host-only cookies never match subdomains; `Domain` cookies match only the
+///   domain itself or names on a label boundary (never `evil-example.com`).
+/// * `Path`, `Secure`, `Max-Age` and `Expires` are enforced. `HttpOnly` is
+///   parsed and kept (this is not a browser; Dart cannot be scripted by page
+///   JavaScript).
+/// * Public-suffix rejection beyond "Domain must contain a dot" is not
+///   implemented; book sources share one jar, as before.
+class SourceCookieJar {
+  final List<_StoredCookie> _cookies = <_StoredCookie>[];
+  int _nextCreated = 0;
+
+  /// Parses `Set-Cookie` header values received from [uri] and updates the jar.
+  /// Expired cookies, foreign domains and invalid values are ignored.
+  void store(Uri uri, List<String> setCookieHeaders) {
+    if (setCookieHeaders.isEmpty) return;
+    final now = DateTime.now().toUtc();
+    final requestHost = _canonicalHost(uri.host);
+    if (requestHost.isEmpty) return;
+    final requestIsIp = _isIp(requestHost);
+    final requestPath = uri.path.isEmpty ? '/' : uri.path;
+
+    for (final raw in setCookieHeaders) {
+      final parts = raw.split(';');
+      final first = parts.first.trim();
+      final eq = first.indexOf('=');
+      if (eq <= 0) continue;
+      final name = first.substring(0, eq).trim();
+      final value = first.substring(eq + 1).trim();
+      if (name.isEmpty) continue;
+
+      String? domainAttribute;
+      String? pathAttribute;
+      bool secure = false;
+      bool httpOnly = false;
+      String? maxAgeAttribute;
+      String? expiresAttribute;
+      for (final part in parts.skip(1)) {
+        final i = part.indexOf('=');
+        final attrName = (i < 0 ? part : part.substring(0, i)).trim().toLowerCase();
+        final attrValue = i < 0 ? '' : _unquote(part.substring(i + 1).trim());
+        switch (attrName) {
+          case 'domain':
+            domainAttribute = attrValue;
+          case 'path':
+            pathAttribute = attrValue;
+          case 'secure':
+            secure = true;
+          case 'httponly':
+            httpOnly = true;
+          case 'max-age':
+            maxAgeAttribute = attrValue;
+          case 'expires':
+            expiresAttribute = attrValue;
+        }
+      }
+
+      // A Secure cookie must not be created by an insecure response.
+      if (secure && uri.scheme.toLowerCase() != 'https') continue;
+
+      var domain = requestHost;
+      var hostOnly = true;
+      if (domainAttribute != null) {
+        var d = domainAttribute.toLowerCase();
+        while (d.startsWith('.')) {
+          d = d.substring(1);
+        }
+        if (d.isEmpty || d.endsWith('.')) continue;
+        if (requestIsIp) {
+          // For an IP literal only the exact host is acceptable; host-only.
+          if (d != requestHost) continue;
+        } else {
+          // Reject single-label domains such as "com", and unrelated hosts.
+          if (!d.contains('.') || !_domainMatches(requestHost, d)) continue;
+          domain = d;
+          hostOnly = false;
+        }
+      }
+
+      final path = pathAttribute != null && pathAttribute.startsWith('/')
+          ? pathAttribute
+          : _defaultPath(requestPath);
+
+      DateTime? expiresAt;
+      var delete = false;
+      final maxAge = maxAgeAttribute == null ? null : int.tryParse(maxAgeAttribute.trim());
+      if (maxAge != null) {
+        if (maxAge <= 0) {
+          delete = true;
+        } else {
+          // Avoid DateTime overflow for absurd values; 400 days matches
+          // contemporary browser caps and keeps "forever" cookies practical.
+          expiresAt = now.add(Duration(seconds: maxAge > 34560000 ? 34560000 : maxAge));
+        }
+      } else if (expiresAttribute != null) {
+        try {
+          final parsed = HttpDate.parse(expiresAttribute);
+          if (!parsed.toUtc().isAfter(now)) {
+            delete = true;
+          } else {
+            expiresAt = parsed.toUtc();
+          }
+        } catch (_) {
+          // Invalid Expires is ignored, leaving a session cookie.
+        }
+      }
+
+      final cookie = _StoredCookie(
+        name: name,
+        value: value,
+        domain: domain,
+        hostOnly: hostOnly,
+        path: path,
+        secure: secure,
+        httpOnly: httpOnly,
+        expiresAt: expiresAt,
+        created: _nextCreated++,
+      );
+      _cookies.removeWhere((c) => c.key == cookie.key);
+      if (!delete) _cookies.add(cookie);
+    }
+    _purgeExpired(now);
+  }
+
+  /// Cookie header value for a request to [uri], or an empty string.
+  String headerFor(Uri uri) {
+    final now = DateTime.now().toUtc();
+    _purgeExpired(now);
+    final host = _canonicalHost(uri.host);
+    final isSecure = uri.scheme.toLowerCase() == 'https';
+    final requestPath = uri.path.isEmpty ? '/' : uri.path;
+    final matched = <_StoredCookie>[];
+    for (final c in _cookies) {
+      if (c.secure && !isSecure) continue;
+      if (c.hostOnly) {
+        if (host != c.domain) continue;
+      } else if (!_domainMatches(host, c.domain)) {
+        continue;
+      }
+      if (!_pathMatches(requestPath, c.path)) continue;
+      matched.add(c);
+    }
+    matched.sort((a, b) {
+      final byPath = b.path.length.compareTo(a.path.length);
+      return byPath != 0 ? byPath : a.created.compareTo(b.created);
+    });
+    return matched.map((c) => '${c.name}=${c.value}').join('; ');
+  }
+
+  void clear() {
+    _cookies.clear();
+    _nextCreated = 0;
+  }
+
+  int get length {
+    _purgeExpired(DateTime.now().toUtc());
+    return _cookies.length;
+  }
+
+  void _purgeExpired(DateTime now) {
+    _cookies.removeWhere(
+      (c) => c.expiresAt != null && !c.expiresAt!.isAfter(now),
+    );
+  }
+
+  static String _unquote(String value) {
+    if (value.length >= 2 && value.startsWith('"') && value.endsWith('"')) {
+      return value.substring(1, value.length - 1);
+    }
+    return value;
+  }
+
+  static String _canonicalHost(String host) {
+    var h = host.toLowerCase();
+    while (h.endsWith('.')) {
+      h = h.substring(0, h.length - 1);
+    }
+    return h;
+  }
+
+  static bool _isIp(String host) => InternetAddress.tryParse(host) != null;
+
+  /// True when [host] equals [domain] or is a subdomain on a dot boundary.
+  static bool _domainMatches(String host, String domain) {
+    if (domain.isEmpty) return false;
+    return host == domain || host.endsWith('.$domain');
+  }
+
+  static String _defaultPath(String requestPath) {
+    if (!requestPath.startsWith('/') || requestPath == '/') return '/';
+    final last = requestPath.lastIndexOf('/');
+    if (last <= 0) return '/';
+    return requestPath.substring(0, last);
+  }
+
+  static bool _pathMatches(String requestPath, String cookiePath) {
+    if (requestPath == cookiePath) return true;
+    if (!requestPath.startsWith(cookiePath)) return false;
+    return cookiePath.endsWith('/') ||
+        requestPath.codeUnitAt(cookiePath.length) == 0x2f;
+  }
+}

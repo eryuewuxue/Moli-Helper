@@ -40,6 +40,12 @@ class QuickJsRuntime2 extends JavascriptRuntime {
   /// Max memory for quickjs.
   final int? memoryLimit;
 
+  /// Per-entry CPU budget currently armed on the native runtime. It starts as
+  /// [timeout]; callers such as the book-source sandbox can lower it for an
+  /// individual evaluation to share one cumulative budget.
+  int? _activeTimeoutMs;
+  bool _disposed = false;
+
   /// Message Port for event loop. Close it to stop dispatching event loop.
   ReceivePort port = ReceivePort();
 
@@ -136,19 +142,48 @@ class QuickJsRuntime2 extends JavascriptRuntime {
     _ctx = jsNewContext(rt);
   }
 
+  /// Change the CPU budget armed before the next interpreter entry.
+  /// A null value falls back to the constructor [timeout].
+  void setExecutionTimeout(int? milliseconds) {
+    _activeTimeoutMs = milliseconds;
+  }
+
+  void _armExecutionDeadline() {
+    final rt = _rt;
+    if (rt == null) return;
+    final timeoutMs = _activeTimeoutMs ?? timeout ?? 0;
+    if (timeoutMs > 0) jsArmExecutionDeadline(rt, timeoutMs);
+  }
+
   /// Free Runtime and Context which can be recreate when evaluate again.
   close() {
     final rt = _rt;
     final ctx = _ctx;
     _rt = null;
     _ctx = null;
-    if (ctx != null) jsFreeContext(ctx);
-    if (rt == null) return;
-    _executePendingJob();
+    if (rt == null) {
+      if (ctx != null) jsFreeContext(ctx);
+      return;
+    }
     try {
-      for (final obj in localContext.values) {
-        JSRef.freeRecursive(obj);
+      // Drop every Dart-held JSValue while `ctx` is still alive. Doing this
+      // after jsFreeContext() dereferences a freed JSContext* in
+      // _JSObject.destroy() -> jsGetRuntime()/jsFreeValue().
+      final opaque = runtimeOpaques[rt];
+      for (final obj in localContext.values.toList()) {
+        if (obj is JSRef) obj.destroy();
       }
+      localContext.clear();
+      if (opaque != null) {
+        for (final ref in opaque.snapshotRefs()) {
+          ref.destroy();
+        }
+        opaque.clearRefs();
+      }
+      // Do not drain pending jobs here: they may execute attacker-controlled
+      // JS (and are not safe to run after a timeout). QuickJS drops queued
+      // jobs as part of JS_FreeContext().
+      if (ctx != null) jsFreeContext(ctx);
       jsFreeRuntime(rt);
     } on String catch (e) {
       throw JSError(e);
@@ -159,6 +194,7 @@ class QuickJsRuntime2 extends JavascriptRuntime {
     final rt = _rt;
     final ctx = _ctx;
     if (rt == null || ctx == null) return;
+    _armExecutionDeadline();
     while (true) {
       int err = jsExecutePendingJob(rt);
       if (err <= 0) {
@@ -188,6 +224,7 @@ class QuickJsRuntime2 extends JavascriptRuntime {
     String? sourceUrl,
   }) {
     _ensureEngine();
+    _armExecutionDeadline();
     final ctx = _ctx!;
     final jsval = jsEval(
       ctx,
@@ -218,6 +255,8 @@ class QuickJsRuntime2 extends JavascriptRuntime {
 
   @override
   void dispose() {
+    if (_disposed) return;
+    _disposed = true;
     try {
       port.close(); // stop dispatch loop
       close(); // close engine

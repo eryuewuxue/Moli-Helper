@@ -8,9 +8,9 @@ export '../../import/pick_batch.dart' show PickBatchFailure;
 ///
 /// Either [path] points at a private copy that is safe to move/delete after
 /// import, or the file is a 1.1.0 *pending candidate*: only a `content://`
-/// [uri] is known and nothing has been copied or granted yet. The user then
-/// chooses between referencing the original file and making a private copy
-/// (see `lib/import/import_consent.dart`).
+/// [uri] is known and nothing has been copied or granted yet. The import
+/// controller then references the original when possible or makes a fallback
+/// private copy without showing another consent choice.
 class PickedBookFile {
   const PickedBookFile({
     required this.name,
@@ -40,9 +40,8 @@ class PickedBookFile {
   /// 200+ MB copy is the bug being fixed.
   final bool copyFallback;
 
-  /// 1.1.0 import consent: true when the native side only validated the
-  /// document and is waiting for Dart to ask the user. No copy exists yet
-  /// and no persistable grant has been taken.
+  /// True when the native side only validated the document. No copy exists
+  /// yet and no persistable grant has been taken.
   final bool pending;
 
   /// True when the document format can actually stay referenced from the
@@ -52,7 +51,7 @@ class PickedBookFile {
   /// need a long-lived URI grant.
   final bool referenceable;
 
-  /// A pending candidate: a content:// URI awaiting the user's decision.
+  /// A pending candidate: a content:// URI awaiting automatic import.
   bool get isPending => pending && path.isEmpty && uri.isNotEmpty;
 
   /// True only when there is no local copy to import from. The
@@ -131,10 +130,9 @@ class NativeBookPicker {
     referenceable: item['referenceable'] == true,
   );
 
-  /// 1.1.0 import consent: takes a persistable read grant for [uri].
-  /// Called only after the user explicitly chose "授权引用原文件". Returns
-  /// false when the document's provider does not offer a persistable grant
-  /// (the caller then explains and offers/falls back to a copy).
+  /// Takes a persistable read grant for [uri] while importing. Returns
+  /// false when the provider does not offer one; the caller then falls back
+  /// to an app-private copy and explains that in the import result.
   static Future<bool> takePersistable(String uri) async {
     try {
       final granted = await _channel.invokeMethod<bool>('takePersistable', {
@@ -152,7 +150,7 @@ class NativeBookPicker {
 /// Files opened/shared into 茉莉阅读 from other apps (Android VIEW /
 /// SEND intents). Since 1.1.0 the native side only validates them and
 /// delivers pending candidates (no copy, no grant); the Dart import
-/// consent flow decides what happens next. It either pushes them here
+/// controller decides what happens next. It either pushes them here
 /// (hot start) or holds them as pending until [takePending] is called
 /// (cold start / welcome flow first).
 /// iOS/Windows file association will feed this same queue later.

@@ -4,12 +4,14 @@ import 'package:provider/provider.dart';
 import '../../core/app_theme.dart';
 import '../../widgets/moli_page_route.dart';
 import '../../widgets/moli_snackbar.dart';
+import '../library/book_detail_screen.dart';
 import '../library/library_controller.dart';
+import '../library/shelf_search_screen.dart';
 import 'book_source.dart';
 import 'legado_engine.dart';
 import 'legado_js.dart';
-import 'source_book_detail_screen.dart';
 import 'source_http.dart';
+import 'source_login_sheet.dart';
 import 'source_service.dart';
 import 'source_store.dart';
 
@@ -40,14 +42,10 @@ class _ServiceExploreDataSource implements SourceExploreDataSource {
   Future<List<SourceCategory>> selectChannel(
     SourceCategory channel,
     String value,
-  ) =>
-      service.selectCategory(source, channel, value);
+  ) => service.selectCategory(source, channel, value);
 
   @override
-  Future<List<SourceBookItem>> loadBooks(
-    SourceCategory category,
-    int page,
-  ) =>
+  Future<List<SourceBookItem>> loadBooks(SourceCategory category, int page) =>
       service.exploreList(source, category, page);
 }
 
@@ -59,11 +57,19 @@ class SourceExploreScreen extends StatefulWidget {
     required this.source,
     this.service,
     this.dataSource,
+    this.embedded = false,
+    this.switcherSources,
+    this.onSourceSelected,
+    this.bottomInset = 32,
   });
 
   final BookSource source;
   final SourceService? service;
   final SourceExploreDataSource? dataSource;
+  final bool embedded;
+  final List<BookSource>? switcherSources;
+  final ValueChanged<BookSource>? onSourceSelected;
+  final double bottomInset;
 
   @override
   State<SourceExploreScreen> createState() => _SourceExploreScreenState();
@@ -156,9 +162,8 @@ class _SourceExploreScreenState extends State<SourceExploreScreen> {
       keep.add(channel.title);
       final current = _selectedValues[channel.title];
       if (current != null && channel.chars.contains(current)) continue;
-      _selectedValues[channel.title] = channel.chars.contains(
-        channel.defaultValue,
-      )
+      _selectedValues[channel.title] =
+          channel.chars.contains(channel.defaultValue)
           ? channel.defaultValue
           : channel.chars.first;
     }
@@ -316,7 +321,7 @@ class _SourceExploreScreenState extends State<SourceExploreScreen> {
     Navigator.of(context).push(
       MoliPageRoute<void>(
         builder: (_) =>
-            SourceBookDetailScreen(source: widget.source, item: item),
+            BookDetailScreen.online(source: widget.source, item: item),
       ),
     );
   }
@@ -328,13 +333,12 @@ class _SourceExploreScreenState extends State<SourceExploreScreen> {
       key: const ValueKey('source-explore-screen'),
       backgroundColor: scheme.surface,
       body: SafeArea(
+        bottom: !widget.embedded,
         child: Column(
           children: [
             _header(),
             if (_loadingCategories)
-              const Expanded(
-                child: Center(child: CircularProgressIndicator()),
-              )
+              const Expanded(child: Center(child: CircularProgressIndicator()))
             else if (_categoriesError != null)
               Expanded(child: _errorView(_categoriesError!, _init))
             else ...[
@@ -352,54 +356,115 @@ class _SourceExploreScreenState extends State<SourceExploreScreen> {
     );
   }
 
+  List<BookSource> _switcherSources() {
+    final stored =
+        widget.switcherSources ?? BookSourceStore.instance.exploreSources;
+    if (stored.any((s) => s.key == widget.source.key)) return stored;
+    return <BookSource>[widget.source, ...stored];
+  }
+
+  void _openLogin(BookSource source) {
+    showSourceLoginSheet(context, source);
+  }
+
+  void _openSourceSearch(BookSource source) {
+    Navigator.of(context).push(
+      MoliPageRoute<void>(
+        builder: (_) => ShelfSearchScreen(onlySource: source),
+      ),
+    );
+  }
+
   Widget _header() {
     final scheme = Theme.of(context).colorScheme;
-    final count = _normalCategories.length;
+    final semantic = MoliSemanticColors.of(context);
+    final sources = _switcherSources();
     return Padding(
-      padding: const EdgeInsets.fromLTRB(6, 4, 6, 0),
+      padding: EdgeInsets.fromLTRB(widget.embedded ? 14 : 6, 6, 8, 4),
       child: Row(
         children: [
-          IconButton(
-            tooltip: '返回',
-            onPressed: () => Navigator.of(context).pop(),
-            icon: const Icon(Icons.arrow_back_rounded),
-          ),
+          if (!widget.embedded)
+            IconButton(
+              tooltip: '返回',
+              onPressed: () => Navigator.of(context).pop(),
+              icon: const Icon(Icons.arrow_back_rounded),
+            ),
+          if (widget.source.supportsLogin)
+            IconButton(
+              key: const ValueKey('source-explore-login'),
+              tooltip: '登录',
+              onPressed: () => _openLogin(widget.source),
+              icon: const Icon(Icons.login_rounded),
+            ),
+          const SizedBox(width: 2),
           Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(
-                  widget.source.bookSourceName.isEmpty
-                      ? '书源发现'
-                      : widget.source.bookSourceName,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: MoliType.sans(
-                    fontSize: 13,
-                    fontWeight: FontWeight.w600,
-                    color: scheme.onSurfaceVariant,
-                    letterSpacing: 0.5,
-                  ),
-                ),
-                if (count > 0)
-                  Text(
-                    '发现 · $count 个分类',
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: MoliType.serif(
-                      fontSize: 19,
-                      fontWeight: FontWeight.w700,
-                      color: scheme.onSurface,
+            child: SizedBox(
+              height: 42,
+              child: ListView.separated(
+                key: const ValueKey('source-explore-switcher'),
+                scrollDirection: Axis.horizontal,
+                itemCount: sources.length,
+                separatorBuilder: (_, _) => const SizedBox(width: 8),
+                itemBuilder: (context, index) {
+                  final source = sources[index];
+                  final selected = source.key == widget.source.key;
+                  final label = source.bookSourceName.isEmpty
+                      ? '未命名书源'
+                      : source.bookSourceName;
+                  return Center(
+                    child: Material(
+                      color: selected ? scheme.primaryContainer : semantic.card,
+                      elevation: selected ? 1.5 : 0.5,
+                      shadowColor: scheme.shadow.withValues(alpha: 0.28),
+                      shape: StadiumBorder(
+                        side: BorderSide(
+                          color: selected
+                              ? scheme.primary.withValues(alpha: 0.55)
+                              : semantic.hairline,
+                          width: 0.8,
+                        ),
+                      ),
+                      clipBehavior: Clip.antiAlias,
+                      child: InkWell(
+                        key: ValueKey('source-explore-source-${source.key}'),
+                        onTap: selected
+                            ? null
+                            : () => widget.onSourceSelected?.call(source),
+                        child: Padding(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 14,
+                            vertical: 8,
+                          ),
+                          child: Text(
+                            label,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: MoliType.sans(
+                              fontSize: 13,
+                              fontWeight: selected
+                                  ? FontWeight.w700
+                                  : FontWeight.w600,
+                              color: selected
+                                  ? scheme.onPrimaryContainer
+                                  : scheme.onSurfaceVariant,
+                            ),
+                          ),
+                        ),
+                      ),
                     ),
-                  ),
-              ],
+                  );
+                },
+              ),
             ),
           ),
+          const SizedBox(width: 4),
           IconButton(
-            key: const ValueKey('source-explore-refresh'),
-            tooltip: '刷新',
-            onPressed: _loadingCategories ? null : _init,
-            icon: const Icon(Icons.refresh_rounded),
+            key: const ValueKey('source-explore-search'),
+            tooltip: '搜索此书源',
+            onPressed: widget.source.hasSearch
+                ? () => _openSourceSearch(widget.source)
+                : null,
+            icon: const Icon(Icons.search_rounded),
           ),
         ],
       ),
@@ -486,17 +551,14 @@ class _SourceExploreScreenState extends State<SourceExploreScreen> {
       return Center(
         child: Text(
           _active == null ? '这个书源没有可浏览的分类' : '这个分类暂时没有书',
-          style: MoliType.sans(
-            fontSize: 14,
-            color: scheme.onSurfaceVariant,
-          ),
+          style: MoliType.sans(fontSize: 14, color: scheme.onSurfaceVariant),
         ),
       );
     }
     return ListView.separated(
       key: const ValueKey('source-explore-list'),
       controller: _scroll,
-      padding: const EdgeInsets.fromLTRB(18, 4, 18, 32),
+      padding: EdgeInsets.fromLTRB(18, 4, 18, widget.bottomInset),
       itemCount: _books.length + 1,
       separatorBuilder: (_, _) => Divider(
         height: 1,
@@ -566,10 +628,7 @@ class _SourceExploreScreenState extends State<SourceExploreScreen> {
             Text(
               _booksError!,
               textAlign: TextAlign.center,
-              style: MoliType.sans(
-                fontSize: 12.5,
-                color: scheme.error,
-              ),
+              style: MoliType.sans(fontSize: 12.5, color: scheme.error),
             ),
             TextButton(
               key: const ValueKey('source-explore-more-retry'),
@@ -597,10 +656,7 @@ class _SourceExploreScreenState extends State<SourceExploreScreen> {
       child: Center(
         child: Text(
           '已加载全部 ${_books.length} 本',
-          style: MoliType.sans(
-            fontSize: 12,
-            color: scheme.onSurfaceVariant,
-          ),
+          style: MoliType.sans(fontSize: 12, color: scheme.onSurfaceVariant),
         ),
       ),
     );
@@ -827,22 +883,129 @@ class SourceExplorePickerScreen extends StatelessWidget {
   }
 }
 
-/// Opens discovery: no explore source -> hint; one -> straight in; many -> pick.
+/// The root Discover tab: source capsules switch one lazily loaded body.
+class SourceDiscoverRoot extends StatefulWidget {
+  const SourceDiscoverRoot({
+    super.key,
+    this.embedded = true,
+    this.initialSourceKey,
+  });
+
+  final bool embedded;
+  final String? initialSourceKey;
+
+  @override
+  State<SourceDiscoverRoot> createState() => _SourceDiscoverRootState();
+}
+
+class _SourceDiscoverRootState extends State<SourceDiscoverRoot> {
+  String? _selectedKey;
+
+  @override
+  void initState() {
+    super.initState();
+    _selectedKey = widget.initialSourceKey;
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    return ListenableBuilder(
+      listenable: BookSourceStore.instance,
+      builder: (context, _) {
+        final sources = BookSourceStore.instance.exploreSources;
+        if (sources.isEmpty) {
+          return Scaffold(
+            key: const ValueKey('source-discover-empty'),
+            backgroundColor: scheme.surface,
+            body: SafeArea(
+              bottom: false,
+              child: Stack(
+                children: [
+                  if (!widget.embedded)
+                    Positioned(
+                      left: 6,
+                      top: 4,
+                      child: IconButton(
+                        tooltip: '返回',
+                        onPressed: () => Navigator.of(context).pop(),
+                        icon: const Icon(Icons.arrow_back_rounded),
+                      ),
+                    ),
+                  Center(
+                    child: Padding(
+                      padding: const EdgeInsets.fromLTRB(32, 24, 32, 120),
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Icon(
+                            Icons.travel_explore_rounded,
+                            size: 40,
+                            color: scheme.onSurfaceVariant,
+                          ),
+                          const SizedBox(height: 12),
+                          Text(
+                            '还没有可用的发现书源',
+                            style: MoliType.sans(
+                              fontSize: 14,
+                              color: scheme.onSurfaceVariant,
+                            ),
+                          ),
+                          const SizedBox(height: 6),
+                          Text(
+                            '在设置 → 书源管理中导入并开启书源的发现',
+                            textAlign: TextAlign.center,
+                            style: MoliType.sans(
+                              fontSize: 12.5,
+                              height: 1.5,
+                              color: scheme.onSurfaceVariant,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          );
+        }
+        final selected = sources.firstWhere(
+          (source) => source.key == _selectedKey,
+          orElse: () => sources.first,
+        );
+        return SourceExploreScreen(
+          key: ValueKey('source-discover-body-${selected.key}'),
+          source: selected,
+          embedded: widget.embedded,
+          switcherSources: List<BookSource>.unmodifiable(sources),
+          onSourceSelected: (source) {
+            if (!mounted) return;
+            setState(() => _selectedKey = source.key);
+          },
+          bottomInset:
+              MediaQuery.paddingOf(context).bottom +
+              (widget.embedded ? 112 : 28),
+        );
+      },
+    );
+  }
+}
+
+/// Opens discovery as a pushed page: no explore source -> hint; otherwise one
+/// unified page whose source capsules can switch between every enabled source.
 Future<void> openBookSourceExplore(BuildContext context) async {
   final sources = BookSourceStore.instance.exploreSources;
   if (sources.isEmpty) {
-    showMoliSnackBar(
-      context,
-      '还没有可用的发现书源，请先在书源管理中导入并启用',
-      isError: true,
-    );
+    showMoliSnackBar(context, '还没有可用的发现书源，请先在书源管理中导入并启用', isError: true);
     return;
   }
   await Navigator.of(context).push(
     MoliPageRoute<void>(
-      builder: (_) => sources.length == 1
-          ? SourceExploreScreen(source: sources.first)
-          : const SourceExplorePickerScreen(),
+      builder: (_) => SourceDiscoverRoot(
+        embedded: false,
+        initialSourceKey: sources.first.key,
+      ),
     ),
   );
 }

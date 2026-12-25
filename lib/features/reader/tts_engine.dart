@@ -184,11 +184,30 @@ String ttsErrorText(Object error) {
 /// reading after the TTS page (or the whole screen) goes away, and advances to
 /// the next chapter while the app is in the background.
 class TtsReadingController extends ChangeNotifier {
-  TtsReadingController._();
+  TtsReadingController._() : _bridge = const SystemTtsBridge();
+
+  /// An isolated controller for deterministic tests; production continues to
+  /// use [instance]. No platform calls are made unless a method is invoked.
+  @visibleForTesting
+  TtsReadingController.testing({
+    SystemTtsBridge bridge = const SystemTtsBridge(),
+    LibraryRepository? repository,
+    Book? book,
+    List<ChapterMeta> chapters = const [],
+    List<String> chunks = const [],
+    String initialState = 'speaking',
+    int chunkIndex = 0,
+  }) : _bridge = bridge,
+       _repository = repository,
+       _book = book,
+       _chapters = chapters,
+       _chunks = chunks,
+       state = initialState,
+       _chunkIndex = chunkIndex;
 
   static final TtsReadingController instance = TtsReadingController._();
 
-  final SystemTtsBridge _bridge = const SystemTtsBridge();
+  final SystemTtsBridge _bridge;
   LibraryRepository? _repository;
   Book? _book;
   List<ChapterMeta> _chapters = const [];
@@ -197,8 +216,10 @@ class TtsReadingController extends ChangeNotifier {
   int _chunkIndex = 0;
   int _epoch = 0;
   Timer? _poller;
-  bool _polling = false;
+  int? _pollerEpoch;
+  int? _pollingEpoch;
   bool _advancing = false;
+  bool _disposed = false;
 
   String state = 'idle';
   String chapterTitle = '';
@@ -229,12 +250,28 @@ class TtsReadingController extends ChangeNotifier {
       ? _chunks[_chunkIndex]
       : null;
 
+  bool _isCurrent(int epoch) => !_disposed && epoch == _epoch;
+
+  @visibleForTesting
+  Future<void> debugRefreshStatus() => _refreshStatus(_epoch);
+
+  @override
+  void dispose() {
+    if (_disposed) return;
+    _disposed = true;
+    _epoch++;
+    _stopPolling();
+    _pollingEpoch = null;
+    super.dispose();
+  }
+
   /// [chapterIndex] is the chapter number from [ChapterMeta.index].
   Future<void> start({
     required LibraryRepository repository,
     required Book book,
     required int chapterIndex,
   }) async {
+    if (_disposed) return;
     // Tapping the floating tag again while this book is active only returns to
     // the page; it never restarts the current sentence.
     final isSameBook = _book?.id == book.id;
@@ -244,6 +281,7 @@ class TtsReadingController extends ChangeNotifier {
     }
     final epoch = ++_epoch;
     _stopPolling();
+    _pollingEpoch = null;
     _repository = repository;
     _book = book;
     _advancing = false;
@@ -258,15 +296,17 @@ class TtsReadingController extends ChangeNotifier {
       final savedSpeed = double.tryParse(
         await repository.getSetting('tts_speed_v1') ?? '',
       );
+      if (!_isCurrent(epoch)) return;
       if (savedSpeed != null && savedSpeed >= 0.5 && savedSpeed <= 2.5)
         speed = savedSpeed;
       final savedAuto = await repository.getSetting('tts_auto_next_v1');
+      if (!_isCurrent(epoch)) return;
       if (savedAuto != null) autoNext = savedAuto == '1' || savedAuto == 'true';
       // The voice picker intentionally exposes only the system default.
       voiceName = '';
       unawaited(repository.setSetting('tts_voice_v1', ''));
       final metas = await repository.getChapterMetas(book.id);
-      if (epoch != _epoch) return;
+      if (!_isCurrent(epoch)) return;
       _chapters = metas;
       final requestedPosition = metas.indexWhere(
         (meta) => meta.index == chapterIndex,
@@ -274,6 +314,7 @@ class TtsReadingController extends ChangeNotifier {
       _chapterPosition = requestedPosition < 0 ? 0 : requestedPosition;
       await _loadChapter(_chapterPosition, autoPlay: true);
     } catch (exception) {
+      if (!_isCurrent(epoch)) return;
       loading = false;
       state = 'error';
       error = ttsErrorText(exception);
@@ -282,6 +323,7 @@ class TtsReadingController extends ChangeNotifier {
   }
 
   Future<void> _loadChapter(int position, {bool autoPlay = true}) async {
+    if (_disposed) return;
     final repository = _repository;
     final book = _book;
     if (repository == null ||
@@ -291,6 +333,7 @@ class TtsReadingController extends ChangeNotifier {
       return;
     final epoch = ++_epoch;
     _stopPolling();
+    _pollingEpoch = null;
     loading = true;
     error = '';
     state = 'loading';
@@ -302,13 +345,13 @@ class TtsReadingController extends ChangeNotifier {
       while (cursor >= 0 && cursor < _chapters.length) {
         final meta = _chapters[cursor];
         final chapter = await repository.getChapter(book.id, meta.index);
-        if (epoch != _epoch) return;
+        if (!_isCurrent(epoch)) return;
         if (chapter == null) {
           cursor++;
           continue;
         }
         final loaded = await repository.loadChapterContent(book, chapter);
-        if (epoch != _epoch) return;
+        if (!_isCurrent(epoch)) return;
         final text = loaded.blocks
             .where((block) => block.type != BlockType.divider)
             .map((block) => block.text.trim())
@@ -322,7 +365,7 @@ class TtsReadingController extends ChangeNotifier {
         }
         cursor++;
       }
-      if (epoch != _epoch) return;
+      if (!_isCurrent(epoch)) return;
       if (spoken.isEmpty) {
         loading = false;
         state = 'error';
@@ -340,7 +383,7 @@ class TtsReadingController extends ChangeNotifier {
         notifyListeners();
       }
     } catch (exception) {
-      if (epoch != _epoch) return;
+      if (!_isCurrent(epoch)) return;
       loading = false;
       state = 'error';
       error = ttsErrorText(exception);
@@ -349,6 +392,7 @@ class TtsReadingController extends ChangeNotifier {
   }
 
   Future<void> _playCurrent(int epoch) async {
+    if (!_isCurrent(epoch)) return;
     final repository = _repository;
     final book = _book;
     if (repository == null || book == null || _chunks.isEmpty) return;
@@ -357,7 +401,7 @@ class TtsReadingController extends ChangeNotifier {
     notifyListeners();
     try {
       await _bridge.prepare();
-      if (epoch != _epoch) return;
+      if (!_isCurrent(epoch)) return;
       await _bridge.play(
         title: chapterTitle,
         bookTitle: book.title,
@@ -366,14 +410,14 @@ class TtsReadingController extends ChangeNotifier {
         speed: speed,
         voice: voiceName,
       );
-      if (epoch != _epoch) return;
+      if (!_isCurrent(epoch)) return;
       state = 'speaking';
       loading = false;
       notifyListeners();
-      _startPolling();
-      await _refreshStatus();
+      _startPolling(epoch);
+      await _refreshStatus(epoch);
     } catch (exception) {
-      if (epoch != _epoch) return;
+      if (!_isCurrent(epoch)) return;
       loading = false;
       state = 'error';
       error = ttsErrorText(exception);
@@ -386,23 +430,30 @@ class TtsReadingController extends ChangeNotifier {
     debugPrint('TTS: ${ttsErrorText(error)}');
   }
 
-  void _startPolling() {
-    _poller ??= Timer.periodic(
-      const Duration(milliseconds: 450),
-      (_) => unawaited(_refreshStatus()),
-    );
+  void _startPolling(int epoch) {
+    if (!_isCurrent(epoch)) return;
+    if (_poller != null && _pollerEpoch == epoch) return;
+    _poller?.cancel();
+    _pollerEpoch = epoch;
+    _poller = Timer.periodic(const Duration(milliseconds: 450), (_) {
+      if (_isCurrent(epoch)) unawaited(_refreshStatus(epoch));
+    });
   }
 
   void _stopPolling() {
     _poller?.cancel();
     _poller = null;
+    _pollerEpoch = null;
   }
 
-  Future<void> _refreshStatus() async {
-    if (_polling) return;
-    _polling = true;
+  Future<void> _refreshStatus(int epoch) async {
+    if (!_isCurrent(epoch) || _pollingEpoch == epoch) return;
+    _pollingEpoch = epoch;
     try {
       final status = await _bridge.status();
+      // `status()` crosses the platform channel. stop(), a chapter switch,
+      // dispose(), or a newer playback epoch may have happened meanwhile.
+      if (!_isCurrent(epoch)) return;
       final changed =
           status.voices.length != voices.length ||
           status.error != error ||
@@ -429,8 +480,9 @@ class TtsReadingController extends ChangeNotifier {
           unawaited(_loadChapter(_chapterPosition + 1, autoPlay: true));
         }
       }
-      if (changed) notifyListeners();
+      if (changed && _isCurrent(epoch)) notifyListeners();
     } catch (exception) {
+      if (!_isCurrent(epoch)) return;
       if (const {'speaking', 'paused', 'preparing'}.contains(state)) {
         state = 'error';
         error = ttsErrorText(exception);
@@ -438,17 +490,23 @@ class TtsReadingController extends ChangeNotifier {
         notifyListeners();
       }
     } finally {
-      _polling = false;
+      if (_pollingEpoch == epoch) _pollingEpoch = null;
     }
   }
 
   Future<void> pause() async {
+    if (_disposed) return;
     if (state != 'speaking') return;
+    final epoch = _epoch;
     state = 'paused';
     notifyListeners();
     try {
       await _bridge.pause();
     } catch (exception) {
+      if (!_isCurrent(epoch)) return;
+      _epoch++;
+      _stopPolling();
+      _pollingEpoch = null;
       state = 'error';
       error = ttsErrorText(exception);
       notifyListeners();
@@ -456,17 +514,25 @@ class TtsReadingController extends ChangeNotifier {
   }
 
   Future<void> resume() async {
+    if (_disposed) return;
     if (state == 'paused') {
+      final epoch = _epoch;
       state = 'speaking';
       notifyListeners();
       try {
         await _bridge.resume();
       } catch (exception) {
+        if (!_isCurrent(epoch)) return;
+        _epoch++;
+        _stopPolling();
+        _pollingEpoch = null;
         state = 'error';
         error = ttsErrorText(exception);
         notifyListeners();
       }
     } else if (state == 'completed' || state == 'idle' || state == 'error') {
+      _stopPolling();
+      _pollingEpoch = null;
       _chunkIndex = state == 'completed' ? 0 : _chunkIndex;
       _epoch++;
       _advancing = false;
@@ -475,8 +541,10 @@ class TtsReadingController extends ChangeNotifier {
   }
 
   Future<void> stop() async {
+    if (_disposed) return;
     _epoch++;
     _stopPolling();
+    _pollingEpoch = null;
     state = 'idle';
     _chunkIndex = 0;
     loading = false;
@@ -490,6 +558,7 @@ class TtsReadingController extends ChangeNotifier {
   }
 
   Future<void> retry() async {
+    if (_disposed) return;
     loading = true;
     error = '';
     state = 'loading';
@@ -500,18 +569,22 @@ class TtsReadingController extends ChangeNotifier {
   }
 
   Future<void> nextChapter() async {
+    if (_disposed) return;
     if (!canNextChapter) return;
     await _loadChapter(_chapterPosition + 1, autoPlay: true);
   }
 
   Future<void> previousChapter() async {
+    if (_disposed) return;
     if (!canPreviousChapter) return;
     await _loadChapter(_chapterPosition - 1, autoPlay: true);
   }
 
   Future<void> setSpeed(double value) async {
+    if (_disposed || !value.isFinite) return;
     final next = value.clamp(0.5, 2.5).toDouble();
     if (next == speed) return;
+    final epoch = _epoch;
     speed = next;
     notifyListeners();
     final repository = _repository;
@@ -520,12 +593,15 @@ class TtsReadingController extends ChangeNotifier {
     try {
       await _bridge.setSpeed(next);
     } catch (exception) {
+      if (!_isCurrent(epoch)) return;
       error = ttsErrorText(exception);
       notifyListeners();
     }
   }
 
   Future<void> setVoice(String name) async {
+    if (_disposed) return;
+    final epoch = _epoch;
     voiceName = name;
     notifyListeners();
     final repository = _repository;
@@ -534,12 +610,14 @@ class TtsReadingController extends ChangeNotifier {
     try {
       await _bridge.setVoice(name);
     } catch (exception) {
+      if (!_isCurrent(epoch)) return;
       error = ttsErrorText(exception);
       notifyListeners();
     }
   }
 
   Future<void> setAutoNext(bool value) async {
+    if (_disposed) return;
     autoNext = value;
     notifyListeners();
     final repository = _repository;
@@ -548,13 +626,17 @@ class TtsReadingController extends ChangeNotifier {
   }
 
   Future<void> jumpToChunk(int index) async {
+    if (_disposed) return;
     if (_chunks.isEmpty) return;
+    final epoch = _epoch;
     _chunkIndex = index.clamp(0, _chunks.length - 1);
     notifyListeners();
     try {
       await _bridge.jump(_chunkIndex);
-      if (const {'speaking', 'preparing'}.contains(state)) _startPolling();
+      if (!_isCurrent(epoch)) return;
+      if (const {'speaking', 'preparing'}.contains(state)) _startPolling(epoch);
     } catch (exception) {
+      if (!_isCurrent(epoch)) return;
       error = ttsErrorText(exception);
       notifyListeners();
     }

@@ -1507,6 +1507,10 @@ class LibraryRepository {
   /// zero chapters (interrupted insert). Eager books whose text lives
   /// in SQLite are never broken by a missing source file.
   Future<bool> isBookBroken(Book book) async {
+    // Online books use sourcePath for their remote book URL. It is not a
+    // local file, and a failed fetch / empty TOC must never delete the
+    // book together with its reading records.
+    if (book.format == 'online') return false;
     final sourcePath = book.sourcePath;
     if (sourcePath != null && sourcePath.isNotEmpty) {
       if (sourceAccess.isExternalReference(sourcePath)) {
@@ -1550,6 +1554,7 @@ class LibraryRepository {
     final broken = <Book>[];
     var brokenReferencesKept = 0;
     for (final book in books) {
+      if (book.format == 'online') continue;
       if (!await isBookBroken(book)) continue;
       final source = book.sourcePath;
       if (source != null && sourceAccess.isExternalReference(source)) {
@@ -1573,7 +1578,8 @@ class LibraryRepository {
     if (sourceDirectory != null && await sourceDirectory.exists()) {
       final referenced = <String>{
         for (final b in await db.select(db.books).get())
-          if (b.sourcePath != null &&
+          if (b.format != 'online' &&
+              b.sourcePath != null &&
               !sourceAccess.isExternalReference(b.sourcePath!))
             File(b.sourcePath!).absolute.path,
       };

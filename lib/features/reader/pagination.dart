@@ -713,14 +713,27 @@ class ReaderStyles {
   /// background colour, which on the night background was dark-on-
   /// dark and unreadable (1.0.13). In 白天 a custom background's
   /// own colour (or contrast-protection light ink) wins.
-  Color get _textColor =>
-      palette.isDark ? palette.text : settings.effectiveTextColor;
+  /// During a day/night fade the palette already carries the ink that
+  /// was chosen for its interpolated background; follow it instead of
+  /// switching to the daytime settings ink on the first dark frame.
+  Color get _textColor => palette.isDark || palette.usesResolvedInk
+      ? palette.text
+      : settings.effectiveTextColor;
 
   /// Muted companion of [_textColor] for quotes/captions: the
   /// palette secondary on plain palettes, a blend toward the
   /// background base colour on custom backgrounds.
-  Color get _secondaryColor =>
-      palette.isDark || settings.customBackground == null
+  ///
+  /// Paginated text lives in cached widgets that repaint only when
+  /// the primary ink crosses over (or the animation settles). Keep
+  /// quotes on that same primary during the fade: the palette's
+  /// animated secondary changes every frame, so a cached copy would
+  /// fade below readable contrast between cache refreshes.
+  Color get _secondaryColor => palette.isTransitioning
+      ? palette.text
+      : palette.isDark ||
+            palette.usesResolvedInk ||
+            settings.customBackground == null
       ? palette.secondary
       : Color.lerp(_textColor, palette.background, 0.38)!;
 
@@ -1275,7 +1288,9 @@ class ReaderStyles {
     final base = styleFor(block);
     return base.copyWith(
       color: block.markerColorArgb == null
-          ? palette.secondary
+          ? palette.isTransitioning
+                ? palette.text
+                : palette.secondary
           : Color(block.markerColorArgb!),
       fontSize: (base.fontSize ?? _em) * 0.94,
       fontWeight: FontWeight.w600,
@@ -1546,15 +1561,17 @@ class ReaderStyles {
   TextDirection directionFor(ContentBlock block) =>
       block.rtl ? TextDirection.rtl : TextDirection.ltr;
 
-  /// 1.1.0: the reader's first-line indent is the ONE amount for
-  /// paragraph and quote text. Books declare text-indent on almost
-  /// every paragraph (2em / 32px / 1em...) and TXT leading whitespace
-  /// becomes a per-paragraph em value; honouring those made one page
-  /// mix 1em/2em/4em, made the reader's 缩进 setting look dead, and
-  /// left quotes at 0em (the EPUB parser defaults quotes to 0).
-  /// An explicit 0 on a paragraph still wins (caption-like lines);
-  /// centred/end-aligned lines, list items, continuations, tables and
-  /// preformatted text never get a first-line indent.
+  /// The reader's first-line indent is the ONE amount for ordinary body
+  /// paragraphs and quotes. Books declare text-indent on almost every
+  /// paragraph (2em / 32px / 1em / even 0 on a chapter's first paragraph);
+  /// TXT leading whitespace becomes a per-paragraph em value. Honouring
+  /// those made one page mix 1em/2em/4em/no indent and made the reader's
+  /// 缩进 setting look broken. With a positive setting, every normal
+  /// left/justified paragraph now indents — including explicit-0 and
+  /// source-unindented paragraphs. Setting 0 turns the indent off.
+  /// Centred/end-aligned lines, list items, continuations, tables,
+  /// preformatted text and absolutely positioned labels never indent
+  /// here (overlay labels keep their own declared indent).
   double _readerFirstLineIndentEm() =>
       settings.firstLineIndent.clamp(0, 4).toDouble();
 
@@ -1574,11 +1591,11 @@ class ReaderStyles {
     final align = alignFor(block);
     if (align == TextAlign.center || align == TextAlign.end) return false;
     if (_readerFirstLineIndentEm() <= 0) return false;
-    // Quotes: the parser records its "no CSS indent" default as 0,
-    // which is not an explicit author's 0 — quotes follow the reader
-    // setting like body paragraphs (引用也缩进，不再漏掉).
-    if (block.type == BlockType.quote) return true;
-    if (block.firstLineIndentEm != null) return block.firstLineIndentEm! > 0;
+    // Explicit-0 wins only for the special layout cases handled above.
+    // For normal-flow body text it used to suppress the indent on a
+    // chapter's opening paragraph or every paragraph in books whose
+    // stylesheet normalises text-indent: 0. The reader setting is
+    // authoritative for body typography, like font size and alignment.
     return true;
   }
 
@@ -2337,20 +2354,14 @@ class ReaderStyles {
       effectiveBackground: effectiveBackgroundArgb(block),
       isHeading: block.type == BlockType.heading,
       keepFaintColor: isDecorativeWatermarkBlock(block),
-      prefixText: indent && block.firstLineIndentEm == null
-          ? '\u3000' * settings.firstLineIndent.clamp(0, 4)
-          : '',
-      // 1.1.0: the amount follows the reader setting for every
-      // paragraph/source-indent style; the source em only decides
-      // whether the block had an indent at all (see above), never
-      // how wide it is. No double indent: the prefix is reserved
-      // once, as a placeholder, replacing any source leading space.
-      // The indent is measured in the block's own em (fontScale is
-      // already folded into baseStyle.fontSize), exactly like the
-      // full-width-space prefix on the null-firstLineIndentEm path —
-      // a block with fontScale 0.8/1.4 no longer gets an indent that
-      // is too wide or too narrow for its glyphs.
-      prefixWidth: indent && block.firstLineIndentEm != null
+      // Every body paragraph uses the same measured placeholder, whether
+      // the source declared 0/1/2em or no indent at all. Previously only
+      // source-indented blocks got a width placeholder; others used U+3000
+      // glyphs (font-dependent) and explicit-0 blocks got nothing. The
+      // width follows the reader setting in the block's own em (fontScale
+      // is already folded into baseStyle.fontSize). No double indent:
+      // the prefix is reserved once, replacing any source leading space.
+      prefixWidth: indent
           ? _readerFirstLineIndentEm() * (baseStyle.fontSize ?? _em)
           : null,
       onLinkTap: onLinkTap,
@@ -3778,6 +3789,14 @@ Iterable<({List<ReaderPage> pages, bool isFinal})?> _paginateBlocksSteps({
       yield null;
     }
     final block = blocks[blockIndex];
+    // A CSS page background is painted by `_ReaderPageView` behind the page.
+    // It is not a foreground plate: turning it into a fixedPage fragment both
+    // painted the artwork twice (background + plate) and pushed the chapter's
+    // real text onto an extra page. Skip it before the fixedPage branch so it
+    // can never consume space or form a page of its own.
+    if (block.type == BlockType.image && block.imageRole == 'background') {
+      continue;
+    }
     if (block.pageBreakBefore && !flowEmpty()) flush();
     // CSS clear (source `<div class="clear">`, folded by the EPUB
     // importer onto this block): end the active float before laying out
@@ -4009,11 +4028,6 @@ Iterable<({List<ReaderPage> pages, bool isFinal})?> _paginateBlocksSteps({
 
     // --- Image (raster or SVG, inline) -------------------------------------
     if (block.type == BlockType.image) {
-      if (block.imageRole == 'background') {
-        // Full-bleed CSS backgrounds are painted by the reader behind the
-        // page instead of being consumed as a paper block.
-        continue;
-      }
       clearFloat();
       if (block.assetId == null && block.svgText == null) continue;
       final captionHeight = styles.captionHeightFor(block, safeWidth);

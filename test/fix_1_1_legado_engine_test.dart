@@ -4,7 +4,7 @@ import 'dart:io';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:moli_reader/features/sources/book_source.dart';
 import 'package:moli_reader/features/sources/legado_engine.dart';
-import 'package:moli_reader/features/sources/legado_js.dart';
+import 'package:moli_reader/features/sources/source_http.dart';
 
 /// Exercises the Legado rule engine against a local HTTP server: URL
 /// templates, JS rules, explore select actions, book info init, TOC and
@@ -12,10 +12,12 @@ import 'package:moli_reader/features/sources/legado_js.dart';
 void main() {
   late HttpServer server;
   late int port;
+  late SourceNetworkGuard originalGuard;
   final requests = <String>[];
+  const fixtureHost = 'fixture.test';
 
   Map<String, dynamic> baseSource() => <String, dynamic>{
-    'bookSourceUrl': 'http://127.0.0.1:$port',
+    'bookSourceUrl': 'http://$fixtureHost:$port',
     'bookSourceName': '本地测试源',
     'bookSourceType': 0,
     'enabled': true,
@@ -69,6 +71,20 @@ void main() {
     requests.clear();
     server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
     port = server.port;
+    originalGuard = SourceHttp.networkGuard;
+    SourceHttp.cookieJar.clear();
+    // Keep production SSRF validation active: the guard validates this public
+    // fixture address, then the injected connector reaches the local server.
+    SourceHttp.networkGuard = SourceNetworkGuard(
+      resolver: (host) async =>
+          <InternetAddress>[InternetAddress('93.184.216.34')],
+      connector: (address, port) async {
+        if (address.address != '93.184.216.34') {
+          throw StateError('unexpected connector target: $address');
+        }
+        return Socket.startConnect(InternetAddress.loopbackIPv4, port);
+      },
+    );
     server.listen((request) async {
       final path = request.uri.path;
       requests.add('${request.method} $path?${request.uri.query}');
@@ -113,6 +129,8 @@ void main() {
   });
 
   tearDown(() async {
+    SourceHttp.cookieJar.clear();
+    SourceHttp.networkGuard = originalGuard;
     await server.close(force: true);
   });
 
@@ -124,7 +142,7 @@ void main() {
     expect(list.single.author, '甲');
     expect(list.single.kind, '玄幻');
     expect(list.single.intro, '简介一');
-    expect(list.single.bookUrl, 'http://127.0.0.1:$port/book/1');
+    expect(list.single.bookUrl, 'http://$fixtureHost:$port/book/1');
     expect(requests.last, 'GET /search?q=sword&page=1');
     engine.dispose();
   });
@@ -152,12 +170,12 @@ void main() {
 
   test('bookInfo init -> toc -> content with replaceRegex', () async {
     final engine = LegadoEngine(BookSource(baseSource()));
-    final info = await engine.bookInfo('http://127.0.0.1:$port/book/1');
+    final info = await engine.bookInfo('http://$fixtureHost:$port/book/1');
     expect(info.name, '搜索书');
-    expect(info.tocUrl, 'http://127.0.0.1:$port/toc/1');
+    expect(info.tocUrl, 'http://$fixtureHost:$port/toc/1');
     final chapters = await engine.chapters(info);
     expect(chapters.map((c) => c.title), ['第一章', '第二章']);
-    expect(chapters.first.locator, 'http://127.0.0.1:$port/read/11');
+    expect(chapters.first.locator, 'http://$fixtureHost:$port/read/11');
     final html = await engine.chapterContent(chapters.first.locator);
     expect(html, '<p>正文一</p><p>正文二</p>');
     engine.dispose();
@@ -165,7 +183,7 @@ void main() {
 
   test('hex response falls back to hex-encoding the base64 body', () async {
     final engine = LegadoEngine(BookSource(hexSource()));
-    final html = await engine.chapterContent('http://127.0.0.1:$port/hread/11');
+    final html = await engine.chapterContent('http://$fixtureHost:$port/hread/11');
     expect(html, '<p>十六进制正文</p>');
     engine.dispose();
   });
@@ -173,7 +191,7 @@ void main() {
   test('locked chapter turns the RSA padding failure into a readable message', () async {
     final engine = LegadoEngine(BookSource(hexSource()));
     await expectLater(
-      engine.chapterContent('http://127.0.0.1:$port/hread/12'),
+      engine.chapterContent('http://$fixtureHost:$port/hread/12'),
       throwsA(
         isA<SourceRuleException>().having(
           (e) => e.message,

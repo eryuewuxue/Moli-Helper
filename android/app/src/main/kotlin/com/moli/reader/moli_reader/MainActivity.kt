@@ -92,6 +92,10 @@ class MainActivity : FlutterActivity() {
     private var pendingGalleryName: String = "茉莉-分享卡.png"
     private var pendingGalleryMimeType: String = "image/png"
     private val galleryPermissionRequest = 41373
+    // First-start permission prompt: answered in
+    // onRequestPermissionsResult after the reader taps 「进入茉莉」.
+    private val startupPermissionRequest = 41375
+    private var pendingStartupPermissionResult: MethodChannel.Result? = null
 
     companion object {
         // Pick/save state is process-static, not per-Activity: the
@@ -294,6 +298,48 @@ class MainActivity : FlutterActivity() {
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
+        // First-start runtime permissions. Only permissions that are
+        // actually used on this Android version are requested:
+        // notifications on 13+, legacy external storage on 9 and below.
+        // API 29–32 need neither for SAF import or MediaStore image saves.
+        // Dart calls this once after the final welcome-button tap.
+        MethodChannel(
+            flutterEngine.dartExecutor.binaryMessenger,
+            "com.moli.reader/startup_permissions"
+        ).setMethodCallHandler { call, result ->
+            if (call.method != "request") {
+                result.notImplemented()
+                return@setMethodCallHandler
+            }
+            val required = ArrayList<String>()
+            if (Build.VERSION.SDK_INT >= 33) {
+                if (checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) !=
+                    PackageManager.PERMISSION_GRANTED
+                ) {
+                    required.add(android.Manifest.permission.POST_NOTIFICATIONS)
+                }
+            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M &&
+                Build.VERSION.SDK_INT <= Build.VERSION_CODES.P
+            ) {
+                if (checkSelfPermission(android.Manifest.permission.WRITE_EXTERNAL_STORAGE) !=
+                    PackageManager.PERMISSION_GRANTED
+                ) {
+                    required.add(android.Manifest.permission.WRITE_EXTERNAL_STORAGE)
+                }
+            }
+            if (required.isEmpty()) {
+                result.success(emptyMap<String, Boolean>())
+            } else if (pendingStartupPermissionResult != null) {
+                result.error(
+                    "permission_request_in_progress",
+                    "已经有一个权限请求正在进行",
+                    null
+                )
+            } else {
+                pendingStartupPermissionResult = result
+                requestPermissions(required.toTypedArray(), startupPermissionRequest)
+            }
+        }
         // System TTS bridge: playback and lock-screen controls live in a
         // foreground service, so audio keeps going with the screen off.
         MethodChannel(
@@ -857,6 +903,19 @@ class MainActivity : FlutterActivity() {
         grantResults: IntArray
     ) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == startupPermissionRequest) {
+            val result = pendingStartupPermissionResult
+            pendingStartupPermissionResult = null
+            if (result != null) {
+                val answered = HashMap<String, Boolean>()
+                for (index in permissions.indices) {
+                    answered[permissions[index]] =
+                        grantResults.getOrNull(index) == PackageManager.PERMISSION_GRANTED
+                }
+                result.success(answered)
+            }
+            return
+        }
         if (requestCode != galleryPermissionRequest) return
         val result = pendingGalleryResult
         val bytes = pendingGalleryBytes

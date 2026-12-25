@@ -461,13 +461,21 @@ void main() {
       expect(built.displayOffsetForText(3), 3);
     });
 
-    test('four-character indent prefixes four full-width spaces', () {
+    test('four-character indent reserves a measured prefix', () {
       final styles = stylesFor(
         const ReaderSettings().copyWith(firstLineIndent: 4),
       );
       const block = ContentBlock.paragraph('正文。');
       final built = styles.buildSpan(block, 0, block.text.length);
-      expect(built.plainText, '　　　　正文。');
+      // Reader indentation is a measured prefix, not four font-dependent
+      // U+3000 glyphs. TextPainter sees one placeholder character.
+      expect(built.plainText, '\uFFFC正文。');
+      expect(built.placeholderDimensions, isNotEmpty);
+      expect(
+        built.placeholderDimensions.any((d) => d.size.width > 0),
+        isTrue,
+        reason: 'the measured indent prefix must reserve real width',
+      );
     });
 
     test('hidden title reserves nothing; margins move the reserve', () {

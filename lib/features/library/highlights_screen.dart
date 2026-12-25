@@ -23,7 +23,7 @@ String buildHighlightsExport(
   Map<String, Book> booksById, {
   Map<String, Map<int, String>> chapterTitlesByBook = const {},
 }) {
-  final buffer = StringBuffer('茉莉 · 划线与笔记\n');
+  final buffer = StringBuffer('茉莉阅读 · 划线与笔记\n');
   String? currentBook;
   for (final h in highlights) {
     if (h.bookId != currentBook) {
@@ -180,7 +180,7 @@ class _HighlightsScreenState extends State<HighlightsScreen> {
     }
     final message = await saveTextFile(
       context,
-      fileName: '茉莉-划线笔记.txt',
+      fileName: '茉莉阅读-划线笔记.txt',
       text: buildHighlightsExport(
         _visible,
         _books,
@@ -528,106 +528,107 @@ class _HighlightsScreenState extends State<HighlightsScreen> {
                               }
                             })
                           : _jumpTo(h),
-                      // 1.1.0: hairline ledger row — no card, no radius.
-                      child: InkWell(
-                        borderRadius: BorderRadius.zero,
-                        onTap: () => _selecting
-                            ? setState(() {
-                                _selectMode = true;
-                                if (!_selected.remove(h.id)) {
-                                  _selected.add(h.id);
-                                }
-                              })
-                            : _jumpTo(h),
-                        onLongPress: () => setState(() {
-                          _selectMode = true;
-                          _selected.add(h.id);
-                        }),
-                        child: Padding(
-                          padding: const EdgeInsets.fromLTRB(4, 14, 2, 14),
-                          child: Row(
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            children: [
-                              if (_selecting)
+                      // Theme card基准 (1.0.14): no
+                      // per-card colour/shape override.
+                      child: Card(
+                        child: InkWell(
+                          borderRadius: MoliRadius.mediumBorder,
+                          onTap: () => _selecting
+                              ? setState(() {
+                                  _selectMode = true;
+                                  if (!_selected.remove(h.id)) {
+                                    _selected.add(h.id);
+                                  }
+                                })
+                              : _jumpTo(h),
+                          onLongPress: () => setState(() {
+                            _selectMode = true;
+                            _selected.add(h.id);
+                          }),
+                          child: Padding(
+                            padding: const EdgeInsets.fromLTRB(16, 14, 8, 14),
+                            child: Row(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                if (_selecting)
+                                  ExcludeSemantics(
+                                    child: Checkbox(
+                                      value: _selected.contains(h.id),
+                                      onChanged: (_) => setState(() {
+                                        if (!_selected.remove(h.id)) {
+                                          _selected.add(h.id);
+                                        }
+                                      }),
+                                    ),
+                                  ),
                                 ExcludeSemantics(
-                                  child: Checkbox(
-                                    value: _selected.contains(h.id),
-                                    onChanged: (_) => setState(() {
-                                      if (!_selected.remove(h.id)) {
-                                        _selected.add(h.id);
-                                      }
-                                    }),
-                                  ),
-                                ),
-                              ExcludeSemantics(
-                                child: Container(
-                                  width: 4,
-                                  height: 44,
-                                  decoration: BoxDecoration(
-                                    color: Color(underlineArgbFor(h.colorArgb)),
-                                  ),
-                                ),
-                              ),
-                              const SizedBox(width: 12),
-                              Expanded(
-                                child: ExcludeSemantics(
-                                  child: Column(
-                                    crossAxisAlignment:
-                                        CrossAxisAlignment.start,
-                                    children: [
-                                      Text(
-                                        h.excerpt,
-                                        style: MoliType.serif(
-                                          fontSize: 15,
-                                          height: 1.65,
-                                          color: scheme.onSurface,
-                                        ),
+                                  child: Container(
+                                    width: 5,
+                                    height: 44,
+                                    decoration: BoxDecoration(
+                                      color: Color(
+                                        underlineArgbFor(h.colorArgb),
                                       ),
-                                      if (h.note != null &&
-                                          h.note!.trim().isNotEmpty) ...[
+                                      borderRadius: MoliRadius.pillBorder,
+                                    ),
+                                  ),
+                                ),
+                                const SizedBox(width: 12),
+                                Expanded(
+                                  child: ExcludeSemantics(
+                                    child: Column(
+                                      crossAxisAlignment:
+                                          CrossAxisAlignment.start,
+                                      children: [
+                                        Text(
+                                          h.excerpt,
+                                          style: MoliType.serif(
+                                            fontSize: 15,
+                                            height: 1.65,
+                                            color: scheme.onSurface,
+                                          ),
+                                        ),
+                                        if (h.note != null &&
+                                            h.note!.trim().isNotEmpty) ...[
+                                          const SizedBox(height: 6),
+                                          Text(
+                                            h.note!.trim(),
+                                            style: MoliType.sans(
+                                              fontSize: 13,
+                                              height: 1.55,
+                                              color: scheme.onSurfaceVariant,
+                                            ),
+                                          ),
+                                        ],
                                         const SizedBox(height: 6),
                                         Text(
-                                          h.note!.trim(),
+                                          '${_chapterLabel(h)} · 点按跳回原文',
                                           style: MoliType.sans(
-                                            fontSize: 13,
-                                            height: 1.55,
+                                            fontSize: 11.5,
                                             color: scheme.onSurfaceVariant,
                                           ),
                                         ),
                                       ],
-                                      const SizedBox(height: 6),
-                                      Text(
-                                        '${_chapterLabel(h)} · 点按跳回原文',
-                                        style: MoliType.sans(
-                                          fontSize: 11.5,
-                                          color: scheme.onSurfaceVariant,
-                                        ),
-                                      ),
-                                    ],
+                                    ),
                                   ),
                                 ),
-                              ),
-                              IconButton(
-                                tooltip:
-                                    '改色 / 笔记 / 删除：${h.excerpt.length > 20 ? '${h.excerpt.substring(0, 20)}…' : h.excerpt}',
-                                constraints: const BoxConstraints(
-                                  minWidth: 48,
-                                  minHeight: 48,
+                                IconButton(
+                                  tooltip:
+                                      '改色 / 笔记 / 删除：${h.excerpt.length > 20 ? '${h.excerpt.substring(0, 20)}…' : h.excerpt}',
+                                  constraints: const BoxConstraints(
+                                    minWidth: 48,
+                                    minHeight: 48,
+                                  ),
+                                  onPressed: () => _editHighlight(h),
+                                  icon: const Icon(Icons.more_horiz_rounded),
                                 ),
-                                onPressed: () => _editHighlight(h),
-                                icon: const Icon(Icons.more_horiz_rounded),
-                              ),
-                            ],
+                              ],
+                            ),
                           ),
                         ),
                       ),
                     ),
-                    const SizedBox(height: 10),
-                    Divider(
-                      height: 1,
-                      thickness: 0.8,
-                      color: scheme.outlineVariant,
-                    ),
+                    const SizedBox(height: 8),
                   ],
                 ),
               );
@@ -666,23 +667,18 @@ class _HighlightsScreenState extends State<HighlightsScreen> {
                     const SizedBox(width: 10),
                     Expanded(
                       child: MoliFloatingCapsule(
-                        child: SizedBox(
-                          width: double.infinity,
-                          child: Text(
-                            _tab == 2
-                                ? '书签'
-                                : _notesOnly
-                                ? '笔记'
-                                : '划线',
-                            key: const ValueKey('collection-title'),
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: MoliType.serif(
-                              fontSize: 16,
-                              fontWeight: FontWeight.w700,
-                              color: scheme.onSurface,
-                            ),
-                            textAlign: TextAlign.center,
+                        child: Text(
+                          '${_tab == 2
+                              ? '书签'
+                              : _notesOnly
+                              ? '笔记'
+                              : '划线'}${_tab == 2 || _visible.isEmpty ? '' : ' · ${_visible.length} 条'}',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: MoliType.serif(
+                            fontSize: 16,
+                            fontWeight: FontWeight.w700,
+                            color: scheme.onSurface,
                           ),
                         ),
                       ),
@@ -698,80 +694,63 @@ class _HighlightsScreenState extends State<HighlightsScreen> {
               ),
               Padding(
                 padding: const EdgeInsets.fromLTRB(14, 6, 14, 2),
-                child: CollectionCenteredRow(
-                  key: const ValueKey('collection-tab-row'),
-                  children: [
-                    for (final (index, label) in const [
-                      (0, '划线'),
-                      (1, '笔记'),
-                      (2, '书签'),
-                    ]) ...[
-                      if (index > 0) const SizedBox(width: 8),
-                      ChoiceChip(
-                        label: Text(label),
-                        selected: _tab == index,
-                        onSelected: (_) {
-                          setState(() {
-                            _tab = index;
-                            _selected.clear();
-                            _selectMode = false;
-                          });
-                          _pageController.animateToPage(
-                            index,
-                            duration: MoliMotion.normal,
-                            curve: MoliMotion.curve,
-                          );
-                        },
-                      ),
-                    ],
-                  ],
-                ),
-              ),
-              // Count + selection controls share one centred row for
-              // 划线 / 笔记. Hidden while the page is empty so the
-              // empty state keeps its room at 2x font.
-              if (_tab < 2 && (_visible.isNotEmpty || _selecting))
-                Padding(
-                  padding: const EdgeInsets.fromLTRB(14, 2, 14, 0),
-                  child: CollectionCenteredRow(
-                    key: const ValueKey('collection-info-row'),
+                child: SingleChildScrollView(
+                  scrollDirection: Axis.horizontal,
+                  child: Row(
                     children: [
-                      if (!_selecting) ...[
-                        Text(
-                          '${_visible.length} 条',
-                          style: MoliType.sans(
-                            fontSize: 12.5,
-                            color: scheme.onSurfaceVariant,
-                          ),
+                      for (final (index, label) in const [
+                        (0, '划线'),
+                        (1, '笔记'),
+                        (2, '书签'),
+                      ]) ...[
+                        ChoiceChip(
+                          label: Text(label),
+                          selected: _tab == index,
+                          onSelected: (_) {
+                            setState(() {
+                              _tab = index;
+                              _selected.clear();
+                              _selectMode = false;
+                            });
+                            _pageController.animateToPage(
+                              index,
+                              duration: MoliMotion.normal,
+                              curve: MoliMotion.curve,
+                            );
+                          },
                         ),
-                        const SizedBox(width: 4),
+                        const SizedBox(width: 8),
                       ],
-                      MoliSelectionControls(
-                        selecting: _selecting,
-                        selectedCount: _selected.length,
-                        unit: '条',
-                        onSelectAll: () => setState(() {
-                          _selected
-                            ..clear()
-                            ..addAll(_visible.map((h) => h.id));
-                        }),
-                        onInvert: () => setState(() {
-                          final inverted = invertSelectionIds(
-                            _visible.map((h) => h.id).toSet(),
-                            _selected,
-                          );
-                          _selected
-                            ..clear()
-                            ..addAll(inverted);
-                        }),
-                        onShare: _shareChosen,
-                        onDelete: _deleteChosen,
-                        onCancel: _clearSelection,
-                        onStartSelect: () => setState(() => _selectMode = true),
-                      ),
+                      const SizedBox(width: 24),
+                      if (_tab < 2)
+                        MoliSelectionControls(
+                          selecting: _selecting,
+                          selectedCount: _selected.length,
+                          unit: '条',
+                          onSelectAll: () => setState(() {
+                            _selected
+                              ..clear()
+                              ..addAll(_visible.map((h) => h.id));
+                          }),
+                          onInvert: () => setState(() {
+                            final inverted = invertSelectionIds(
+                              _visible.map((h) => h.id).toSet(),
+                              _selected,
+                            );
+                            _selected
+                              ..clear()
+                              ..addAll(inverted);
+                          }),
+                          onShare: _shareChosen,
+                          onDelete: _deleteChosen,
+                          onCancel: _clearSelection,
+                          onStartSelect: () =>
+                              setState(() => _selectMode = true),
+                        ),
                     ],
                   ),
                 ),
+              ),
               if (_tab < 2 && bookIdsWithHighlights.length > 1)
                 SizedBox(
                   height: 20 + MediaQuery.textScalerOf(context).scale(32),

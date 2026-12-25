@@ -33,11 +33,21 @@ void main() {
       // 20px reader em, block scale .8 -> 16px glyphs, 2em indent = 32px.
       expect(s.styleFor(scaled).fontSize, closeTo(16, 0.001));
       expect(
-        s.buildSpan(scaled, 0, scaled.text.length).placeholderDimensions.first.size.width,
+        s
+            .buildSpan(scaled, 0, scaled.text.length)
+            .placeholderDimensions
+            .first
+            .size
+            .width,
         closeTo(32, 0.001),
       );
       expect(
-        s.buildSpan(normal, 0, normal.text.length).placeholderDimensions.first.size.width,
+        s
+            .buildSpan(normal, 0, normal.text.length)
+            .placeholderDimensions
+            .first
+            .size
+            .width,
         closeTo(40, 0.001),
       );
     });
@@ -67,86 +77,135 @@ void main() {
       expect(tail.placeholderDimensions, isEmpty);
     });
 
-    test('unindented paragraphs use reader em spaces, scaled with fontScale', () {
-      final block = ContentBlock.paragraph(
-        '没有源缩进',
-        fontScale: 0.8,
-      );
-      final built = _styles().buildSpan(block, 0, block.text.length);
-      expect(built.plainText.startsWith('\u3000\u3000'), isTrue);
-    });
+    test(
+      'every body paragraph uses the reader indent even when source says 0',
+      () {
+        final plain = ContentBlock.paragraph('书里没写缩进');
+        final scaled = ContentBlock.paragraph('字号缩放段落', fontScale: 0.8);
+        final explicitZero = const ContentBlock.paragraph(
+          '显式零缩进段落',
+          firstLineIndentEm: 0,
+          align: ContentTextAlign.justify,
+        );
+        final styles = _styles(indent: 2);
+        for (final (block, expectedWidth) in [
+          (plain, 40.0),
+          (scaled, 32.0),
+          (explicitZero, 40.0),
+        ]) {
+          final built = styles.buildSpan(block, 0, block.text.length);
+          expect(built.plainText, '\uFFFC${block.text}');
+          expect(
+            built.placeholderDimensions.single.size.width,
+            closeTo(expectedWidth, 0.001),
+          );
+          expect(built.plainText.contains('\u3000'), isFalse);
+        }
+        final off = _styles(indent: 0).buildSpan(plain, 0, plain.text.length);
+        expect(off.plainText, plain.text);
+        expect(off.placeholderDimensions, isEmpty);
+      },
+    );
+
+    test(
+      'centred, right-aligned and non-body blocks keep their own layout',
+      () {
+        final styles = _styles(indent: 3);
+        for (final block in [
+          const ContentBlock.paragraph('居中题记', align: ContentTextAlign.center),
+          const ContentBlock.paragraph('右对齐落款', align: ContentTextAlign.end),
+          const ContentBlock.heading('章节标题', level: 1),
+          const ContentBlock.listItem('列表项', kind: ListKind.unordered),
+        ]) {
+          final built = styles.buildSpan(block, 0, block.text.length);
+          expect(
+            built.plainText,
+            block.text,
+            reason: '${block.type} ${block.align}',
+          );
+          expect(built.placeholderDimensions, isEmpty);
+        }
+      },
+    );
   });
 
   group('inline image baseline (page-turn freeze)', () {
-    testWidgets('a default vertical-align inline image builds a valid WidgetSpan', (tester) async {
-      // Width <=45% is what makes an <img> a small inline run; with no
-      // vertical-align declared the parser leaves it null (CSS default).
-      final html =
-          '<p>前面<img src="a.png" style="width:12%"/>后面，文字继续。</p>';
-      final blocks = base.blocksOf(
-        html,
-        extraFiles: {'a.png': base64Decode(_png1x1)},
-      );
-      final block = blocks.firstWhere(
-        (b) => b.spans.any((s) => s.style.inlineImage != null),
-      );
-      final image = block.spans.firstWhere((s) => s.style.inlineImage != null);
-      // CSS default vertical-align -> PageFragment baseline alignment.
-      expect(image.style.verticalAlign, isNull);
-
-      BuiltSpan? built;
-      expect(() {
-        built = _styles().buildSpan(
-          block,
-          0,
-          block.text.length,
-          inlineImageBuilder: (data, style, size) =>
-              SizedBox(width: size.width, height: size.height),
+    testWidgets(
+      'a default vertical-align inline image builds a valid WidgetSpan',
+      (tester) async {
+        // Width <=45% is what makes an <img> a small inline run; with no
+        // vertical-align declared the parser leaves it null (CSS default).
+        final html = '<p>前面<img src="a.png" style="width:12%"/>后面，文字继续。</p>';
+        final blocks = base.blocksOf(
+          html,
+          extraFiles: {'a.png': base64Decode(_png1x1)},
         );
-      }, returnsNormally);
-      final widgetSpan = (built!.span as TextSpan).children!
-          .whereType<WidgetSpan>()
-          .firstWhere((w) => w.alignment == PlaceholderAlignment.baseline);
-      expect(widgetSpan.alignment, PlaceholderAlignment.baseline);
-      expect(widgetSpan.baseline, TextBaseline.alphabetic);
-
-      await tester.pumpWidget(
-        Directionality(
-          textDirection: TextDirection.ltr,
-          child: Text.rich(built!.span),
-        ),
-      );
-      expect(tester.takeException(), isNull);
-    });
-
-    testWidgets('a chapter with default-aligned inline images paginates without throwing', (tester) async {
-      final blocks = base.blocksOf(
-        '<p>第一段，有图<img src="a.png" style="width:12%"/>在中间。</p>'
-        '<p>${'后面的正文继续排下去。' * 30}</p>',
-        extraFiles: {'a.png': base64Decode(_png1x1)},
-      );
-      expect(
-        blocks.any((b) => b.spans.any((s) => s.style.inlineImage != null)),
-        isTrue,
-      );
-      final styles = _styles(fontSize: 16, indent: 0);
-      List<ReaderPage>? pages;
-      expect(() {
-        pages = paginateBlocks(
-          blocks: blocks,
-          styles: styles,
-          maxWidth: 300,
-          maxHeight: 400,
+        final block = blocks.firstWhere(
+          (b) => b.spans.any((s) => s.style.inlineImage != null),
         );
-      }, returnsNormally);
-      expect(pages, isNotNull);
-      expect(pages!.isNotEmpty, isTrue);
-      final allText = pages!
-          .expand((p) => p.fragments)
-          .where((f) => f.blockIndex == 0)
-          .map((f) => blocks[0].text.substring(f.start, f.end))
-          .join();
-      expect(allText, blocks[0].text);
-    });
+        final image = block.spans.firstWhere(
+          (s) => s.style.inlineImage != null,
+        );
+        // CSS default vertical-align -> PageFragment baseline alignment.
+        expect(image.style.verticalAlign, isNull);
+
+        BuiltSpan? built;
+        expect(() {
+          built = _styles().buildSpan(
+            block,
+            0,
+            block.text.length,
+            inlineImageBuilder: (data, style, size) =>
+                SizedBox(width: size.width, height: size.height),
+          );
+        }, returnsNormally);
+        final widgetSpan = (built!.span as TextSpan).children!
+            .whereType<WidgetSpan>()
+            .firstWhere((w) => w.alignment == PlaceholderAlignment.baseline);
+        expect(widgetSpan.alignment, PlaceholderAlignment.baseline);
+        expect(widgetSpan.baseline, TextBaseline.alphabetic);
+
+        await tester.pumpWidget(
+          Directionality(
+            textDirection: TextDirection.ltr,
+            child: Text.rich(built!.span),
+          ),
+        );
+        expect(tester.takeException(), isNull);
+      },
+    );
+
+    testWidgets(
+      'a chapter with default-aligned inline images paginates without throwing',
+      (tester) async {
+        final blocks = base.blocksOf(
+          '<p>第一段，有图<img src="a.png" style="width:12%"/>在中间。</p>'
+          '<p>${'后面的正文继续排下去。' * 30}</p>',
+          extraFiles: {'a.png': base64Decode(_png1x1)},
+        );
+        expect(
+          blocks.any((b) => b.spans.any((s) => s.style.inlineImage != null)),
+          isTrue,
+        );
+        final styles = _styles(fontSize: 16, indent: 0);
+        List<ReaderPage>? pages;
+        expect(() {
+          pages = paginateBlocks(
+            blocks: blocks,
+            styles: styles,
+            maxWidth: 300,
+            maxHeight: 400,
+          );
+        }, returnsNormally);
+        expect(pages, isNotNull);
+        expect(pages!.isNotEmpty, isTrue);
+        final allText = pages!
+            .expand((p) => p.fragments)
+            .where((f) => f.blockIndex == 0)
+            .map((f) => blocks[0].text.substring(f.start, f.end))
+            .join();
+        expect(allText, blocks[0].text);
+      },
+    );
   });
 }

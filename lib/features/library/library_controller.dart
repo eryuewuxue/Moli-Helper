@@ -12,7 +12,6 @@ import '../../data/database.dart';
 import '../../data/library_repository.dart';
 import '../../data/storage_migration.dart';
 import '../../core/image_format_support.dart';
-import '../../import/import_consent.dart';
 import '../../import/import_service.dart';
 import '../../import/parsed_book.dart';
 import 'book_file_picker.dart';
@@ -62,19 +61,10 @@ class ShelfGroup {
 }
 
 class LibraryController extends ChangeNotifier {
-  LibraryController({
-    required this.repository,
-    required this.importService,
-    ImportConsentPrompt? consentPrompt,
-  }) : consentPrompt = consentPrompt ?? const NavigatorImportConsentPrompt();
+  LibraryController({required this.repository, required this.importService});
 
   final LibraryRepository repository;
   final ImportService importService;
-
-  /// Asks the user how an externally supplied book should be imported
-  /// (1.1.0): reference the original without copying, copy once, or
-  /// cancel. Injectable for tests; defaults to the Editorial dialog.
-  final ImportConsentPrompt consentPrompt;
 
   List<BookShelfItem> __items = const [];
 
@@ -642,11 +632,11 @@ class LibraryController extends ChangeNotifier {
     notifyListeners();
   }
 
-  /// Imports one picked/shared document (1.1.0 consent flow). The native
-  /// side now only hands over pending candidates (URI + referenceable
-  /// flag; no grant taken, nothing copied): we ask the user first, then
-  /// either persist the read grant and reference the original EPUB in
-  /// place, or copy once into app storage.
+  /// Imports one picked/shared document. The native side hands over
+  /// pending candidates (URI + referenceable flag; no grant taken,
+  /// nothing copied). The import itself never opens a second consent
+  /// dialog: an EPUB takes the document grant and is referenced in place
+  /// when supported, otherwise it falls back to an app-private copy.
   ///
   /// Legacy entries still work unchanged: a local path imports from that
   /// path, an already-`isReferenced` URI imports by reference. Returns
@@ -709,19 +699,19 @@ class LibraryController extends ChangeNotifier {
     }
   }
 
-  /// Consent-first import for a pending candidate. Only EPUB can be read
-  /// in place over a persisted URI; TXT/Markdown/MOBI/AZW3 are parsed
-  /// into the shelf once and never leave a copy behind, so the dialog
-  /// just explains that instead of asking for a long-lived grant.
+  /// Imports a pending candidate without asking the reader to choose an
+  /// import mode again. Only EPUB can be read in place over a persisted
+  /// URI; TXT/Markdown/MOBI/AZW3 are parsed into the shelf once and
+  /// never leave a copy behind, so they need no long-lived grant.
   Future<ImportOutcome?> _importPending(
     PickedBookFile file,
     Directory booksDir, {
     int progressIndex = 1,
     int progressTotal = 1,
   }) async {
-    // Already granted (shared before, or picked again): reference
-    // directly, without a second prompt or permission request (1.1.0).
-    if (file.referenceable && file.persistable) {
+    if (!file.referenceable) {
+      // TXT/Markdown/MOBI/AZW3 are read through the temporary document
+      // grant into the library and do not keep the source file.
       return importService.importReferencedBook(
         uri: file.uri,
         displayName: file.name,
@@ -731,70 +721,39 @@ class LibraryController extends ChangeNotifier {
         onProgress: _onImportProgress,
       );
     }
-    final choice = await consentPrompt.ask(
-      ImportConsentRequest(
-        name: file.name,
-        sizeBytes: file.size,
-        referenceable: file.referenceable,
-        index: progressIndex,
-        total: progressTotal,
-      ),
-    );
-    switch (choice) {
-      case ImportConsentChoice.cancel:
-        return null;
-      case ImportConsentChoice.copy:
-        return _importByCopy(
-          file,
-          booksDir,
-          progressIndex: progressIndex,
-          progressTotal: progressTotal,
-        );
-      case ImportConsentChoice.importInPlace:
-        // TXT parses from the fd into SQLite; Markdown/MOBI/AZW3 read a
-        // temp copy and delete it. Neither path keeps a copy or a grant.
-        return importService.importReferencedBook(
-          uri: file.uri,
-          displayName: file.name,
-          booksDirectory: booksDir,
-          progressIndex: progressIndex,
-          progressTotal: progressTotal,
-          onProgress: _onImportProgress,
-        );
-      case ImportConsentChoice.reference:
-        final granted = await NativeBookPicker.takePersistable(file.uri);
-        if (granted) {
-          return importService.importReferencedBook(
-            uri: file.uri,
-            displayName: file.name,
-            booksDirectory: booksDir,
-            progressIndex: progressIndex,
-            progressTotal: progressTotal,
-            onProgress: _onImportProgress,
-          );
-        }
-        // The document provider refused a persistable grant: never fail
-        // silently; copy once and say so explicitly (1.1.0).
-        return _importByCopy(
-          file,
-          booksDir,
-          progressIndex: progressIndex,
-          progressTotal: progressTotal,
-          grantRefused: true,
-        );
+    // Already granted (shared before, or picked again): reference
+    // directly without touching the grant again. A fresh temporary
+    // grant from VIEW/SEND is upgraded here; providers that do not
+    // support a persistable grant fall back to one app-private copy.
+    final granted =
+        file.persistable || await NativeBookPicker.takePersistable(file.uri);
+    if (granted) {
+      return importService.importReferencedBook(
+        uri: file.uri,
+        displayName: file.name,
+        booksDirectory: booksDir,
+        progressIndex: progressIndex,
+        progressTotal: progressTotal,
+        onProgress: _onImportProgress,
+      );
     }
+    return _importByCopy(
+      file,
+      booksDir,
+      progressIndex: progressIndex,
+      progressTotal: progressTotal,
+    );
   }
 
   /// Copies a pending URI once through the native temp-file channel and
-  /// imports that copy (user chose 「复制一份」, or the provider refused a
-  /// persistable grant). An EPUB copy stays in app storage and is listed
-  /// under Settings → release-copy, so the message says so with its size.
+  /// imports that copy when the provider cannot give a persistable grant.
+  /// An EPUB copy stays in app storage and is listed under Settings → release-copy,
+  /// so the message says so with its size.
   Future<ImportOutcome> _importByCopy(
     PickedBookFile file,
     Directory booksDir, {
     int progressIndex = 1,
     int progressTotal = 1,
-    bool grantRefused = false,
   }) async {
     final path = await importService.sourceAccess.copyToTemp(
       file.uri,
@@ -827,18 +786,10 @@ class LibraryController extends ChangeNotifier {
           source != null &&
           source.isNotEmpty &&
           !importService.sourceAccess.isExternalReference(source);
-      final String message;
-      if (grantRefused) {
-        message = keptCopy
-            ? '该位置无法长期授权，已改为复制一份到应用内（约 $mb MB）；'
-                  '可在设置中重新选择原文件，改为直接引用并释放副本'
-            : '该位置无法长期授权，已改为读入书架（约 $mb MB）；之后不再需要原文件';
-      } else {
-        message = keptCopy
-            ? '已复制一份到应用内（约 $mb MB）；'
-                  '可在设置中重新选择原文件，改为直接引用并释放副本'
-            : '已复制并读入书架（约 $mb MB）；之后不再需要原文件';
-      }
+      final message = keptCopy
+          ? '该位置无法长期授权，已改为复制一份到应用内（约 $mb MB）；'
+                '可在设置中重新选择原文件，改为直接引用并释放副本'
+          : '该位置无法长期授权，已改为读入书架（约 $mb MB）；之后不再需要原文件';
       return ImportOutcome.imported(
         bookId: outcome.bookId!,
         title: outcome.title!,
@@ -902,20 +853,11 @@ class LibraryController extends ChangeNotifier {
     }
     final file = batch.files.first;
     if (file.isPending) {
-      // Consent-first (1.1.0): the picker only hands over a candidate.
+      // The picker hands over a candidate; no second import-mode prompt.
       if (!file.referenceable) {
         return '只有 EPUB 支持直接引用原文件；其他格式导入时不保留副本，无需重新关联';
       }
       if (!file.persistable) {
-        final choice = await consentPrompt.ask(
-          ImportConsentRequest(
-            name: file.name,
-            sizeBytes: file.size,
-            referenceable: true,
-            rebind: true,
-          ),
-        );
-        if (choice != ImportConsentChoice.reference) return '已取消重新选择';
         final granted = await NativeBookPicker.takePersistable(file.uri);
         if (!granted) {
           return '这个位置不支持长期授权，无法引用原文件；请把文件保存到手机本地存储后再选择';
