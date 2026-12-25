@@ -1067,18 +1067,13 @@ class ImportService {
   ///   in SQLite; no original copy is retained. The user's file is
   ///   only read.
   ///
-  /// Last-resort fallback: only when the document truly cannot be
-  /// read in place (non-seekable provider, descriptor unreadable)
-  /// and [booksDirectory] is given, the EPUB is copied into app
-  /// storage and imported lazily from there. Since 1.0.8 the
-  /// descriptor is read with `pread` and never reopened by path,
-  /// so a local document references in place with zero copied
-  /// bytes; the fallback outcome message names the copy and its
-  /// size, and Settings offers re-selecting the original to
-  /// release it. Parse failures do NOT fall back: copying a
-  /// corrupt book only wastes several hundred MB before failing
-  /// identically. Re-importing the original of a copy-backed book
-  /// migrates it to a reference and deletes the copy.
+  /// A document that cannot be read in place is not copied into app
+  /// storage as a hidden fallback. The import fails with guidance to
+  /// save/re-select the book in a local location. [booksDirectory] is
+  /// kept for source compatibility with older callers; it is no longer
+  /// used to retain an app-private copy here. Re-importing the original
+  /// of a copy-backed book from an older version still migrates it to a
+  /// reference and deletes the old copy.
   ///
   /// Dedupe is by content digest, exactly like the copy-based paths:
   /// re-importing the same file reports duplicate, and importing the
@@ -1231,23 +1226,10 @@ class ImportService {
             existing: existing,
           );
         } on _ReferencedAccessFailure catch (failure) {
-          if (booksDirectory == null) {
-            return ImportOutcome.failed(
-              '${failure.message}，请把 EPUB 保存到本地存储后再导入',
-              failureKind: BookImportFailureKind.unreadable,
-            );
-          }
-          final outcome = await _fallbackCopyEpub(
-            uri: uri,
-            displayName: displayName,
-            digest: digest,
-            booksDirectory: booksDirectory,
-            accessMessage: failure.message,
+          return ImportOutcome.failed(
+            '${failure.message}，请把 EPUB 保存到本地存储后再导入',
+            failureKind: BookImportFailureKind.unreadable,
           );
-          // The shelf now points at the copy; the document grant
-          // is no longer needed and must not leak its slot.
-          await sourceAccess.releasePersistable(uri);
-          return outcome;
         }
       });
     } catch (e, stack) {
@@ -1362,72 +1344,6 @@ class ImportService {
     }
     await _backfillPreservedRecords();
     return ImportOutcome.imported(bookId: digest, title: index.title);
-  }
-
-  /// 1.0.7 fallback: the referenced document cannot be read in
-  /// place, so copy it into app storage and import lazily from the
-  /// copy. Caller holds the digest lock, so this goes through
-  /// [_importLazyEpub] directly (re-entering the lock would
-  /// deadlock). The copy becomes the book's source; deleting the
-  /// book later deletes the copy, never the user's file.
-  Future<ImportOutcome> _fallbackCopyEpub({
-    required String uri,
-    required String displayName,
-    required String digest,
-    required Directory booksDirectory,
-    required String accessMessage,
-  }) async {
-    // Re-import免复制 (1.0.9): if this digest is already shelved
-    // and healthy (typically the app-storage copy from an earlier
-    // fallback), copying the whole book again just to discover
-    // "duplicate" wastes hundreds of MB of IO. The digest is
-    // known before any byte is copied, so check first.
-    final existing = await repository.getBook(digest);
-    if (existing != null && await brokenReasonOf(existing) == null) {
-      logMoliDegradation(
-        'referenced EPUB unreadable in place but healthy copy '
-        'already shelved (book: $digest); skipping re-copy',
-        accessMessage,
-        level: 500,
-      );
-      return ImportOutcome.duplicate(existing.title);
-    }
-    logMoliDegradation(
-      'referenced EPUB unreadable in place, falling back to '
-      'app-storage copy (book: $digest)',
-      accessMessage,
-    );
-    final tempPath = await sourceAccess.copyToTemp(uri, displayName);
-    if (tempPath == null) {
-      return ImportOutcome.failed(
-        '$accessMessage，自动复制到应用内也失败了'
-        '（可能是存储空间不足），请清理空间或把 EPUB 保存到本地存储后再导入',
-        failureKind: BookImportFailureKind.unreadable,
-      );
-    }
-    final temp = File(tempPath);
-    // Measure before the import moves the copy into place.
-    final copyBytes = await temp.length();
-    try {
-      final outcome = await _importLazyEpub(
-        file: temp,
-        displayName: displayName,
-        booksDirectory: booksDirectory,
-        digest: digest,
-      );
-      if (!outcome.isSuccess) return outcome;
-      final mb = (copyBytes / 1048576).toStringAsFixed(1);
-      return ImportOutcome.imported(
-        bookId: outcome.bookId!,
-        title: outcome.title!,
-        message:
-            '原位置不支持直接读取，已复制到应用内存储导入（约 $mb MB）；'
-            '可在设置中重新选择原文件，改为直接引用并释放副本',
-      );
-    } finally {
-      // No-op when _importLazyEpub moved the copy into place.
-      await _deleteQuietly(temp);
-    }
   }
 
   /// Points [book] at [newSource] and cleans up the replaced source:
@@ -1643,28 +1559,8 @@ class ImportService {
           unawaited(clearLazyEpubWorkerCache());
           return healed;
         }
-        // Cannot be read in place: heal from an app-storage copy
-        // instead of sending the user away (1.0.7, same fallback as
-        // import). Digest was verified above, so the copy is this
-        // very book and records stay attached.
-        if (booksDirectory != null && current.format == 'epub') {
-          final outcome = await _fallbackCopyEpub(
-            uri: uri,
-            displayName: displayName,
-            digest: bookId,
-            booksDirectory: booksDirectory,
-            accessMessage: '这个文件所在的位置不支持按章读取',
-          );
-          // The shelf now points at the copy; release the document
-          // grant so repeated recovery cannot exhaust the limited
-          // persistable slots (mirrors the import fallback). Only
-          // on success: a failed copy leaves the old row referencing
-          // this document, whose grant must stay.
-          if (outcome.isSuccess) {
-            await sourceAccess.releasePersistable(uri);
-          }
-          return outcome;
-        }
+        // Cannot be read in place: do not heal by quietly retaining an
+        // app-private copy. The verified-row state is unchanged.
         return const ImportOutcome.failed(
           '这个文件所在的位置不支持按章读取，请把文件保存到本地存储后再试',
           failureKind: BookImportFailureKind.unreadable,

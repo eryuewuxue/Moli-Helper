@@ -547,12 +547,9 @@ class LibraryController extends ChangeNotifier {
       // EPUB copies are counted, never deleted behind the user.
       final migration = StorageMigration(repository);
       final compressed = await migration.compressExistingChapters();
-      final legacy = await migration.cleanupLegacyCopies(
-        booksDirectory: booksDir,
-      );
-      legacyKeptEpubCopies = legacy.keptEpubCopies;
+      await migration.cleanupLegacyCopies(booksDirectory: booksDir);
       notifyListeners();
-      if (compressed.chaptersCompressed > 0 || legacy.deletedFiles > 0) {
+      if (compressed.chaptersCompressed > 0) {
         if (!_disposed) await reload();
       }
       if (_disposed) return;
@@ -633,10 +630,10 @@ class LibraryController extends ChangeNotifier {
   }
 
   /// Imports one picked/shared document. The native side hands over
-  /// pending candidates (URI + referenceable flag; no grant taken,
-  /// nothing copied). The import itself never opens a second consent
-  /// dialog: an EPUB takes the document grant and is referenced in place
-  /// when supported, otherwise it falls back to an app-private copy.
+  /// pending in-app candidates or a saved third-party document. The
+  /// import never opens a second consent dialog and never keeps an
+  /// app-private fallback copy: an EPUB takes the persistable grant and
+  /// references the user's file only when the location supports it.
   ///
   /// Legacy entries still work unchanged: a local path imports from that
   /// path, an already-`isReferenced` URI imports by reference. Returns
@@ -670,7 +667,7 @@ class LibraryController extends ChangeNotifier {
           onProgress: _onImportProgress,
         );
       }
-      final outcome = await importService.importNativeFile(
+      return await importService.importNativeFile(
         file: File(file.path),
         displayName: file.name,
         booksDirectory: booksDir,
@@ -678,19 +675,6 @@ class LibraryController extends ChangeNotifier {
         progressTotal: progressTotal,
         onProgress: _onImportProgress,
       );
-      if (file.copyFallback && outcome.isSuccess && outcome.bookId != null) {
-        // Legacy grant-refused EPUB copied as a last resort: say so, with
-        // the size, and point at the release path (1.0.8).
-        final mb = (file.size / 1048576).toStringAsFixed(1);
-        return ImportOutcome.imported(
-          bookId: outcome.bookId!,
-          title: outcome.title!,
-          message:
-              '该位置无法长期授权，已复制到应用内存储导入（约 $mb MB）；'
-              '可在设置中重新选择原文件，改为直接引用并释放副本',
-        );
-      }
-      return outcome;
     } catch (_) {
       return const ImportOutcome.failed(
         '这本书导入时应用内处理出错，请重试；若反复出现，请把文件保存到本地存储后再导入',
@@ -721,10 +705,10 @@ class LibraryController extends ChangeNotifier {
         onProgress: _onImportProgress,
       );
     }
-    // Already granted (shared before, or picked again): reference
-    // directly without touching the grant again. A fresh temporary
-    // grant from VIEW/SEND is upgraded here; providers that do not
-    // support a persistable grant fall back to one app-private copy.
+    // Already granted: reference directly without taking the grant
+    // again. If the user's chosen location cannot be authorized for
+    // long-term reading, stop here and ask them to choose a local file;
+    // never retain an app-private fallback copy.
     final granted =
         file.persistable || await NativeBookPicker.takePersistable(file.uri);
     if (granted) {
@@ -737,66 +721,10 @@ class LibraryController extends ChangeNotifier {
         onProgress: _onImportProgress,
       );
     }
-    return _importByCopy(
-      file,
-      booksDir,
-      progressIndex: progressIndex,
-      progressTotal: progressTotal,
+    return ImportOutcome.failed(
+      '这个位置无法长期授权，不能直接引用原文件。请把书籍保存到手机本地存储文件夹后重新导入。',
+      failureKind: BookImportFailureKind.unreadable,
     );
-  }
-
-  /// Copies a pending URI once through the native temp-file channel and
-  /// imports that copy when the provider cannot give a persistable grant.
-  /// An EPUB copy stays in app storage and is listed under Settings → release-copy,
-  /// so the message says so with its size.
-  Future<ImportOutcome> _importByCopy(
-    PickedBookFile file,
-    Directory booksDir, {
-    int progressIndex = 1,
-    int progressTotal = 1,
-  }) async {
-    final path = await importService.sourceAccess.copyToTemp(
-      file.uri,
-      file.name,
-    );
-    if (path == null) {
-      return const ImportOutcome.failed(
-        '无法读取所选文件，可能已被移动或授权已失效，请重新选择文件',
-        failureKind: BookImportFailureKind.unreadable,
-      );
-    }
-    final outcome = await importService.importNativeFile(
-      file: File(path),
-      displayName: file.name,
-      booksDirectory: booksDir,
-      progressIndex: progressIndex,
-      progressTotal: progressTotal,
-      onProgress: _onImportProgress,
-    );
-    if (outcome.isSuccess && outcome.bookId != null) {
-      final mb = (file.size / 1048576).toStringAsFixed(1);
-      // Whether a copy was actually kept in app storage depends on the
-      // format/size (a large EPUB is moved into books/<digest>.epub; a
-      // small one is parsed into SQLite and the incoming copy deleted).
-      // Say only what is true and point at the release path only when a
-      // copy is really there (1.1.0).
-      final book = await repository.getBook(outcome.bookId!);
-      final source = book?.sourcePath;
-      final keptCopy =
-          source != null &&
-          source.isNotEmpty &&
-          !importService.sourceAccess.isExternalReference(source);
-      final message = keptCopy
-          ? '该位置无法长期授权，已改为复制一份到应用内（约 $mb MB）；'
-                '可在设置中重新选择原文件，改为直接引用并释放副本'
-          : '该位置无法长期授权，已改为读入书架（约 $mb MB）；之后不再需要原文件';
-      return ImportOutcome.imported(
-        bookId: outcome.bookId!,
-        title: outcome.title!,
-        message: message,
-      );
-    }
-    return outcome;
   }
 
   /// Native picker failures carry user-authored Chinese messages
@@ -822,13 +750,6 @@ class LibraryController extends ChangeNotifier {
       failureKind: BookImportFailureKind.unreadable,
     );
   }
-
-  /// Legacy EPUB copies kept by storage migration, awaiting the
-  /// user re-selecting each file externally so the app-private
-  /// copy can be replaced by a reference and deleted. Surfaced
-  /// in Settings (1.0.6 acceptance fix).
-  List<({String bookId, String title, String path, int bytes})>
-  legacyKeptEpubCopies = const [];
 
   /// Re-select recovery (broken referenced book / legacy copy):
   /// pick the file again, verify by digest, repoint the row.
@@ -884,10 +805,6 @@ class LibraryController extends ChangeNotifier {
     if (!outcome.isSuccess) {
       return sanitizeUserMessage(outcome.message, '恢复失败，请重试。');
     }
-    legacyKeptEpubCopies = [
-      for (final copy in legacyKeptEpubCopies)
-        if (copy.bookId != bookId) copy,
-    ];
     notifyListeners();
     await reload();
     return null;
@@ -1023,15 +940,6 @@ class LibraryController extends ChangeNotifier {
     _pruneCoversToShelf();
     _loading = false;
     _loadError = null;
-    // A fallback copy made by this import (or a copy released by
-    // re-importing the original) must show up in Settings without
-    // waiting for the next launch's migration pass (1.0.8).
-    try {
-      legacyKeptEpubCopies = await StorageMigration(repository)
-          .keptEpubCopies();
-    } catch (_) {
-      // Best effort; the startup pass refreshes it too.
-    }
     notifyListeners();
     unawaited(_loadContinueChapter());
     await _loadMissingCovers(generation);

@@ -8654,6 +8654,11 @@ class _ReaderScreenState extends State<ReaderScreen>
       brightness: to.brightness,
       usesResolvedInk: true,
       isTransitioning: true,
+      // A reversal can start from a frame that is itself mid-fade. Reuse
+      // its stable endpoints so repeated toggles never build a nested
+      // chain of references or mistake a transient grey for a palette.
+      transitionFrom: from.isTransitioning ? from.transitionFrom : from,
+      transitionTo: to.isTransitioning ? to.transitionTo : to,
     );
   }
 

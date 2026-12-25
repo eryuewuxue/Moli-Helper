@@ -9,7 +9,6 @@ import '../../widgets/moli_masthead.dart';
 import '../../widgets/moli_snackbar.dart';
 import 'backup_actions.dart';
 import 'highlights_screen.dart';
-import 'user_error.dart';
 import '../../widgets/moli_page_route.dart';
 import '../sources/source_entry.dart';
 import '../sources/source_manage_screen.dart';
@@ -34,8 +33,6 @@ class SettingsScreen extends StatefulWidget {
     super.key,
     required this.repository,
     this.onDataChanged,
-    this.legacyCopies = const [],
-    this.onRebind,
     this.active = true,
   });
 
@@ -44,15 +41,6 @@ class SettingsScreen extends StatefulWidget {
   /// Called after a backup restore or after returning from the
   /// highlights page, so the shelf can refresh.
   final VoidCallback? onDataChanged;
-
-  /// Legacy app-private EPUB copies awaiting re-selection so the
-  /// copy can be deleted and the space freed (1.0.6).
-  final List<({String bookId, String title, String path, int bytes})>
-  legacyCopies;
-
-  /// Re-select a book's file; returns null on success, else a
-  /// user-facing message.
-  final Future<String?> Function(String bookId)? onRebind;
 
   /// Whether this root page is the visible one. All root pages
   /// stay mounted (state preservation), so initState alone would
@@ -203,35 +191,6 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 overline: 'DATA',
                 title: '数据',
                 children: [
-                  for (final copy in widget.legacyCopies)
-                    MoliActionRow(
-                      showChevron: true,
-                      icon: Icons.folder_outlined,
-                      title: '释放旧版副本空间：${copy.title}',
-                      subtitle:
-                          '应用内还留着一份副本（${(copy.bytes / 1048576).toStringAsFixed(1)} MB）。'
-                          '重新选择这本书在手机里的原文件后，副本会被删除，进度与划线保留。',
-                      onTap: widget.onRebind == null
-                          ? null
-                          : () async {
-                              String? message;
-                              try {
-                                message = await widget.onRebind!(copy.bookId);
-                              } catch (error) {
-                                message = userFacingErrorMessage(
-                                  error,
-                                  '恢复失败，请重试。',
-                                );
-                              }
-                              if (!context.mounted) return;
-                              showMoliSnackBar(
-                                context,
-                                message == null
-                                    ? '已恢复，旧副本已删除'
-                                    : sanitizeUserMessage(message, '恢复失败，请重试。'),
-                              );
-                            },
-                    ),
                   MoliActionRow(
                     showChevron: true,
                     icon: Icons.backup_outlined,

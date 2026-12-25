@@ -14,6 +14,7 @@ import 'package:moli_reader/features/library/library_controller.dart';
 import 'package:moli_reader/import/epub_source_channel.dart';
 import 'package:moli_reader/import/epub_parser.dart';
 import 'package:moli_reader/import/import_service.dart';
+import 'package:moli_reader/import/parsed_book.dart';
 
 import 'fake_fd.dart';
 
@@ -298,10 +299,8 @@ void main() {
     expect(access.released, contains(otherUri));
   });
 
-  test('non-seekable provider: fallback copy is announced with '
-      'size and release path, then migrates when readable', () async {
+  test('non-seekable provider is refused without a retained copy', () async {
     final original = await writeBigEpub('云盘之书.epub');
-    final originalBytes = await original.length();
     const uri = 'content://cloud/book';
     access.register(uri, original);
     access.seekable = false;
@@ -310,75 +309,42 @@ void main() {
       displayName: '云盘之书.epub',
       booksDirectory: booksDir,
     );
-    expect(outcome.isSuccess, isTrue, reason: outcome.message);
-    expect(outcome.message, contains('原位置不支持直接读取'));
-    expect(
-      outcome.message,
-      contains(
-        '已复制到应用内存储导入'
-        '（约 ${(originalBytes / 1048576).toStringAsFixed(1)} MB）',
-      ),
-    );
-    expect(outcome.message, contains('可在设置中重新选择原文件'));
-    expect(outcome.message, contains('释放副本'));
-    var book = await repo.getBook(outcome.bookId!);
-    final copyPath = book!.sourcePath!;
-    expect(await File(copyPath).length(), originalBytes);
-    // The shelf points at the copy, so the document grant is
-    // released rather than leaked.
-    expect(access.released, contains(uri));
-    final kept = await StorageMigration(repo).keptEpubCopies();
-    expect(kept.single.bookId, outcome.bookId);
-    expect(kept.single.bytes, originalBytes);
-
-    // The user re-selects the original from a readable location:
-    // migration deletes the copy and says how much was freed.
-    access.seekable = true;
-    const localUri = 'content://docs/cloud-book-local';
-    access.register(localUri, original);
-    final migrated = await service.importReferencedBook(
-      uri: localUri,
-      displayName: '云盘之书.epub',
-      booksDirectory: booksDir,
-    );
-    expect(migrated.isSuccess, isTrue, reason: migrated.message);
-    expect(migrated.message, contains('已改为直接引用'));
-    book = await repo.getBook(outcome.bookId!);
-    expect(book!.sourcePath, localUri);
-    expect(await File(copyPath).exists(), isFalse);
-    expect(await booksDirBytes(), 0);
+    expect(outcome.isSuccess, isFalse);
+    expect(outcome.failureKind, BookImportFailureKind.unreadable);
+    expect(outcome.message, contains('保存到本地存储'));
+    expect(await booksDir.list().length, 0);
+    expect(await repo.listShelf(), isEmpty);
     expect(await StorageMigration(repo).keptEpubCopies(), isEmpty);
   });
 
-  test('controller: grant-refused copy fallback is announced and '
-      'listed for release in Settings', () async {
-    final controller = LibraryController(
-      repository: repo,
-      importService: service,
-    );
-    addTearDown(controller.dispose);
-    final original = await writeBigEpub('授权之书.epub');
-    final size = await original.length();
-    final incoming = await original.copy('${tempDir.path}/grant-copy.epub');
-    final outcomes = await controller.importNativeFiles([
-      PickedBookFile(
-        name: '授权之书.epub',
-        path: incoming.path,
-        size: size,
-        copyFallback: true,
-      ),
-    ]);
-    final outcome = outcomes.single;
-    expect(outcome.isSuccess, isTrue, reason: outcome.message);
-    expect(outcome.message, contains('该位置无法长期授权'));
-    expect(
-      outcome.message,
-      contains('已复制到应用内存储导入（约 ${(size / 1048576).toStringAsFixed(1)} MB）'),
-    );
-    expect(outcome.message, contains('可在设置中重新选择原文件'));
-    // Settings release list reflects the fresh copy immediately,
-    // without waiting for the next launch's migration pass.
-    expect(controller.legacyKeptEpubCopies.single.bookId, outcome.bookId);
-    expect(controller.legacyKeptEpubCopies.single.bytes, size);
-  });
+  test(
+    'controller: pending EPUB without persistent grant is refused',
+    () async {
+      final controller = LibraryController(
+        repository: repo,
+        importService: service,
+      );
+      addTearDown(controller.dispose);
+      final original = await writeBigEpub('授权之书.epub');
+      const uri = 'content://cloud/no-persistable-grant';
+      access.register(uri, original);
+      final outcomes = await controller.importNativeFiles([
+        const PickedBookFile(
+          name: '授权之书.epub',
+          path: '',
+          size: 1,
+          uri: uri,
+          pending: true,
+          referenceable: true,
+        ),
+      ]);
+      final outcome = outcomes.single;
+      expect(outcome.isSuccess, isFalse);
+      expect(outcome.failureKind, BookImportFailureKind.unreadable);
+      expect(outcome.message, contains('无法长期授权'));
+      expect(outcome.message, contains('保存到手机本地存储'));
+      expect(await booksDir.list().length, 0);
+      expect(await repo.listShelf(), isEmpty);
+    },
+  );
 }

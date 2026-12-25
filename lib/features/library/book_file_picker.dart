@@ -6,11 +6,12 @@ export '../../import/pick_batch.dart' show PickBatchFailure;
 
 /// One document handed over by the native SAF channel.
 ///
-/// Either [path] points at a private copy that is safe to move/delete after
-/// import, or the file is a 1.1.0 *pending candidate*: only a `content://`
+/// Either [path] points at a short-lived parsing copy that must be deleted
+/// after import, or the entry is a *pending candidate*: only a `content://`
 /// [uri] is known and nothing has been copied or granted yet. The import
-/// controller then references the original when possible or makes a fallback
-/// private copy without showing another consent choice.
+/// controller references a persistable EPUB in place, parses eager formats
+/// into SQLite and deletes their temporary copy, and never retains an
+/// app-private fallback copy.
 class PickedBookFile {
   const PickedBookFile({
     required this.name,
@@ -18,7 +19,6 @@ class PickedBookFile {
     required this.size,
     this.uri = '',
     this.persistable = false,
-    this.copyFallback = false,
     this.pending = false,
     this.referenceable = false,
   });
@@ -32,13 +32,6 @@ class PickedBookFile {
   /// imported by reference (no app-private copy exists).
   final String uri;
   final bool persistable;
-
-  /// True when this EPUB was copied into private storage only
-  /// because the document's persistable grant was refused — the
-  /// last-resort fallback. The import outcome must say a copy
-  /// was made and how much app data it uses (1.0.8); a silent
-  /// 200+ MB copy is the bug being fixed.
-  final bool copyFallback;
 
   /// True when the native side only validated the document. No copy exists
   /// yet and no persistable grant has been taken.
@@ -125,14 +118,13 @@ class NativeBookPicker {
     size: (item['size'] as num?)?.toInt() ?? 0,
     uri: item['uri'] as String? ?? '',
     persistable: item['persistable'] == true,
-    copyFallback: item['copyFallback'] == true,
     pending: item['pending'] == true,
     referenceable: item['referenceable'] == true,
   );
 
   /// Takes a persistable read grant for [uri] while importing. Returns
-  /// false when the provider does not offer one; the caller then falls back
-  /// to an app-private copy and explains that in the import result.
+  /// false when the provider does not offer one; the caller reports that
+  /// the location cannot be authorized instead of retaining a private copy.
   static Future<bool> takePersistable(String uri) async {
     try {
       final granted = await _channel.invokeMethod<bool>('takePersistable', {
@@ -147,12 +139,13 @@ class NativeBookPicker {
   }
 }
 
-/// Files opened/shared into 茉莉阅读 from other apps (Android VIEW /
-/// SEND intents). Since 1.1.0 the native side only validates them and
-/// delivers pending candidates (no copy, no grant); the Dart import
-/// controller decides what happens next. It either pushes them here
-/// (hot start) or holds them as pending until [takePending] is called
-/// (cold start / welcome flow first).
+/// Files opened from the system picker inside 茉莉阅读. The native side
+/// validates them and delivers pending candidates (no copy, no grant);
+/// the Dart import controller either references the original EPUB or
+/// parses an eager format and deletes its temporary copy. Third-party
+/// VIEW / SEND intents use the separate save-first flow in
+/// `incoming_save_flow.dart`. A hot-start batch is pushed here; cold
+/// start queues it until [takePending] is called.
 /// iOS/Windows file association will feed this same queue later.
 class IncomingFiles {
   const IncomingFiles._();

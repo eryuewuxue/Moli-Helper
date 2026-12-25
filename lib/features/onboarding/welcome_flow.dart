@@ -5,14 +5,16 @@ import 'package:flutter/material.dart';
 import '../../core/app_theme.dart';
 import '../../widgets/floating_button.dart';
 import '../../widgets/moli_mark.dart';
+import 'folder_access.dart' as folder_access;
 import 'legal_documents.dart';
 import 'startup_permissions.dart';
 
 /// 首次启动欢迎 / 初始化流程。
 ///
 /// 页面顺序：① 欢迎（茉莉结契，愿君莫离）→ ② 隐私协议 → ③ 免责声明，
-/// 在最后一页点击「同意并开始阅读」后申请所需权限、持久化标记并进入书架；
-/// 权限被拒绝或系统通道不可用都不会阻断进入。
+/// 在最后一页点击「同意并进入茉莉」后申请所需的运行时权限和文件夹访问，
+/// 只有文件夹授权成功才持久化标记并进入书架；取消或拒绝留在欢迎页提示。
+/// 桌面端与未接原生实现的旧测试通过 MissingPlugin 兼容，不阻断进入。
 /// 「跳过」直接前往最后一页确认同意，不绕过同意本身。
 ///
 /// 三页由一条连续的茉莉蓝贝塞尔曲线贯穿：曲线控制点按每页一组关键帧，
@@ -32,6 +34,8 @@ class OnboardingGate extends StatefulWidget {
     required this.markCompleted,
     required this.child,
     this.requestPermissions,
+    this.checkFolderAccess,
+    this.requestFolderAccess,
   });
 
   final Future<bool> Function() isCompleted;
@@ -41,6 +45,11 @@ class OnboardingGate extends StatefulWidget {
   /// Optional test seam; defaults to the Android startup-permission bridge.
   final Future<void> Function()? requestPermissions;
 
+  /// Optional test seams for the mandatory folder gate. Defaults check/
+  /// request the Android SAF tree grant; tests can inject each outcome.
+  final Future<bool> Function()? checkFolderAccess;
+  final Future<bool> Function()? requestFolderAccess;
+
   @override
   State<OnboardingGate> createState() => _OnboardingGateState();
 }
@@ -49,6 +58,7 @@ enum _GatePhase { loading, welcome, done }
 
 class _OnboardingGateState extends State<OnboardingGate> {
   _GatePhase _phase = _GatePhase.loading;
+  bool _folderAccessDenied = false;
 
   @override
   void initState() {
@@ -71,18 +81,45 @@ class _OnboardingGateState extends State<OnboardingGate> {
       // 读不到标记时按首次启动处理，先征得同意再进入。
       completed = false;
     }
+    if (completed) {
+      var access = false;
+      try {
+        access =
+            await (widget.checkFolderAccess ?? folder_access.hasFolderAccess)();
+      } catch (_) {
+        access = false;
+      }
+      // A completed marker is not enough after the system grant has been
+      // revoked: return to the welcome flow and ask again on the final tap.
+      if (!access) completed = false;
+    }
     if (!mounted) return;
     setState(() => _phase = completed ? _GatePhase.done : _GatePhase.welcome);
   }
 
   Future<void> _agree() async {
-    // Ask after the explicit tap on the final welcome button and before
-    // switching to the shelf. The permission request completes for both
-    // allow and deny, and failing to show it never traps the reader here.
+    // Ask only after the explicit tap on the final welcome button. Runtime
+    // notification/storage prompts remain best-effort, but the folder grant
+    // is required: no completion marker or shelf before it succeeds.
     try {
       await (widget.requestPermissions ?? requestStartupPermissions)();
     } catch (_) {
-      // Missing/unsupported permission UI must not block onboarding.
+      // A missing runtime-permission UI is not the folder grant. Every
+      // Android version still has to pass the SAF folder-picker result
+      // below before the reader may enter the shelf.
+    }
+    var granted = false;
+    try {
+      granted =
+          await (widget.requestFolderAccess ??
+              folder_access.requestFolderAccess)();
+    } catch (_) {
+      granted = false;
+    }
+    if (!mounted) return;
+    if (!granted) {
+      setState(() => _folderAccessDenied = true);
+      return;
     }
     try {
       await widget.markCompleted();
@@ -90,7 +127,10 @@ class _OnboardingGateState extends State<OnboardingGate> {
       // 写入失败不把用户困在欢迎页；标记未落盘，下次启动会再显示。
     }
     if (!mounted) return;
-    setState(() => _phase = _GatePhase.done);
+    setState(() {
+      _folderAccessDenied = false;
+      _phase = _GatePhase.done;
+    });
   }
 
   @override
@@ -111,6 +151,7 @@ class _OnboardingGateState extends State<OnboardingGate> {
       _GatePhase.welcome => WelcomeFlow(
         key: const ValueKey('onboarding-welcome'),
         onAgree: _agree,
+        folderAccessDenied: _folderAccessDenied,
       ),
       _GatePhase.done => KeyedSubtree(
         key: const ValueKey('onboarding-done'),
@@ -121,10 +162,19 @@ class _OnboardingGateState extends State<OnboardingGate> {
 }
 
 class WelcomeFlow extends StatefulWidget {
-  const WelcomeFlow({super.key, required this.onAgree});
+  const WelcomeFlow({
+    super.key,
+    required this.onAgree,
+    this.folderAccessDenied = false,
+  });
 
   /// 用户在最后一页明确点击「同意并开始阅读」时回调。
   final Future<void> Function() onAgree;
+
+  /// True after the final tap could not obtain the required folder grant.
+  /// The parent keeps this set while it stays on the welcome flow, so the
+  /// next tap retries and the guidance remains visible until then.
+  final bool folderAccessDenied;
 
   static const pageCount = 3;
 
@@ -346,6 +396,10 @@ class _WelcomeFlowState extends State<WelcomeFlow>
       child: Column(
         mainAxisSize: MainAxisSize.min,
         children: [
+          if (widget.folderAccessDenied) ...[
+            _FolderAccessNotice(scheme: scheme, semantic: semantic),
+            const SizedBox(height: 12),
+          ],
           Semantics(
             label: '第 ${_index + 1} 页，共 ${WelcomeFlow.pageCount} 页',
             child: AnimatedBuilder(
@@ -445,6 +499,72 @@ class _WelcomeFlowState extends State<WelcomeFlow>
           Curves.easeOutCubic.transform(t),
         ),
         borderRadius: BorderRadius.circular(4),
+      ),
+    );
+  }
+}
+
+/// M3 banner shown when the folder picker was cancelled or access was
+/// refused. The icon sits on a raised, rounded tonal plate like the other
+/// floating surfaces in the app; it is never displayed as a bare glyph.
+class _FolderAccessNotice extends StatelessWidget {
+  const _FolderAccessNotice({required this.scheme, required this.semantic});
+
+  final ColorScheme scheme;
+  final MoliSemanticColors semantic;
+
+  static const message =
+      '还需获得你选择的文件夹访问权限才能进入书架。请再次点击「同意并进入茉莉」，'
+      '在系统窗口中选择文件夹并允许访问。';
+
+  @override
+  Widget build(BuildContext context) {
+    return Semantics(
+      key: const ValueKey('onboarding-folder-access-required'),
+      liveRegion: true,
+      container: true,
+      child: Container(
+        padding: const EdgeInsets.fromLTRB(12, 11, 14, 11),
+        decoration: BoxDecoration(
+          color: semantic.accentSoft,
+          borderRadius: BorderRadius.circular(18),
+          border: Border.all(color: semantic.hairline),
+        ),
+        child: Row(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Container(
+              width: 36,
+              height: 36,
+              alignment: Alignment.center,
+              decoration: BoxDecoration(
+                color: semantic.card,
+                borderRadius: BorderRadius.circular(12),
+                boxShadow: MoliShadow.card(Theme.of(context).brightness),
+              ),
+              child: Icon(
+                Icons.folder_off_rounded,
+                size: 20,
+                color: scheme.primary,
+              ),
+            ),
+            const SizedBox(width: 11),
+            Expanded(
+              child: Padding(
+                padding: const EdgeInsets.only(top: 2),
+                child: Text(
+                  message,
+                  style: MoliType.sans(
+                    fontSize: 13.5,
+                    fontWeight: FontWeight.w600,
+                    height: 1.45,
+                    color: scheme.onSurface,
+                  ),
+                ),
+              ),
+            ),
+          ],
+        ),
       ),
     );
   }

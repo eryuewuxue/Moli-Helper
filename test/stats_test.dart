@@ -352,7 +352,7 @@ void main() {
       expect(find.textContaining('不会随数据备份导出'), findsOneWidget);
       expect(find.textContaining('每 30 秒记账一次'), findsOneWidget);
       expect(tester.takeException(), isNull);
-    }, skip: true);
+    });
 
     testWidgets('空状态卡 + 去书架回调', (tester) async {
       var wentShelf = false;
@@ -363,7 +363,7 @@ void main() {
       await tester.pump();
       expect(wentShelf, isTrue);
       expect(tester.takeException(), isNull);
-    }, skip: true);
+    });
 
     testWidgets('失败单卡重试，不假装 0', (tester) async {
       await repo.setSetting('stats_total_seconds', '3600');
@@ -378,7 +378,7 @@ void main() {
       expect(find.text('统计读取失败'), findsNothing);
       expect(find.text('1小时'), findsOneWidget);
       expect(tester.takeException(), isNull);
-    }, skip: true);
+    });
 
     testWidgets('加载静止占位：无 spinner、无假 0', (tester) async {
       final handle = tester.ensureSemantics();
@@ -392,7 +392,7 @@ void main() {
       await tester.pump(const Duration(milliseconds: 300));
       expect(find.text('还没有阅读记录'), findsOneWidget);
       handle.dispose();
-    }, skip: true);
+    });
   });
 
   group('壳层：三根页', () {

@@ -1,69 +1,15 @@
 import 'dart:async';
-import 'dart:convert';
 import 'dart:math' as math;
-import 'dart:typed_data';
-import 'dart:ui' as ui;
 
-import 'package:file_selector/file_selector.dart';
 import 'package:flutter/material.dart';
 
 import '../../core/app_theme.dart';
 import '../../core/duration_format.dart';
 import '../../data/library_repository.dart';
 import '../../data/reading_stats.dart';
-import '../../widgets/book_cover.dart';
 import '../../widgets/edge_blur_band.dart';
-import '../../widgets/moli_dialog.dart';
 import '../../widgets/moli_mark.dart';
 import '../../widgets/moli_masthead.dart';
-import '../../widgets/moli_snackbar.dart';
-
-const statsNicknameSettingKey = 'stats_profile_nickname_v1';
-const statsAvatarSettingKey = 'stats_profile_avatar_v1';
-const statsAvatarImageSettingKey = 'stats_profile_avatar_image_v1';
-
-Uint8List? _decodeAvatarImage(String? encoded) {
-  if (encoded == null || encoded.isEmpty) return null;
-  try {
-    final bytes = base64Decode(encoded);
-    return bytes.isEmpty ? null : bytes;
-  } catch (_) {
-    return null;
-  }
-}
-
-const _avatarStyles = <({IconData icon, Color background, Color foreground})>[
-  (
-    icon: Icons.auto_stories_rounded,
-    background: Color(0xFF1565E8),
-    foreground: Colors.white,
-  ),
-  (
-    icon: Icons.local_florist_rounded,
-    background: Color(0xFFE8C6D1),
-    foreground: Color(0xFF713A4B),
-  ),
-  (
-    icon: Icons.nightlight_round,
-    background: Color(0xFF334155),
-    foreground: Color(0xFFFFE3A3),
-  ),
-  (
-    icon: Icons.eco_rounded,
-    background: Color(0xFFD5E8D4),
-    foreground: Color(0xFF2F6F55),
-  ),
-  (
-    icon: Icons.water_drop_rounded,
-    background: Color(0xFFD6E8F7),
-    foreground: Color(0xFF225D8A),
-  ),
-  (
-    icon: Icons.wb_sunny_rounded,
-    background: Color(0xFFFFE8B8),
-    foreground: Color(0xFF9A6512),
-  ),
-];
 
 /// 阅读统计 as the middle root page (1.0.16): 0 = 书架，
 /// 1 = 统计， 2 = 设置. Like the other roots it is never pushed,
@@ -78,12 +24,15 @@ const _avatarStyles = <({IconData icon, Color background, Color foreground})>[
 /// numbers never leave the device (the backup whitelist does
 /// not carry the stats keys).
 ///
-/// Shell language matches the shelf: paper backdrop, solid
-/// cards, [EdgeBlurBand] top/bottom at the shelf's heights with
-/// blur suspended while scrolling and fading back once the
-/// scroll settles. No entrance animation, no ticker of its own —
-/// the root-page fade in the shell is the only motion, and the
-/// charts are static [CustomPaint]s.
+/// The information layout is the 1.0.35 one — a masthead, today's
+/// focus, overview, trend, calendar, excerpts and the data note.
+/// Its skin follows the 1.1 editorial statistics language: a flat
+/// surface, serif figures, primary-blue accents and hairline rules
+/// instead of boxed cards or shadows. [EdgeBlurBand] stays at the
+/// shelf's heights, with blur suspended while scrolling and fading
+/// back once the scroll settles. No entrance animation, no ticker
+/// of its own — the root-page fade in the shell is the only motion,
+/// and the charts are static [CustomPaint]s.
 class StatsScreen extends StatefulWidget {
   const StatsScreen({
     super.key,
@@ -148,14 +97,9 @@ class _StatsScreenState extends State<StatsScreen> with WidgetsBindingObserver {
   }
 
   ReadingStatsSnapshot? _snapshot;
-  List<BookShelfItem> _items = const [];
   bool _loading = true;
   bool _failed = false;
   int _loadGeneration = 0;
-  String _nickname = '读友';
-  int _avatar = 0;
-  Uint8List? _avatarBytes;
-  Map<int, Uint8List> _covers = const {};
 
   _TrendMode _trendMode = _TrendMode.week;
 
@@ -195,39 +139,10 @@ class _StatsScreenState extends State<StatsScreen> with WidgetsBindingObserver {
   Future<void> _load() async {
     final generation = ++_loadGeneration;
     try {
-      final values = await Future.wait<Object?>([
-        widget.repository.readingStats(),
-        widget.repository.listShelf(),
-        widget.repository.getSetting(statsNicknameSettingKey),
-        widget.repository.getSetting(statsAvatarSettingKey),
-        widget.repository.getSetting(statsAvatarImageSettingKey),
-      ]);
-      if (!mounted || generation != _loadGeneration) return;
-      final savedName = values[2] as String?;
-      final savedAvatar = int.tryParse((values[3] as String?) ?? '') ?? 0;
-      final shelfItems = values[1] as List<BookShelfItem>;
-      final coverIds = <int>{
-        for (final item in shelfItems)
-          if (item.book.coverAssetId != null) item.book.coverAssetId!,
-      }.toList();
-      var covers = const <int, Uint8List>{};
-      if (coverIds.isNotEmpty) {
-        try {
-          covers = await widget.repository.getAssetBytesForIds(coverIds);
-        } catch (_) {
-          // Covers are optional artwork; generated covers remain available.
-        }
-      }
+      final snapshot = await widget.repository.readingStats();
       if (!mounted || generation != _loadGeneration) return;
       setState(() {
-        _snapshot = values[0] as ReadingStatsSnapshot;
-        _items = shelfItems;
-        _covers = covers;
-        _nickname = savedName != null && savedName.trim().isNotEmpty
-            ? savedName.trim()
-            : '读友';
-        _avatar = savedAvatar.clamp(0, _avatarStyles.length - 1);
-        _avatarBytes = _decodeAvatarImage(values[4] as String?);
+        _snapshot = snapshot;
         _loading = false;
         _failed = false;
         _selectedBar = null;
@@ -245,164 +160,9 @@ class _StatsScreenState extends State<StatsScreen> with WidgetsBindingObserver {
     }
   }
 
-  Future<Uint8List?> _pickAvatarImage() async {
-    try {
-      final file = await openFile(
-        acceptedTypeGroups: const [
-          XTypeGroup(
-            label: '图片',
-            mimeTypes: [
-              'image/png',
-              'image/jpeg',
-              'image/webp',
-              'image/gif',
-              'image/bmp',
-            ],
-          ),
-        ],
-      );
-      if (file == null) return null;
-      final bytes = await file.readAsBytes();
-      if (bytes.isEmpty || bytes.length > 4 * 1024 * 1024) {
-        if (mounted) showMoliSnackBar(context, '请选择 4MB 以内的图片');
-        return null;
-      }
-      final codec = await ui.instantiateImageCodec(bytes);
-      try {
-        final frame = await codec.getNextFrame();
-        final valid = frame.image.width > 0 && frame.image.height > 0;
-        frame.image.dispose();
-        if (!valid) return null;
-      } finally {
-        codec.dispose();
-      }
-      return bytes;
-    } catch (_) {
-      if (mounted) showMoliSnackBar(context, '无法读取这张图片，请换一张');
-      return null;
-    }
-  }
-
-  Future<void> _editProfile() async {
-    final controller = TextEditingController(text: _nickname);
-    var chosen = _avatar;
-    Uint8List? chosenBytes = _avatarBytes;
-    final draft =
-        await showMoliDialog<
-          ({String name, int avatar, Uint8List? avatarBytes})
-        >(
-          context: context,
-          builder: (dialogContext) {
-            final scheme = Theme.of(dialogContext).colorScheme;
-            return StatefulBuilder(
-              builder: (context, setDialogState) => AlertDialog(
-                title: const Text('编辑阅读名片'),
-                content: SingleChildScrollView(
-                  child: Column(
-                    mainAxisSize: MainAxisSize.min,
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      TextField(
-                        controller: controller,
-                        autofocus: true,
-                        maxLength: 12,
-                        textInputAction: TextInputAction.done,
-                        decoration: const InputDecoration(
-                          labelText: '昵称',
-                          counterText: '',
-                        ),
-                      ),
-                      const SizedBox(height: 18),
-                      Text(
-                        '头像',
-                        style: TextStyle(color: scheme.onSurfaceVariant),
-                      ),
-                      const SizedBox(height: 10),
-                      Wrap(
-                        spacing: 12,
-                        runSpacing: 12,
-                        children: [
-                          _GalleryAvatarChoice(
-                            key: const ValueKey('stats-avatar-gallery'),
-                            imageBytes: chosenBytes,
-                            selected: chosenBytes != null,
-                            onTap: () async {
-                              final picked = await _pickAvatarImage();
-                              if (picked == null ||
-                                  !mounted ||
-                                  !dialogContext.mounted) {
-                                return;
-                              }
-                              setDialogState(() {
-                                chosenBytes = picked;
-                                chosen = 0;
-                              });
-                            },
-                          ),
-                          for (var i = 0; i < _avatarStyles.length; i++)
-                            _AvatarChoice(
-                              key: ValueKey('stats-avatar-$i'),
-                              style: _avatarStyles[i],
-                              selected: chosenBytes == null && i == chosen,
-                              onTap: () => setDialogState(() {
-                                chosen = i;
-                                chosenBytes = null;
-                              }),
-                            ),
-                        ],
-                      ),
-                    ],
-                  ),
-                ),
-                actions: [
-                  TextButton(
-                    onPressed: () => Navigator.pop(dialogContext),
-                    child: const Text('取消'),
-                  ),
-                  FilledButton(
-                    key: const ValueKey('stats-profile-save'),
-                    onPressed: () => Navigator.pop(dialogContext, (
-                      name: controller.text.trim(),
-                      avatar: chosen,
-                      avatarBytes: chosenBytes,
-                    )),
-                    child: const Text('保存'),
-                  ),
-                ],
-              ),
-            );
-          },
-        );
-    controller.dispose();
-    if (draft == null || !mounted) return;
-    final name = draft.name.isEmpty ? '读友' : draft.name;
-    setState(() {
-      _nickname = name;
-      _avatar = draft.avatar;
-      _avatarBytes = draft.avatarBytes;
-    });
-    try {
-      final image = draft.avatarBytes;
-      await Future.wait([
-        widget.repository.setSetting(statsNicknameSettingKey, name),
-        widget.repository.setSetting(
-          statsAvatarSettingKey,
-          draft.avatar.toString(),
-        ),
-        widget.repository.setSetting(
-          statsAvatarImageSettingKey,
-          image == null ? '' : base64Encode(image),
-        ),
-      ]);
-    } catch (_) {
-      // The name is already updated on screen; the next save can retry.
-    }
-  }
-
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
-    final semantic = MoliSemanticColors.of(context);
     final isDark = Theme.of(context).brightness == Brightness.dark;
     final insets = MediaQuery.paddingOf(context);
     final width = MediaQuery.sizeOf(context).width;
@@ -412,21 +172,6 @@ class _StatsScreenState extends State<StatsScreen> with WidgetsBindingObserver {
       color: scheme.surface,
       child: Stack(
         children: [
-          // The shelf's backdrop: paper melting into the
-          // container tint, so the root fade has no colour seam.
-          Positioned.fill(
-            child: ExcludeSemantics(
-              child: DecoratedBox(
-                decoration: BoxDecoration(
-                  gradient: LinearGradient(
-                    begin: Alignment.topCenter,
-                    end: Alignment.bottomCenter,
-                    colors: [semantic.paper, scheme.surfaceContainer],
-                  ),
-                ),
-              ),
-            ),
-          ),
           NotificationListener<ScrollNotification>(
             onNotification: _onScroll,
             child: SingleChildScrollView(
@@ -507,23 +252,10 @@ class _StatsScreenState extends State<StatsScreen> with WidgetsBindingObserver {
           const SizedBox(height: MoliSpace.xl),
           const _DataNoteSection(),
         ] else if (snapshot != null) ...[
-          _FocusCard(
-            snapshot: snapshot,
-            wide: width >= 700,
-            nickname: _nickname,
-            avatar: _avatar,
-            avatarBytes: _avatarBytes,
-            onEdit: _editProfile,
-          ),
+          _FocusCard(snapshot: snapshot, wide: width >= 700),
           const SizedBox(height: MoliSpace.xl),
           _OverviewSection(snapshot: snapshot),
           const SizedBox(height: MoliSpace.xl),
-          _BookTimes(
-            snapshot: snapshot,
-            items: _items,
-            covers: _covers,
-            onGoShelf: widget.onGoShelf,
-          ),
           _trendSection(context, snapshot),
           const SizedBox(height: MoliSpace.xl),
           _HeatmapSection(snapshot: snapshot),
@@ -580,7 +312,7 @@ class _StatsScreenState extends State<StatsScreen> with WidgetsBindingObserver {
       overline: 'TREND',
       title: '阅读趋势',
       child: Padding(
-        padding: const EdgeInsets.all(MoliSpace.lg),
+        padding: const EdgeInsets.symmetric(vertical: MoliSpace.sm),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
@@ -649,9 +381,10 @@ class _StatsScreenState extends State<StatsScreen> with WidgetsBindingObserver {
 /// Weekday labels, Monday first.
 const _weekdayLabels = ['一', '二', '三', '四', '五', '六', '日'];
 
-/// One grouped section: serif title + overline above a solid
-/// card — the settings page's group language, shared by every
-/// block on this page.
+/// One grouped section: serif title with a small primary overline.
+/// The content sits directly on the page surface — the editorial
+/// section language used by the 1.1 statistics screen, without
+/// a boxed backdrop, border or shadow.
 class _Section extends StatelessWidget {
   const _Section({
     required this.overline,
@@ -666,125 +399,138 @@ class _Section extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
-    final semantic = MoliSemanticColors.of(context);
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        Padding(
-          padding: const EdgeInsets.only(left: MoliSpace.xs),
-          child: Row(
-            crossAxisAlignment: CrossAxisAlignment.baseline,
-            textBaseline: TextBaseline.alphabetic,
-            children: [
-              Semantics(
-                header: true,
+        Row(
+          crossAxisAlignment: CrossAxisAlignment.baseline,
+          textBaseline: TextBaseline.alphabetic,
+          children: [
+            Semantics(
+              header: true,
+              child: Text(
+                title,
+                style: MoliType.serif(
+                  fontSize: 19,
+                  fontWeight: FontWeight.w700,
+                  height: 1.25,
+                  color: scheme.onSurface,
+                ),
+              ),
+            ),
+            const SizedBox(width: MoliSpace.md),
+            Flexible(
+              child: ExcludeSemantics(
                 child: Text(
-                  title,
-                  style: MoliType.serif(
-                    fontSize: 17,
+                  overline,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: MoliType.overline.copyWith(
+                    fontSize: 10,
+                    letterSpacing: 1.8,
                     fontWeight: FontWeight.w700,
-                    color: scheme.onSurface,
+                    color: scheme.primary,
                   ),
                 ),
               ),
-              const SizedBox(width: MoliSpace.md),
-              Flexible(
-                child: ExcludeSemantics(
-                  child: Text(
-                    overline,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: MoliType.overline.copyWith(
-                      color: scheme.onSurfaceVariant,
-                    ),
-                  ),
-                ),
-              ),
-            ],
-          ),
+            ),
+          ],
         ),
-        const SizedBox(height: MoliSpace.md),
-        DecoratedBox(
-          decoration: BoxDecoration(
-            color: semantic.card,
-            borderRadius: MoliRadius.mediumBorder,
-            border: Border.all(color: semantic.hairline),
-            boxShadow: MoliShadow.card(Theme.of(context).brightness),
-          ),
-          child: ClipRRect(borderRadius: MoliRadius.mediumBorder, child: child),
-        ),
+        const SizedBox(height: MoliSpace.lg),
+        child,
       ],
     );
   }
 }
 
-/// One figure in a three-cell row: accent tick, serif value,
-/// quiet label — the settings page's old _StatCell language,
-/// moved here with the statistics themselves.
+/// One figure in a three-cell row, restyled for the 1.1 editorial
+/// look: a large serif value over a quiet, tracked label. Thin
+/// rules between cells replace the old accent ticks and boxes.
 class _StatCell extends StatelessWidget {
-  const _StatCell({required this.label, required this.value});
+  const _StatCell({
+    required this.label,
+    required this.value,
+    this.leftInset = 0,
+  });
 
   final String label;
   final String value;
+  final double leftInset;
 
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
-    final semantic = MoliSemanticColors.of(context);
     return Expanded(
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Container(width: 16, height: 2, color: semantic.accent),
-          const SizedBox(height: MoliSpace.sm),
-          Text(
-            value,
-            maxLines: 1,
-            overflow: TextOverflow.ellipsis,
-            style: MoliType.serif(
-              fontSize: 19,
-              fontWeight: FontWeight.w700,
-              color: scheme.onSurface,
+      child: Padding(
+        padding: EdgeInsets.only(left: leftInset),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            FittedBox(
+              fit: BoxFit.scaleDown,
+              alignment: Alignment.centerLeft,
+              child: Text(
+                value,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: MoliType.serif(
+                  fontSize: 27,
+                  fontWeight: FontWeight.w700,
+                  height: 1.18,
+                  color: scheme.onSurface,
+                ),
+              ),
             ),
-          ),
-          const SizedBox(height: MoliSpace.xs),
-          Text(
-            label,
-            maxLines: 1,
-            overflow: TextOverflow.ellipsis,
-            style: MoliType.sans(fontSize: 12, color: scheme.onSurfaceVariant),
-          ),
-        ],
+            const SizedBox(height: MoliSpace.xs),
+            Text(
+              label,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: MoliType.sans(
+                fontSize: 12.5,
+                fontWeight: FontWeight.w600,
+                letterSpacing: 0.3,
+                color: scheme.onSurfaceVariant,
+              ),
+            ),
+          ],
+        ),
       ),
     );
   }
 }
 
-/// 今日焦点卡： the shelf continue card's blue gradient, radius
-/// and watermark. It also carries the reader's editable profile
-/// and level progress, while today's minutes remain the one big
-/// number. The week dots are display only.
-class _FocusCard extends StatelessWidget {
-  const _FocusCard({
-    required this.snapshot,
-    required this.wide,
-    required this.nickname,
-    required this.avatar,
-    required this.avatarBytes,
-    required this.onEdit,
-  });
-
-  final ReadingStatsSnapshot snapshot;
-  final bool wide;
-  final String nickname;
-  final int avatar;
-  final Uint8List? avatarBytes;
-  final VoidCallback onEdit;
+/// A hairline separator between the cells of a metric row.
+class _StatDivider extends StatelessWidget {
+  const _StatDivider();
 
   @override
   Widget build(BuildContext context) {
-    final semantic = MoliSemanticColors.of(context);
-    final isDark = Theme.of(context).brightness == Brightness.dark;
+    final scheme = Theme.of(context).colorScheme;
+    return SizedBox(
+      height: 46,
+      child: VerticalDivider(
+        width: 1,
+        thickness: 0.8,
+        color: scheme.outlineVariant,
+      ),
+    );
+  }
+}
+
+/// 今日焦点： today's minutes as the page's one oversized number.
+/// The old gradient banner, watermark and shadow are replaced by
+/// a flat editorial block: primary-blue serif figure, muted detail
+/// and primary-tinted week dots. The dots remain display only.
+class _FocusCard extends StatelessWidget {
+  const _FocusCard({required this.snapshot, required this.wide});
+
+  final ReadingStatsSnapshot snapshot;
+  final bool wide;
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
     final today = DateTime.now();
     final todaySeconds = statsSecondsOn(snapshot.byDay, today);
     final streak = statsCurrentStreak(snapshot.byDay, today);
@@ -793,19 +539,6 @@ class _FocusCard extends StatelessWidget {
       0,
       (sum, day) => sum + statsSecondsOn(snapshot.byDay, day),
     );
-    final radius = BorderRadius.circular(wide ? MoliRadius.large : 26);
-    const ink = MoliColors.card;
-    final soft = isDark ? semantic.highlight : MoliColors.accentSoft;
-    final level = statsLevelFor(snapshot.totalSeconds);
-    final progress = statsLevelProgress(snapshot.totalSeconds);
-    final remaining = statsSecondsToNextLevel(snapshot.totalSeconds);
-    final avatarStyle = _avatarStyles[avatar];
-    final imageBytes = avatarBytes;
-    Widget fallbackAvatar() => ColoredBox(
-      color: avatarStyle.background,
-      child: Icon(avatarStyle.icon, size: 23, color: avatarStyle.foreground),
-    );
-
     final String detail;
     if (todaySeconds > 0) {
       detail = '连续阅读 $streak 天 · 本周已读 ${formatReadingDuration(weekSeconds)}';
@@ -822,223 +555,74 @@ class _FocusCard extends StatelessWidget {
     return Semantics(
       container: true,
       label: '今日阅读${formatReadingDuration(todaySeconds)}，$detail',
-      child: DecoratedBox(
-        decoration: BoxDecoration(
-          borderRadius: radius,
-          gradient: LinearGradient(
-            begin: Alignment.topLeft,
-            end: Alignment.bottomRight,
-            colors: isDark
-                ? const [MoliColors.nightAccentSoft, MoliColors.nightCard]
-                : const [MoliColors.accent, MoliColors.accentDeep],
+      child: ExcludeSemantics(
+        child: Padding(
+          padding: EdgeInsets.only(
+            top: wide ? MoliSpace.xs : 0,
+            bottom: MoliSpace.xs,
           ),
-          boxShadow: [
-            BoxShadow(
-              color: MoliColors.accent.withValues(alpha: 0.22),
-              blurRadius: 28,
-              offset: const Offset(0, 15),
-              spreadRadius: -10,
-            ),
-          ],
-        ),
-        child: ClipRRect(
-          borderRadius: radius,
-          child: Stack(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              Positioned(
-                right: -34,
-                top: -58,
-                child: IgnorePointer(
-                  child: MoliMark(
-                    size: wide ? 250 : 180,
-                    foreground: MoliColors.card.withValues(alpha: 0.07),
+              Row(
+                children: [
+                  Container(
+                    width: 6,
+                    height: 6,
+                    decoration: BoxDecoration(
+                      color: scheme.primary,
+                      shape: BoxShape.circle,
+                    ),
                   ),
+                  const SizedBox(width: MoliSpace.sm),
+                  Flexible(
+                    child: Text(
+                      '今日阅读  ·  TODAY',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: MoliType.overline.copyWith(
+                        fontSize: 10,
+                        fontWeight: FontWeight.w700,
+                        color: scheme.primary,
+                        letterSpacing: 1.9,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(height: MoliSpace.md),
+              Text(
+                formatReadingDuration(todaySeconds),
+                style: MoliType.serif(
+                  fontSize: wide ? 54 : 46,
+                  fontWeight: FontWeight.w700,
+                  color: scheme.primary,
+                  height: 1.08,
+                  letterSpacing: 0.2,
                 ),
               ),
-              ConstrainedBox(
-                constraints: const BoxConstraints(minHeight: 148),
-                child: Padding(
-                  padding: EdgeInsets.all(wide ? 26 : MoliSpace.lg),
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    mainAxisAlignment: MainAxisAlignment.center,
-                    children: [
-                      Row(
-                        children: [
-                          Container(
-                            width: 52,
-                            height: 52,
-                            padding: const EdgeInsets.all(2),
-                            decoration: BoxDecoration(
-                              shape: BoxShape.circle,
-                              border: Border.all(
-                                color: MoliColors.card.withValues(alpha: 0.55),
-                              ),
-                            ),
-                            child: ClipOval(
-                              child: SizedBox(
-                                width: 46,
-                                height: 46,
-                                child: imageBytes == null
-                                    ? fallbackAvatar()
-                                    : Image.memory(
-                                        imageBytes,
-                                        width: 46,
-                                        height: 46,
-                                        fit: BoxFit.cover,
-                                        gaplessPlayback: true,
-                                        errorBuilder: (_, _, _) =>
-                                            fallbackAvatar(),
-                                      ),
-                              ),
-                            ),
-                          ),
-                          const SizedBox(width: 14),
-                          Expanded(
-                            child: Column(
-                              crossAxisAlignment: CrossAxisAlignment.start,
-                              children: [
-                                Text(
-                                  nickname,
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: MoliType.serif(
-                                    fontSize: 22,
-                                    fontWeight: FontWeight.w700,
-                                    height: 1.2,
-                                    color: ink,
-                                  ),
-                                ),
-                                const SizedBox(height: 3),
-                                Text(
-                                  'Lv.$level · ${statsLevelTitle(level)}',
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: MoliType.sans(
-                                    fontSize: 13,
-                                    fontWeight: FontWeight.w600,
-                                    color: soft,
-                                  ),
-                                ),
-                              ],
-                            ),
-                          ),
-                          const SizedBox(width: 4),
-                          IconButton(
-                            key: const ValueKey('stats-profile-edit'),
-                            tooltip: '编辑头像和昵称',
-                            onPressed: onEdit,
-                            icon: const Icon(Icons.edit_outlined, size: 20),
-                            color: ink,
-                          ),
-                        ],
-                      ),
-                      const SizedBox(height: 12),
-                      ClipRRect(
-                        borderRadius: BorderRadius.circular(4),
-                        child: LinearProgressIndicator(
-                          value: progress,
-                          minHeight: 4,
-                          color: ink,
-                          backgroundColor: MoliColors.card.withValues(
-                            alpha: 0.2,
-                          ),
-                        ),
-                      ),
-                      const SizedBox(height: 7),
-                      Row(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Expanded(
-                            child: Text(
-                              'Lv.$level / $statsMaxLevel',
-                              style: MoliType.sans(
-                                fontSize: 12.5,
-                                fontWeight: FontWeight.w600,
-                                color: soft,
-                              ),
-                            ),
-                          ),
-                          const SizedBox(width: 8),
-                          Expanded(
-                            child: Text(
-                              remaining == 0
-                                  ? '已满级'
-                                  : '距下一级 ${formatReadingDuration(remaining)}',
-                              textAlign: TextAlign.right,
-                              style: MoliType.sans(fontSize: 12.5, color: soft),
-                            ),
-                          ),
-                        ],
-                      ),
-                      const SizedBox(height: MoliSpace.lg),
-                      Container(
-                        height: 1,
-                        color: MoliColors.card.withValues(alpha: 0.16),
-                      ),
-                      const SizedBox(height: MoliSpace.lg),
-                      Row(
-                        children: [
-                          Container(
-                            width: 5,
-                            height: 5,
-                            decoration: const BoxDecoration(
-                              color: MoliColors.nightHighlight,
-                              shape: BoxShape.circle,
-                            ),
-                          ),
-                          const SizedBox(width: MoliSpace.sm),
-                          Flexible(
-                            child: Text(
-                              '今日阅读  ·  TODAY',
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: MoliType.overline.copyWith(
-                                fontSize: 9.5,
-                                color: soft,
-                                letterSpacing: 1.9,
-                              ),
-                            ),
-                          ),
-                        ],
-                      ),
-                      const SizedBox(height: MoliSpace.sm),
-                      Text(
-                        formatReadingDuration(todaySeconds),
-                        style: MoliType.serif(
-                          fontSize: 40,
-                          fontWeight: FontWeight.w700,
-                          color: ink,
-                          height: 1.15,
-                          letterSpacing: 0.8,
-                        ),
-                      ),
-                      const SizedBox(height: MoliSpace.sm),
-                      Text(
-                        detail,
-                        style: MoliType.sans(
-                          fontSize: 13,
-                          color: soft,
-                          height: 1.5,
-                        ),
-                      ),
-                      const SizedBox(height: MoliSpace.lg),
-                      Wrap(
-                        spacing: MoliSpace.lg,
-                        runSpacing: MoliSpace.sm,
-                        children: [
-                          for (final day in weekDays)
-                            _WeekDot(
-                              label: _weekdayLabels[day.weekday - 1],
-                              read: statsSecondsOn(snapshot.byDay, day) > 0,
-                              isToday: statsDay(day) == statsDay(today),
-                              soft: soft,
-                            ),
-                        ],
-                      ),
-                    ],
-                  ),
+              const SizedBox(height: MoliSpace.sm),
+              Text(
+                detail,
+                style: MoliType.sans(
+                  fontSize: 13.5,
+                  fontWeight: FontWeight.w500,
+                  color: scheme.onSurfaceVariant,
+                  height: 1.55,
                 ),
+              ),
+              const SizedBox(height: MoliSpace.xl),
+              Wrap(
+                spacing: MoliSpace.lg,
+                runSpacing: MoliSpace.sm,
+                children: [
+                  for (final day in weekDays)
+                    _WeekDot(
+                      label: _weekdayLabels[day.weekday - 1],
+                      read: statsSecondsOn(snapshot.byDay, day) > 0,
+                      isToday: statsDay(day) == statsDay(today),
+                    ),
+                ],
               ),
             ],
           ),
@@ -1053,16 +637,15 @@ class _WeekDot extends StatelessWidget {
     required this.label,
     required this.read,
     required this.isToday,
-    required this.soft,
   });
 
   final String label;
   final bool read;
   final bool isToday;
-  final Color soft;
 
   @override
   Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
     return Column(
       mainAxisSize: MainAxisSize.min,
       children: [
@@ -1072,10 +655,10 @@ class _WeekDot extends StatelessWidget {
           decoration: BoxDecoration(
             shape: BoxShape.circle,
             color: read
-                ? MoliColors.card
-                : MoliColors.card.withValues(alpha: isToday ? 0 : 0.3),
+                ? scheme.primary
+                : scheme.primary.withValues(alpha: isToday ? 0 : 0.12),
             border: isToday && !read
-                ? Border.all(color: MoliColors.card, width: 1.5)
+                ? Border.all(color: scheme.primary, width: 1.3)
                 : null,
           ),
         ),
@@ -1085,148 +668,9 @@ class _WeekDot extends StatelessWidget {
           style: MoliType.sans(
             fontSize: 11,
             fontWeight: isToday ? FontWeight.w700 : FontWeight.w500,
-            color: isToday ? MoliColors.card : soft,
+            color: isToday ? scheme.primary : scheme.onSurfaceVariant,
           ),
         ),
-      ],
-    );
-  }
-}
-
-/// 阅读时长： every book with recorded reading time, kept in the
-/// same paper cards as the rest of the restored statistics page.
-class _BookTimes extends StatelessWidget {
-  const _BookTimes({
-    required this.snapshot,
-    required this.items,
-    required this.covers,
-    required this.onGoShelf,
-  });
-
-  final ReadingStatsSnapshot snapshot;
-  final List<BookShelfItem> items;
-  final Map<int, Uint8List> covers;
-  final VoidCallback? onGoShelf;
-
-  @override
-  Widget build(BuildContext context) {
-    final scheme = Theme.of(context).colorScheme;
-    final semantic = MoliSemanticColors.of(context);
-    final byId = {for (final item in items) item.book.id: item};
-    final rows = <({BookShelfItem item, int seconds})>[];
-    for (final entry in snapshot.byBook.entries) {
-      final item = byId[entry.key];
-      if (item != null && entry.value > 0) {
-        rows.add((item: item, seconds: entry.value));
-      }
-    }
-    rows.sort((a, b) => b.seconds.compareTo(a.seconds));
-    if (rows.isEmpty) return const SizedBox.shrink();
-    final maxSeconds = rows.first.seconds;
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: [
-        _Section(
-          overline: 'BY BOOK',
-          title: '阅读时长',
-          child: Padding(
-            padding: const EdgeInsets.symmetric(horizontal: MoliSpace.lg),
-            child: Column(
-              children: [
-                for (final (index, row) in rows.indexed) ...[
-                  if (index > 0)
-                    Divider(
-                      height: 1,
-                      thickness: 0.8,
-                      color: semantic.hairline,
-                    ),
-                  Material(
-                    key: ValueKey('stats-book-time-${row.item.book.id}'),
-                    color: Colors.transparent,
-                    child: Padding(
-                      padding: const EdgeInsets.symmetric(vertical: 14),
-                      child: LayoutBuilder(
-                        builder: (context, constraints) => Row(
-                          children: [
-                            SizedBox(
-                              key: ValueKey(
-                                'stats-book-cover-${row.item.book.id}',
-                              ),
-                              width: 42,
-                              height: 63,
-                              child: BookCover(
-                                title: row.item.book.title,
-                                author: row.item.book.author,
-                                seed: row.item.book.id,
-                                imageBytes: covers[row.item.book.coverAssetId],
-                                borderRadius: MoliRadius.smallBorder,
-                              ),
-                            ),
-                            const SizedBox(width: 13),
-                            Expanded(
-                              child: Column(
-                                crossAxisAlignment: CrossAxisAlignment.start,
-                                children: [
-                                  Text(
-                                    row.item.book.title,
-                                    maxLines: 1,
-                                    overflow: TextOverflow.ellipsis,
-                                    style: MoliType.serif(
-                                      fontSize: 16,
-                                      fontWeight: FontWeight.w700,
-                                      color: scheme.onSurface,
-                                    ),
-                                  ),
-                                  const SizedBox(height: 8),
-                                  LinearProgressIndicator(
-                                    value: row.seconds / maxSeconds,
-                                    minHeight: 4,
-                                    borderRadius: BorderRadius.zero,
-                                    color: semantic.accent,
-                                    backgroundColor: semantic.accent.withValues(
-                                      alpha: 0.12,
-                                    ),
-                                  ),
-                                ],
-                              ),
-                            ),
-                            const SizedBox(width: 8),
-                            // Durations grow faster than titles: keep the value
-                            // in a bounded slot and scale it down instead of
-                            // letting it squeeze the title to zero.
-                            ConstrainedBox(
-                              constraints: BoxConstraints(
-                                maxWidth: math.min(
-                                  132,
-                                  constraints.maxWidth * 0.34,
-                                ),
-                              ),
-                              child: FittedBox(
-                                fit: BoxFit.scaleDown,
-                                alignment: Alignment.centerRight,
-                                child: Text(
-                                  formatReadingDuration(row.seconds),
-                                  maxLines: 1,
-                                  softWrap: false,
-                                  style: MoliType.sans(
-                                    fontSize: 13,
-                                    fontWeight: FontWeight.w600,
-                                    color: semantic.accent,
-                                  ),
-                                ),
-                              ),
-                            ),
-                          ],
-                        ),
-                      ),
-                    ),
-                  ),
-                ],
-              ],
-            ),
-          ),
-        ),
-        const SizedBox(height: MoliSpace.xl),
       ],
     );
   }
@@ -1251,7 +695,7 @@ class _OverviewSection extends StatelessWidget {
             '累计读完${snapshot.finishedBooks}本，阅读天数$readingDays天',
         child: ExcludeSemantics(
           child: Padding(
-            padding: const EdgeInsets.all(MoliSpace.lg),
+            padding: const EdgeInsets.symmetric(vertical: MoliSpace.sm),
             child: Row(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
@@ -1259,8 +703,18 @@ class _OverviewSection extends StatelessWidget {
                   label: '累计阅读',
                   value: formatReadingDuration(snapshot.totalSeconds),
                 ),
-                _StatCell(label: '累计读完', value: '${snapshot.finishedBooks} 本'),
-                _StatCell(label: '阅读天数', value: '$readingDays 天'),
+                const _StatDivider(),
+                _StatCell(
+                  label: '累计读完',
+                  value: '${snapshot.finishedBooks} 本',
+                  leftInset: MoliSpace.lg,
+                ),
+                const _StatDivider(),
+                _StatCell(
+                  label: '阅读天数',
+                  value: '$readingDays 天',
+                  leftInset: MoliSpace.lg,
+                ),
               ],
             ),
           ),
@@ -1270,7 +724,8 @@ class _OverviewSection extends StatelessWidget {
   }
 }
 
-/// 周 | 月 pills, 48dp tall, in the settings choice-row language.
+/// 周 | 月 range choices in the 1.1 language: a quiet word with a
+/// short primary underline, instead of the old bordered pills.
 class _TrendChoice extends StatelessWidget {
   const _TrendChoice({required this.mode, required this.onChanged});
 
@@ -1280,8 +735,7 @@ class _TrendChoice extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
-    final semantic = MoliSemanticColors.of(context);
-    Widget pill(_TrendMode value, String label, String semanticsLabel) {
+    Widget choice(_TrendMode value, String label, String semanticsLabel) {
       final selected = mode == value;
       return Semantics(
         button: true,
@@ -1289,41 +743,40 @@ class _TrendChoice extends StatelessWidget {
         label: semanticsLabel,
         child: ExcludeSemantics(
           child: Material(
-            color: selected ? semantic.accentSoft : Colors.transparent,
-            shape: StadiumBorder(
-              side: BorderSide(
-                color: selected ? semantic.accent : semantic.hairline,
-                width: selected ? 1.2 : 1,
-              ),
-            ),
+            color: Colors.transparent,
             child: InkWell(
-              customBorder: const StadiumBorder(),
+              borderRadius: BorderRadius.zero,
               onTap: () => onChanged(value),
               child: ConstrainedBox(
                 constraints: const BoxConstraints(
-                  minWidth: 56,
+                  minWidth: 44,
                   minHeight: MoliSpace.touchTarget,
                 ),
-                child: Center(
-                  child: Padding(
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: MoliSpace.md,
-                      vertical: MoliSpace.sm,
-                    ),
-                    child: Text(
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  mainAxisAlignment: MainAxisAlignment.center,
+                  children: [
+                    Text(
                       label,
                       maxLines: 1,
                       style: MoliType.sans(
-                        fontSize: 13.5,
+                        fontSize: 13,
                         fontWeight: selected
                             ? FontWeight.w700
                             : FontWeight.w500,
                         color: selected
-                            ? scheme.onSurface
+                            ? scheme.primary
                             : scheme.onSurfaceVariant,
                       ),
                     ),
-                  ),
+                    const SizedBox(height: 3),
+                    AnimatedContainer(
+                      duration: const Duration(milliseconds: 160),
+                      width: 14,
+                      height: 2,
+                      color: selected ? scheme.primary : Colors.transparent,
+                    ),
+                  ],
                 ),
               ),
             ),
@@ -1335,9 +788,9 @@ class _TrendChoice extends StatelessWidget {
     return Row(
       mainAxisSize: MainAxisSize.min,
       children: [
-        pill(_TrendMode.week, '周', '按周查看'),
-        const SizedBox(width: MoliSpace.sm),
-        pill(_TrendMode.month, '月', '按月查看'),
+        choice(_TrendMode.week, '周', '按周查看'),
+        const SizedBox(width: MoliSpace.xs),
+        choice(_TrendMode.month, '月', '按月查看'),
       ],
     );
   }
@@ -1367,7 +820,6 @@ class _TrendChart extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
-    final semantic = MoliSemanticColors.of(context);
     final isDark = Theme.of(context).brightness == Brightness.dark;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -1398,10 +850,9 @@ class _TrendChart extends StatelessWidget {
                     ),
                     selectedIndex: selectedIndex,
                     scaleMinutes: scaleMinutes,
-                    accent: semantic.accent,
+                    accent: scheme.primary,
                     isDark: isDark,
-                    gridColor: semantic.hairline,
-                    stubColor: scheme.onSurfaceVariant,
+                    gridColor: scheme.outlineVariant,
                   ),
                 ),
               ),
@@ -1424,13 +875,12 @@ class _TrendLabels extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
-    final semantic = MoliSemanticColors.of(context);
     TextStyle styleFor(DateTime day) {
       final isToday = statsDay(day) == statsDay(today);
       return MoliType.sans(
         fontSize: 11,
         fontWeight: isToday ? FontWeight.w700 : FontWeight.w500,
-        color: isToday ? semantic.accent : scheme.onSurfaceVariant,
+        color: isToday ? scheme.primary : scheme.onSurfaceVariant,
       );
     }
 
@@ -1495,7 +945,6 @@ class _TrendBarsPainter extends CustomPainter {
     required this.accent,
     required this.isDark,
     required this.gridColor,
-    required this.stubColor,
   });
 
   final List<int> seconds;
@@ -1505,7 +954,6 @@ class _TrendBarsPainter extends CustomPainter {
   final Color accent;
   final bool isDark;
   final Color gridColor;
-  final Color stubColor;
 
   @override
   void paint(Canvas canvas, Size size) {
@@ -1539,26 +987,17 @@ class _TrendBarsPainter extends CustomPainter {
               math.min(size.height, value / scaleSeconds * size.height),
             );
       final color = value <= 0
-          ? stubColor.withValues(alpha: 0.38)
+          ? accent.withValues(alpha: isDark ? 0.22 : 0.16)
           : (i == todayIndex || i == selectedIndex)
           ? accent
-          : accent.withValues(alpha: isDark ? 0.55 : 0.42);
+          : accent.withValues(alpha: isDark ? 0.45 : 0.38);
       final rect = Rect.fromLTWH(
         centerX - barWidth / 2,
         size.height - height,
         barWidth,
         height,
       );
-      canvas.drawRRect(
-        RRect.fromRectAndCorners(
-          rect,
-          topLeft: Radius.circular(math.min(4, barWidth / 2)),
-          topRight: Radius.circular(math.min(4, barWidth / 2)),
-          bottomLeft: const Radius.circular(1),
-          bottomRight: const Radius.circular(1),
-        ),
-        Paint()..color = color,
-      );
+      canvas.drawRect(rect, Paint()..color = color);
     }
   }
 
@@ -1570,7 +1009,6 @@ class _TrendBarsPainter extends CustomPainter {
         oldDelegate.accent != accent ||
         oldDelegate.isDark != isDark ||
         oldDelegate.gridColor != gridColor ||
-        oldDelegate.stubColor != stubColor ||
         oldDelegate.seconds.length != seconds.length) {
       return true;
     }
@@ -1592,7 +1030,6 @@ class _HeatmapSection extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
-    final semantic = MoliSemanticColors.of(context);
     final isDark = Theme.of(context).brightness == Brightness.dark;
     final today = DateTime.now();
     final weeks = statsHeatmapWeeks(today);
@@ -1600,11 +1037,11 @@ class _HeatmapSection extends StatelessWidget {
     final longest = statsLongestStreak(snapshot.byDay);
     final best = statsBestDay(snapshot.byDay);
     final levelColors = <Color>[
-      semantic.hairline,
-      semantic.accent.withValues(alpha: isDark ? 0.35 : 0.28),
-      semantic.accent.withValues(alpha: isDark ? 0.55 : 0.5),
-      semantic.accent.withValues(alpha: isDark ? 0.8 : 0.75),
-      semantic.accent,
+      scheme.primary.withValues(alpha: isDark ? 0.14 : 0.08),
+      scheme.primary.withValues(alpha: isDark ? 0.3 : 0.24),
+      scheme.primary.withValues(alpha: isDark ? 0.52 : 0.44),
+      scheme.primary.withValues(alpha: isDark ? 0.76 : 0.68),
+      scheme.primary.withValues(alpha: 0.96),
     ];
 
     final semantics = best == null
@@ -1621,7 +1058,7 @@ class _HeatmapSection extends StatelessWidget {
         label: semantics,
         child: ExcludeSemantics(
           child: Padding(
-            padding: const EdgeInsets.all(MoliSpace.lg),
+            padding: const EdgeInsets.symmetric(vertical: MoliSpace.sm),
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
@@ -1662,11 +1099,11 @@ class _HeatmapSection extends StatelessWidget {
                     ),
                     for (final color in levelColors)
                       Container(
-                        width: 12,
-                        height: 12,
+                        width: 10,
+                        height: 10,
                         decoration: BoxDecoration(
                           color: color,
-                          borderRadius: BorderRadius.circular(3),
+                          borderRadius: BorderRadius.circular(2),
                         ),
                       ),
                     Text(
@@ -1686,12 +1123,17 @@ class _HeatmapSection extends StatelessWidget {
                   ],
                 ),
                 const SizedBox(height: MoliSpace.lg),
-                Divider(height: 1, color: semantic.hairline),
+                Divider(
+                  height: 1,
+                  thickness: 0.8,
+                  color: scheme.outlineVariant,
+                ),
                 const SizedBox(height: MoliSpace.lg),
                 Row(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
                     _StatCell(label: '最长连续', value: '$longest 天'),
+                    const _StatDivider(),
                     _StatCell(
                       label: best == null
                           ? '最佳单日'
@@ -1699,6 +1141,7 @@ class _HeatmapSection extends StatelessWidget {
                       value: best == null
                           ? '—'
                           : formatReadingDuration(best.seconds),
+                      leftInset: MoliSpace.lg,
                     ),
                     const Spacer(),
                   ],
@@ -1745,7 +1188,7 @@ class _HeatmapPainter extends CustomPainter {
         canvas.drawRRect(
           RRect.fromRectAndRadius(
             Rect.fromLTWH(column * slot, row * slot, cell, cell),
-            Radius.circular(cell * 0.3),
+            const Radius.circular(2),
           ),
           paint,
         );
@@ -1781,13 +1224,23 @@ class _ExcerptSection extends StatelessWidget {
             '笔记${snapshot.noteCount}条，书签${snapshot.bookmarkCount}条',
         child: ExcludeSemantics(
           child: Padding(
-            padding: const EdgeInsets.all(MoliSpace.lg),
+            padding: const EdgeInsets.symmetric(vertical: MoliSpace.sm),
             child: Row(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
                 _StatCell(label: '划线', value: '${snapshot.highlightCount} 条'),
-                _StatCell(label: '笔记', value: '${snapshot.noteCount} 条'),
-                _StatCell(label: '书签', value: '${snapshot.bookmarkCount} 条'),
+                const _StatDivider(),
+                _StatCell(
+                  label: '笔记',
+                  value: '${snapshot.noteCount} 条',
+                  leftInset: MoliSpace.lg,
+                ),
+                const _StatDivider(),
+                _StatCell(
+                  label: '书签',
+                  value: '${snapshot.bookmarkCount} 条',
+                  leftInset: MoliSpace.lg,
+                ),
               ],
             ),
           ),
@@ -1808,13 +1261,14 @@ class _DataNoteSection extends StatelessWidget {
       overline: 'ON THIS DEVICE',
       title: '数据说明',
       child: Padding(
-        padding: const EdgeInsets.all(MoliSpace.lg),
+        padding: const EdgeInsets.only(top: MoliSpace.xs),
         child: Text(
           '阅读统计只保存在这台设备上，不会随数据备份导出，'
           '换机或卸载后不会自动恢复。阅读时每 30 秒记账一次，'
           '切到后台的时间不计入。',
           style: MoliType.sans(
             fontSize: 13,
+            fontWeight: FontWeight.w500,
             height: 1.65,
             color: scheme.onSurfaceVariant,
           ),
@@ -1824,19 +1278,18 @@ class _DataNoteSection extends StatelessWidget {
   }
 }
 
-/// First read in flight: still placeholder blocks in the card
-/// language — no shimmer, no spinner, nothing ticking.
+/// First read in flight: quiet, flat placeholder blocks in the
+/// 1.1 language — no shimmer, no spinner, nothing ticking.
 class _LoadingPlaceholder extends StatelessWidget {
   const _LoadingPlaceholder();
 
   @override
   Widget build(BuildContext context) {
-    final semantic = MoliSemanticColors.of(context);
+    final scheme = Theme.of(context).colorScheme;
     Widget block(double height) => DecoratedBox(
       decoration: BoxDecoration(
-        color: semantic.card,
+        color: scheme.primary.withValues(alpha: 0.065),
         borderRadius: MoliRadius.mediumBorder,
-        border: Border.all(color: semantic.hairline),
       ),
       child: SizedBox(height: height),
     );
@@ -1859,7 +1312,9 @@ class _LoadingPlaceholder extends StatelessWidget {
   }
 }
 
-/// No record of any kind yet.
+/// No record of any kind yet: a flat editorial empty state in the
+/// 1.1 language. The brand mark sits in a tinted floating badge
+/// instead of the old boxed, bordered card.
 class _EmptyCard extends StatelessWidget {
   const _EmptyCard({required this.onGoShelf});
 
@@ -1868,59 +1323,74 @@ class _EmptyCard extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
-    final semantic = MoliSemanticColors.of(context);
-    return DecoratedBox(
-      decoration: BoxDecoration(
-        color: semantic.card,
-        borderRadius: MoliRadius.mediumBorder,
-        border: Border.all(color: semantic.hairline),
-        boxShadow: MoliShadow.card(Theme.of(context).brightness),
-      ),
-      child: Padding(
-        padding: const EdgeInsets.all(MoliSpace.xl),
-        child: Column(
-          children: [
-            const MoliMark(size: 64),
-            const SizedBox(height: MoliSpace.lg),
-            Semantics(
-              header: true,
-              child: Text(
-                '还没有阅读记录',
-                style: MoliType.serif(
-                  fontSize: 20,
-                  fontWeight: FontWeight.w700,
-                  color: scheme.onSurface,
+    return Column(
+      children: [
+        Divider(height: 1, thickness: 0.8, color: scheme.outlineVariant),
+        Padding(
+          padding: const EdgeInsets.symmetric(vertical: 36),
+          child: Column(
+            children: [
+              Container(
+                width: 76,
+                height: 76,
+                alignment: Alignment.center,
+                decoration: BoxDecoration(
+                  color: scheme.primary.withValues(alpha: 0.08),
+                  shape: BoxShape.circle,
+                  boxShadow: [
+                    BoxShadow(
+                      color: scheme.primary.withValues(alpha: 0.12),
+                      blurRadius: 20,
+                      offset: const Offset(0, 7),
+                    ),
+                  ],
                 ),
+                child: MoliMark(size: 44, foreground: scheme.primary),
               ),
-            ),
-            const SizedBox(height: MoliSpace.sm),
-            Text(
-              '打开一本书读一会儿，这里会记下你的每一分钟。',
-              textAlign: TextAlign.center,
-              style: MoliType.sans(
-                fontSize: 13.5,
-                height: 1.6,
-                color: scheme.onSurfaceVariant,
-              ),
-            ),
-            if (onGoShelf != null) ...[
               const SizedBox(height: MoliSpace.lg),
-              FilledButton(
-                onPressed: onGoShelf,
-                style: FilledButton.styleFrom(
-                  minimumSize: const Size(0, MoliSpace.touchTarget),
+              Semantics(
+                header: true,
+                child: Text(
+                  '还没有阅读记录',
+                  style: MoliType.serif(
+                    fontSize: 21,
+                    fontWeight: FontWeight.w700,
+                    color: scheme.onSurface,
+                  ),
                 ),
-                child: const Text('去书架'),
               ),
+              const SizedBox(height: MoliSpace.sm),
+              Text(
+                '打开一本书读一会儿，这里会记下你的每一分钟。',
+                textAlign: TextAlign.center,
+                style: MoliType.sans(
+                  fontSize: 13.5,
+                  height: 1.6,
+                  color: scheme.onSurfaceVariant,
+                ),
+              ),
+              if (onGoShelf != null) ...[
+                const SizedBox(height: MoliSpace.lg),
+                FilledButton(
+                  onPressed: onGoShelf,
+                  style: FilledButton.styleFrom(
+                    minimumSize: const Size(0, MoliSpace.touchTarget),
+                  ),
+                  child: const Text('去书架'),
+                ),
+              ],
             ],
-          ],
+          ),
         ),
-      ),
+        Divider(height: 1, thickness: 0.8, color: scheme.outlineVariant),
+      ],
     );
   }
 }
 
-/// The first read failed: one card, one retry, no fake zeros.
+/// The first read failed: one editorial error state, one retry,
+/// no fake zeros. The insights icon floats in a tinted badge with
+/// a soft primary shadow, keeping the 1.1 flat language.
 class _ErrorCard extends StatelessWidget {
   const _ErrorCard({required this.onRetry});
 
@@ -1929,165 +1399,69 @@ class _ErrorCard extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
-    final semantic = MoliSemanticColors.of(context);
-    return DecoratedBox(
-      decoration: BoxDecoration(
-        color: semantic.card,
-        borderRadius: MoliRadius.mediumBorder,
-        border: Border.all(color: semantic.hairline),
-        boxShadow: MoliShadow.card(Theme.of(context).brightness),
-      ),
-      child: Padding(
-        padding: const EdgeInsets.all(MoliSpace.xl),
-        child: Column(
-          children: [
-            Icon(
-              Icons.insights_outlined,
-              size: 36,
-              color: scheme.onSurfaceVariant,
-            ),
-            const SizedBox(height: MoliSpace.lg),
-            Semantics(
-              header: true,
-              child: Text(
-                '统计读取失败',
-                style: MoliType.serif(
-                  fontSize: 20,
-                  fontWeight: FontWeight.w700,
-                  color: scheme.onSurface,
+    return Column(
+      children: [
+        Divider(height: 1, thickness: 0.8, color: scheme.outlineVariant),
+        Padding(
+          padding: const EdgeInsets.symmetric(vertical: 36),
+          child: Column(
+            children: [
+              Container(
+                width: 72,
+                height: 72,
+                alignment: Alignment.center,
+                decoration: BoxDecoration(
+                  color: scheme.primary.withValues(alpha: 0.08),
+                  shape: BoxShape.circle,
+                  boxShadow: [
+                    BoxShadow(
+                      color: scheme.primary.withValues(alpha: 0.12),
+                      blurRadius: 20,
+                      offset: const Offset(0, 7),
+                    ),
+                  ],
+                ),
+                child: Icon(
+                  Icons.insights_outlined,
+                  size: 32,
+                  color: scheme.primary,
                 ),
               ),
-            ),
-            const SizedBox(height: MoliSpace.sm),
-            Text(
-              '刚才没能读到本机记录，数据还在，稍后再试。',
-              textAlign: TextAlign.center,
-              style: MoliType.sans(
-                fontSize: 13.5,
-                height: 1.6,
-                color: scheme.onSurfaceVariant,
-              ),
-            ),
-            const SizedBox(height: MoliSpace.lg),
-            FilledButton(
-              onPressed: onRetry,
-              style: FilledButton.styleFrom(
-                minimumSize: const Size(0, MoliSpace.touchTarget),
-              ),
-              child: const Text('重试'),
-            ),
-          ],
-        ),
-      ),
-    );
-  }
-}
-
-class _AvatarChoice extends StatelessWidget {
-  const _AvatarChoice({
-    super.key,
-    required this.style,
-    required this.selected,
-    required this.onTap,
-  });
-
-  final ({IconData icon, Color background, Color foreground}) style;
-  final bool selected;
-  final VoidCallback onTap;
-
-  @override
-  Widget build(BuildContext context) {
-    final scheme = Theme.of(context).colorScheme;
-    return Semantics(
-      button: true,
-      selected: selected,
-      label: '头像',
-      child: InkWell(
-        customBorder: const CircleBorder(),
-        onTap: onTap,
-        child: Container(
-          padding: const EdgeInsets.all(3),
-          decoration: BoxDecoration(
-            shape: BoxShape.circle,
-            border: Border.all(
-              color: selected ? scheme.primary : Colors.transparent,
-              width: 2.5,
-            ),
-          ),
-          child: Container(
-            width: 40,
-            height: 40,
-            alignment: Alignment.center,
-            decoration: BoxDecoration(
-              color: style.background,
-              shape: BoxShape.circle,
-            ),
-            child: Icon(style.icon, size: 21, color: style.foreground),
-          ),
-        ),
-      ),
-    );
-  }
-}
-
-class _GalleryAvatarChoice extends StatelessWidget {
-  const _GalleryAvatarChoice({
-    super.key,
-    required this.imageBytes,
-    required this.selected,
-    required this.onTap,
-  });
-
-  final Uint8List? imageBytes;
-  final bool selected;
-  final VoidCallback onTap;
-
-  @override
-  Widget build(BuildContext context) {
-    final scheme = Theme.of(context).colorScheme;
-    final bytes = imageBytes;
-    return Semantics(
-      button: true,
-      selected: selected,
-      label: '从相册选择头像',
-      child: InkWell(
-        key: const ValueKey('stats-avatar-gallery-pick'),
-        customBorder: const CircleBorder(),
-        onTap: onTap,
-        child: Container(
-          padding: const EdgeInsets.all(3),
-          decoration: BoxDecoration(
-            shape: BoxShape.circle,
-            border: Border.all(
-              color: selected ? scheme.primary : Colors.transparent,
-              width: 2.5,
-            ),
-          ),
-          child: Container(
-            width: 40,
-            height: 40,
-            alignment: Alignment.center,
-            clipBehavior: Clip.antiAlias,
-            decoration: BoxDecoration(
-              color: scheme.primaryContainer,
-              shape: BoxShape.circle,
-            ),
-            child: bytes == null
-                ? Icon(
-                    Icons.add_photo_alternate_outlined,
-                    size: 21,
-                    color: scheme.onPrimaryContainer,
-                  )
-                : Image.memory(
-                    bytes,
-                    width: 40,
-                    height: 40,
-                    fit: BoxFit.cover,
-                    gaplessPlayback: true,
+              const SizedBox(height: MoliSpace.lg),
+              Semantics(
+                header: true,
+                child: Text(
+                  '统计读取失败',
+                  style: MoliType.serif(
+                    fontSize: 21,
+                    fontWeight: FontWeight.w700,
+                    color: scheme.onSurface,
                   ),
+                ),
+              ),
+              const SizedBox(height: MoliSpace.sm),
+              Text(
+                '刚才没能读到本机记录，数据还在，稍后再试。',
+                textAlign: TextAlign.center,
+                style: MoliType.sans(
+                  fontSize: 13.5,
+                  height: 1.6,
+                  color: scheme.onSurfaceVariant,
+                ),
+              ),
+              const SizedBox(height: MoliSpace.lg),
+              FilledButton(
+                onPressed: onRetry,
+                style: FilledButton.styleFrom(
+                  minimumSize: const Size(0, MoliSpace.touchTarget),
+                ),
+                child: const Text('重试'),
+              ),
+            ],
           ),
         ),
-      ),
+        Divider(height: 1, thickness: 0.8, color: scheme.outlineVariant),
+      ],
     );
   }
 }

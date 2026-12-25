@@ -449,8 +449,8 @@ void main() {
     });
   });
 
-  group('引用失败降级复制（能用优先）', () {
-    test('non-seekable EPUB copies into app storage and imports', () async {
+  group('引用失败不降级为应用私有副本', () {
+    test('non-seekable EPUB is refused without creating a copy', () async {
       final epubFile = await writeEpub('引用之书.epub');
       const uri = 'content://cloud/book1';
       access.register(uri, epubFile);
@@ -460,20 +460,11 @@ void main() {
         displayName: '引用之书.epub',
         booksDirectory: booksDir,
       );
-      expect(outcome.isSuccess, isTrue, reason: outcome.message);
-      expect(outcome.message, contains('已复制到应用内存储'));
-      final book = await repo.getBook(outcome.bookId!);
-      expect(book!.sourcePath, startsWith(booksDir.path));
-      expect(await File(book.sourcePath!).exists(), isTrue);
-      expect(book.sourceBytes, await epubFile.length());
-      // Second attempt: duplicate, no second copy left behind.
-      final again = await service.importReferencedBook(
-        uri: uri,
-        displayName: '引用之书.epub',
-        booksDirectory: booksDir,
-      );
-      expect(again.status, ImportStatus.duplicate);
-      expect(await booksDir.list().length, 1);
+      expect(outcome.isSuccess, isFalse);
+      expect(outcome.failureKind, BookImportFailureKind.unreadable);
+      expect(outcome.message, contains('保存到本地存储'));
+      expect(await booksDir.list().length, 0);
+      expect(await repo.listShelf(), isEmpty);
     });
 
     test('non-seekable without booksDirectory keeps clear refusal', () async {
@@ -507,7 +498,7 @@ void main() {
     });
 
     test(
-      'broken referenced book heals via fallback copy, progress kept',
+      'broken referenced book refuses private-copy fallback, progress kept',
       () async {
         final epubFile = await writeEpub('引用之书.epub');
         const uri = 'content://docs/book1';
@@ -542,12 +533,12 @@ void main() {
           displayName: 'moved.epub',
           booksDirectory: booksDir,
         );
-        expect(healed.isSuccess, isTrue, reason: healed.message);
-        expect(healed.bookId, bookId);
+        expect(healed.isSuccess, isFalse);
+        expect(healed.failureKind, BookImportFailureKind.unreadable);
         final book = await repo.getBook(bookId);
-        expect(book!.sourcePath, startsWith(booksDir.path));
-        expect(await File(book.sourcePath!).exists(), isTrue);
-        expect(await service.brokenReasonOf(book), isNull);
+        expect(book!.sourcePath, uri);
+        expect(await booksDir.list().length, 0);
+        expect(await service.brokenReasonOf(book), isNotNull);
         final progress = await repo.getProgress(bookId);
         expect(progress!.chapterIndex, 1);
         expect(progress.charOffset, 3);
@@ -571,37 +562,37 @@ void main() {
     expect(await txtFile.exists(), isTrue);
   });
 
-  test(
-    'rebind from non-seekable provider heals via app-storage copy',
-    () async {
-      final epubFile = await writeEpub('引用之书.epub');
-      const uri = 'content://docs/book1';
-      access.register(uri, epubFile);
-      final first = await service.importReferencedBook(
-        uri: uri,
-        displayName: '引用之书.epub',
-        booksDirectory: booksDir,
-      );
-      expect(first.isSuccess, isTrue, reason: first.message);
-      final originalBytes = await epubFile.readAsBytes();
-      await epubFile.delete();
-      final moved = File('${tempDir.path}/moved.epub');
-      await moved.writeAsBytes(originalBytes);
-      const newUri = 'content://cloud/moved';
-      access.register(newUri, moved);
-      access.seekable = false;
-      final healed = await service.rebindBookSource(
-        bookId: first.bookId!,
-        uri: newUri,
-        displayName: 'moved.epub',
-        booksDirectory: booksDir,
-      );
-      expect(healed.isSuccess, isTrue, reason: healed.message);
-      final book = await repo.getBook(first.bookId!);
-      expect(book!.sourcePath, startsWith(booksDir.path));
-      expect(await service.brokenReasonOf(book), isNull);
-    },
-  );
+  test('rebind from non-seekable provider refuses app-storage copy', () async {
+    final epubFile = await writeEpub('引用之书.epub');
+    const uri = 'content://docs/book1';
+    access.register(uri, epubFile);
+    final first = await service.importReferencedBook(
+      uri: uri,
+      displayName: '引用之书.epub',
+      booksDirectory: booksDir,
+    );
+    expect(first.isSuccess, isTrue, reason: first.message);
+    final originalBytes = await epubFile.readAsBytes();
+    await epubFile.delete();
+    final moved = File('${tempDir.path}/moved.epub');
+    await moved.writeAsBytes(originalBytes);
+    const newUri = 'content://cloud/moved';
+    access.register(newUri, moved);
+    access.seekable = false;
+    final healed = await service.rebindBookSource(
+      bookId: first.bookId!,
+      uri: newUri,
+      displayName: 'moved.epub',
+      booksDirectory: booksDir,
+    );
+    expect(healed.isSuccess, isFalse);
+    expect(healed.failureKind, BookImportFailureKind.unreadable);
+    expect(healed.message, contains('不支持按章读取'));
+    final book = await repo.getBook(first.bookId!);
+    expect(book!.sourcePath, uri);
+    expect(await booksDir.list().length, 0);
+    expect(await service.brokenReasonOf(book), isNotNull);
+  });
 
   group('大 EPUB 路径与上限', () {
     test('231MB fits single/batch ceilings and takes the lazy path', () {

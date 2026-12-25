@@ -18,33 +18,17 @@ void main() {
   });
   tearDown(() async => db.close());
 
-  testWidgets('settings surfaces legacy copy with rebind entry', (
+  testWidgets('settings no longer offers an app-copy release entry', (
     tester,
   ) async {
-    String? rebound;
     await tester.pumpWidget(
       MaterialApp(
-        home: Scaffold(
-          body: SettingsScreen(
-            repository: repo,
-            legacyCopies: const [
-              (bookId: 'b1', title: '旧书', path: '/x.epub', bytes: 2097152),
-            ],
-            onRebind: (id) async {
-              rebound = id;
-              return null;
-            },
-          ),
-        ),
+        home: Scaffold(body: SettingsScreen(repository: repo)),
       ),
     );
-    expect(find.textContaining('释放旧版副本空间：旧书'), findsOneWidget);
-    expect(find.textContaining('2.0 MB'), findsOneWidget);
-    await tester.ensureVisible(find.textContaining('释放旧版副本空间'));
-    await tester.pumpAndSettle();
-    await tester.tap(find.textContaining('释放旧版副本空间'));
-    await tester.pump();
-    expect(rebound, 'b1');
+    await tester.pump(const Duration(milliseconds: 300));
+    expect(find.textContaining('释放旧版副本空间'), findsNothing);
+    expect(find.textContaining('释放副本'), findsNothing);
     await tester.pump(const Duration(milliseconds: 1300));
   });
 

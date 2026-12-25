@@ -33,26 +33,21 @@ import java.util.UUID
 import java.util.concurrent.Executors
 
 /**
- * Storage Access Framework bridge (1.1.0 import consent).
+ * Storage Access Framework bridge.
  *
- * Every import source — in-app pick (ACTION_OPEN_DOCUMENT), a
- * VIEW/SEND share and the "replace unreadable source" picker — goes
- * through ONE flow: this activity only validates the URIs and hands
- * them to Dart as pending candidates (no copy, no persistable grant).
- * Dart then explains the choice to the user:
- *  - "reference the original": takePersistable(uri) and import by URI.
- *    Only EPUB is truly referenced (read chapter-by-chapter from the
- *    user's file, no copy); TXT / Markdown / MOBI / AZW3 are parsed
- *    into SQLite and keep no copy either, so they need no long-lived
- *    grant;
- *  - "copy one": copyUriToTemp(uri) is imported from an app-private
- *    copy (EPUB keeps that copy; other formats parse it away);
- *  - "cancel": nothing is read or stored.
- * A candidate that already has a persisted grant (persistable=true)
- * is imported directly without asking again.
+ * In-app picks are validated and handed to Dart as pending candidates.
+ * Dart takes the persistable grant and either imports by reference or
+ * reports that the chosen location cannot be retained. It never makes
+ * an app-private fallback copy.
  *
- * The old ACTION_CREATE_DOCUMENT save round-trip (queueIncomingSaves /
- * startNextSave / onSaveResult) was unreachable and has been removed.
+ * Files opened/shared from another app have only a transient sender
+ * grant. They ALWAYS go through ACTION_CREATE_DOCUMENT first: the user
+ * picks where to save their own copy, the source is streamed there,
+ * and only that saved document (with its persistable read grant) is
+ * delivered for import. Cancelling or failing the save imports
+ * nothing. The saved document lives in the user's chosen location;
+ * the app never silently copies the incoming file into private
+ * storage.
  *
  * Limits: at most [maxPickCount] files per pick/share, at most
  * [maxFileBytes] per file and [maxBatchBytes] per batch. Picks are
@@ -61,20 +56,31 @@ import java.util.concurrent.Executors
  *
  * The native_files channel also serves referenced documents for Dart:
  * checkUri / sha256Uri / sha256UriWithSize / openFd / closeFd /
- * releasePersistable / takePersistable / copyUriToTemp (the copy the
- * user chose, or the copy fallback when a document cannot be read in
- * place).
+ * releasePersistable / takePersistable / copyUriToTemp. Dart still
+ * uses copyToTemp only as a short-lived parsing file for eager
+ * formats, and must always delete it after parsing.
  */
 class MainActivity : FlutterActivity() {
     private val channelName = "com.moli.reader/native_files"
     private val pickRequest = 41371
-    private val incomingPickRequest = 41374
+    private val saveRequest = 41372
+    private val folderAccessRequest = 41376
+    private val folderAccessPrefs = "moli_folder_access"
+    private val folderAccessUriKey = "tree_uri"
+
+    private data class PendingSave(
+        val uri: Uri,
+        val displayName: String,
+        val mimeType: String
+    )
 
     // Fds handed to Dart by openFd, kept alive here until closeFd.
     private val openFds = HashMap<Int, ParcelFileDescriptor>()
     private val io = Executors.newSingleThreadExecutor()
 
     private var incomingChannel: MethodChannel? = null
+    private var saveChannel: MethodChannel? = null
+    private var pendingFolderAccessResult: MethodChannel.Result? = null
 
     // Reader channel (1.0.9): volume-key page turns + keep screen
     // on, enabled by Dart only while the reader is visible.
@@ -107,7 +113,12 @@ class MainActivity : FlutterActivity() {
         // Dart pickBooks() Future hanging forever (1.0.11).
         private var pendingResult: MethodChannel.Result? = null
         private var pendingResultEngine: FlutterEngine? = null
-        private var awaitingIncomingPick = false
+        // The save dialog outlives an Activity recreation just like the
+        // system picker. Keep its queue/active item process-static so a
+        // recreated Activity still receives the result and continues
+        // with the remaining files.
+        private val saveQueue = ArrayDeque<PendingSave>()
+        private var activeSave: PendingSave? = null
 
         private const val TAG = "MoliImport"
         private const val maxPickCount = 50
@@ -340,6 +351,21 @@ class MainActivity : FlutterActivity() {
                 requestPermissions(required.toTypedArray(), startupPermissionRequest)
             }
         }
+        // Folder grant gate (all supported Android versions): the final welcome button asks
+        // for one user-chosen folder through ACTION_OPEN_DOCUMENT_TREE.
+        // The tree URI is persisted in SharedPreferences, and the saved
+        // grant is rechecked on every launch so a revoked grant sends the
+        // reader back to the welcome gate instead of opening the shelf.
+        MethodChannel(
+            flutterEngine.dartExecutor.binaryMessenger,
+            "com.moli.reader/folder_access"
+        ).setMethodCallHandler { call, result ->
+            when (call.method) {
+                "hasAccess" -> result.success(hasFolderAccess())
+                "request" -> requestFolderAccess(result)
+                else -> result.notImplemented()
+            }
+        }
         // System TTS bridge: playback and lock-screen controls live in a
         // foreground service, so audio keeps going with the screen off.
         MethodChannel(
@@ -483,6 +509,10 @@ class MainActivity : FlutterActivity() {
                 }
             }
         }
+        saveChannel = MethodChannel(
+            flutterEngine.dartExecutor.binaryMessenger,
+            "com.moli.reader/incoming_save"
+        )
         handleIncomingIntent(intent)
         // Offline dictionary: hand the selected word to the system
         // dictionary app via ACTION_DEFINE. Returns false when no app
@@ -937,7 +967,8 @@ class MainActivity : FlutterActivity() {
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         when (requestCode) {
             pickRequest -> onPickResult(resultCode, data)
-            incomingPickRequest -> onIncomingReplacePickResult(resultCode, data)
+            saveRequest -> onSaveResult(resultCode, data)
+            folderAccessRequest -> onFolderAccessResult(resultCode, data)
             else -> super.onActivityResult(requestCode, resultCode, data)
         }
     }
@@ -1267,7 +1298,7 @@ class MainActivity : FlutterActivity() {
                 uri,
                 Intent.FLAG_GRANT_READ_URI_PERMISSION
             )
-            true
+            hasPersistable(uri)
         } catch (error: Exception) {
             Log.w(TAG, "takePersistable refused", error)
             false
@@ -1283,6 +1314,110 @@ class MainActivity : FlutterActivity() {
             Log.w(TAG, "hasPersistable query failed", error)
             false
         }
+    }
+
+    /**
+     * Whether the folder grant required before entering the shelf is
+     * still usable. Every supported Android version uses a persisted
+     * SAF tree URI and checks the live persisted grants, so revocation
+     * in system settings is noticed on the next launch. Using SAF on
+     * older releases too avoids treating a deprecated broad storage
+     * permission as consent to a user-chosen folder.
+     */
+    private fun hasFolderAccess(): Boolean {
+        val saved = getSharedPreferences(folderAccessPrefs, Context.MODE_PRIVATE)
+            .getString(folderAccessUriKey, null)
+            ?: return false
+        val uri = try {
+            Uri.parse(saved)
+        } catch (error: Exception) {
+            Log.w(TAG, "saved folder URI unreadable", error)
+            return false
+        }
+        return try {
+            contentResolver.persistedUriPermissions.any {
+                it.uri == uri && it.isReadPermission && it.isWritePermission
+            }
+        } catch (error: Exception) {
+            Log.w(TAG, "folder grant query failed", error)
+            false
+        }
+    }
+
+    /** Opens the system folder picker if the saved grant is missing/revoked. */
+    private fun requestFolderAccess(result: MethodChannel.Result) {
+        if (hasFolderAccess()) {
+            result.success(true)
+            return
+        }
+        if (pendingFolderAccessResult != null) {
+            result.error(
+                "folder_request_in_progress",
+                "已经有一个文件夹授权窗口正在进行",
+                null
+            )
+            return
+        }
+        pendingFolderAccessResult = result
+        val intent = Intent(Intent.ACTION_OPEN_DOCUMENT_TREE).apply {
+            addFlags(
+                Intent.FLAG_GRANT_READ_URI_PERMISSION or
+                    Intent.FLAG_GRANT_WRITE_URI_PERMISSION or
+                    Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION or
+                    Intent.FLAG_GRANT_PREFIX_URI_PERMISSION
+            )
+        }
+        try {
+            @Suppress("DEPRECATION")
+            startActivityForResult(intent, folderAccessRequest)
+        } catch (error: Exception) {
+            pendingFolderAccessResult = null
+            Log.w(TAG, "folder picker launch failed", error)
+            result.error("folder_picker_unavailable", "无法打开文件夹选择器", null)
+        }
+    }
+
+    /**
+     * Persists the user's tree grant. A cancelled/failed picker, a
+     * provider that refuses persistable access, or a grant missing read
+     * or write access all return false so Dart stays on the welcome page.
+     */
+    private fun onFolderAccessResult(resultCode: Int, data: Intent?) {
+        val result = pendingFolderAccessResult
+        pendingFolderAccessResult = null
+        val uri = data?.data
+        if (resultCode != Activity.RESULT_OK || uri == null) {
+            result?.success(false)
+            return
+        }
+        try {
+            contentResolver.takePersistableUriPermission(
+                uri,
+                Intent.FLAG_GRANT_READ_URI_PERMISSION or
+                    Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+            )
+        } catch (error: Exception) {
+            Log.w(TAG, "folder persistable grant refused", error)
+            result?.success(false)
+            return
+        }
+        val retained = try {
+            contentResolver.persistedUriPermissions.any {
+                it.uri == uri && it.isReadPermission && it.isWritePermission
+            }
+        } catch (error: Exception) {
+            Log.w(TAG, "folder persistable grant verification failed", error)
+            false
+        }
+        if (!retained) {
+            result?.success(false)
+            return
+        }
+        getSharedPreferences(folderAccessPrefs, Context.MODE_PRIVATE)
+            .edit()
+            .putString(folderAccessUriKey, uri.toString())
+            .apply()
+        result?.success(true)
     }
 
     /** Existence/readability/size of a referenced document. */
@@ -1495,6 +1630,149 @@ class MainActivity : FlutterActivity() {
         runOnUiThread { Toast.makeText(this, message, Toast.LENGTH_LONG).show() }
     }
 
+    /** The MIME offered to ACTION_CREATE_DOCUMENT for a supported book. */
+    private fun mimeForBookFileName(name: String): String {
+        val lower = name.lowercase()
+        return when {
+            lower.endsWith(".epub") -> "application/epub+zip"
+            lower.endsWith(".txt") -> "text/plain"
+            lower.endsWith(".md") || lower.endsWith(".markdown") ||
+                lower.endsWith(".mdown") || lower.endsWith(".mkd") -> "text/markdown"
+            lower.endsWith(".azw3") -> "application/vnd.amazon.mobi8-ebook"
+            lower.endsWith(".mobi") || lower.endsWith(".azw") ->
+                "application/x-mobipocket-ebook"
+            else -> "application/octet-stream"
+        }
+    }
+
+    private fun reportSaveEvent(kind: String, name: String, message: String? = null) {
+        runOnUiThread {
+            saveChannel?.invokeMethod(
+                "saveEvent",
+                mapOf(
+                    "kind" to kind,
+                    "name" to name,
+                    "message" to message
+                )
+            )
+        }
+    }
+
+    /**
+     * Saves each validated third-party source into a document the USER
+     * chooses, one at a time. No private fallback copy is made: if the
+     * user cancels the save, nothing is imported.
+     */
+    private fun startNextSave() {
+        if (activeSave != null) return
+        val save = saveQueue.removeFirstOrNull() ?: return
+        activeSave = save
+        toast("请选择「${save.displayName}」的保存位置，保存后会自动导入")
+        val intent = Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
+            addCategory(Intent.CATEGORY_OPENABLE)
+            type = save.mimeType
+            putExtra(Intent.EXTRA_TITLE, save.displayName)
+            addFlags(
+                Intent.FLAG_GRANT_READ_URI_PERMISSION or
+                    Intent.FLAG_GRANT_WRITE_URI_PERMISSION or
+                    Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION
+            )
+        }
+        try {
+            @Suppress("DEPRECATION")
+            startActivityForResult(intent, saveRequest)
+        } catch (error: Exception) {
+            Log.w(TAG, "save-as picker launch failed", error)
+            activeSave = null
+            toast("无法打开保存位置选择器，请从书架手动导入")
+            reportSaveEvent("failed", save.displayName, "无法打开保存位置选择器")
+            startNextSave()
+        }
+    }
+
+    /**
+     * Receives the user's chosen destination, writes the source there
+     * with a hard cap, takes a persistable READ grant for THAT document,
+     * and only then queues it for import. Cancelled or ungrantable
+     * destinations never reach Dart's import list.
+     */
+    private fun onSaveResult(resultCode: Int, data: Intent?) {
+        val save = activeSave ?: return
+        activeSave = null
+        val destination = data?.data
+        if (resultCode != Activity.RESULT_OK || destination == null) {
+            toast("已取消保存「${save.displayName}」，未导入")
+            reportSaveEvent("cancelled", save.displayName)
+            startNextSave()
+            return
+        }
+        io.execute {
+            try {
+                var total = 0L
+                val input = contentResolver.openInputStream(save.uri)
+                    ?: throw IllegalStateException("无法读取来源文件")
+                input.use { source ->
+                    val output = contentResolver.openOutputStream(destination, "wt")
+                        ?: throw IllegalStateException("无法打开保存位置")
+                    output.use { target ->
+                        val buffer = ByteArray(256 * 1024)
+                        while (true) {
+                            val read = source.read(buffer)
+                            if (read < 0) break
+                            total += read
+                            if (total > maxFileBytes) {
+                                throw IllegalStateException(
+                                    "文件太大了（超过 ${maxFileBytes / (1024 * 1024)} MB），请换一个不超过上限的文件"
+                                )
+                            }
+                            target.write(buffer, 0, read)
+                        }
+                    }
+                }
+                if (total <= 0L) throw IllegalStateException("来源文件为空或无法读取")
+                if (!takePersistable(destination)) {
+                    val message =
+                        "已保存「${save.displayName}」，但该位置无法长期授权，未导入；请保存到本地存储文件夹后重试"
+                    Log.w(TAG, "save-as destination has no persistable read grant")
+                    toast(message)
+                    reportSaveEvent("failed", save.displayName, message)
+                    return@execute
+                }
+                val isEpub = save.displayName.lowercase().endsWith(".epub")
+                toast("已保存「${save.displayName}」，正在导入")
+                reportSaveEvent("saved", save.displayName)
+                deliverIncoming(
+                    listOf(
+                        mapOf(
+                            "path" to "",
+                            "uri" to destination.toString(),
+                            "persistable" to true,
+                            "pending" to false,
+                            "referenceable" to isEpub,
+                            "name" to save.displayName,
+                            "size" to total
+                        )
+                    )
+                )
+            } catch (error: Exception) {
+                Log.w(TAG, "save-as copy failed", error)
+                // ACTION_CREATE_DOCUMENT created this destination for the
+                // save; do not leave a truncated book behind.
+                try {
+                    contentResolver.delete(destination, null, null)
+                } catch (cleanupError: Exception) {
+                    Log.w(TAG, "save-as partial destination cleanup failed", cleanupError)
+                }
+                val detail = error.message?.takeIf { it.isNotBlank() } ?: "请更换位置后重试"
+                val message = "保存「${save.displayName}」失败：$detail"
+                toast(message)
+                reportSaveEvent("failed", save.displayName, message)
+            } finally {
+                runOnUiThread { startNextSave() }
+            }
+        }
+    }
+
     /** VIEW / SEND / SEND_MULTIPLE entry point (cold and hot start). */
     private fun handleIncomingIntent(intent: Intent?) {
         if (intent == null) return
@@ -1550,34 +1828,33 @@ class MainActivity : FlutterActivity() {
         if (contentUris.size > maxPickCount) {
             toast("一次最多导入 $maxPickCount 本书，已只处理前 $maxPickCount 本")
         }
-        // A share/open intent already carries the document the user
-        // picked. 1.1.0: do NOT copy and do NOT take a persistable
-        // grant here — hand the URIs to Dart as pending candidates and
-        // let the user choose "reference the original" or "copy one"
-        // (same consent flow as the in-app picker).
+        // VIEW / SEND grants are transient. Validate the sources, then
+        // make the user save every accepted book with ACTION_CREATE_DOCUMENT
+        // before any import. Dart receives only the saved document.
         val sources = contentUris.take(maxPickCount)
         prepareImportCandidates(
             sources,
             fallbackMime = sharedMime,
             onError = { message ->
-                runOnUiThread {
-                    toast(message)
-                }
+                runOnUiThread { toast(message) }
             },
             onDone = { picked, failures ->
-                if (picked.isNotEmpty()) deliverIncoming(picked)
+                val pendingSaves = picked.mapNotNull { entry ->
+                    val uri = entry["uri"] as? String ?: return@mapNotNull null
+                    val name = entry["name"] as? String ?: return@mapNotNull null
+                    PendingSave(
+                        uri = Uri.parse(uri),
+                        displayName = name,
+                        mimeType = mimeForBookFileName(name)
+                    )
+                }
                 runOnUiThread {
-                    if (picked.isEmpty() && failures.isNotEmpty()) {
-                        // Some third-party FileProviders forget to attach
-                        // FLAG_GRANT_READ_URI_PERMISSION. No app can bypass
-                        // that refusal; ask the system picker for a fresh
-                        // readable grant instead of failing outright.
-                        launchIncomingReplacePicker("来源应用未授予读取权限，请从系统选择器选中该书")
-                    } else {
-                        failures.firstOrNull()?.let {
-                            toast(it["error"] as? String ?: "所选文件无法导入")
-                        }
+                    failures.firstOrNull()?.let {
+                        toast(it["error"] as? String ?: "所选文件无法导入")
                     }
+                    if (pendingSaves.isEmpty()) return@runOnUiThread
+                    saveQueue.addAll(pendingSaves)
+                    startNextSave()
                 }
             }
         )
@@ -1590,72 +1867,6 @@ class MainActivity : FlutterActivity() {
     } catch (error: Exception) {
         Log.w(TAG, "incoming source is not readable", error)
         false
-    }
-
-    private fun launchIncomingReplacePicker(message: String? = null) {
-        if (awaitingIncomingPick) return
-        awaitingIncomingPick = true
-        message?.let(::toast)
-        val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
-            addCategory(Intent.CATEGORY_OPENABLE)
-            type = "*/*"
-            putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
-            addFlags(
-                Intent.FLAG_GRANT_READ_URI_PERMISSION or
-                    Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION
-            )
-        }
-        try {
-            @Suppress("DEPRECATION")
-            startActivityForResult(intent, incomingPickRequest)
-        } catch (error: Exception) {
-            awaitingIncomingPick = false
-            Log.w(TAG, "fallback picker launch failed", error)
-            toast("无法打开系统文件选择器，请从书架手动导入")
-        }
-    }
-
-    private fun onIncomingReplacePickResult(resultCode: Int, data: Intent?) {
-        awaitingIncomingPick = false
-        if (resultCode != Activity.RESULT_OK || data == null) {
-            toast("已取消导入")
-            return
-        }
-        val uris = ArrayList<Uri>()
-        val clip = data.clipData
-        if (clip != null) {
-            for (index in 0 until clip.itemCount) {
-                clip.getItemAt(index).uri?.let { uris.add(it) }
-            }
-        } else {
-            data.data?.let { uris.add(it) }
-        }
-        if (uris.isEmpty()) {
-            toast("没有选择可导入的文件")
-            return
-        }
-        val selected = uris.take(maxPickCount)
-        if (uris.size > maxPickCount) {
-            toast("一次最多导入 $maxPickCount 本书，已只处理前 $maxPickCount 本")
-        }
-        prepareImportCandidates(
-            selected,
-            onError = { message ->
-                runOnUiThread {
-                    toast(message)
-                }
-            },
-            onDone = { picked, failures ->
-                deliverIncoming(picked)
-                runOnUiThread {
-                    if (failures.isNotEmpty() && picked.isEmpty()) {
-                        failures.firstOrNull()?.let {
-                            toast(it["error"] as? String ?: "所选文件无法导入")
-                        }
-                    }
-                }
-            }
-        )
     }
 
     /**

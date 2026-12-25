@@ -513,8 +513,6 @@ class _LibraryScreenState extends State<LibraryScreen> {
               active: _tab == 3,
               repository: controller.repository,
               onDataChanged: () => controller.reload(),
-              legacyCopies: controller.legacyKeptEpubCopies,
-              onRebind: controller.rebindBookSource,
             ),
           ),
         ],

@@ -1,20 +1,15 @@
 import 'package:flutter/services.dart';
 
-/// Events from the native third-party save flow (1.0.5).
+/// Events from the mandatory save-first flow for third-party VIEW / SEND.
 ///
-/// Legacy: since 1.1.0 the Android side no longer starts
-/// ACTION_CREATE_DOCUMENT (that path bypassed the import permission
-/// prompt and was removed). The channel and listener stay so existing
-/// screen wiring keeps compiling; no events are emitted any more.
-///
-/// When a file opened/shared from another app cannot be copied into
-/// private storage directly (the provider refuses, the grant is gone),
-/// MainActivity pops the system save dialog (SAF ACTION_CREATE_DOCUMENT)
-/// so the user picks where a copy goes; on success the saved copy is
-/// fed back through the normal pending-incoming import queue, so the
-/// book imports automatically with no further steps. Cancellation and
-/// failure are toasted natively and also reported here for any UI that
-/// wants to react (library screen wiring).
+/// MainActivity opens the system save dialog (SAF ACTION_CREATE_DOCUMENT)
+/// before importing a book opened by another app. The user chooses the
+/// destination in their own storage; immediately after saving, persisted
+/// read access is taken for that document and the saved file is handed
+/// to the normal referenced-document importer. Nothing is copied into an
+/// app-private library. Cancellation, failed writes, and a location that
+/// cannot be authorized for long-term reading are reported here and in
+/// the native UI; none of those outcomes imports a book.
 enum IncomingSaveEventKind { saved, cancelled, failed }
 
 class IncomingSaveEvent {

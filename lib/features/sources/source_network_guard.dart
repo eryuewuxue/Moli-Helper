@@ -3,7 +3,9 @@ import 'dart:io';
 
 /// Resolves a hostname to the addresses used for one outbound connection.
 /// Tests can inject a deterministic resolver instead of relying on the network.
-typedef SourceHostResolver = Future<List<InternetAddress>> Function(String host);
+typedef SourceHostResolver = Future<List<InternetAddress>> Function(
+  String host,
+);
 
 /// Opens the TCP connection to an already validated address. Tests can inject a
 /// connector that forwards that address to a loopback fixture; production uses
@@ -30,6 +32,13 @@ class SourceNetworkBlocked implements Exception {
 /// point a socket is actually created. Name resolution and connection happen
 /// in the same operation: the socket is opened to the validated address, not
 /// to a second DNS lookup of the hostname (DNS-rebinding resistant).
+///
+/// Some Android proxy/VPN apps (for example Clash/Mihomo with Fake-IP enabled)
+/// answer DNS queries from a userspace IPv4 pool in 198.18.0.0/15 and route
+/// that address through the tunnel. Such an answer is accepted only when it
+/// came from resolving a hostname. IP-literal URLs still use the strict
+/// [isPublicAddress] policy, so `http://198.18.0.1/` and all loopback/private
+/// literals remain blocked.
 class SourceNetworkGuard {
   SourceNetworkGuard({SourceHostResolver? resolver, SourceConnector? connector})
     : _resolver = resolver ?? _systemResolver,
@@ -81,12 +90,23 @@ class SourceNetworkGuard {
     }
 
     InternetAddress? target;
+    InternetAddress? fakeIpTarget;
     for (final address in addresses) {
       if (isPublicAddress(address)) {
+        // A real publicly routable answer always wins over a proxy Fake-IP,
+        // regardless of the order in which the resolver returned them.
         target = address;
         break;
       }
+      // The `literal == null` test is essential: an IP-literal URL never
+      // qualifies for this DNS-only exception.
+      if (literal == null &&
+          fakeIpTarget == null &&
+          _isFakeIpAddress(address)) {
+        fakeIpTarget = address;
+      }
     }
+    target ??= fakeIpTarget;
     if (target == null) {
       throw SourceNetworkBlocked('出于安全考虑，不能访问本机、内网或保留地址');
     }
@@ -124,23 +144,36 @@ class SourceNetworkGuard {
         },
       ),
     );
-    return ConnectionTask.fromSocket<Socket>(
-      secureCompleter.future,
-      () {
-        cancelled = true;
-        task.cancel();
-      },
-    );
+    return ConnectionTask.fromSocket<Socket>(secureCompleter.future, () {
+      cancelled = true;
+      task.cancel();
+    });
   }
 
   /// Whether [address] is a normal, globally routable unicast destination.
-  /// Everything loopback, private, link-local, multicast, documentation or
-  /// otherwise reserved is rejected (fail closed).
+  /// Everything loopback, private, link-local, multicast, documentation,
+  /// benchmarking (including the 198.18.0.0/15 range used by proxy Fake-IP
+  /// implementations) or otherwise reserved is rejected (fail closed).
+  ///
+  /// This is the strict literal/direct classification. DNS answers for a
+  /// non-literal hostname may additionally use a Fake-IP address as described
+  /// on [SourceNetworkGuard]; accepting that answer never changes this result.
   static bool isPublicAddress(InternetAddress address) {
     final bytes = address.rawAddress;
     if (bytes.length == 4) return !_isForbiddenV4(bytes);
     if (bytes.length == 16) return !_isForbiddenV6(bytes);
     return false;
+  }
+
+  /// The Fake-IP pool used by common proxy/VPN apps. This helper is only
+  /// consulted for DNS answers of a hostname, never for an IP-literal URL or
+  /// for IPv6 forms embedding the same IPv4 range.
+  static bool _isFakeIpAddress(InternetAddress address) {
+    final bytes = address.rawAddress;
+    if (bytes.length != 4) return false;
+    final value =
+        (bytes[0] << 24) | (bytes[1] << 16) | (bytes[2] << 8) | bytes[3];
+    return _inV4Cidr(value, 0xc6120000, 15);
   }
 
   static bool _inV4Cidr(int value, int network, int bits) {
@@ -201,7 +234,11 @@ class SourceNetworkGuard {
     }
     // ::ffff:0:0:0/96 IPv4-translatable addresses (RFC 6052) are not globally
     // routable IPv6 unicast addresses and must not reach a local translator.
-    if (_allZero(b, 0, 8) && b[8] == 0xff && b[9] == 0xff && b[10] == 0 && b[11] == 0) {
+    if (_allZero(b, 0, 8) &&
+        b[8] == 0xff &&
+        b[9] == 0xff &&
+        b[10] == 0 &&
+        b[11] == 0) {
       return true;
     }
     // 64:ff9b::/96 well-known NAT64 prefix: judge the embedded IPv4.
