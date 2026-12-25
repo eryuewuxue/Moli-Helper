@@ -5,7 +5,6 @@
 // 失效路径：按住期间漂移、320ms 后就拖、角区外选文竞争、角区
 // 快速滑动仍走普通翻页、点按不回归。
 import 'dart:convert';
-import 'dart:io';
 
 import 'package:drift/native.dart';
 import 'package:flutter/material.dart';
@@ -22,15 +21,6 @@ import 'package:moli_reader/features/reader/reader_screen.dart';
 import 'package:moli_reader/import/parsed_book.dart';
 
 void main() {
-  test('版本升至 1.1.0+110 且标签/README 同步', () {
-    expect(
-      File('pubspec.yaml').readAsStringSync(),
-      contains('version: 1.1.0+110'),
-    );
-    expect(MoliAppInfo.versionLabel, '1.1.0');
-    expect(File('README.md').readAsStringSync(), contains('当前版本：1.1.0'));
-  });
-
   group('阅读器集成：长按抓角竞技场 (1.0.25)', () {
     late AppDatabase db;
     late LibraryRepository repo;

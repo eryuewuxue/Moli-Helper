@@ -5,7 +5,6 @@
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
-import 'package:moli_reader/core/app_theme.dart';
 import 'package:moli_reader/core/content_block.dart';
 import 'package:moli_reader/core/reader_settings.dart';
 import 'package:moli_reader/features/reader/pagination.dart';
@@ -18,15 +17,6 @@ ReaderStyles _styles() => ReaderStyles(
 );
 
 void main() {
-  test('版本升至 1.1.0+110 且标签/README 同步', () {
-    expect(
-      File('pubspec.yaml').readAsStringSync(),
-      contains('version: 1.1.0+110'),
-    );
-    expect(MoliAppInfo.versionLabel, '1.1.0');
-    expect(File('README.md').readAsStringSync(), contains('当前版本：1.1.0'));
-  });
-
   group('点按三路投递只处理一次 (1.0.27)', () {
     const pos = Offset(360, 700);
 

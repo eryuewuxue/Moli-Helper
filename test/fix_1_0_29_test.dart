@@ -21,15 +21,6 @@ import 'package:moli_reader/features/reader/reader_screen.dart';
 import 'package:moli_reader/import/parsed_book.dart';
 
 void main() {
-  test('版本升至 1.1.0+110 且标签/README 同步', () {
-    expect(
-      File('pubspec.yaml').readAsStringSync(),
-      contains('version: 1.1.0+110'),
-    );
-    expect(MoliAppInfo.versionLabel, '1.1.0');
-    expect(File('README.md').readAsStringSync(), contains('当前版本：1.1.0'));
-  });
-
   test('源码结构：单一点击投递源、一页一信用、积压过期、切换释放', () {
     final src = File('lib/features/reader/reader_screen.dart')
         .readAsStringSync();

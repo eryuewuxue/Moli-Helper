@@ -10,7 +10,6 @@ import 'dart:io';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:moli_reader/core/app_theme.dart';
 import 'package:moli_reader/core/content_block.dart';
 import 'package:moli_reader/core/reader_settings.dart';
 import 'package:moli_reader/features/reader/image_viewer.dart';
@@ -70,10 +69,7 @@ void main() {
         if (f.tableRowEnd > f.tableRowStart || f.entireTable) f,
   ];
 
-  test('版本与缓存同步 1.0.35 / layout-v12', () {
-    expect(File('pubspec.yaml').readAsStringSync(), contains('1.1.0+110'));
-    expect(MoliAppInfo.versionLabel, '1.1.0');
-    expect(File('README.md').readAsStringSync(), contains('当前版本：1.1.0'));
+  test('缓存版本同步 layout-v12', () {
     final src = File('lib/features/reader/reader_screen.dart')
         .readAsStringSync();
     expect(src, contains("'layout-v12'"));

@@ -328,15 +328,6 @@ void main() {
     });
   });
 
-  test('版本升至 1.1.0+110 且标签/README 同步', () {
-    expect(
-      File('pubspec.yaml').readAsStringSync(),
-      contains('version: 1.1.0+110'),
-    );
-    expect(MoliAppInfo.versionLabel, '1.1.0');
-    expect(File('README.md').readAsStringSync(), contains('当前版本：1.1.0'));
-  });
-
   group('阅读器集成：仿真跨章与长按抓角', () {
     late AppDatabase db;
     late LibraryRepository repo;

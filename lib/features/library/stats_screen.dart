@@ -10,6 +10,7 @@ import '../../data/library_repository.dart';
 import '../../data/reading_stats.dart';
 import '../../widgets/book_cover.dart';
 import '../../widgets/edge_blur_band.dart';
+import '../../widgets/moli_sheet.dart';
 import 'stats_profile.dart';
 
 /// 阅读统计 as the middle root page: 0 = 书架， 1 = 统计，
@@ -197,10 +198,8 @@ class _StatsScreenState extends State<StatsScreen> with WidgetsBindingObserver {
   }
 
   Future<void> _editProfile() async {
-    final updated = await showModalBottomSheet<StatsProfile>(
+    final updated = await showMoliSheet<StatsProfile>(
       context: context,
-      isScrollControlled: true,
-      showDragHandle: true,
       builder: (context) => _ProfileEditorSheet(profile: _profile),
     );
     if (updated == null || !mounted) return;
@@ -696,14 +695,22 @@ class _LevelCard extends StatelessWidget {
               ),
               const SizedBox(width: MoliSpace.md),
               Expanded(
-                child: Text(
-                  toNext <= 0 ? '已满级' : '距下一级 ${formatReadingDuration(toNext)}',
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  textAlign: TextAlign.end,
-                  style: MoliType.sans(
-                    fontSize: 14,
-                    color: scheme.onSurfaceVariant,
+                child: SizedBox(
+                  width: double.infinity,
+                  child: FittedBox(
+                    fit: BoxFit.scaleDown,
+                    alignment: Alignment.centerRight,
+                    child: Text(
+                      toNext <= 0
+                          ? '已满级'
+                          : '距下一级 ${formatReadingDuration(toNext)}',
+                      maxLines: 1,
+                      softWrap: false,
+                      style: MoliType.sans(
+                        fontSize: 14,
+                        color: scheme.onSurfaceVariant,
+                      ),
+                    ),
                   ),
                 ),
               ),
@@ -763,7 +770,7 @@ class _TabRow extends StatelessWidget {
                           fontSize: 16,
                           fontWeight: FontWeight.w700,
                           color: tab == entry.key
-                              ? Colors.white
+                              ? scheme.onPrimary
                               : scheme.onSurfaceVariant,
                         ),
                       ),
@@ -1424,13 +1431,12 @@ class _ProfileEditorSheetState extends State<_ProfileEditorSheet> {
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
-    final bottomInset = MediaQuery.viewInsetsOf(context).bottom;
     return Padding(
       padding: EdgeInsets.fromLTRB(
         MoliSpace.xl,
         MoliSpace.sm,
         MoliSpace.xl,
-        MoliSpace.xl + bottomInset,
+        MoliSpace.xl,
       ),
       child: SingleChildScrollView(
         child: Column(

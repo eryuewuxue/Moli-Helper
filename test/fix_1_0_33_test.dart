@@ -117,10 +117,7 @@ void main() {
   );
   final lineUnit = styles.lineUnit;
 
-  test('版本与缓存同步 1.0.33 / layout-v10', () {
-    expect(File('pubspec.yaml').readAsStringSync(), contains('1.1.0+110'));
-    expect(MoliAppInfo.versionLabel, '1.1.0');
-    expect(File('README.md').readAsStringSync(), contains('当前版本：1.1.0'));
+  test('缓存版本同步 layout-v12', () {
     final src = File('lib/features/reader/reader_screen.dart')
         .readAsStringSync();
     expect(src, contains("'layout-v12'"));

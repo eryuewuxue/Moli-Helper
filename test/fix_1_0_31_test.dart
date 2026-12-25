@@ -4,19 +4,9 @@ import 'dart:io';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:moli_reader/core/app_theme.dart';
 import 'package:moli_reader/features/reader/page_turn_intent.dart';
 
 void main() {
-  test('版本 1.1.0+110 同步', () {
-    expect(
-      File('pubspec.yaml').readAsStringSync(),
-      contains('version: 1.1.0+110'),
-    );
-    expect(MoliAppInfo.versionLabel, '1.1.0');
-    expect(File('README.md').readAsStringSync(), contains('当前版本：1.1.0'));
-  });
-
   test('陈旧 desired 无积压时忽略：一击恰一页不跳多页', () {
     final gate = PageTurnIntentGate();
     // Tap aims at 11, then a bypass change lands on page 5

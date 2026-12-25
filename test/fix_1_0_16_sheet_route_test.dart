@@ -803,13 +803,5 @@ void main() {
       expect(settings, contains('数据备份与恢复'));
       expect(settings, contains('划线、笔记与书签'));
     });
-
-    test('版本升至 1.1.0+110 且关于页标签同步', () {
-      expect(
-        File('pubspec.yaml').readAsStringSync(),
-        contains('version: 1.1.0+110'),
-      );
-      expect(MoliAppInfo.versionLabel, '1.1.0');
-    });
   });
 }

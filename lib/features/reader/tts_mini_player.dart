@@ -252,14 +252,24 @@ class _TtsMiniPlayerState extends State<TtsMiniPlayer> {
                   child: SizedBox(
                     width: 44,
                     height: 44,
+                    // BookCover 按 2:3 书封比例绘制（生成封面
+                    // FittedBox contain 缩进方框只占窄条），先以
+                    // 44x66 满幅绘制再 cover 裁进圆形，才是真圆。
                     child: ClipOval(
-                      child: BookCover(
-                        title: book.title,
-                        author: book.author,
-                        seed: book.id,
-                        imageBytes: _coverFor(book),
-                        borderRadius: BorderRadius.circular(22),
-                        shadows: const [],
+                      child: FittedBox(
+                        fit: BoxFit.cover,
+                        child: SizedBox(
+                          width: 44,
+                          height: 66,
+                          child: BookCover(
+                            title: book.title,
+                            author: book.author,
+                            seed: book.id,
+                            imageBytes: _coverFor(book),
+                            borderRadius: BorderRadius.zero,
+                            shadows: const [],
+                          ),
+                        ),
                       ),
                     ),
                   ),
