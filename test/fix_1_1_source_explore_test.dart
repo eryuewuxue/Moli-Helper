@@ -970,11 +970,13 @@ void main() {
     expect(centerY(findCat(3)), greaterThan(centerY(findCat(2))));
     // wrapBefore forces a fresh row even though there is room.
     expect(centerY(findCat(4)), greaterThan(centerY(findCat(3))));
-    // Moli visual tokens, not Legado grey.
+    // Moli visual tokens, not Legado grey. The first real category is
+    // active on load (text/button controls are not categories), so it
+    // carries the selected soft-accent fill.
     final tag = find
         .ancestor(of: findCat(0), matching: find.byType(Material))
         .first;
-    expect(tester.widget<Material>(tag).color, MoliColors.card);
+    expect(tester.widget<Material>(tag).color, MoliColors.accentSoft);
 
     // Typed text feeds the infoMap passed to the source's actions.
     await tester.enterText(

@@ -250,13 +250,11 @@ class _SourceExploreScreenState extends State<SourceExploreScreen> {
   }
 
   List<SourceCategory> get _normalCategories =>
-      _categories.where((c) => !c.isSelect && !c.isButton).toList();
+      _categories.where((c) => c.isCategory).toList();
 
   SourceCategory? _pickActive(List<SourceCategory> categories) {
     final previous = _active?.title;
-    final normals = categories
-        .where((c) => !c.isSelect && !c.isButton)
-        .toList();
+    final normals = categories.where((c) => c.isCategory).toList();
     if (previous != null) {
       for (final c in normals) {
         if (c.title == previous) return c;
@@ -1898,9 +1896,7 @@ class _CategorySwitchDrawerState extends State<_CategorySwitchDrawer> {
     final selects = categories
         .where((c) => c.isSelect && c.chars.isNotEmpty)
         .toList();
-    final normals = categories
-        .where((c) => !c.isSelect && !c.isButton)
-        .toList();
+    final normals = categories.where((c) => c.isCategory).toList();
     final actions = categories
         .where((c) => c.isButton || (c.isSelect && c.chars.isEmpty))
         .toList();

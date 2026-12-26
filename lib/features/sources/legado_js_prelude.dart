@@ -947,12 +947,16 @@ function __moliStrResponse(r) {
     body: bodyValue,
     url: urlValue,
     code: codeValue,
-    statusCode: code,
+    statusCode: codeValue,
     headers: headersValue,
     message: messageValue,
     callTime: __moliNumberValue(callTime)
   };
   __moliHide(response, 'isSuccessful', function () { return success; });
+  __moliHide(response, 'header', function (name) {
+    return headersValue.get(name);
+  });
+  __moliHide(response, 'statusMessage', function () { return messageText; });
   __moliHide(response, 'raw', rawValue);
   __moliHide(response, 'errorBody', function () {
     return success ? null : __moliResponseBody(bodyText);

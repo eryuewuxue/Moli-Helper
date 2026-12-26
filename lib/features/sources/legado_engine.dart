@@ -79,6 +79,13 @@ class SourceCategory {
 
   bool get isSelect => type == 'select' || action.isNotEmpty;
   bool get isButton => type == 'button';
+  bool get isText => type == 'text';
+
+  /// A tappable book-list category: not a select/button/text control
+  /// and carrying a URL. Text entries (keyword inputs) have no URL;
+  /// treating one as the active category loads an empty list.
+  bool get isCategory =>
+      !isSelect && !isButton && !isText && url.trim().isNotEmpty;
 }
 
 class SourceBookInfo {
@@ -459,7 +466,7 @@ class LegadoEngine {
       return _applyRegex(joined, text.substring(hashAt));
     }
 
-    if (text.contains('{{')) {
+    if (_hasTemplate(text)) {
       return _evaluateTemplate(text, result, extra);
     }
     final regex = _regexSpec(text);
@@ -671,7 +678,7 @@ class LegadoEngine {
     final regexBase = hashAt > 0 ? text.substring(0, hashAt) : text;
     final regex = _regexSpec(regexBase);
     if (regex != null &&
-        !regexBase.contains('{{') &&
+        !_hasTemplate(regexBase) &&
         !regexBase.contains('@js:') &&
         !regexBase.contains('<js>')) {
       final matches = LegadoRuleParser.regexMatches(regex.pattern, result);
@@ -702,20 +709,52 @@ class LegadoEngine {
     String rawRule, {
     dynamic result,
     Map<String, dynamic>? extra,
+  }) => _evalListFlagged(rawRule, result: result, extra: extra).$1;
+
+  /// [evalList] plus whether the items came from an actual list value
+  /// (vs a single Map hit wrapped as a one-item list). The `||`
+  /// fallback in list context needs the distinction:
+  /// `$.body||$.body.books` where body is a Map must fall through to
+  /// the books array, while a one-book array is a real result.
+  (List<dynamic>, bool) _evalListFlagged(
+    String rawRule, {
+    dynamic result,
+    Map<String, dynamic>? extra,
   }) {
     final text = rawRule.trim();
-    // JSONPath list rules return every match, not just the first.
     final lower = text.toLowerCase();
     final mode = LegadoRuleParser.detectRuleMode(text, content: result);
     if (_regexSpec(text) == null &&
         mode == LegadoRuleMode.jsonPath &&
-        !text.contains('{{') &&
+        !_hasTemplate(text) &&
         !text.contains('##') &&
         !text.contains('@js:') &&
         !text.contains('<js>') &&
         LegadoRuleParser.splitConnectors(text) == null) {
       final path = lower.startsWith('@json:') ? text.substring(6).trim() : text;
-      return LegadoRuleParser.jsonPathAll(_maybeDecodeJson(result), path);
+      final hits = LegadoRuleParser.jsonPathAll(_maybeDecodeJson(result), path);
+      if (hits.length == 1 && hits.single is List) {
+        return (List<dynamic>.of(hits.single as List), true);
+      }
+      return (hits, hits.length != 1 || hits.single is! Map);
+    }
+    final split = LegadoRuleParser.splitConnectors(text);
+    if (split != null && split.$1 == '||' && _regexSpec(text) == null) {
+      List<dynamic>? fallback;
+      for (final part in split.$2) {
+        final (items, wasList) = _evalListFlagged(
+          part,
+          result: result,
+          extra: extra,
+        );
+        if (items.isEmpty) continue;
+        if (!wasList) {
+          fallback ??= items;
+          continue;
+        }
+        return (items, true);
+      }
+      return (fallback ?? const <dynamic>[], fallback != null);
     }
     var v = evaluate(rawRule, result: result, extra: extra);
     if (v is String) {
@@ -726,9 +765,14 @@ class LegadoEngine {
         } catch (_) {}
       }
     }
-    if (v is List) return v;
-    if (v is Map || v is RuleElement) return <dynamic>[v];
-    return const <dynamic>[];
+    if (v is List) {
+      if (v.length == 1 && v.single is List) {
+        return (List<dynamic>.of(v.single as List), true);
+      }
+      return (v, true);
+    }
+    if (v is Map || v is RuleElement) return (<dynamic>[v], false);
+    return (const <dynamic>[], false);
   }
 
   dynamic _applySuffix(
@@ -755,6 +799,13 @@ class LegadoEngine {
     return result ?? value;
   }
 
+  /// `{{...}}` templates plus the single-brace JSONPath form
+  /// (`{$.u}`, `{$.info.id}`) some sources use in bookUrl/chapterUrl.
+  static final RegExp _singleBraceJsonPath = RegExp(r'\{(\$[.\[].*?|@\..*?)\}');
+
+  static bool _hasTemplate(String text) =>
+      text.contains('{{') || _singleBraceJsonPath.hasMatch(text);
+
   dynamic _evaluateTemplate(
     String tpl,
     dynamic result,
@@ -764,6 +815,14 @@ class LegadoEngine {
     var i = 0;
     while (i < tpl.length) {
       final start = tpl.indexOf('{{', i);
+      final single = _singleBraceJsonPath.firstMatch(tpl.substring(i));
+      final singleStart = single == null ? -1 : i + single.start;
+      if (singleStart >= 0 && (start < 0 || singleStart < start)) {
+        out.write(tpl.substring(i, singleStart));
+        out.write(_templateExpr(single!.group(1)!.trim(), result, extra));
+        i = singleStart + single.group(0)!.length;
+        continue;
+      }
       if (start < 0) {
         out.write(tpl.substring(i));
         break;
@@ -1536,7 +1595,7 @@ class LegadoEngine {
     return _withBudget(() async {
       if (category.url.trim().isEmpty) return const <SourceBookItem>[];
       var raw = category.url.trim();
-      if (raw.contains('{{') ||
+      if (_hasTemplate(raw) ||
           raw.startsWith('@js:') ||
           raw.startsWith('<js>')) {
         // Kind urls may be templates or JS returning the url
