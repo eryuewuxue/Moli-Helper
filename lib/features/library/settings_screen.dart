@@ -239,16 +239,6 @@ class _SettingsScreenState extends State<SettingsScreen> {
                       ValueListenableBuilder<MoliAppearanceMode>(
                         valueListenable: MoliAppearance.mode,
                         builder: (context, mode, _) => _ChoiceRow(
-                          // Endpoint brightness of the choice just made,
-                          // so the pills paint their final colours on
-                          // the first frame instead of riding the
-                          // app-wide AnimatedTheme cross-fade.
-                          brightness: switch (mode) {
-                            MoliAppearanceMode.light => Brightness.light,
-                            MoliAppearanceMode.dark => Brightness.dark,
-                            MoliAppearanceMode.system =>
-                              MediaQuery.platformBrightnessOf(context),
-                          },
                           options: [
                             for (final option in MoliAppearanceMode.values)
                               (
@@ -518,29 +508,28 @@ typedef _Choice = ({
 /// deep-blue soft surface with accent ring — the chip language
 /// of the theme.
 ///
-/// Colours come from the endpoint semantic set for [brightness],
-/// never from the ambient theme: switching appearance starts the
-/// app-wide 250ms AnimatedTheme cross-fade, and pills reading the
-/// interpolated semantic colours showed their borders drifting
-/// through intermediate colours (the unselected hairline most
-/// visibly) while the rest of the page faded. Pinning the
-/// endpoint — the same approach as the reader's instant day/night
-/// switch — makes selected/unselected borders land on their final
-/// colour on the first frame and stay there.
+/// Colours come from the ambient (interpolated) semantic set, in
+/// lockstep with the group card behind the pills: switching
+/// appearance cross-fades the whole page over 250ms
+/// (AnimatedTheme), and the unselected border is the very same
+/// hairline the card border uses, so border and card drift
+/// together and their contrast never spikes. Pinning the pills
+/// to endpoint colours instead made the never-selected middle
+/// pill （白天， when toggling 跟随系统 <-> 黑夜） flash: its border
+/// jumped straight to the dark hairline while the card was still
+/// white (and vice versa), a dark/bright ring for the length of
+/// the fade. The one animation that must stay off is Material's
+/// own shape morph below — that 200ms tween chased the theme
+/// colours out of sync with the card, which was the original
+/// border flash.
 class _ChoiceRow extends StatelessWidget {
-  const _ChoiceRow({required this.options, required this.brightness});
+  const _ChoiceRow({required this.options});
 
   final List<_Choice> options;
 
-  /// Brightness the current choice resolves to (system already
-  /// resolved against the platform by the caller).
-  final Brightness brightness;
-
   @override
   Widget build(BuildContext context) {
-    final semantic = brightness == Brightness.dark
-        ? MoliSemanticColors.dark
-        : MoliSemanticColors.light;
+    final semantic = MoliSemanticColors.of(context);
     return Padding(
       padding: const EdgeInsets.all(MoliSpace.lg),
       child: Row(
@@ -575,9 +564,8 @@ class _ChoiceRow extends StatelessWidget {
                     ),
                     child: InkWell(
                       customBorder: const StadiumBorder(),
-                      // Splash/highlight from the endpoint accent too,
-                      // matching the theme's alphas, so the tap
-                      // feedback does not ride the cross-fade either.
+                      // Splash/highlight from the same ambient
+                      // accent, matching the theme's alphas.
                       splashColor: semantic.accent.withValues(alpha: 0.12),
                       highlightColor: semantic.accent.withValues(alpha: 0.06),
                       onTap: options[i].onTap,
@@ -600,9 +588,9 @@ class _ChoiceRow extends StatelessWidget {
                                 fontWeight: options[i].selected
                                     ? FontWeight.w700
                                     : FontWeight.w500,
-                                // ink/secondary are exactly the
-                                // scheme's onSurface/onSurfaceVariant
-                                // at both endpoints.
+                                // ink/secondary track the scheme's
+                                // onSurface/onSurfaceVariant through
+                                // the cross-fade.
                                 color: options[i].selected
                                     ? semantic.ink
                                     : semantic.secondary,
