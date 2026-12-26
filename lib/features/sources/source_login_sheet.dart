@@ -38,12 +38,17 @@ Future<bool> showSourceLoginSheet(
   return submitted == true;
 }
 
-/// Neutral grey pill fill shared by every row in the login panel, matching
-/// the reference app's light (#E4E4E4) and dark grey controls.
-Color _neutralPillFill(BuildContext context) =>
-    Theme.of(context).brightness == Brightness.dark
-    ? const Color(0xFF2A3446)
-    : const Color(0xFFE7E9ED);
+/// Moli's raised-card surface for login controls (day white / nightCard).
+Color _controlFill(BuildContext context) => MoliSemanticColors.of(context).card;
+
+/// Uniform column width derived from the source's `layout_flexBasisPercent`
+/// so two/three/four-way rows share the exact available width with equal gaps.
+double _controlWidth(double total, double fraction, double gap) {
+  final f = fraction.clamp(0.1, 1.0);
+  if (f >= 0.99) return total;
+  final columns = (1 / f).round().clamp(2, 4);
+  return (total - gap * (columns - 1)) / columns;
+}
 
 /// M3 login drawer that follows Legado's dynamic login dialog contract:
 /// inputs/selects/code fields, buttons with actions, RowUi groups and
@@ -479,6 +484,55 @@ class _SourceLoginSheetState extends State<SourceLoginSheet> {
     }
   }
 
+  InputDecoration _inputDecoration(SourceLoginRow row, ColorScheme scheme) {
+    final semantic = MoliSemanticColors.of(context);
+    return InputDecoration(
+      labelText: row.label,
+      floatingLabelBehavior: FloatingLabelBehavior.always,
+      labelStyle: MoliType.sans(
+        fontSize: 12.5,
+        fontWeight: FontWeight.w600,
+        color: scheme.onSurfaceVariant,
+      ),
+      hintText: row.hint.isEmpty ? null : row.hint,
+      prefixIcon: row.isCode
+          ? const Icon(Icons.verified_user_outlined, size: 19)
+          : null,
+      suffixIcon: row.obscure
+          ? IconButton(
+              tooltip: (_obscured[row.id] ?? true) ? '显示' : '隐藏',
+              icon: Icon(
+                (_obscured[row.id] ?? true)
+                    ? Icons.visibility_off_rounded
+                    : Icons.visibility_rounded,
+                size: 19,
+              ),
+              onPressed: () {
+                setState(() {
+                  _obscured[row.id] = !(_obscured[row.id] ?? true);
+                });
+              },
+            )
+          : null,
+      filled: true,
+      fillColor: _controlFill(context),
+      isDense: true,
+      contentPadding: const EdgeInsets.fromLTRB(16, 12, 12, 12),
+      border: OutlineInputBorder(
+        borderRadius: MoliRadius.mediumBorder,
+        borderSide: BorderSide(color: semantic.hairline),
+      ),
+      enabledBorder: OutlineInputBorder(
+        borderRadius: MoliRadius.mediumBorder,
+        borderSide: BorderSide(color: semantic.hairline),
+      ),
+      focusedBorder: OutlineInputBorder(
+        borderRadius: MoliRadius.mediumBorder,
+        borderSide: BorderSide(color: scheme.primary, width: 1.2),
+      ),
+    );
+  }
+
   Widget _buildInput(SourceLoginRow row, ColorScheme scheme) {
     final isCode = row.isCode;
     final isNumber =
@@ -511,43 +565,9 @@ class _SourceLoginSheetState extends State<SourceLoginSheet> {
           _runRowAction(row);
         });
       },
-      decoration: InputDecoration(
-        labelText: row.label,
-        hintText: row.hint.isEmpty ? null : row.hint,
-        prefixIcon: isCode
-            ? const Icon(Icons.verified_user_outlined, size: 19)
-            : null,
-        suffixIcon: row.obscure
-            ? IconButton(
-                tooltip: (_obscured[row.id] ?? true) ? '显示' : '隐藏',
-                icon: Icon(
-                  (_obscured[row.id] ?? true)
-                      ? Icons.visibility_off_rounded
-                      : Icons.visibility_rounded,
-                  size: 19,
-                ),
-                onPressed: () {
-                  setState(() {
-                    _obscured[row.id] = !(_obscured[row.id] ?? true);
-                  });
-                },
-              )
-            : null,
-        floatingLabelBehavior: FloatingLabelBehavior.always,
-        labelStyle: MoliType.sans(
-          fontSize: 12.5,
-          fontWeight: FontWeight.w600,
-          color: scheme.primary,
-        ),
-        border: InputBorder.none,
-        enabledBorder: InputBorder.none,
-        focusedBorder: InputBorder.none,
-        filled: false,
-        isDense: true,
-        contentPadding: const EdgeInsets.fromLTRB(0, 6, 0, 8),
-      ),
+      decoration: _inputDecoration(row, scheme),
       style: MoliType.sans(
-        fontSize: 18,
+        fontSize: 15,
         fontWeight: FontWeight.w500,
         color: scheme.onSurface,
       ),
@@ -577,31 +597,7 @@ class _SourceLoginSheetState extends State<SourceLoginSheet> {
               // Legado runs a select row's action immediately on selection.
               if (row.action.trim().isNotEmpty) _runRowAction(row);
             },
-      decoration: InputDecoration(
-        labelText: row.label,
-        floatingLabelBehavior: FloatingLabelBehavior.always,
-        labelStyle: MoliType.sans(
-          fontSize: 12.5,
-          fontWeight: FontWeight.w600,
-          color: scheme.primary,
-        ),
-        border: OutlineInputBorder(
-          borderRadius: BorderRadius.circular(24),
-          borderSide: BorderSide.none,
-        ),
-        enabledBorder: OutlineInputBorder(
-          borderRadius: BorderRadius.circular(24),
-          borderSide: BorderSide.none,
-        ),
-        focusedBorder: OutlineInputBorder(
-          borderRadius: BorderRadius.circular(24),
-          borderSide: BorderSide(color: scheme.primary, width: 1.2),
-        ),
-        filled: true,
-        fillColor: _neutralPillFill(context),
-        isDense: true,
-        contentPadding: const EdgeInsets.fromLTRB(16, 8, 12, 8),
-      ),
+      decoration: _inputDecoration(row, scheme),
       style: MoliType.sans(
         fontSize: 15,
         fontWeight: FontWeight.w500,
@@ -610,17 +606,19 @@ class _SourceLoginSheetState extends State<SourceLoginSheet> {
     );
   }
 
-  /// Neutral grey pills matching the reference login panel (never the
-  /// accent-filled tonal buttons that turned every row blue and clipped
-  /// labels to one character).
+  /// Cycle control: single-line `标签：值` + swap icon, styled as a Moli
+  /// hairline card with the active value in the app accent.
   Widget _buildToggle(SourceLoginRow row, ColorScheme scheme) {
+    final semantic = MoliSemanticColors.of(context);
     final values = row.charValues;
     final current = _selected[row.id] ?? row.initialValue;
     final enabled = !_busy && values.isNotEmpty;
-    final foreground = scheme.onSurface;
     return Material(
-      color: _neutralPillFill(context),
-      shape: const StadiumBorder(),
+      color: _controlFill(context),
+      shape: RoundedRectangleBorder(
+        borderRadius: MoliRadius.mediumBorder,
+        side: BorderSide(color: semantic.hairline),
+      ),
       clipBehavior: Clip.antiAlias,
       child: InkWell(
         key: ValueKey('source-login-toggle-${row.id}'),
@@ -637,9 +635,9 @@ class _SourceLoginSheetState extends State<SourceLoginSheet> {
               }
             : null,
         child: SizedBox(
-          height: 48,
+          height: MoliSpace.touchTarget,
           child: Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 10),
+            padding: const EdgeInsets.symmetric(horizontal: MoliSpace.sm + 2),
             child: Row(
               mainAxisAlignment: MainAxisAlignment.center,
               children: [
@@ -651,9 +649,9 @@ class _SourceLoginSheetState extends State<SourceLoginSheet> {
                     overflow: TextOverflow.ellipsis,
                     textAlign: TextAlign.center,
                     style: MoliType.sans(
-                      fontSize: 15,
-                      fontWeight: FontWeight.w500,
-                      color: foreground,
+                      fontSize: 14,
+                      fontWeight: FontWeight.w600,
+                      color: scheme.onSurface,
                       height: 1.2,
                     ),
                   ),
@@ -665,13 +663,13 @@ class _SourceLoginSheetState extends State<SourceLoginSheet> {
                     maxLines: 1,
                     softWrap: false,
                     style: MoliType.sans(
-                      fontSize: 15,
-                      fontWeight: FontWeight.w600,
-                      color: foreground,
+                      fontSize: 14,
+                      fontWeight: FontWeight.w700,
+                      color: semantic.accent,
                       height: 1.2,
                     ),
                   ),
-                const SizedBox(width: 6),
+                const SizedBox(width: MoliSpace.xs + 2),
                 Icon(
                   Icons.swap_horiz_rounded,
                   size: 16,
@@ -687,33 +685,26 @@ class _SourceLoginSheetState extends State<SourceLoginSheet> {
 
   Widget _buildButton(SourceLoginRow row, ColorScheme scheme) {
     final enabled = !_busy && row.action.trim().isNotEmpty;
-    return Material(
-      color: _neutralPillFill(context),
-      shape: const StadiumBorder(),
-      clipBehavior: Clip.antiAlias,
-      child: InkWell(
-        key: ValueKey('source-login-button-${row.label}'),
-        onTap: enabled ? () => _pressButton(row) : null,
-        child: SizedBox(
-          height: 48,
-          child: Center(
-            child: Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 8),
-              child: Text(
-                row.label,
-                maxLines: 1,
-                softWrap: false,
-                overflow: TextOverflow.ellipsis,
-                textAlign: TextAlign.center,
-                style: MoliType.sans(
-                  fontSize: 15,
-                  fontWeight: FontWeight.w500,
-                  color: scheme.onSurface,
-                  height: 1.2,
-                ),
-              ),
-            ),
-          ),
+    return OutlinedButton(
+      key: ValueKey('source-login-button-${row.label}'),
+      onPressed: enabled ? () => _pressButton(row) : null,
+      style: OutlinedButton.styleFrom(
+        minimumSize: const Size(0, MoliSpace.touchTarget),
+        padding: const EdgeInsets.symmetric(horizontal: MoliSpace.sm + 4),
+        backgroundColor: _controlFill(context),
+        foregroundColor: scheme.onSurface,
+      ),
+      child: Text(
+        row.label,
+        maxLines: 1,
+        softWrap: false,
+        overflow: TextOverflow.ellipsis,
+        textAlign: TextAlign.center,
+        style: MoliType.sans(
+          fontSize: 14,
+          fontWeight: FontWeight.w600,
+          color: scheme.onSurface,
+          height: 1.2,
         ),
       ),
     );
@@ -819,9 +810,7 @@ class _SourceLoginSheetState extends State<SourceLoginSheet> {
                     children: [
                       for (final row in _panel.rows)
                         SizedBox(
-                          width: row.widthFraction >= 1
-                              ? width
-                              : (width - gap) * row.widthFraction - gap / 2,
+                          width: _controlWidth(width, row.widthFraction, gap),
                           child: row.isToggle
                               ? _buildToggle(row, scheme)
                               : row.isButton

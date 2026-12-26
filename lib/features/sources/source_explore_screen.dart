@@ -1454,76 +1454,81 @@ class SourceExplorePickerScreen extends StatelessWidget {
 
 /// The root Discover tab: source capsules switch one lazily loaded body.
 
-/// Neutral grey pill surface shared by the category-switch summary bar,
-/// selector rows and option grid, matching the reference app.
+/// Moli surface for switcher controls: the same raised card and hairline
+/// border as the rest of the app, in both day and night themes.
 Color _switcherFill(BuildContext context) =>
-    Theme.of(context).brightness == Brightness.dark
-    ? const Color(0xFF2A3446)
-    : const Color(0xFFE8EAEE);
+    MoliSemanticColors.of(context).card;
 
-/// Reference grid columns: three when the option count divides evenly by
-/// three (e.g. 女频's 9 categories), two otherwise (男频's 10 categories).
+/// Grid columns from the category count: three when the options divide
+/// evenly by three, two otherwise — the layout logic of the source's
+/// category switcher, rendered with Moli's own spacing and tokens.
 int _switcherColumns(int count) {
   if (count <= 1) return 1;
   return count % 3 == 0 ? 3 : 2;
 }
 
-/// Dropdown bar in the reference style: grey pill, accent label on the
-/// left, the current value centred over a thin accent rule, and the
-/// dropdown arrow on the right.
+/// Selector row: label on the left, current value centred, chevron on the
+/// right. Tapping expands the option grid below; the visuals are Moli's
+/// card + hairline border + accent value, not the reference app's grey bar.
 class _DropdownBar extends StatelessWidget {
   const _DropdownBar({
     required this.barKey,
     required this.label,
     required this.value,
     required this.onTap,
-    this.valuePadding = 66,
+    this.valuePadding = 76,
   });
 
   final Key barKey;
   final String label;
   final String value;
   final VoidCallback onTap;
-
-  /// Horizontal inset keeping the centred value clear of the
-  /// label (left) and arrow (right).
   final double valuePadding;
 
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
+    final semantic = MoliSemanticColors.of(context);
     return Material(
       color: _switcherFill(context),
-      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
+      shape: RoundedRectangleBorder(
+        borderRadius: MoliRadius.mediumBorder,
+        side: BorderSide(color: semantic.hairline),
+      ),
       clipBehavior: Clip.antiAlias,
       child: InkWell(
         key: barKey,
         onTap: onTap,
         child: SizedBox(
-          height: 48,
+          height: MoliSpace.touchTarget,
           child: Stack(
             alignment: Alignment.center,
             children: [
               Positioned(
-                left: 14,
+                left: MoliSpace.md + 2,
                 top: 0,
                 bottom: 0,
-                child: Center(
-                  child: Text(
-                    label,
-                    maxLines: 1,
-                    softWrap: false,
-                    style: MoliType.sans(
-                      fontSize: 14,
-                      fontWeight: FontWeight.w700,
-                      color: scheme.primary,
+                child: ConstrainedBox(
+                  constraints: BoxConstraints(maxWidth: valuePadding - 24),
+                  child: Center(
+                    child: Text(
+                      label,
+                      maxLines: 1,
+                      softWrap: false,
+                      overflow: TextOverflow.ellipsis,
+                      style: MoliType.sans(
+                        fontSize: 11.5,
+                        fontWeight: FontWeight.w600,
+                        letterSpacing: 0.8,
+                        color: scheme.onSurfaceVariant,
+                      ),
                     ),
                   ),
                 ),
               ),
               Positioned.fill(
                 child: Padding(
-                  padding: EdgeInsets.fromLTRB(valuePadding, 0, 36, 0),
+                  padding: EdgeInsets.fromLTRB(valuePadding, 0, 40, 0),
                   child: Center(
                     child: Text(
                       value,
@@ -1534,30 +1539,18 @@ class _DropdownBar extends StatelessWidget {
                       style: MoliType.sans(
                         fontSize: 15,
                         fontWeight: FontWeight.w600,
-                        color: scheme.onSurface,
+                        color: semantic.accent,
                       ),
                     ),
                   ),
                 ),
               ),
               Positioned(
-                left: valuePadding - 8,
-                right: 40,
-                bottom: 8,
-                child: Container(
-                  height: 1.5,
-                  decoration: BoxDecoration(
-                    color: scheme.primary.withValues(alpha: 0.55),
-                    borderRadius: BorderRadius.circular(1),
-                  ),
-                ),
-              ),
-              Positioned(
-                right: 10,
+                right: MoliSpace.sm + 2,
                 child: Icon(
-                  Icons.arrow_drop_down_rounded,
-                  size: 24,
-                  color: scheme.onSurface,
+                  Icons.keyboard_arrow_down_rounded,
+                  size: 22,
+                  color: scheme.onSurfaceVariant,
                 ),
               ),
             ],
@@ -1568,7 +1561,7 @@ class _DropdownBar extends StatelessWidget {
   }
 }
 
-/// Tappable grey pill for a source explore `type: button` entry (runs the
+/// Tappable row for a source explore `type: button` entry (runs the
 /// entry's `action` script, e.g. 发现设置) or an option-less select.
 class _ExploreActionBar extends StatelessWidget {
   const _ExploreActionBar({required this.category, required this.onTap});
@@ -1578,41 +1571,26 @@ class _ExploreActionBar extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final scheme = Theme.of(context).colorScheme;
-    return Material(
-      color: _switcherFill(context),
-      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
-      clipBehavior: Clip.antiAlias,
-      child: InkWell(
-        key: ValueKey('source-explore-action-${category.title}'),
-        onTap: onTap,
-        child: SizedBox(
-          height: 46,
-          child: Center(
-            child: Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 12),
-              child: Text(
-                category.title,
-                maxLines: 1,
-                softWrap: false,
-                overflow: TextOverflow.ellipsis,
-                textAlign: TextAlign.center,
-                style: MoliType.sans(
-                  fontSize: 14.5,
-                  fontWeight: FontWeight.w600,
-                  color: scheme.onSurface,
-                ),
-              ),
-            ),
-          ),
-        ),
+    return OutlinedButton(
+      key: ValueKey('source-explore-action-${category.title}'),
+      onPressed: onTap,
+      style: OutlinedButton.styleFrom(
+        minimumSize: const Size(0, MoliSpace.touchTarget),
+        padding: const EdgeInsets.symmetric(horizontal: MoliSpace.md),
+      ),
+      child: Text(
+        category.title,
+        maxLines: 1,
+        softWrap: false,
+        overflow: TextOverflow.ellipsis,
+        textAlign: TextAlign.center,
       ),
     );
   }
 }
 
 /// Vertical up/down pager beside a selector row: steps to the previous or
-/// next option (wrapping) like the reference category switcher.
+/// next option (wrapping), styled with Moli's card and hairline tokens.
 class _DrawerPager extends StatelessWidget {
   const _DrawerPager({
     required this.prevKey,
@@ -1633,22 +1611,22 @@ class _DrawerPager extends StatelessWidget {
     final scheme = Theme.of(context).colorScheme;
     final semantic = MoliSemanticColors.of(context);
     final color = enabled
-        ? scheme.primary
-        : scheme.onSurface.withValues(alpha: 0.3);
+        ? semantic.accent
+        : scheme.onSurfaceVariant.withValues(alpha: 0.35);
     return Container(
       width: 32,
       height: 68,
       decoration: BoxDecoration(
-        color: semantic.accentSoft.withValues(alpha: 0.45),
-        borderRadius: BorderRadius.circular(16),
-        border: Border.all(color: scheme.primary.withValues(alpha: 0.35)),
+        color: _switcherFill(context),
+        borderRadius: MoliRadius.smallBorder,
+        border: Border.all(color: semantic.hairline),
       ),
       child: Column(
         mainAxisAlignment: MainAxisAlignment.spaceEvenly,
         children: [
           InkWell(
             key: prevKey,
-            borderRadius: BorderRadius.circular(12),
+            borderRadius: MoliRadius.smallBorder,
             onTap: enabled ? onPrevious : null,
             child: SizedBox(
               width: 28,
@@ -1662,7 +1640,7 @@ class _DrawerPager extends StatelessWidget {
           ),
           InkWell(
             key: nextKey,
-            borderRadius: BorderRadius.circular(12),
+            borderRadius: MoliRadius.smallBorder,
             onTap: enabled ? onNext : null,
             child: SizedBox(
               width: 28,
@@ -1680,11 +1658,11 @@ class _DrawerPager extends StatelessWidget {
   }
 }
 
-/// Category-switch drawer aligned with the reference app: the title, then
-/// every select level as a full-width grey dropdown bar with a vertical
-/// up/down pager (tapping the bar expands its option grid), the normal
-/// categories as a uniform grey grid, action rows and a full-width 完成
-/// button. Picking an option applies immediately; 完成 closes the drawer.
+/// Category-switch drawer keeping the source's layout logic and events:
+/// every select level is a full-width bar with a vertical pager (tapping
+/// the bar expands its option grid), normal categories are a uniform grid,
+/// buttons run their action and 完成 closes the drawer. All visuals use
+/// Moli's own card/hairline/accent tokens.
 class _CategorySwitchDrawer extends StatefulWidget {
   const _CategorySwitchDrawer({
     required this.categories,
@@ -1757,7 +1735,7 @@ class _CategorySwitchDrawerState extends State<_CategorySwitchDrawer> {
       final id = 'select:${select.title}';
       children.add(
         Padding(
-          padding: const EdgeInsets.only(bottom: 12),
+          padding: const EdgeInsets.only(bottom: MoliSpace.md),
           child: Row(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
@@ -1770,7 +1748,7 @@ class _CategorySwitchDrawerState extends State<_CategorySwitchDrawer> {
                 ),
               ),
               if (options.length > 1) ...[
-                const SizedBox(width: 8),
+                const SizedBox(width: MoliSpace.sm),
                 _DrawerPager(
                   prevKey: ValueKey(
                     'source-explore-select-prev-${select.title}',
@@ -1800,7 +1778,7 @@ class _CategorySwitchDrawerState extends State<_CategorySwitchDrawer> {
       if (_expandedId == id) {
         children.add(
           Padding(
-            padding: const EdgeInsets.only(bottom: 14),
+            padding: const EdgeInsets.only(bottom: MoliSpace.md + 2),
             child: _TagGrid(
               options: options,
               selected: current,
@@ -1816,7 +1794,7 @@ class _CategorySwitchDrawerState extends State<_CategorySwitchDrawer> {
     if (normals.isNotEmpty) {
       children.add(
         Padding(
-          padding: const EdgeInsets.only(top: 2, bottom: 12),
+          padding: const EdgeInsets.only(top: 2, bottom: MoliSpace.md),
           child: _TagGrid(
             options: normals.map((c) => c.title).toList(),
             selected: widget.activeTitle(),
@@ -1836,7 +1814,7 @@ class _CategorySwitchDrawerState extends State<_CategorySwitchDrawer> {
     for (final action in actions) {
       children.add(
         Padding(
-          padding: const EdgeInsets.only(bottom: 10),
+          padding: const EdgeInsets.only(bottom: MoliSpace.sm + 2),
           child: SizedBox(
             width: double.infinity,
             child: _ExploreActionBar(
@@ -1850,7 +1828,7 @@ class _CategorySwitchDrawerState extends State<_CategorySwitchDrawer> {
         ),
       );
     }
-    children.add(const SizedBox(height: 10));
+    children.add(const SizedBox(height: MoliSpace.sm + 2));
     children.add(
       SizedBox(
         width: double.infinity,
@@ -1872,7 +1850,7 @@ class _CategorySwitchDrawerState extends State<_CategorySwitchDrawer> {
   }
 }
 
-/// Drawer content shell for discover selectors: centred title
+/// Drawer content shell for discover selectors: centred serif title
 /// over a scrollable body, inside the unified showMoliSheet card.
 class _DrawerShell extends StatelessWidget {
   const _DrawerShell({required this.title, required this.child});
@@ -1884,7 +1862,12 @@ class _DrawerShell extends StatelessWidget {
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
     return Padding(
-      padding: const EdgeInsets.fromLTRB(20, 0, 20, 24),
+      padding: const EdgeInsets.fromLTRB(
+        MoliSpace.sheetInset,
+        0,
+        MoliSpace.sheetInset,
+        MoliSpace.xl,
+      ),
       child: Column(
         mainAxisSize: MainAxisSize.min,
         children: [
@@ -1892,12 +1875,12 @@ class _DrawerShell extends StatelessWidget {
             title,
             textAlign: TextAlign.center,
             style: MoliType.serif(
-              fontSize: 17,
+              fontSize: 19,
               fontWeight: FontWeight.w700,
               color: scheme.onSurface,
             ),
           ),
-          const SizedBox(height: 16),
+          const SizedBox(height: MoliSpace.lg),
           Flexible(child: SingleChildScrollView(child: child)),
         ],
       ),
@@ -1907,7 +1890,7 @@ class _DrawerShell extends StatelessWidget {
 
 /// Uniform rounded option grid used by the category switch drawer for both
 /// select level options and the normal categories. Equal-width columns,
-/// centred single-line labels, selected pill accent-filled.
+/// centred single-line labels, selected pill in Moli's soft accent.
 class _TagGrid extends StatelessWidget {
   const _TagGrid({
     required this.options,
@@ -1927,14 +1910,14 @@ class _TagGrid extends StatelessWidget {
     final columns = _switcherColumns(options.length);
     return LayoutBuilder(
       builder: (context, constraints) {
-        const gap = 12.0;
+        const gap = MoliSpace.md;
         final width = constraints.maxWidth;
         final itemWidth = columns <= 1
             ? width
             : (width - gap * (columns - 1)) / columns;
         return Wrap(
           spacing: gap,
-          runSpacing: 12,
+          runSpacing: gap,
           children: [
             for (final value in options)
               SizedBox(
@@ -1969,18 +1952,25 @@ class _TagGridButton extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
+    final semantic = MoliSemanticColors.of(context);
     return Material(
-      color: selected ? scheme.primary : _switcherFill(context),
-      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
+      color: selected ? semantic.accentSoft : _switcherFill(context),
+      shape: RoundedRectangleBorder(
+        borderRadius: MoliRadius.mediumBorder,
+        side: BorderSide(
+          color: selected ? semantic.accent : semantic.hairline,
+          width: selected ? 1.2 : 1,
+        ),
+      ),
       clipBehavior: Clip.antiAlias,
       child: InkWell(
         key: optionKey,
         onTap: onTap,
         child: SizedBox(
-          height: 46,
+          height: MoliSpace.touchTarget,
           child: Center(
             child: Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 8),
+              padding: const EdgeInsets.symmetric(horizontal: MoliSpace.sm),
               child: Text(
                 label,
                 maxLines: 1,
@@ -1988,9 +1978,9 @@ class _TagGridButton extends StatelessWidget {
                 overflow: TextOverflow.ellipsis,
                 textAlign: TextAlign.center,
                 style: MoliType.sans(
-                  fontSize: 14.5,
+                  fontSize: 14,
                   fontWeight: selected ? FontWeight.w700 : FontWeight.w500,
-                  color: selected ? scheme.onPrimary : scheme.onSurface,
+                  color: selected ? semantic.accent : scheme.onSurface,
                 ),
               ),
             ),

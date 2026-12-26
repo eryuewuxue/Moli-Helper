@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'dart:io';
 
 import 'package:drift/native.dart';
 import 'package:flutter/material.dart';
@@ -99,6 +100,19 @@ class _ButtonData extends _KeyData {
 }
 
 void main() {
+  test('explore and login visuals use Moli tokens, not reference grey', () {
+    for (final path in const <String>[
+      'lib/features/sources/source_explore_screen.dart',
+      'lib/features/sources/source_login_sheet.dart',
+    ]) {
+      final src = File(path).readAsStringSync();
+      expect(src, isNot(contains('0xFFE8EAEE')), reason: path);
+      expect(src, isNot(contains('0xFFE7E9ED')), reason: path);
+      expect(src, isNot(contains('0xFF2A3446')), reason: path);
+      expect(src, contains('MoliSemanticColors'), reason: path);
+    }
+  });
+
   test('loginUi rows keep order, button actions and style weights', () {
     final panel = parseSourceLoginPanel(_panelSource());
     expect(panel.fields.map((f) => f.id), ['帐号', '密码']);
@@ -155,6 +169,12 @@ void main() {
     await tester.enterText(
       find.byKey(const ValueKey('source-login-field-帐号')),
       'user1',
+    );
+    expect(
+      tester.widget<OutlinedButton>(
+        find.byKey(const ValueKey('source-login-button-登录')),
+      ),
+      isA<OutlinedButton>(),
     );
     await tester.tap(find.byKey(const ValueKey('source-login-button-登录')));
     await tester.pumpAndSettle();

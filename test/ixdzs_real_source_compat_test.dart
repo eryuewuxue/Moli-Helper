@@ -79,6 +79,7 @@ void main() {
   late SourceNetworkGuard originalGuard;
   final requests = <String>[];
   final tocPosts = <String>[];
+  var staleCookieMode = false;
 
   String base() => 'http://$host:$port';
 
@@ -94,6 +95,7 @@ void main() {
   setUp(() async {
     requests.clear();
     tocPosts.clear();
+    staleCookieMode = false;
     SourceHttp.cookieJar.clear();
     server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
     port = server.port;
@@ -121,9 +123,14 @@ void main() {
         );
       } else if (path == '/read/202/') {
         final cookie = request.headers.value('cookie') ?? '';
-        request.response.write(
-          cookie.contains('__cn_v=') ? _infoHtml : _challengeHtml,
-        );
+        if (staleCookieMode && cookie.contains('__cn_v=stale')) {
+          request.response.statusCode = 403;
+          request.response.write('<html><title>403 Forbidden</title></html>');
+        } else {
+          request.response.write(
+            cookie.contains('__cn_v=') ? _infoHtml : _challengeHtml,
+          );
+        }
       } else if (path == '/read/202/1.html') {
         request.response.write(_contentHtml);
       } else if (path == '/bsearch' || path.startsWith('/hot')) {
@@ -194,6 +201,31 @@ void main() {
       final html = await engine.chapterContent(chapters.first.locator);
       expect(html, contains('少年提劍。'));
       expect(html, contains('走出泥瓶巷。'));
+    },
+    skip: _quickJsSkip(),
+  );
+
+  test(
+    'stale __cn_v cookie is dropped and re-challenged automatically',
+    () async {
+      staleCookieMode = true;
+      SourceHttp.cookieJar.store(Uri.parse('${base()}/read/202/'), <String>[
+        '__cn_v=stale; Path=/',
+      ]);
+      final engine = LegadoEngine(BookSource(izSourceMap()));
+      addTearDown(engine.dispose);
+
+      final info = await engine.bookInfo('${base()}/read/202/');
+      expect(info.name, '劍來');
+      expect(
+        SourceHttp.cookieJar.headerFor(Uri.parse('${base()}/')),
+        contains('__cn_v=1000_100'),
+      );
+      expect(
+        requests.where((r) => r == 'GET /read/202/').length,
+        greaterThanOrEqualTo(3),
+        reason: 'stale 403 -> cleared retry -> challenge -> cookie refetch',
+      );
     },
     skip: _quickJsSkip(),
   );

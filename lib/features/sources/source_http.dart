@@ -429,6 +429,10 @@ class SourceHttp {
     String? currentBody = body;
     var carriedHeaders = Map<String, String>.from(headers);
     var redirects = 0;
+    // Origins whose stale cookies were already dropped during this request;
+    // one recovery attempt per origin so a genuinely forbidden page never
+    // loops.
+    final cookieClearedOrigins = <String>{};
     try {
       while (true) {
         final encodedBody = currentBody == null
@@ -523,6 +527,19 @@ class SourceHttp {
           }
           currentUri = next;
           redirects++;
+          continue;
+        }
+
+        // Challenge sites (e.g. 愛下's `__cn_v` WAF) answer 403 when the
+        // persisted cookie is stale instead of issuing a fresh challenge.
+        // Clear that host's cookies and retry once without them so the site
+        // sends the challenge again and loginCheckJs can solve it — no
+        // manual cookie clearing required.
+        if (status == 403 &&
+            useCookieJar &&
+            jarCookie.isNotEmpty &&
+            cookieClearedOrigins.add(_origin(currentUri))) {
+          cookieJar.removeFor(currentUri);
           continue;
         }
 

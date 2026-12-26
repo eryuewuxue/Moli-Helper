@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:moli_reader/core/app_theme.dart';
 import 'package:moli_reader/features/sources/book_source.dart';
 import 'package:moli_reader/features/sources/legado_engine.dart';
 import 'package:moli_reader/features/sources/source_explore_screen.dart';
@@ -803,6 +804,14 @@ void main() {
     for (var i = 0; i < 4; i++) {
       expect(find.byKey(ValueKey('source-explore-cat-$i')), findsOneWidget);
     }
+    // Selected category uses Moli's soft-accent card, not a solid accent fill.
+    final selectedTag = find
+        .ancestor(
+          of: find.byKey(const ValueKey('source-explore-cat-0')),
+          matching: find.byType(Material),
+        )
+        .first;
+    expect(tester.widget<Material>(selectedTag).color, MoliColors.accentSoft);
     // Tap a tag: the list refreshes; 完成 closes the drawer.
     await tester.tap(find.byKey(const ValueKey('source-explore-cat-1')));
     await tester.pumpAndSettle();
