@@ -184,6 +184,45 @@ class _ThreeLevelFake implements SourceExploreDataSource {
   }
 }
 
+class _WeightedFake implements SourceExploreDataSource {
+  @override
+  Future<List<SourceCategory>> loadCategories() async => const <SourceCategory>[
+    SourceCategory(
+      title: '频道',
+      type: 'select',
+      chars: <String>['男频', '女频'],
+      defaultValue: '男频',
+      flexBasisPercent: 1.0,
+    ),
+    SourceCategory(
+      title: '板块',
+      type: 'select',
+      chars: <String>['标签', '榜单'],
+      defaultValue: '榜单',
+    ),
+    SourceCategory(
+      title: '排序',
+      type: 'select',
+      chars: <String>['热门', '最新'],
+      defaultValue: '热门',
+    ),
+    SourceCategory(title: '玄幻', url: '/c1', wrapBefore: true),
+  ];
+
+  @override
+  Future<List<SourceCategory>> selectChannel(
+    SourceCategory channel,
+    String value, {
+    Map<String, String> selectedValues = const <String, String>{},
+  }) => loadCategories();
+
+  @override
+  Future<List<SourceBookItem>> loadBooks(
+    SourceCategory category,
+    int page,
+  ) async => <SourceBookItem>[_item('权重书')];
+}
+
 final BookSource _source = BookSource(<String, dynamic>{
   'bookSourceName': '测试书源',
   'bookSourceUrl': 'https://example.com/source',
@@ -201,6 +240,40 @@ final BookSource _loginSource = BookSource(<String, dynamic>{
   'loginUrl': 'https://example.com/login',
   'searchUrl': 'https://example.com/search?q={{key}}',
 });
+
+Future<void> _openCategoryDrawer(WidgetTester tester) async {
+  await tester.tap(find.byKey(const ValueKey('source-explore-category-bar')));
+  await tester.pumpAndSettle();
+}
+
+Future<void> _closeCategoryDrawer(WidgetTester tester) async {
+  await tester.tap(find.byKey(const ValueKey('source-explore-category-done')));
+  await tester.pumpAndSettle();
+}
+
+/// Picks a select level inside the category drawer, then
+/// closes it with 完成.
+Future<void> _pickSelect(
+  WidgetTester tester,
+  String title,
+  String value,
+) async {
+  await _openCategoryDrawer(tester);
+  await tester.tap(find.byKey(ValueKey('source-explore-select-$title')));
+  await tester.pumpAndSettle();
+  await tester.tap(find.byKey(ValueKey('source-explore-option-$title-$value')));
+  await tester.pumpAndSettle();
+  await _closeCategoryDrawer(tester);
+}
+
+Future<void> _pickCategory(WidgetTester tester, int index) async {
+  await _openCategoryDrawer(tester);
+  await tester.tap(find.byKey(const ValueKey('source-explore-cat-bar')));
+  await tester.pumpAndSettle();
+  await tester.tap(find.byKey(ValueKey('source-explore-cat-$index')));
+  await tester.pumpAndSettle();
+  await _closeCategoryDrawer(tester);
+}
 
 void main() {
   testWidgets('explore loads categories and first category books', (
@@ -222,16 +295,20 @@ void main() {
     );
     expect(find.byKey(const ValueKey('source-explore-search')), findsOneWidget);
     expect(find.text('测试书源'), findsOneWidget);
+    // One floating bar under the pill shows the current path;
+    // selector bars live in the drawer, not on the page.
     expect(
-      find.byKey(const ValueKey('source-explore-channel-频道-男频')),
+      find.byKey(const ValueKey('source-explore-category-bar')),
       findsOneWidget,
     );
+    expect(find.text('切换分类'), findsOneWidget);
+    expect(find.text('男频 · 玄幻'), findsOneWidget);
     expect(
-      find.byKey(const ValueKey('source-explore-channel-频道-女频')),
-      findsOneWidget,
+      find.byKey(const ValueKey('source-explore-select-频道')),
+      findsNothing,
     );
-    expect(find.byKey(const ValueKey('source-explore-cat-0')), findsOneWidget);
-    expect(find.byKey(const ValueKey('source-explore-cat-1')), findsOneWidget);
+    expect(find.byKey(const ValueKey('source-explore-cat-bar')), findsNothing);
+    expect(find.byKey(const ValueKey('source-explore-cat-0')), findsNothing);
     expect(find.text('玄幻书0'), findsOneWidget);
     expect(fake.bookCalls, <String>['玄幻#1']);
   });
@@ -247,10 +324,7 @@ void main() {
     );
     await tester.pumpAndSettle();
 
-    await tester.tap(
-      find.byKey(const ValueKey('source-explore-channel-频道-女频')),
-    );
-    await tester.pumpAndSettle();
+    await _pickSelect(tester, '频道', '女频');
 
     expect(fake.channel, '女频');
     expect(fake.bookCalls.last, '言情#1');
@@ -267,8 +341,7 @@ void main() {
     );
     await tester.pumpAndSettle();
 
-    await tester.tap(find.byKey(const ValueKey('source-explore-cat-1')));
-    await tester.pumpAndSettle();
+    await _pickCategory(tester, 1);
 
     expect(fake.bookCalls.last, '都市#1');
     expect(find.text('都市书1'), findsOneWidget);
@@ -323,7 +396,7 @@ void main() {
     fake.failCategories = false;
     await tester.tap(find.byKey(const ValueKey('source-explore-retry')));
     await tester.pumpAndSettle();
-    expect(find.text('玄幻'), findsOneWidget);
+    expect(find.text('男频 · 玄幻'), findsOneWidget);
   });
 
   testWidgets('openBookSourceExplore hints when there is no explore source', (
@@ -356,17 +429,17 @@ void main() {
       ),
     );
     await tester.pumpAndSettle();
-    // Merged channel/board row + subcategory row, no rank badges.
+    // Single summary bar, no selector rows, no rank badges.
+    expect(find.text('女频 · 榜单 · 小说榜单'), findsOneWidget);
     expect(
-      find.byKey(const ValueKey('source-explore-channel-板块-榜单')),
-      findsOneWidget,
+      find.byKey(const ValueKey('source-explore-select-板块')),
+      findsNothing,
     );
     expect(find.text('1'), findsNothing);
     expect(find.text('3'), findsNothing);
     expect(find.text('榜单书0'), findsOneWidget);
 
-    await tester.tap(find.byKey(const ValueKey('source-explore-cat-1')));
-    await tester.pumpAndSettle();
+    await _pickCategory(tester, 1);
     expect(find.text('这个分类暂时没有书'), findsOneWidget);
     expect(
       find.byKey(const ValueKey('source-explore-empty-switch')),
@@ -405,7 +478,7 @@ void main() {
     await tester.tap(back);
     expect(backs, 1);
 
-    // Switcher is one long pill; several sources switch inside it.
+    // Switcher is one long pill; tapping it opens a drawer.
     BookSource named(String name) => BookSource(<String, dynamic>{
       'bookSourceName': name,
       'bookSourceUrl': 'https://example.com/$name',
@@ -442,8 +515,15 @@ void main() {
         1,
       ),
     );
+    // Tapping the long pill opens the source drawer; the
+    // current source is highlighted there.
+    expect(find.text('七猫小说'), findsNothing);
+    await tester.tap(pill);
+    await tester.pumpAndSettle();
+    expect(find.text('选择书源'), findsOneWidget);
     expect(find.text('七猫小说'), findsOneWidget);
     await tester.tap(find.text('七猫小说'));
+    await tester.pumpAndSettle();
     expect(picked?.bookSourceName, '七猫小说');
 
     // No-login source: login hidden, placeholder keeps the
@@ -466,6 +546,86 @@ void main() {
     );
   });
 
+  testWidgets('swiping source pill switches source and wraps', (tester) async {
+    tester.view.physicalSize = const Size(412, 915);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    BookSource named(String name) => BookSource(<String, dynamic>{
+      'bookSourceName': name,
+      'bookSourceUrl': 'https://example.com/$name',
+      'enabled': true,
+      'enabledExplore': true,
+      'exploreUrl': '@js:[]',
+    });
+    final sources = <BookSource>[named('甲源'), named('乙源'), named('丙源')];
+    var current = sources.first;
+    final picks = <String>[];
+    await tester.pumpWidget(
+      MaterialApp(
+        home: StatefulBuilder(
+          builder: (context, setState) => SourceExploreScreen(
+            source: current,
+            dataSource: _FakeExploreDataSource(),
+            embedded: true,
+            onBack: () {},
+            switcherSources: sources,
+            onSourceSelected: (s) {
+              picks.add(s.bookSourceName);
+              setState(() => current = s);
+            },
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    final pill = find.byKey(const ValueKey('source-explore-switcher'));
+    expect(find.text('甲源'), findsOneWidget);
+
+    // Mid-swipe both names slide together (finger-following).
+    final gesture = await tester.startGesture(tester.getCenter(pill));
+    await gesture.moveBy(const Offset(-40, 0));
+    await tester.pump();
+    await gesture.moveBy(const Offset(-80, 0));
+    await tester.pump();
+    // Past half the pill width, so release settles on 乙源.
+    await gesture.moveBy(const Offset(-40, 0));
+    await tester.pump();
+    expect(find.text('甲源'), findsOneWidget);
+    // The incoming name is built and sliding in; the viewport
+    // still marks it offstage until it settles.
+    expect(find.text('乙源', skipOffstage: false), findsOneWidget);
+    await gesture.up();
+    await tester.pumpAndSettle();
+    expect(picks, <String>['乙源']);
+    expect(current.bookSourceName, '乙源');
+
+    // Swipe left again: next source.
+    await tester.fling(pill, const Offset(-160, 0), 900);
+    await tester.pumpAndSettle();
+    expect(current.bookSourceName, '丙源');
+
+    // Swipe left at the last source wraps to the first.
+    await tester.fling(pill, const Offset(-160, 0), 900);
+    await tester.pumpAndSettle();
+    expect(current.bookSourceName, '甲源');
+
+    // Swipe right at the first source wraps to the last,
+    // then right again goes to the previous one.
+    await tester.fling(pill, const Offset(160, 0), 900);
+    await tester.pumpAndSettle();
+    expect(current.bookSourceName, '丙源');
+    await tester.fling(pill, const Offset(160, 0), 900);
+    await tester.pumpAndSettle();
+    expect(current.bookSourceName, '乙源');
+    expect(picks, <String>['乙源', '丙源', '甲源', '丙源', '乙源']);
+
+    // A plain tap still opens the drawer (no swipe conflict).
+    await tester.tap(pill);
+    await tester.pumpAndSettle();
+    expect(find.text('选择书源'), findsOneWidget);
+  });
+
   testWidgets('three select levels follow source hierarchy', (tester) async {
     tester.view.physicalSize = const Size(412, 915);
     tester.view.devicePixelRatio = 1.0;
@@ -484,27 +644,26 @@ void main() {
     expect(tester.getSize(switcher).width, greaterThan(170));
     expect(tester.getCenter(switcher).dx, closeTo(206, 1));
 
-    Finder pill(String title, String value) =>
-        find.byKey(ValueKey('source-explore-channel-$title-$value'));
-    // First two levels share the merged top row; the third
-    // level is its own small-pill row below, categories last.
-    expect(
-      tester.getCenter(pill('频道', '男频')).dy,
-      tester.getCenter(pill('板块', '榜单')).dy,
-    );
-    expect(
-      tester.getCenter(pill('排序', '热门')).dy,
-      greaterThan(tester.getCenter(pill('板块', '榜单')).dy),
-    );
-    expect(
-      tester.getCenter(find.byKey(const ValueKey('source-explore-cat-0'))).dy,
-      greaterThan(tester.getCenter(pill('排序', '热门')).dy),
-    );
+    Finder bar(String title) =>
+        find.byKey(ValueKey('source-explore-select-$title'));
+    final catBar = find.byKey(const ValueKey('source-explore-cat-bar'));
+    // Page: only the summary floating bar, no selector rows.
+    expect(find.text('男频 · 榜单 · 热门 · 小说榜单'), findsOneWidget);
+    expect(bar('频道'), findsNothing);
     expect(fake.bookUrls.last, '/list?channel=男频&board=榜单&sort=热门');
+    // Drawer: default two bars per row, in source order:
+    // 频道+板块 on the first row, 排序+分类 on the second.
+    await _openCategoryDrawer(tester);
+    expect(tester.getCenter(bar('频道')).dy, tester.getCenter(bar('板块')).dy);
+    expect(
+      tester.getCenter(bar('排序')).dy,
+      greaterThan(tester.getCenter(bar('板块')).dy),
+    );
+    expect(tester.getCenter(catBar).dy, tester.getCenter(bar('排序')).dy);
+    await _closeCategoryDrawer(tester);
 
-    // Parent change: action receives every level's value.
-    await tester.tap(pill('频道', '女频'));
-    await tester.pumpAndSettle();
+    // Parent change via drawer: action receives every level.
+    await _pickSelect(tester, '频道', '女频');
     expect(fake.infoMaps.last, <String, String>{
       '频道': '女频',
       '板块': '榜单',
@@ -513,21 +672,65 @@ void main() {
     expect(fake.bookUrls.last, '/list?channel=女频&board=榜单&sort=热门');
 
     // 板块 change resets dependent 排序 options + default.
-    await tester.tap(pill('板块', '分类'));
-    await tester.pumpAndSettle();
-    expect(pill('排序', '热门'), findsNothing);
-    expect(pill('排序', '全部'), findsOneWidget);
-    expect(pill('排序', '完结'), findsOneWidget);
+    await _pickSelect(tester, '板块', '分类');
+    expect(find.text('女频 · 分类 · 全部 · 玄幻分类'), findsOneWidget);
     expect(fake.bookUrls.last, '/list?channel=女频&board=分类&sort=全部');
-
-    await tester.tap(pill('排序', '完结'));
+    // Drawer now offers the reset options, not the old ones.
+    await _openCategoryDrawer(tester);
+    await tester.tap(bar('排序'));
     await tester.pumpAndSettle();
+    expect(
+      find.byKey(const ValueKey('source-explore-option-排序-热门')),
+      findsNothing,
+    );
+    expect(
+      find.byKey(const ValueKey('source-explore-option-排序-完结')),
+      findsOneWidget,
+    );
+    await tester.tap(find.byKey(const ValueKey('source-explore-option-排序-完结')));
+    await tester.pumpAndSettle();
+    await _closeCategoryDrawer(tester);
     expect(fake.infoMaps.last['排序'], '完结');
     expect(fake.bookUrls.last, '/list?channel=女频&board=分类&sort=完结');
 
     // Unchanged defaults keep the user's deeper picks.
-    await tester.tap(pill('频道', '男频'));
-    await tester.pumpAndSettle();
+    await _pickSelect(tester, '频道', '男频');
     expect(fake.bookUrls.last, '/list?channel=男频&board=分类&sort=完结');
+  });
+
+  testWidgets('selector bars follow source style weight', (tester) async {
+    tester.view.physicalSize = const Size(412, 915);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    await tester.pumpWidget(
+      MaterialApp(
+        home: SourceExploreScreen(source: _source, dataSource: _WeightedFake()),
+      ),
+    );
+    await tester.pumpAndSettle();
+    Finder bar(String title) =>
+        find.byKey(ValueKey('source-explore-select-$title'));
+    await _openCategoryDrawer(tester);
+    // 频道 basis 1.0 takes its own row; 板块+排序 share the
+    // next; 分类 wraps before onto its own half-width row.
+    expect(
+      tester.getCenter(bar('板块')).dy,
+      greaterThan(tester.getCenter(bar('频道')).dy),
+    );
+    expect(tester.getCenter(bar('排序')).dy, tester.getCenter(bar('板块')).dy);
+    final catBar = find.byKey(const ValueKey('source-explore-cat-bar'));
+    expect(
+      tester.getCenter(catBar).dy,
+      greaterThan(tester.getCenter(bar('排序')).dy),
+    );
+    expect(
+      tester.getSize(bar('频道')).width,
+      greaterThan(tester.getSize(bar('板块')).width * 1.8),
+    );
+    expect(
+      tester.getSize(catBar).width,
+      closeTo(tester.getSize(bar('板块')).width, 6),
+    );
   });
 }

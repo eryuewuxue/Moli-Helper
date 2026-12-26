@@ -7,6 +7,7 @@ import '../../core/app_theme.dart';
 import '../../widgets/edge_blur_band.dart';
 import '../../widgets/floating_button.dart';
 import '../../widgets/moli_page_route.dart';
+import '../../widgets/moli_sheet.dart';
 import '../../widgets/moli_snackbar.dart';
 import '../library/book_detail_screen.dart';
 import '../library/library_controller.dart';
@@ -104,7 +105,6 @@ class _SourceExploreScreenState extends State<SourceExploreScreen> {
 
   late final SourceExploreDataSource _data;
   final ScrollController _scroll = ScrollController();
-  final ScrollController _switcherScroll = ScrollController();
   final Map<String, String> _selectedValues = <String, String>{};
 
   /// Last `default` seen per select title. When a refresh
@@ -132,6 +132,14 @@ class _SourceExploreScreenState extends State<SourceExploreScreen> {
   /// settles. A notifier, so scroll rebuilds only the bands.
   final _scrolling = ValueNotifier<bool>(false);
   Timer? _blurReturnTimer;
+
+  /// Source-name pager inside the switcher pill: swiping the
+  /// pill left/right slides to the next/previous source.
+  /// Virtual pages (index = page % count, starting far from 0)
+  /// make the ends wrap around instead of stopping.
+  PageController? _switcherPage;
+  int _switcherCount = 0;
+  bool _suppressSwitcherCallback = false;
   static const _blurReturnDelay = Duration(milliseconds: 140);
 
   bool _onScrollNotification(ScrollNotification notification) {
@@ -166,19 +174,31 @@ class _SourceExploreScreenState extends State<SourceExploreScreen> {
     }
     _scroll.addListener(_onScroll);
     _init();
-    // Keep the selected source visible inside the switcher
-    // pill when several sources overflow it.
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (!mounted || !_switcherScroll.hasClients) return;
-      final sources = _switcherSources();
-      final index = sources.indexWhere((s) => s.key == widget.source.key);
-      if (index <= 0 || sources.length < 2) return;
-      final position = _switcherScroll.position;
-      if (position.maxScrollExtent <= 0) return;
-      _switcherScroll.jumpTo(
-        position.maxScrollExtent * index / (sources.length - 1),
-      );
-    });
+  }
+
+  @override
+  void didUpdateWidget(SourceExploreScreen oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    // Source changed without recreating this state (drawer
+    // pick in a same-key harness): jump the name pager to the
+    // nearest virtual page for the new source, silently.
+    if (oldWidget.source.key != widget.source.key) {
+      final controller = _switcherPage;
+      if (controller != null && controller.hasClients) {
+        final sources = _switcherSources();
+        final index = sources.indexWhere((s) => s.key == widget.source.key);
+        if (index >= 0 && sources.length > 1) {
+          final current = controller.page?.round() ?? 0;
+          var delta = (index - current % sources.length) % sources.length;
+          if (delta > sources.length / 2) delta -= sources.length;
+          if (delta != 0) {
+            _suppressSwitcherCallback = true;
+            controller.jumpToPage(current + delta);
+            _suppressSwitcherCallback = false;
+          }
+        }
+      }
+    }
   }
 
   @override
@@ -187,7 +207,7 @@ class _SourceExploreScreenState extends State<SourceExploreScreen> {
     _blurReturnTimer?.cancel();
     _scrolling.dispose();
     _scroll.dispose();
-    _switcherScroll.dispose();
+    _switcherPage?.dispose();
     super.dispose();
   }
 
@@ -211,9 +231,6 @@ class _SourceExploreScreenState extends State<SourceExploreScreen> {
 
   List<SourceCategory> get _normalCategories =>
       _categories.where((c) => !c.isSelect).toList();
-
-  List<SourceCategory> get _channelCategories =>
-      _categories.where((c) => c.isSelect).toList();
 
   SourceCategory? _pickActive(List<SourceCategory> categories) {
     final previous = _active?.title;
@@ -438,8 +455,7 @@ class _SourceExploreScreenState extends State<SourceExploreScreen> {
         else if (_categoriesError != null)
           Expanded(child: _errorView(_categoriesError!, _init))
         else ...[
-          ..._filterBars(),
-          if (_normalCategories.isNotEmpty) _categoryBar(),
+          _categorySummaryBar(),
           Expanded(child: _booksArea()),
         ],
       ],
@@ -537,15 +553,79 @@ class _SourceExploreScreenState extends State<SourceExploreScreen> {
   }
 
   /// Source switcher as one long centred pill (like the title
-  /// capsule on other pages): source names live inside the
-  /// pill, horizontally scrollable when there are several, the
-  /// selected one highlighted. One source reads as a centred
-  /// title inside the long block.
+  /// capsule on other pages) showing the current source name.
+  /// Tapping it opens a drawer listing every explore source,
+  /// the current one highlighted; swiping it left/right slides
+  /// the name to the next/previous source (wrapping at the
+  /// ends). Tap and horizontal drag don't conflict: the
+  /// gesture arena gives a still press to the tap and any
+  /// real horizontal movement to the pager.
   Widget _switcherPill(
     List<BookSource> sources,
     ColorScheme scheme,
     MoliSemanticColors semantic,
   ) {
+    String labelOf(BookSource source) =>
+        source.bookSourceName.isEmpty ? '未命名书源' : source.bookSourceName;
+    Widget nameText(String label) => Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 30),
+      child: Center(
+        child: Text(
+          label,
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
+          textAlign: TextAlign.center,
+          style: MoliType.sans(
+            fontSize: 14.5,
+            fontWeight: FontWeight.w700,
+            color: scheme.onSurface,
+          ),
+        ),
+      ),
+    );
+    final Widget nameArea;
+    if (sources.length < 2) {
+      nameArea = nameText(labelOf(widget.source));
+    } else {
+      final index = sources.indexWhere((s) => s.key == widget.source.key);
+      final current = index < 0 ? 0 : index;
+      var controller = _switcherPage;
+      if (controller == null) {
+        // Start on a virtual page far from both ends so the
+        // user can keep swiping either way; page % count is
+        // the real source index, so the ends wrap around.
+        controller = PageController(
+          initialPage: sources.length * 1000 + current,
+        );
+        _switcherPage = controller;
+        _switcherCount = sources.length;
+      } else if (_switcherCount != sources.length) {
+        _switcherCount = sources.length;
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (!mounted || !controller!.hasClients) return;
+          final page = controller.page?.round() ?? 0;
+          var delta = (current - page % sources.length) % sources.length;
+          if (delta > sources.length / 2) delta -= sources.length;
+          if (delta != 0) {
+            _suppressSwitcherCallback = true;
+            controller.jumpToPage(page + delta);
+            _suppressSwitcherCallback = false;
+          }
+        });
+      }
+      nameArea = PageView.builder(
+        controller: controller,
+        onPageChanged: (page) {
+          if (_suppressSwitcherCallback) return;
+          final picked = sources[page % sources.length];
+          if (picked.key != widget.source.key) {
+            widget.onSourceSelected?.call(picked);
+          }
+        },
+        itemBuilder: (context, page) =>
+            nameText(labelOf(sources[page % sources.length])),
+      );
+    }
     return DecoratedBox(
       decoration: BoxDecoration(
         borderRadius: MoliRadius.pillBorder,
@@ -559,198 +639,119 @@ class _SourceExploreScreenState extends State<SourceExploreScreen> {
           side: BorderSide(color: semantic.hairline, width: 0.8),
         ),
         clipBehavior: Clip.antiAlias,
-        child: SizedBox(
-          height: 48,
-          child: LayoutBuilder(
-            builder: (context, constraints) {
-              return SingleChildScrollView(
-                controller: _switcherScroll,
-                scrollDirection: Axis.horizontal,
-                padding: const EdgeInsets.symmetric(horizontal: 4),
-                child: ConstrainedBox(
-                  constraints: BoxConstraints(
-                    minWidth: constraints.maxWidth - 8,
-                  ),
-                  child: Row(
-                    mainAxisAlignment: MainAxisAlignment.center,
-                    children: [
-                      for (var i = 0; i < sources.length; i++) ...[
-                        if (i > 0) const SizedBox(width: 4),
-                        _sourceCapsule(sources[i], scheme, semantic),
-                      ],
-                    ],
+        child: InkWell(
+          onTap: () => _openSourceDrawer(sources),
+          child: SizedBox(
+            height: 48,
+            child: Stack(
+              alignment: Alignment.center,
+              children: [
+                Positioned.fill(child: nameArea),
+                Positioned(
+                  right: 10,
+                  child: IgnorePointer(
+                    child: Icon(
+                      Icons.expand_more_rounded,
+                      size: 20,
+                      color: scheme.onSurfaceVariant,
+                    ),
                   ),
                 ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Future<void> _openSourceDrawer(List<BookSource> sources) async {
+    final picked = await showMoliSheet<BookSource>(
+      context: context,
+      builder: (sheetContext) {
+        final scheme = Theme.of(sheetContext).colorScheme;
+        final semantic = MoliSemanticColors.of(sheetContext);
+        return _DrawerShell(
+          title: '选择书源',
+          child: ListView.separated(
+            shrinkWrap: true,
+            itemCount: sources.length,
+            separatorBuilder: (_, _) =>
+                Divider(height: 1, color: semantic.hairline),
+            itemBuilder: (context, index) {
+              final source = sources[index];
+              final selected = source.key == widget.source.key;
+              return ListTile(
+                key: ValueKey('source-explore-source-${source.key}'),
+                contentPadding: const EdgeInsets.symmetric(horizontal: 4),
+                title: Text(
+                  source.bookSourceName.isEmpty
+                      ? '未命名书源'
+                      : source.bookSourceName,
+                  style: MoliType.sans(
+                    fontSize: 15,
+                    fontWeight: selected ? FontWeight.w700 : FontWeight.w600,
+                    color: selected ? scheme.primary : scheme.onSurface,
+                  ),
+                ),
+                subtitle: Text(
+                  source.bookSourceUrl,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: MoliType.sans(
+                    fontSize: 12,
+                    color: scheme.onSurfaceVariant,
+                  ),
+                ),
+                trailing: selected
+                    ? Icon(Icons.check_rounded, color: scheme.primary)
+                    : null,
+                onTap: () => Navigator.of(sheetContext).pop(source),
               );
             },
           ),
-        ),
-      ),
+        );
+      },
     );
+    if (picked != null && picked.key != widget.source.key && mounted) {
+      widget.onSourceSelected?.call(picked);
+    }
   }
 
-  Widget _sourceCapsule(
-    BookSource source,
-    ColorScheme scheme,
-    MoliSemanticColors semantic,
-  ) {
-    final selected = source.key == widget.source.key;
-    final label = source.bookSourceName.isEmpty
-        ? '未命名书源'
-        : source.bookSourceName;
-    return Material(
-      color: selected ? semantic.accentSoft : Colors.transparent,
-      elevation: 0,
-      shape: const StadiumBorder(),
-      clipBehavior: Clip.antiAlias,
-      child: InkWell(
-        key: ValueKey('source-explore-source-${source.key}'),
-        onTap: selected ? null : () => widget.onSourceSelected?.call(source),
-        child: Container(
-          height: 40,
-          alignment: Alignment.center,
-          padding: const EdgeInsets.symmetric(horizontal: 16),
-          child: Text(
-            label,
-            maxLines: 1,
-            overflow: TextOverflow.ellipsis,
-            style: MoliType.sans(
-              fontSize: 14,
-              fontWeight: selected ? FontWeight.w700 : FontWeight.w600,
-              color: selected ? scheme.primary : scheme.onSurfaceVariant,
-            ),
-          ),
-        ),
-      ),
-    );
-  }
-
-  /// One floating pill in the merged channel/board row or the
-  /// subcategory row. Selected = accent fill with onPrimary text
-  /// (white by day, deep ink on the pale night accent).
-  Widget _filterPill({
-    required Key key,
-    required String label,
-    required bool selected,
-    required VoidCallback onTap,
-    bool small = false,
-  }) {
-    final scheme = Theme.of(context).colorScheme;
-    final semantic = MoliSemanticColors.of(context);
-    return Material(
-      color: selected ? scheme.primary : semantic.card,
-      shape: StadiumBorder(
-        side: BorderSide(
-          color: selected ? scheme.primary : semantic.hairline,
-          width: 0.8,
-        ),
-      ),
-      clipBehavior: Clip.antiAlias,
-      child: InkWell(
-        key: key,
-        onTap: onTap,
-        child: Padding(
-          padding: EdgeInsets.symmetric(
-            horizontal: small ? 12 : 16,
-            vertical: small ? 6 : 9,
-          ),
-          child: Text(
-            label,
-            maxLines: 1,
-            style: MoliType.sans(
-              fontSize: small ? 12.5 : 14,
-              fontWeight: selected ? FontWeight.w700 : FontWeight.w600,
-              color: selected ? scheme.onPrimary : scheme.onSurfaceVariant,
-            ),
-          ),
-        ),
-      ),
-    );
-  }
-
-  /// Select levels in source order (exploreKinds hierarchy):
-  /// the first two levels share the merged top row of floating
-  /// pills (e.g. 男频 女频 | 标签 分类 榜单, divider between
-  /// groups); every deeper level gets its own row of smaller
-  /// capsules, like the subcategory row. One level = one row,
-  /// none = no filter rows (plain category rail only).
-  List<Widget> _filterBars() {
-    final channels = _channelCategories
-        .where((c) => c.chars.isNotEmpty)
-        .toList();
-    if (channels.isEmpty) return const <Widget>[];
-    final merged = channels.take(2).toList();
-    return <Widget>[
-      _selectRow(merged, small: false),
-      for (final channel in channels.skip(2))
-        _selectRow(<SourceCategory>[channel], small: true),
+  /// The page's single category floating bar under the source
+  /// pill: 切换分类 + the current path summary (every select
+  /// level's value in source order, then the active category).
+  /// Tapping it opens the drawer where all levels are picked;
+  /// the page itself never spreads selector rows.
+  Widget _categorySummaryBar() {
+    if (_categories.isEmpty) return const SizedBox.shrink();
+    final parts = <String>[
+      for (final category in _categories)
+        if (category.isSelect && category.chars.isNotEmpty)
+          _selectedValues[category.title] ?? category.chars.first,
+      if (_active != null) _active!.title,
     ];
-  }
-
-  Widget _selectRow(List<SourceCategory> groups, {required bool small}) {
-    final semantic = MoliSemanticColors.of(context);
-    return SizedBox(
-      height: small ? 40 : 52,
-      child: ListView(
-        scrollDirection: Axis.horizontal,
-        padding: EdgeInsets.symmetric(horizontal: 18, vertical: small ? 4 : 6),
-        children: [
-          for (var i = 0; i < groups.length; i++) ...[
-            if (i > 0) ...[
-              const SizedBox(width: 14),
-              Center(
-                child: Container(
-                  width: 1,
-                  height: 20,
-                  color: semantic.hairline,
-                ),
-              ),
-              const SizedBox(width: 14),
-            ],
-            for (var j = 0; j < groups[i].chars.length; j++) ...[
-              if (j > 0) const SizedBox(width: 8),
-              Center(
-                child: _filterPill(
-                  key: ValueKey(
-                    'source-explore-channel-${groups[i].title}-${groups[i].chars[j]}',
-                  ),
-                  label: groups[i].chars[j],
-                  selected:
-                      _selectedValues[groups[i].title] == groups[i].chars[j],
-                  onTap: () => _selectChannel(groups[i], groups[i].chars[j]),
-                  small: small,
-                ),
-              ),
-            ],
-          ],
-        ],
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(18, 8, 18, 2),
+      child: _DropdownBar(
+        barKey: const ValueKey('source-explore-category-bar'),
+        label: '切换分类',
+        value: parts.join(' · '),
+        valuePadding: 76,
+        onTap: _openCategorySwitchDrawer,
       ),
     );
   }
 
-  /// Subcategories: one row of smaller capsules under the
-  /// channel/board row.
-  Widget _categoryBar() {
-    final categories = _normalCategories;
-    return SizedBox(
-      height: 40,
-      child: ListView.separated(
-        scrollDirection: Axis.horizontal,
-        padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 4),
-        itemCount: categories.length,
-        separatorBuilder: (_, _) => const SizedBox(width: 8),
-        itemBuilder: (context, index) {
-          final category = categories[index];
-          return Center(
-            child: _filterPill(
-              key: ValueKey('source-explore-cat-$index'),
-              label: category.title,
-              selected: _active?.title == category.title,
-              onTap: () => _selectCategory(category),
-              small: true,
-            ),
-          );
-        },
+  Future<void> _openCategorySwitchDrawer() async {
+    await showMoliSheet<void>(
+      context: context,
+      builder: (_) => _CategorySwitchDrawer(
+        categories: () => _categories,
+        selectedValues: () => _selectedValues,
+        activeTitle: () => _active?.title,
+        onSelectChannel: _selectChannel,
+        onSelectCategory: _selectCategory,
       ),
     );
   }
@@ -1266,6 +1267,400 @@ class SourceExplorePickerScreen extends StatelessWidget {
 }
 
 /// The root Discover tab: source capsules switch one lazily loaded body.
+
+/// Dropdown bar in the reference style: layer name in accent
+/// at the left, current value centred, arrow at the right,
+/// on a soft rounded block.
+class _DropdownBar extends StatelessWidget {
+  const _DropdownBar({
+    required this.barKey,
+    required this.label,
+    required this.value,
+    required this.onTap,
+    this.valuePadding = 52,
+  });
+
+  final Key barKey;
+  final String label;
+  final String value;
+  final VoidCallback onTap;
+
+  /// Horizontal inset keeping the centred value clear of the
+  /// label (left) and arrow (right).
+  final double valuePadding;
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    final semantic = MoliSemanticColors.of(context);
+    return Material(
+      color: semantic.accentSoft.withValues(alpha: 0.55),
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(14),
+        side: BorderSide(color: semantic.hairline, width: 0.8),
+      ),
+      clipBehavior: Clip.antiAlias,
+      child: InkWell(
+        key: barKey,
+        onTap: onTap,
+        child: SizedBox(
+          height: 46,
+          child: Stack(
+            alignment: Alignment.center,
+            children: [
+              Positioned(
+                left: 12,
+                child: Text(
+                  label,
+                  maxLines: 1,
+                  style: MoliType.sans(
+                    fontSize: 13,
+                    fontWeight: FontWeight.w700,
+                    color: scheme.primary,
+                  ),
+                ),
+              ),
+              Positioned.fill(
+                child: Padding(
+                  padding: EdgeInsets.fromLTRB(valuePadding, 0, 36, 0),
+                  child: Center(
+                    child: Text(
+                      value,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      textAlign: TextAlign.center,
+                      style: MoliType.sans(
+                        fontSize: 14.5,
+                        fontWeight: FontWeight.w600,
+                        color: scheme.onSurface,
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+              Positioned(
+                right: 8,
+                child: Icon(
+                  Icons.arrow_drop_down_rounded,
+                  size: 22,
+                  color: scheme.onSurfaceVariant,
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// One selector entry inside the category drawer: a select
+/// level, or the normal categories collapsed into one 分类
+/// entry. [basis] is the row share (source
+/// `layout_flexBasisPercent` when given, else the default
+/// half row = two per row); [flex] is the in-row weight
+/// (source `layout_flexGrow` when given, else proportional
+/// to [basis]).
+typedef _SelectorEntry = ({
+  String id,
+  double basis,
+  int flex,
+  bool wrapBefore,
+  Widget bar,
+  Widget grid,
+});
+
+_SelectorEntry _selectorEntry({
+  required String id,
+  required SourceCategory? styleSource,
+  required Widget bar,
+  required Widget grid,
+}) {
+  final rawBasis = styleSource?.flexBasisPercent;
+  final basis = (rawBasis != null && rawBasis > 0)
+      ? rawBasis.clamp(0.1, 1.0)
+      : 0.5;
+  final rawGrow = styleSource?.flexGrow;
+  final flex = (rawGrow != null && rawGrow > 0)
+      ? (rawGrow * 100).round().clamp(1, 10000)
+      : (basis * 100).round();
+  return (
+    id: id,
+    basis: basis,
+    flex: flex,
+    wrapBefore: styleSource?.wrapBefore ?? false,
+    bar: bar,
+    grid: grid,
+  );
+}
+
+/// Category-switch drawer: every select level (in source
+/// hierarchy order) plus the normal categories as dropdown
+/// bars packed by source style weight, default two per row.
+/// Tapping a bar expands its tag grid inside the drawer;
+/// picking a tag applies it (dependent levels refresh from
+/// the source) and collapses, staying in the drawer so the
+/// whole path can be chosen in one visit.
+class _CategorySwitchDrawer extends StatefulWidget {
+  const _CategorySwitchDrawer({
+    required this.categories,
+    required this.selectedValues,
+    required this.activeTitle,
+    required this.onSelectChannel,
+    required this.onSelectCategory,
+  });
+
+  final List<SourceCategory> Function() categories;
+  final Map<String, String> Function() selectedValues;
+  final String? Function() activeTitle;
+  final Future<void> Function(SourceCategory channel, String value)
+  onSelectChannel;
+  final Future<void> Function(SourceCategory category) onSelectCategory;
+
+  @override
+  State<_CategorySwitchDrawer> createState() => _CategorySwitchDrawerState();
+}
+
+class _CategorySwitchDrawerState extends State<_CategorySwitchDrawer> {
+  String? _expandedId;
+
+  void _toggle(String id) =>
+      setState(() => _expandedId = _expandedId == id ? null : id);
+
+  Future<void> _pick(Future<void> Function() apply) async {
+    await apply();
+    if (mounted) setState(() => _expandedId = null);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final categories = widget.categories();
+    final selectedValues = widget.selectedValues();
+    final normals = categories.where((c) => !c.isSelect).toList();
+    final entries = <_SelectorEntry>[];
+    var categoryEntryAdded = false;
+    for (final category in categories) {
+      if (category.isSelect) {
+        if (category.chars.isEmpty) continue;
+        final id = 'select:${category.title}';
+        entries.add(
+          _selectorEntry(
+            id: id,
+            styleSource: category,
+            bar: _DropdownBar(
+              barKey: ValueKey('source-explore-select-${category.title}'),
+              label: category.title,
+              value: selectedValues[category.title] ?? category.chars.first,
+              onTap: () => _toggle(id),
+            ),
+            grid: _TagGrid(
+              options: category.chars,
+              selected: selectedValues[category.title],
+              optionKey: (value) =>
+                  ValueKey('source-explore-option-${category.title}-$value'),
+              onPick: (value) =>
+                  _pick(() => widget.onSelectChannel(category, value)),
+            ),
+          ),
+        );
+      } else if (!categoryEntryAdded) {
+        categoryEntryAdded = true;
+        const id = 'category';
+        entries.add(
+          _selectorEntry(
+            id: id,
+            styleSource: category,
+            bar: _DropdownBar(
+              barKey: const ValueKey('source-explore-cat-bar'),
+              label: '分类',
+              value: widget.activeTitle() ?? '',
+              onTap: () => _toggle(id),
+            ),
+            grid: _TagGrid(
+              options: normals.map((c) => c.title).toList(),
+              selected: widget.activeTitle(),
+              optionKey: (title) => ValueKey(
+                'source-explore-cat-${normals.indexWhere((c) => c.title == title)}',
+              ),
+              onPick: (title) => _pick(
+                () => widget.onSelectCategory(
+                  normals.firstWhere((c) => c.title == title),
+                ),
+              ),
+            ),
+          ),
+        );
+      }
+    }
+    // Pack rows by basis share; a lone entry takes the full row.
+    final rows = <List<_SelectorEntry>>[<_SelectorEntry>[]];
+    var rowBasis = 0.0;
+    for (final entry in entries) {
+      if (rows.last.isNotEmpty &&
+          (entry.wrapBefore || rowBasis + entry.basis > 1.001)) {
+        rows.add(<_SelectorEntry>[]);
+        rowBasis = 0;
+      }
+      rows.last.add(entry);
+      rowBasis += entry.basis;
+    }
+    return _DrawerShell(
+      title: '切换分类',
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          for (var r = 0; r < rows.length; r++) ...[
+            if (r > 0) const SizedBox(height: 8),
+            Row(
+              children: [
+                for (var i = 0; i < rows[r].length; i++) ...[
+                  if (i > 0) const SizedBox(width: 8),
+                  Expanded(flex: rows[r][i].flex, child: rows[r][i].bar),
+                ],
+                // Keep a part-filled row at its weighted share
+                // (e.g. the odd third bar stays half width),
+                // unless it is the only entry.
+                if (entries.length > 1 &&
+                    rows[r].fold<double>(0, (sum, e) => sum + e.basis) < 0.999)
+                  Expanded(
+                    flex:
+                        ((1 -
+                                    rows[r].fold<double>(
+                                      0,
+                                      (sum, e) => sum + e.basis,
+                                    )) *
+                                100)
+                            .round()
+                            .clamp(1, 10000),
+                    child: const SizedBox.shrink(),
+                  ),
+              ],
+            ),
+            // Expanded tag grid sits right under its bar's row.
+            for (final entry in rows[r])
+              if (entry.id == _expandedId) ...[
+                const SizedBox(height: 12),
+                entry.grid,
+              ],
+          ],
+          const SizedBox(height: 20),
+          SizedBox(
+            width: double.infinity,
+            child: FilledButton(
+              key: const ValueKey('source-explore-category-done'),
+              onPressed: () => Navigator.of(context).pop(),
+              child: const Text('完成'),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+/// Drawer content shell for discover selectors: centred title
+/// over a scrollable body, inside the unified showMoliSheet card.
+class _DrawerShell extends StatelessWidget {
+  const _DrawerShell({required this.title, required this.child});
+
+  final String title;
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(20, 0, 20, 24),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Text(
+            title,
+            textAlign: TextAlign.center,
+            style: MoliType.serif(
+              fontSize: 17,
+              fontWeight: FontWeight.w700,
+              color: scheme.onSurface,
+            ),
+          ),
+          const SizedBox(height: 16),
+          Flexible(child: SingleChildScrollView(child: child)),
+        ],
+      ),
+    );
+  }
+}
+
+/// Three-column tag grid in the reference style: rounded soft
+/// blocks, the selected one accent-filled. Tapping a tag picks
+/// it (the caller closes the drawer and refreshes).
+class _TagGrid extends StatelessWidget {
+  const _TagGrid({
+    required this.options,
+    required this.selected,
+    required this.optionKey,
+    required this.onPick,
+  });
+
+  final List<String> options;
+  final String? selected;
+  final Key Function(String value) optionKey;
+  final ValueChanged<String> onPick;
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    final semantic = MoliSemanticColors.of(context);
+    return GridView.builder(
+      shrinkWrap: true,
+      physics: const NeverScrollableScrollPhysics(),
+      gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
+        crossAxisCount: 3,
+        mainAxisSpacing: 12,
+        crossAxisSpacing: 12,
+        mainAxisExtent: 52,
+      ),
+      itemCount: options.length,
+      itemBuilder: (context, index) {
+        final value = options[index];
+        final isSelected = value == selected;
+        return Material(
+          color: isSelected
+              ? scheme.primary
+              : semantic.accentSoft.withValues(alpha: 0.55),
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(14),
+            side: BorderSide(
+              color: isSelected ? scheme.primary : semantic.hairline,
+              width: 0.8,
+            ),
+          ),
+          clipBehavior: Clip.antiAlias,
+          child: InkWell(
+            key: optionKey(value),
+            onTap: () => onPick(value),
+            child: Center(
+              child: Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 6),
+                child: Text(
+                  value,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  textAlign: TextAlign.center,
+                  style: MoliType.sans(
+                    fontSize: 14,
+                    fontWeight: isSelected ? FontWeight.w700 : FontWeight.w600,
+                    color: isSelected ? scheme.onPrimary : scheme.onSurface,
+                  ),
+                ),
+              ),
+            ),
+          ),
+        );
+      },
+    );
+  }
+}
 
 /// Top/bottom edge blur bands for the embedded discover root,
 /// at the shelf's exact heights (top insets+150, bottom

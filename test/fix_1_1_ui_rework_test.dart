@@ -106,7 +106,7 @@ void main() {
       MaterialApp(theme: MoliTheme.light(), home: home);
 
   testWidgets(
-    'root bottom bar has four destinations and switching source pills swaps discover content',
+    'root bottom bar has four destinations and switching source drawer swaps discover content',
     (tester) async {
       tester.view.physicalSize = const Size(390, 844);
       tester.view.devicePixelRatio = 1.0;
@@ -152,6 +152,8 @@ void main() {
         '甲源',
       );
 
+      await tester.tap(find.byKey(const ValueKey('source-explore-switcher')));
+      await tester.pumpAndSettle();
       await tester.tap(
         find.byKey(
           const ValueKey('source-explore-source-https://b.example/source'),
@@ -172,7 +174,7 @@ void main() {
   );
 
   testWidgets(
-    'discover capsule callback and single-source search entry work from the header',
+    'discover drawer callback and single-source search entry work from the header',
     (tester) async {
       final first = BookSource({
         ..._source('甲源', 'a'),
@@ -204,11 +206,14 @@ void main() {
         find.byKey(const ValueKey('source-explore-search')),
         findsOneWidget,
       );
+      await tester.tap(find.byKey(const ValueKey('source-explore-switcher')));
+      await tester.pumpAndSettle();
       await tester.tap(
         find.byKey(
           const ValueKey('source-explore-source-https://b.example/source'),
         ),
       );
+      await tester.pumpAndSettle();
       expect(selected, '乙源');
 
       await tester.tap(find.byKey(const ValueKey('source-explore-login')));

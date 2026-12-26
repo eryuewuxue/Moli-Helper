@@ -67,6 +67,9 @@ class SourceCategory {
     this.chars = const <String>[],
     this.defaultValue = '',
     this.action = '',
+    this.flexGrow,
+    this.flexBasisPercent,
+    this.wrapBefore = false,
   });
 
   final String title;
@@ -75,6 +78,14 @@ class SourceCategory {
   final List<String> chars;
   final String defaultValue;
   final String action;
+
+  /// Legado exploreKinds `style` weight (FlexChildStyle):
+  /// `layout_flexGrow` / `layout_flexBasisPercent` /
+  /// `layout_wrapBefore`. Null when the source gives no style;
+  /// the discover filter bars then default to two per row.
+  final double? flexGrow;
+  final double? flexBasisPercent;
+  final bool wrapBefore;
 
   bool get isSelect => type == 'select' || action.isNotEmpty;
 }
@@ -577,6 +588,17 @@ class LegadoEngine {
         chars = chars
             .where((e) => e.isNotEmpty && seen.add(e))
             .toList(growable: false);
+        // Optional FlexChildStyle weight from the source file;
+        // values may arrive as numbers or numeric strings.
+        double? styleNum(String key) {
+          final style = m['style'];
+          if (style is! Map) return null;
+          final v = style[key];
+          if (v is num) return v.toDouble();
+          return double.tryParse((v ?? '').toString());
+        }
+
+        final style = m['style'];
         out.add(
           SourceCategory(
             title: title,
@@ -585,6 +607,12 @@ class LegadoEngine {
             chars: chars,
             defaultValue: (m['default'] ?? '').toString(),
             action: (m['action'] ?? '').toString(),
+            flexGrow: styleNum('layout_flexGrow'),
+            flexBasisPercent: styleNum('layout_flexBasisPercent'),
+            wrapBefore:
+                style is Map &&
+                (style['layout_wrapBefore'] == true ||
+                    style['layout_wrapBefore']?.toString() == 'true'),
           ),
         );
       }
