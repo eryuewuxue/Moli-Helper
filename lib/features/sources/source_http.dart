@@ -783,7 +783,18 @@ class SourceHttp {
         if (status == 403 &&
             forbiddenRecoveryOrigins.add(_origin(currentUri))) {
           final hadCookie = useCookieJar && jarCookie.isNotEmpty;
-          final browserUa = _isBrowserUa(h['user-agent']);
+          // Header keys keep the source's original casing ('User-Agent'
+          // from the source JSON), so look the UA up case-insensitively;
+          // a plain h['user-agent'] miss silently disabled this recovery
+          // for every source that spells the header canonically.
+          String? uaValue;
+          for (final entry in h.entries) {
+            if (entry.key.toLowerCase() == 'user-agent') {
+              uaValue = entry.value;
+              break;
+            }
+          }
+          final browserUa = _isBrowserUa(uaValue);
           if (hadCookie || browserUa) {
             if (hadCookie) cookieJar.removeFor(currentUri);
             if (browserUa) {
