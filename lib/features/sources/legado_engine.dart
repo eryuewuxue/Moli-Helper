@@ -2559,6 +2559,14 @@ class LegadoEngine {
   /// final response URL, not necessarily the original request URL.
   SourceBookInfo _evaluateBookInfo(String body, String bookUrl) {
     dynamic data = body;
+    // When init returns a JSON string, declarative rules below work
+    // on the decoded value, but a pure @js:/<js> field rule must see
+    // the original string as `result` (Legado keeps the init output
+    // as the rule content verbatim). Decoding first turned
+    // String(result) into "[object Object]" for scripts that
+    // JSON.parse(result) themselves (e.g. 塔读 tocUrl extracting
+    // bookInfo.id), silently emptying the TOC request.
+    String? rawInitJson;
     final bookBinding = <String, dynamic>{
       'bookUrl': bookUrl,
       'tocUrl': '',
@@ -2577,6 +2585,7 @@ class LegadoEngine {
         if (t.startsWith('{') || t.startsWith('[')) {
           try {
             data = jsonDecode(t);
+            rawInitJson = v;
           } catch (_) {
             data = v;
           }
@@ -2590,11 +2599,17 @@ class LegadoEngine {
         data = v;
       }
     }
-    String f(String name) => evalString(
-      source.rule('bookInfo', name),
-      result: data,
-      extra: <String, dynamic>{'book': bookBinding},
-    );
+    String f(String name) {
+      final rule = source.rule('bookInfo', name);
+      final trimmed = rule.trim().toLowerCase();
+      final pureJs = trimmed.startsWith('@js:') || trimmed.startsWith('<js>');
+      return evalString(
+        rule,
+        result: pureJs && rawInitJson != null ? rawInitJson : data,
+        extra: <String, dynamic>{'book': bookBinding},
+      );
+    }
+
     final tocRaw = f('tocUrl');
     final downloadRule = source.rule('bookInfo', 'downloadUrls');
     final downloadUrls = <String>[];
