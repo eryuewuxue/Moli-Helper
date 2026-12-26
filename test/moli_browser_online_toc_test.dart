@@ -84,7 +84,8 @@ void main() {
 
     expect(find.byKey(const ValueKey('detail-toc-button')), findsOneWidget);
     expect(find.text('目录'), findsOneWidget);
-    expect(find.text('加入书架并阅读'), findsOneWidget);
+    expect(find.text('开始阅读'), findsOneWidget);
+    expect(find.text('加入书架'), findsOneWidget);
 
     await tester.tap(find.byKey(const ValueKey('detail-toc-button')));
     await tester.pump();

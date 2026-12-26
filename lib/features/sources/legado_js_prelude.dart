@@ -319,8 +319,15 @@ var __moliCipher = {
     return {
       init: function (mode, k) { key = k; },
       doFinal: function (bytes) {
-        var plain = __hostRsaDecrypt(__moliB64Encode(key.__spki), __moliB64Encode(bytes));
-        return __moliUtf8Encode(plain);
+        // Like Java Cipher.doFinal, return raw bytes. The host sends the
+        // decrypted bytes as hex, so a UTF-8 character split across chunks
+        // is joined by ByteArrayOutputStream before the final decode.
+        var hex = String(__hostRsaDecrypt(__moliB64Encode(key.__spki), __moliB64Encode(bytes)));
+        var plain = [];
+        for (var i = 0; i + 1 < hex.length; i += 2) {
+          plain.push(parseInt(hex.substr(i, 2), 16));
+        }
+        return plain;
       }
     };
   }

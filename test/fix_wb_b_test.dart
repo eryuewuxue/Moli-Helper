@@ -146,7 +146,7 @@ void main() {
       ),
     );
     await tester.pumpAndSettle();
-    await tester.tap(find.text('多选'));
+    await tester.tap(find.byTooltip('多选'));
     await tester.pumpAndSettle();
     await tester.tap(find.text('划线摘录0'));
     await tester.pumpAndSettle();

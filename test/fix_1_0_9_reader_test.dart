@@ -685,7 +685,7 @@ void main() {
       expect(tester.takeException(), isNull);
     });
 
-    testWidgets('night switch cross-fades instead of hard inverting', (
+    testWidgets('night switch paints the dark paper palette immediately', (
       tester,
     ) async {
       // 1.0.10: night is the global 黑夜 appearance (ink palette
@@ -718,13 +718,13 @@ void main() {
           .backgroundColor!;
       expect(scaffoldColor(), const Color(0xFFFCFCFA)); // 素白
       await tester.tap(find.byTooltip('切换到夜间模式'));
-      await tester.pump(); // ticker starts
-      // AnimatedTheme (250ms) flips brightness halfway; sample at
-      // 160ms, inside both the theme and palette (200ms) fades.
+      await tester.pump();
+      // The reader page switches to its endpoint palette on the next frame,
+      // while the surrounding app theme may continue its own cross-fade.
       await tester.pump(const Duration(milliseconds: 160));
-      final mid = scaffoldColor();
-      expect(mid, isNot(const Color(0xFFFCFCFA)));
-      expect(mid, isNot(MoliSemanticColors.dark.paper));
+      final switched = scaffoldColor();
+      expect(switched, isNot(const Color(0xFFFCFCFA)));
+      expect(switched, MoliSemanticColors.dark.paper);
       await settle(tester, 700);
       expect(MoliAppearance.mode.value, MoliAppearanceMode.dark);
       expect(scaffoldColor(), MoliSemanticColors.dark.paper);

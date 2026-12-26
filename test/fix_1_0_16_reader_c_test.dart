@@ -283,7 +283,10 @@ void main() {
       final tokenStart = reader.indexOf('final token = (');
       final token = reader.substring(tokenStart, tokenStart + 1400);
       expect(token, contains('palette.id'));
-      expect(token, contains('_paletteCacheEpoch'));
+      // Reader palette switches paint the endpoint immediately, so the cache
+      // key is (palette identity + ink), not a transient animation epoch.
+      expect(token, isNot(contains('_paletteCacheEpoch')));
+      expect(token, contains('palette.brightness'));
       expect(token, isNot(contains('toARGB32')));
     });
 
@@ -558,28 +561,30 @@ void main() {
       expect(tester.takeException(), isNull);
     });
 
-    testWidgets('day/night toggle suspends blur during palette animation', (
-      tester,
-    ) async {
-      await openReader(tester, 'night', [chapter(0, '第一章', 16)]);
-      await settle(tester, 600);
-      expect(find.byType(BackdropFilter), findsNothing);
-      await tester.tapAt(const Offset(195, 420));
-      await settle(tester);
-      expect(find.byType(BackdropFilter), findsWidgets);
-      final nightButton = find.byIcon(Icons.dark_mode_outlined);
-      expect(nightButton, findsOneWidget);
-      await tester.tap(nightButton);
-      await tester.pump(const Duration(milliseconds: 60));
-      expect(
-        find.byType(BackdropFilter),
-        findsNothing,
-        reason: 'blur held while palette colours animate',
-      );
-      await settle(tester, 1000);
-      expect(find.byType(BackdropFilter), findsWidgets);
-      expect(tester.takeException(), isNull);
-    });
+    testWidgets(
+      'day/night toggle keeps blur active with instant palette switch',
+      (tester) async {
+        await openReader(tester, 'night', [chapter(0, '第一章', 16)]);
+        await settle(tester, 600);
+        expect(find.byType(BackdropFilter), findsNothing);
+        await tester.tapAt(const Offset(195, 420));
+        await settle(tester);
+        expect(find.byType(BackdropFilter), findsWidgets);
+        final nightButton = find.byIcon(Icons.dark_mode_outlined);
+        expect(nightButton, findsOneWidget);
+        await tester.tap(nightButton);
+        await tester.pump(const Duration(milliseconds: 60));
+        expect(
+          find.byType(BackdropFilter),
+          findsWidgets,
+          reason:
+              'palette switches to its endpoint directly; menus stay blurred',
+        );
+        await settle(tester, 1000);
+        expect(find.byType(BackdropFilter), findsWidgets);
+        expect(tester.takeException(), isNull);
+      },
+    );
 
     testWidgets('SVG raster cache: repeat builds reuse one raster', (
       tester,

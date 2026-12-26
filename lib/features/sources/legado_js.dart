@@ -537,8 +537,13 @@ class LegadoJs {
     for (var i = 0; i < k; i++) {
       bytes[i] = int.parse(hex.substring(i * 2, i * 2 + 2), radix: 16);
     }
-    // PKCS#1 v1.5: 0x00 0x02 PS 0x00 M
-    if (bytes.length < 11 || bytes[0] != 0x00 || bytes[1] != 0x02) {
+    // PKCS#1 v1.5 block types. A public-key "decrypt" (the reverse RSA
+    // convention some Legado sources use) produces type 1 padding: 00 01 FF…FF 00 M.
+    // Ordinary private-key decryption produces type 2: 00 02 non-zero PS 00 M.
+    final blockType = bytes.length > 1 ? bytes[1] : -1;
+    if (bytes.length < 11 ||
+        bytes[0] != 0x00 ||
+        (blockType != 0x01 && blockType != 0x02)) {
       throw LegadoJsException('RSA 解密填充无效');
     }
     var sep = -1;
@@ -548,8 +553,22 @@ class LegadoJs {
         break;
       }
     }
-    if (sep < 0) throw LegadoJsException('RSA 解密填充缺少分隔符');
-    return utf8.decode(bytes.sublist(sep + 1), allowMalformed: true);
+    if (sep < 10) throw LegadoJsException('RSA 解密填充缺少分隔符');
+    if (blockType == 0x01) {
+      for (var i = 2; i < sep; i++) {
+        if (bytes[i] != 0xff) throw LegadoJsException('RSA 解密填充无效');
+      }
+    }
+    // Cipher.doFinal returns bytes, not text.  A single UTF-8 character can
+    // straddle two RSA blocks; decoding each chunk here would insert U+FFFD.
+    // Return a lossless hex transport and let the prelude accumulate all
+    // chunks before java.lang.String(..., 'UTF-8') decodes them together.
+    final plain = bytes.sublist(sep + 1);
+    final hexOut = StringBuffer();
+    for (final byte in plain) {
+      hexOut.write(byte.toRadixString(16).padLeft(2, '0'));
+    }
+    return hexOut.toString();
   }
 
   static BigInt _bytesToBigInt(List<int> b) {

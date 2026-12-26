@@ -113,7 +113,8 @@ class BookDetailScreen extends StatefulWidget {
        item = null,
        onlineInfoLoader = null,
        onlineCoverLoader = null,
-       onlineTocLoader = null;
+       onlineTocLoader = null,
+       onlineAddToShelfLoader = null;
 
   /// The one detail page for every format. `.online` is used by search and
   /// explore results before a book has reached the shelf: the result snapshot
@@ -127,6 +128,7 @@ class BookDetailScreen extends StatefulWidget {
     this.onlineInfoLoader,
     this.onlineCoverLoader,
     this.onlineTocLoader,
+    this.onlineAddToShelfLoader,
   }) : bookId = null,
        onRead = null,
        onReadChapter = null;
@@ -159,6 +161,8 @@ class BookDetailScreen extends StatefulWidget {
   final OnlineBookInfoLoader? onlineInfoLoader;
   final OnlineBookCoverLoader? onlineCoverLoader;
   final OnlineTocLoader? onlineTocLoader;
+  final Future<String> Function(BookSource, SourceBookItem)?
+  onlineAddToShelfLoader;
 
   @override
   State<BookDetailScreen> createState() => _BookDetailScreenState();
@@ -172,6 +176,13 @@ class _BookDetailScreenState extends State<BookDetailScreen> {
   SourceBookInfo? _onlineInfo;
   OnlineBookMeta? _onlineMeta;
   BookSource? _onlineSource;
+  // Keep the online preview usable after removing the book from the shelf.
+  // The source can be reloaded from memory while the persisted metadata is
+  // deleted with the shelf row; retaining the last preview snapshot avoids
+  // kicking the reader back to the bookshelf just because "移除书架" was
+  // tapped instead of the top-right delete action.
+  SourceBookItem? _previewSeed;
+  BookSource? _previewSource;
   String? _onlineError;
   bool _onlineLoading = false;
   Uint8List? _remoteCoverBytes;
@@ -198,8 +209,8 @@ class _BookDetailScreenState extends State<BookDetailScreen> {
 
   String? get _bookId {
     if (widget.bookId != null) return widget.bookId;
-    final source = widget.source ?? _onlineSource;
-    final seed = widget.item;
+    final source = widget.source ?? _onlineSource ?? _previewSource;
+    final seed = widget.item ?? _previewSeed;
     if (source == null || seed == null) return null;
     return onlineBookId(source.bookSourceUrl, seed.bookUrl);
   }
@@ -386,8 +397,15 @@ class _BookDetailScreenState extends State<BookDetailScreen> {
   }
 
   Future<void> _addToShelf({int? chapterIndex}) async {
-    final source = _onlineSource ?? widget.source;
-    final seed = widget.item;
+    await _ensureOnShelf(chapterIndex: chapterIndex, openReader: true);
+  }
+
+  Future<void> _ensureOnShelf({
+    int? chapterIndex,
+    required bool openReader,
+  }) async {
+    final source = _previewSource ?? _onlineSource ?? widget.source;
+    final seed = _previewSeed ?? widget.item;
     if (_adding || _onlineLoading || source == null || seed == null) return;
     final controller = context.read<LibraryController>();
     setState(() {
@@ -395,8 +413,13 @@ class _BookDetailScreenState extends State<BookDetailScreen> {
       _onlineError = null;
     });
     try {
-      await SourceService.instanceFor(controller.repository)
-          .addToShelf(source, seed);
+      final addShelf = widget.onlineAddToShelfLoader;
+      if (addShelf != null) {
+        await addShelf(source, seed);
+      } else {
+        await SourceService.instanceFor(controller.repository)
+            .addToShelf(source, seed);
+      }
       await controller.reload();
       if (!mounted) return;
       final added = _itemOf(controller);
@@ -405,7 +428,7 @@ class _BookDetailScreenState extends State<BookDetailScreen> {
           added?.book.title ??
           _firstNonEmpty([_onlineInfo?.name, seed.title], '未命名');
       showMoliSnackBar(context, '已加入书架《$title》');
-      if (added != null) {
+      if (added != null && openReader) {
         if (chapterIndex != null) {
           await _openReaderAtChapter(added, chapterIndex);
         } else {
@@ -429,8 +452,8 @@ class _BookDetailScreenState extends State<BookDetailScreen> {
   /// reader at that chapter (mirrors the local pick flow).
   Future<void> _openOnlineToc() async {
     if (_busy || _adding || _openingToc) return;
-    final source = _onlineSource ?? widget.source;
-    final seed = widget.item;
+    final source = _previewSource ?? _onlineSource ?? widget.source;
+    final seed = _previewSeed ?? widget.item;
     if (source == null || seed == null) return;
     final controller = context.read<LibraryController>();
     _openingToc = true;
@@ -499,6 +522,93 @@ class _BookDetailScreenState extends State<BookDetailScreen> {
       return;
     }
     if (mounted) Navigator.of(context).pop(true);
+  }
+
+  /// The bottom-row shelf capsule is an independent toggle. Adding must not
+  /// navigate away; otherwise the user could never see "移除书架" on the
+  /// page they just added from. Removing from the shelf likewise keeps the
+  /// current preview open, so the same capsule can add the book back.
+  Future<void> _toggleShelf(BookShelfItem? item) async {
+    if (_busy || _adding || _onlineLoading) return;
+    if (item == null) {
+      await _ensureOnShelf(openReader: false);
+      return;
+    }
+    final source = _previewSource ?? _onlineSource ?? widget.source;
+    final title = _firstNonEmpty([
+      item.book.title,
+      _onlineInfo?.name,
+      _onlineMeta?.sourceName,
+      widget.item?.title,
+    ], '未命名');
+    _previewSource ??= source;
+    _previewSeed ??=
+        widget.item ??
+        SourceBookItem(
+          sourceUrl: source?.bookSourceUrl ?? _onlineMeta?.sourceUrl ?? '',
+          bookUrl: _firstNonEmpty([
+            _onlineMeta?.bookUrl,
+            item.book.sourcePath,
+            _onlineInfo?.bookUrl,
+            widget.item?.bookUrl,
+          ], ''),
+          title: title,
+          author: _firstNonEmpty([
+            item.book.author,
+            _onlineInfo?.author,
+            widget.item?.author,
+          ], ''),
+          coverUrl: _firstNonEmpty([
+            _onlineMeta?.coverUrl,
+            _onlineInfo?.coverUrl,
+            widget.item?.coverUrl,
+          ], ''),
+          intro: _firstNonEmpty([
+            _onlineMeta?.intro,
+            _onlineInfo?.intro,
+            widget.item?.intro,
+          ], ''),
+          kind: _firstNonEmpty([
+            _onlineMeta?.kind,
+            _onlineInfo?.kind,
+            widget.item?.kind,
+          ], ''),
+          lastChapter: _firstNonEmpty([
+            _onlineMeta?.lastChapter,
+            _onlineInfo?.lastChapter,
+            widget.item?.lastChapter,
+          ], ''),
+          wordCount: _firstNonEmpty([
+            _onlineMeta?.wordCountText,
+            _onlineInfo?.wordCount,
+            widget.item?.wordCount,
+          ], ''),
+        );
+    final controller = context.read<LibraryController>();
+    // Removing is destructive (progress, bookmarks, highlights and notes are
+    // cleared with the shelf row), so keep the same explicit confirmation as
+    // the overflow menu instead of unlinking on a single tap.
+    final confirmed = await confirmDeleteBook(context, item, stats: _stats);
+    if (!confirmed || !mounted) return;
+    setState(() {
+      _adding = true;
+      _onlineError = null;
+    });
+    try {
+      await controller.deleteBook(item.book.id);
+    } catch (_) {
+      if (mounted) {
+        setState(() => _adding = false);
+        showMoliSnackBar(context, '移除失败，书籍仍在书架上，请重试。');
+      }
+      return;
+    }
+    if (!mounted) return;
+    setState(() {
+      _adding = false;
+      _stats = null;
+    });
+    showMoliSnackBar(context, '已从书架移除《$title》');
   }
 
   /// Top-right 功能收纳键 (1.0.10): the former shelf long-press
@@ -688,7 +798,9 @@ class _BookDetailScreenState extends State<BookDetailScreen> {
     final scheme = Theme.of(context).colorScheme;
     final semantic = MoliSemanticColors.of(context);
     final item = _itemOf(controller);
-    if (item == null && widget.source == null) {
+    if (item == null &&
+        widget.source == null &&
+        (_previewSource == null || _previewSeed == null)) {
       // Deleted elsewhere while open: leave quietly.
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (mounted && Navigator.of(context).canPop()) {
@@ -700,7 +812,7 @@ class _BookDetailScreenState extends State<BookDetailScreen> {
     final book = item?.book;
     final info = _onlineInfo;
     final meta = _onlineMeta;
-    final seed = widget.item;
+    final seed = widget.item ?? _previewSeed;
     final sourceName = _firstNonEmpty([
       widget.source?.bookSourceName,
       meta?.sourceName,
@@ -713,6 +825,7 @@ class _BookDetailScreenState extends State<BookDetailScreen> {
       seed?.author,
     ], '佚名');
     final format = book?.format ?? 'online';
+    final isOnlineDetail = widget.source != null || format == 'online';
     final intro = _firstNonEmpty([info?.intro, meta?.intro, seed?.intro], '');
     final kind = _firstNonEmpty([info?.kind, meta?.kind, seed?.kind], '');
     final lastChapter = _firstNonEmpty([
@@ -757,9 +870,11 @@ class _BookDetailScreenState extends State<BookDetailScreen> {
               22,
               MediaQuery.paddingOf(context).top + 70,
               22,
-              // Clearance for the floating 目录/阅读 capsule row
-              // (52 tall + 12 bottom inset) plus breathing room.
-              MediaQuery.paddingOf(context).bottom + 104,
+              // Clearance for the floating capsule row. Online details have
+              // one extra capsule (加入/移除书架), which may wrap onto a
+              // second line on narrow screens or with large text.
+              MediaQuery.paddingOf(context).bottom +
+                  (isOnlineDetail ? 170 : 104),
             ),
             children: [
               Center(
@@ -880,11 +995,10 @@ class _BookDetailScreenState extends State<BookDetailScreen> {
               ),
             ],
           ),
-          // 目录 + 开始/继续阅读 (1.0.16): two separate floating
-          // capsules on one row — 目录 hugs its label on the left,
-          // 阅读 takes the remaining width (shorter than the old
-          // full-width button) — each with its own shadow and a
-          // 12dp gap, never one joined bar.
+          // Floating capsules: local books keep the original 目录 + 阅读
+          // row. Online details add an independent 加入/移除书架 pill, so
+          // the top-right delete action and the shelf state are no longer
+          // conflated with the reading entry point.
           Positioned(
             left: 0,
             right: 0,
@@ -896,50 +1010,43 @@ class _BookDetailScreenState extends State<BookDetailScreen> {
                 child: Center(
                   child: ConstrainedBox(
                     constraints: const BoxConstraints(maxWidth: 640),
-                    child: Row(
-                      children: [
-                        ConstrainedBox(
-                          // Bounds the capsule so its label can
-                          // ellipsise instead of overflowing on a
-                          // narrow screen at large font scales.
-                          constraints: const BoxConstraints(maxWidth: 180),
-                          child: item == null
-                              ? _DetailCapsuleButton(
-                                  key: const ValueKey('detail-toc-button'),
-                                  icon: Icons.list_rounded,
-                                  label: '目录',
-                                  onPressed: _adding ? null : _openOnlineToc,
-                                )
-                              : _DetailCapsuleButton(
-                                  key: const ValueKey('detail-toc-button'),
-                                  icon: Icons.list_rounded,
-                                  label: '目录',
-                                  onPressed: _busy || _adding
-                                      ? null
-                                      : () => _openToc(item),
-                                ),
-                        ),
-                        const SizedBox(width: 12),
-                        Expanded(
-                          child: _DetailCapsuleButton(
-                            key: const ValueKey('detail-read-button'),
-                            icon: Icons.chrome_reader_mode_outlined,
-                            label: item == null
-                                ? (_adding ? '正在加入…' : '加入书架并阅读')
-                                : (item.isUnread ? '开始阅读' : '继续阅读'),
-                            filled: true,
-                            onPressed:
-                                _busy ||
-                                    _adding ||
-                                    (item == null && _onlineLoading)
-                                ? null
-                                : item == null
-                                ? _addToShelf
-                                : () => _readItem(item),
+                    child: isOnlineDetail
+                        ? OverflowBar(
+                            alignment: MainAxisAlignment.center,
+                            overflowAlignment: OverflowBarAlignment.center,
+                            spacing: 8,
+                            overflowSpacing: 10,
+                            children: [
+                              _buildTocCapsule(item, compact: true),
+                              _buildReadCapsule(item, compact: true),
+                              _DetailCapsuleButton(
+                                key: const ValueKey('detail-shelf-button'),
+                                icon: item == null
+                                    ? Icons.library_add_rounded
+                                    : Icons.library_add_check_rounded,
+                                label: _adding
+                                    ? (item == null ? '正在加入…' : '正在移除…')
+                                    : (item == null ? '加入书架' : '移除书架'),
+                                compact: true,
+                                onPressed:
+                                    _busy ||
+                                        _adding ||
+                                        _onlineLoading ||
+                                        (item == null &&
+                                            (_onlineSource ?? widget.source) ==
+                                                null)
+                                    ? null
+                                    : () => _toggleShelf(item),
+                              ),
+                            ],
+                          )
+                        : Row(
+                            children: [
+                              _buildTocCapsule(item),
+                              const SizedBox(width: 12),
+                              Expanded(child: _buildReadCapsule(item)),
+                            ],
                           ),
-                        ),
-                      ],
-                    ),
                   ),
                 ),
               ),
@@ -1001,6 +1108,49 @@ class _BookDetailScreenState extends State<BookDetailScreen> {
       ),
     );
   }
+
+  Widget _buildTocCapsule(BookShelfItem? item, {bool compact = false}) {
+    return ConstrainedBox(
+      // Bounds the capsule so its label can ellipsise instead of
+      // overflowing on a narrow screen at large font scales.
+      constraints: const BoxConstraints(maxWidth: 180),
+      child: item == null
+          ? _DetailCapsuleButton(
+              key: const ValueKey('detail-toc-button'),
+              icon: Icons.list_rounded,
+              label: '目录',
+              compact: compact,
+              onPressed: _adding ? null : _openOnlineToc,
+            )
+          : _DetailCapsuleButton(
+              key: const ValueKey('detail-toc-button'),
+              icon: Icons.list_rounded,
+              label: '目录',
+              compact: compact,
+              onPressed: _busy || _adding ? null : () => _openToc(item),
+            ),
+    );
+  }
+
+  Widget _buildReadCapsule(BookShelfItem? item, {bool compact = false}) {
+    return _DetailCapsuleButton(
+      key: const ValueKey('detail-read-button'),
+      icon: Icons.chrome_reader_mode_outlined,
+      label: item == null
+          ? (_adding ? '正在打开…' : '开始阅读')
+          : (item.isUnread ? '开始阅读' : '继续阅读'),
+      filled: true,
+      compact: compact,
+      onPressed: _busy || _adding || (item == null && _onlineLoading)
+          ? null
+          // Reading an online preview ensures it exists on the shelf first
+          // (the reader needs progress rows). This is the only action that
+          // auto-adds; the independent 加入书架 capsule never opens a page.
+          : item == null
+          ? () => _ensureOnShelf(openReader: true)
+          : () => _readItem(item),
+    );
+  }
 }
 
 /// One standalone floating capsule for the detail page's bottom
@@ -1016,12 +1166,14 @@ class _DetailCapsuleButton extends StatelessWidget {
     required this.label,
     required this.onPressed,
     this.filled = false,
+    this.compact = false,
   });
 
   final IconData icon;
   final String label;
   final VoidCallback? onPressed;
   final bool filled;
+  final bool compact;
 
   @override
   Widget build(BuildContext context) {
@@ -1065,7 +1217,7 @@ class _DetailCapsuleButton extends StatelessWidget {
                 minHeight: 52,
               ),
               child: Padding(
-                padding: const EdgeInsets.symmetric(horizontal: 16),
+                padding: EdgeInsets.symmetric(horizontal: compact ? 12 : 16),
                 child: Row(
                   mainAxisSize: MainAxisSize.min,
                   mainAxisAlignment: MainAxisAlignment.center,

@@ -9,6 +9,7 @@ import 'package:moli_reader/data/database.dart';
 import 'package:moli_reader/data/library_repository.dart';
 import 'package:moli_reader/features/library/book_detail_screen.dart';
 import 'package:moli_reader/features/library/library_controller.dart';
+import 'package:moli_reader/features/reader/reader_screen.dart';
 import 'package:moli_reader/features/sources/book_source.dart';
 import 'package:moli_reader/features/sources/legado_engine.dart';
 import 'package:moli_reader/features/sources/source_service.dart';
@@ -62,6 +63,7 @@ void main() {
     required OnlineBookInfoLoader loadInfo,
     Size size = const Size(390, 844),
     double textScale = 1,
+    Future<String> Function(BookSource, SourceBookItem)? onAddToShelf,
   }) async {
     tester.view.physicalSize = size;
     tester.view.devicePixelRatio = 1;
@@ -78,6 +80,7 @@ void main() {
               item: seed,
               onlineInfoLoader: loadInfo,
               onlineCoverLoader: (_, _) async => null,
+              onlineAddToShelfLoader: onAddToShelf,
             ),
           ),
         ),
@@ -112,7 +115,9 @@ void main() {
     expect(find.byKey(const ValueKey('detail-toc-button')), findsOneWidget);
     expect(find.text('目录'), findsOneWidget);
     expect(find.byKey(const ValueKey('detail-read-button')), findsOneWidget);
-    expect(find.text('加入书架并阅读'), findsOneWidget);
+    expect(find.text('开始阅读'), findsOneWidget);
+    expect(find.text('加入书架'), findsOneWidget);
+    expect(find.byKey(const ValueKey('detail-shelf-button')), findsOneWidget);
     expect(requestedSource?.bookSourceName, '测试书源');
     expect(requestedUrl, '/book/1');
 
@@ -138,7 +143,8 @@ void main() {
     expect(find.text('都市'), findsOneWidget);
     expect(find.text('正在从书源获取完整详情…'), findsNothing);
     expect(find.byKey(const ValueKey('detail-online-error')), findsNothing);
-    expect(find.text('加入书架并阅读'), findsOneWidget);
+    expect(find.text('开始阅读'), findsOneWidget);
+    expect(find.text('加入书架'), findsOneWidget);
     expect(tester.takeException(), isNull);
   });
 
@@ -168,7 +174,8 @@ void main() {
     expect(find.textContaining('private transport detail'), findsNothing);
     expect(find.text('搜索结果里的书名'), findsWidgets);
     expect(find.text('快照简介已经可以阅读。'), findsOneWidget);
-    expect(find.text('加入书架并阅读'), findsOneWidget);
+    expect(find.text('开始阅读'), findsOneWidget);
+    expect(find.text('加入书架'), findsOneWidget);
 
     await tester.tap(find.byKey(const ValueKey('detail-online-retry')));
     await tester.pump();
@@ -241,6 +248,8 @@ void main() {
     expect(find.text('第 88 章'), findsOneWidget);
     expect(find.text('悬疑'), findsOneWidget);
     expect(find.text('继续阅读'), findsOneWidget);
+    expect(find.byKey(const ValueKey('detail-shelf-button')), findsOneWidget);
+    expect(find.text('移除书架'), findsOneWidget);
     expect(find.byKey(const ValueKey('detail-toc-button')), findsOneWidget);
     expect(find.byKey(const ValueKey('detail-toc-button')), findsOneWidget);
     expect(find.byKey(const ValueKey('detail-bookmarks-link')), findsOneWidget);
@@ -264,4 +273,82 @@ void main() {
     expect(find.byKey(const ValueKey('detail-read-button')), findsOneWidget);
     expect(tester.takeException(), isNull);
   });
+
+  testWidgets(
+    'online shelf capsule adds without opening and removes in place',
+    (tester) async {
+      var addCalls = 0;
+      await pumpOnline(
+        tester,
+        loadInfo: (_, _) async => throw Exception('offline'),
+        onAddToShelf: (bookSource, item) async {
+          addCalls++;
+          final id = onlineBookId(bookSource.bookSourceUrl, item.bookUrl);
+          await db
+              .into(db.books)
+              .insert(
+                BooksCompanion.insert(
+                  id: id,
+                  title: item.title,
+                  author: Value(item.author),
+                  format: 'online',
+                  fileName: bookSource.bookSourceName,
+                  totalWords: Value(parseChineseCount(item.wordCount)),
+                  addedAt: 1000,
+                  sourcePath: Value(item.bookUrl),
+                  sourceBytes: const Value(0),
+                ),
+              );
+          return id;
+        },
+      );
+      await tester.pump(const Duration(milliseconds: 50));
+      final shelf = find.byKey(const ValueKey('detail-shelf-button'));
+      expect(find.text('开始阅读'), findsOneWidget);
+      expect(find.text('加入书架'), findsOneWidget);
+
+      // Joining the shelf is independent: it must not navigate to the reader.
+      await tester.tap(shelf);
+      await tester.pumpAndSettle();
+      expect(addCalls, 1);
+      expect(find.byType(ReaderScreen), findsNothing);
+      expect(find.byType(BookDetailScreen), findsOneWidget);
+      expect(find.text('移除书架'), findsOneWidget);
+      expect(controller.allItems, hasLength(1));
+
+      // Removing keeps the same online preview open and restores the add
+      // action, rather than discarding the source snapshot and popping.
+      await tester.pump(const Duration(milliseconds: 1300));
+      await tester.pumpAndSettle();
+      await tester.tap(shelf);
+      await tester.pumpAndSettle();
+      expect(find.text('移除'), findsOneWidget);
+      await tester.tap(find.text('移除'));
+      await tester.pumpAndSettle();
+      // The database delete and the controller's follow-up shelf reload are
+      // asynchronous; give both time to finish before checking the page.
+      await tester.runAsync(() async {
+        for (var i = 0; i < 40 && controller.allItems.isNotEmpty; i++) {
+          await Future<void>.delayed(const Duration(milliseconds: 25));
+        }
+      });
+      await tester.pumpAndSettle();
+      expect(controller.allItems, isEmpty);
+      expect(find.byType(BookDetailScreen), findsOneWidget);
+      expect(find.text('开始阅读'), findsOneWidget);
+      expect(find.text('加入书架'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+
+      // The retained preview can be added back without leaving the page.
+      await tester.pump(const Duration(milliseconds: 1300));
+      await tester.pumpAndSettle();
+      await tester.tap(shelf);
+      await tester.pumpAndSettle();
+      expect(addCalls, 2);
+      expect(controller.allItems, hasLength(1));
+      expect(find.text('移除书架'), findsOneWidget);
+      expect(find.byType(ReaderScreen), findsNothing);
+      expect(tester.takeException(), isNull);
+    },
+  );
 }

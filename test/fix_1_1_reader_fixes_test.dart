@@ -103,44 +103,46 @@ void main() {
     }
 
     testWidgets(
-        'refresh shows a small spinner, re-reads the chapter, keeps the page and never toasts',
-        (tester) async {
-      await openReader(tester, 'refresh');
-      expect(find.textContaining('标记0-0'), findsWidgets);
+      'refresh shows a small spinner, re-reads the chapter, keeps the page and never toasts',
+      (tester) async {
+        await openReader(tester, 'refresh');
+        expect(find.textContaining('标记0-0'), findsWidgets);
 
-      // Change the stored chapter behind the reader's back: exactly the
-      // situation where a stale _chapterContentCache hides the new text.
-      await tester.runAsync(
-        () => repo.replaceChapterContent(
-          'refresh',
-          0,
-          [ContentBlock.paragraph('刷新后的新正文，来自仓库重读。')],
-        ),
-      );
-      expect(find.textContaining('刷新后的新正文'), findsNothing);
+        // Change the stored chapter behind the reader's back: exactly the
+        // situation where a stale _chapterContentCache hides the new text.
+        await tester.runAsync(
+          () => repo.replaceChapterContent('refresh', 0, [
+            ContentBlock.paragraph('刷新后的新正文，来自仓库重读。'),
+          ]),
+        );
+        expect(find.textContaining('刷新后的新正文'), findsNothing);
 
-      await openMenu(tester);
-      await tester.tap(find.byKey(const ValueKey('reader-refresh')));
-      await tester.pump();
-      expect(
-        find.byKey(const ValueKey('reader-refresh-spinner')),
-        findsOneWidget,
-      );
-      expect(find.byType(CircularProgressIndicator), findsWidgets);
-      await tester.pump(const Duration(milliseconds: 100));
-      expect(
-        find.byKey(const ValueKey('reader-refresh-spinner')),
-        findsOneWidget,
-      );
+        await openMenu(tester);
+        await tester.tap(find.byKey(const ValueKey('reader-refresh')));
+        await tester.pump();
+        expect(
+          find.byKey(const ValueKey('reader-refresh-spinner')),
+          findsOneWidget,
+        );
+        expect(find.byType(CircularProgressIndicator), findsWidgets);
+        await tester.pump(const Duration(milliseconds: 100));
+        expect(
+          find.byKey(const ValueKey('reader-refresh-spinner')),
+          findsOneWidget,
+        );
 
-      await settle(tester, 900);
-      expect(find.byKey(const ValueKey('reader-refresh-spinner')), findsNothing);
-      expect(find.textContaining('刷新后的新正文'), findsWidgets);
-      expect(find.textContaining('标记0-0'), findsNothing);
-      // 1.1.0: the refresh no longer confirms with a toast/dialog.
-      expect(find.text('已刷新'), findsNothing);
-      expect(tester.takeException(), isNull);
-    });
+        await settle(tester, 900);
+        expect(
+          find.byKey(const ValueKey('reader-refresh-spinner')),
+          findsNothing,
+        );
+        expect(find.textContaining('刷新后的新正文'), findsWidgets);
+        expect(find.textContaining('标记0-0'), findsNothing);
+        // 1.1.0: the refresh no longer confirms with a toast/dialog.
+        expect(find.text('已刷新'), findsNothing);
+        expect(tester.takeException(), isNull);
+      },
+    );
 
     testWidgets('edited chapter text is visible right after saving', (
       tester,
@@ -165,80 +167,80 @@ void main() {
     });
 
     testWidgets(
-        'day/night fade starts immediately and stays continuous in both directions',
-        (tester) async {
-      MoliAppearance.mode.value = MoliAppearanceMode.light;
-      tester.view.physicalSize = const Size(390, 844);
-      tester.view.devicePixelRatio = 1.0;
-      addTearDown(tester.view.resetPhysicalSize);
-      addTearDown(tester.view.resetDevicePixelRatio);
-      await tester.runAsync(() async {
-        await repo.insertParsedBook(
-          ParsedBook(
-            id: 'nightfade',
-            title: '茉莉测试书',
-            author: '作者',
-            format: 'txt',
-            fileName: 'test.txt',
-            chapters: [chapter(0, 16)],
+      'day/night paints the target reader palette immediately in both directions',
+      (tester) async {
+        MoliAppearance.mode.value = MoliAppearanceMode.light;
+        tester.view.physicalSize = const Size(390, 844);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(tester.view.resetPhysicalSize);
+        addTearDown(tester.view.resetDevicePixelRatio);
+        await tester.runAsync(() async {
+          await repo.insertParsedBook(
+            ParsedBook(
+              id: 'nightfade',
+              title: '茉莉测试书',
+              author: '作者',
+              format: 'txt',
+              fileName: 'test.txt',
+              chapters: [chapter(0, 16)],
+            ),
+          );
+        });
+        final book = await repo.getBook('nightfade');
+        final readerKey = GlobalKey();
+        await tester.pumpWidget(
+          ValueListenableBuilder<MoliAppearanceMode>(
+            valueListenable: MoliAppearance.mode,
+            builder: (context, mode, _) => MaterialApp(
+              theme: MoliTheme.light(),
+              darkTheme: MoliTheme.dark(),
+              themeMode: mode.themeMode,
+              home: ReaderScreen(key: readerKey, book: book!, repository: repo),
+            ),
           ),
         );
-      });
-      final book = await repo.getBook('nightfade');
-      final readerKey = GlobalKey();
-      await tester.pumpWidget(
-        ValueListenableBuilder<MoliAppearanceMode>(
-          valueListenable: MoliAppearance.mode,
-          builder: (context, mode, _) => MaterialApp(
-            theme: MoliTheme.light(),
-            darkTheme: MoliTheme.dark(),
-            themeMode: mode.themeMode,
-            home: ReaderScreen(key: readerKey, book: book!, repository: repo),
-          ),
-        ),
-      );
-      await settle(tester, 500);
-      Color scaffoldColor() => tester
-          .widget<Scaffold>(
-            find.descendant(
-              of: find.byType(ReaderScreen),
-              matching: find.byType(Scaffold),
-            ),
-          )
-          .backgroundColor!;
-      const lightBg = Color(0xFFFCFCFA); // 素白
-      expect(scaffoldColor(), lightBg);
-      await openMenu(tester);
+        await settle(tester, 500);
+        Color scaffoldColor() => tester
+            .widget<Scaffold>(
+              find.descendant(
+                of: find.byType(ReaderScreen),
+                matching: find.byType(Scaffold),
+              ),
+            )
+            .backgroundColor!;
+        const lightBg = Color(0xFFFCFCFA); // 素白
+        expect(scaffoldColor(), lightBg);
+        await openMenu(tester);
 
-      // White -> black. The old target was read from Theme.of(context)
-      // brightness, which only flips at t>=0.5, so the first frames stayed
-      // at the light colour and then jumped. Sample well before 125ms.
-      await tester.tap(find.byTooltip('切换到夜间模式'));
-      await tester.pump();
-      await tester.pump(const Duration(milliseconds: 40));
-      final toDark = scaffoldColor();
-      expect(
-        toDark,
-        isNot(lightBg),
-        reason: 'night fade must begin on the first frames, not jump later',
-      );
-      expect(toDark, isNot(MoliSemanticColors.dark.paper));
-      await settle(tester, 700);
-      expect(MoliAppearance.mode.value, MoliAppearanceMode.dark);
-      expect(scaffoldColor(), MoliSemanticColors.dark.paper);
+        // White -> black. The reader endpoint must be visible on the first
+        // frames, rather than waiting for the surrounding app theme to flip.
+        await tester.tap(find.byTooltip('切换到夜间模式'));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 40));
+        final toDark = scaffoldColor();
+        expect(toDark, isNot(lightBg));
+        expect(
+          toDark,
+          MoliSemanticColors.dark.paper,
+          reason: 'the reader must use the final night palette immediately',
+        );
+        await settle(tester, 700);
+        expect(MoliAppearance.mode.value, MoliAppearanceMode.dark);
+        expect(scaffoldColor(), MoliSemanticColors.dark.paper);
 
-      // Black -> white must stay a natural fade just like the other way.
-      await tester.tap(find.byTooltip('切换到日间模式'));
-      await tester.pump();
-      await tester.pump(const Duration(milliseconds: 40));
-      final toLight = scaffoldColor();
-      expect(toLight, isNot(MoliSemanticColors.dark.paper));
-      expect(toLight, isNot(lightBg));
-      await settle(tester, 700);
-      expect(MoliAppearance.mode.value, MoliAppearanceMode.light);
-      expect(scaffoldColor(), lightBg);
-      expect(tester.takeException(), isNull);
-    });
+        // Black -> white uses the same immediate endpoint behaviour.
+        await tester.tap(find.byTooltip('切换到日间模式'));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 40));
+        final toLight = scaffoldColor();
+        expect(toLight, isNot(MoliSemanticColors.dark.paper));
+        expect(toLight, lightBg);
+        await settle(tester, 700);
+        expect(MoliAppearance.mode.value, MoliAppearanceMode.light);
+        expect(scaffoldColor(), lightBg);
+        expect(tester.takeException(), isNull);
+      },
+    );
 
     testWidgets('interface sliders draw no division tick dots and still step', (
       tester,
@@ -304,60 +306,67 @@ void main() {
     }
 
     testWidgets(
-        'a long press never leaves the next same-pointer taps swallowed (page stays turnable)',
-        (tester) async {
-      await openReader(tester, 'gesture-longpress');
-      final before = settledPage(tester);
+      'a long press never leaves the next same-pointer taps swallowed (page stays turnable)',
+      (tester) async {
+        await openReader(tester, 'gesture-longpress');
+        final before = settledPage(tester);
 
-      // Android reuses pointer id 0 (here 7) for every single-finger touch.
-      final longPress = await tester.startGesture(
-        const Offset(195, 420),
-        pointer: 7,
-      );
-      await tester.pump(const Duration(milliseconds: 650));
-      await longPress.up();
-      await settle(tester, 500);
+        // Android reuses pointer id 0 (here 7) for every single-finger touch.
+        final longPress = await tester.startGesture(
+          const Offset(195, 420),
+          pointer: 7,
+        );
+        await tester.pump(const Duration(milliseconds: 650));
+        await longPress.up();
+        await settle(tester, 500);
 
-      // The first tap after the long press may only dismiss a selection;
-      // the following tap must be able to turn a page again.
-      await pointerTap(tester, const Offset(360, 420), 7);
-      await pointerTap(tester, const Offset(360, 420), 7);
-      expect(
-        settledPage(tester),
-        greaterThan(before),
-        reason: 'tap-to-turn must survive a long press on the same pointer id',
-      );
-      expect(tester.takeException(), isNull);
-    });
+        // The first tap after the long press may only dismiss a selection;
+        // the following tap must be able to turn a page again.
+        await pointerTap(tester, const Offset(360, 420), 7);
+        await pointerTap(tester, const Offset(360, 420), 7);
+        expect(
+          settledPage(tester),
+          greaterThan(before),
+          reason:
+              'tap-to-turn must survive a long press on the same pointer id',
+        );
+        expect(tester.takeException(), isNull);
+      },
+    );
 
     testWidgets(
-        'a pointer whose up was lost (lifecycle interruption) never leaves the reader tap-dead',
-        (tester) async {
-      await openReader(tester, 'gesture-lost-up');
-      final before = settledPage(tester);
+      'a pointer whose up was lost (lifecycle interruption) never leaves the reader tap-dead',
+      (tester) async {
+        await openReader(tester, 'gesture-lost-up');
+        final before = settledPage(tester);
 
-      // Down with no matching up: the system swallowed it (shade, switcher).
-      final lost = await tester.startGesture(
-        const Offset(195, 420),
-        pointer: 9,
-      );
-      await tester.pump(const Duration(milliseconds: 50));
-      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
-      await tester.pump();
-      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
-      await tester.pump();
-      await lost.cancel();
-      await settle(tester, 300);
+        // Down with no matching up: the system swallowed it (shade, switcher).
+        final lost = await tester.startGesture(
+          const Offset(195, 420),
+          pointer: 9,
+        );
+        await tester.pump(const Duration(milliseconds: 50));
+        tester.binding.handleAppLifecycleStateChanged(
+          AppLifecycleState.inactive,
+        );
+        await tester.pump();
+        tester.binding.handleAppLifecycleStateChanged(
+          AppLifecycleState.resumed,
+        );
+        await tester.pump();
+        await lost.cancel();
+        await settle(tester, 300);
 
-      await tester.tapAt(const Offset(360, 420));
-      await settle(tester, 800);
-      expect(
-        settledPage(tester),
-        greaterThan(before),
-        reason: 'a lost pointer-up must not latch the single-finger owner',
-      );
-      expect(tester.takeException(), isNull);
-    });
+        await tester.tapAt(const Offset(360, 420));
+        await settle(tester, 800);
+        expect(
+          settledPage(tester),
+          greaterThan(before),
+          reason: 'a lost pointer-up must not latch the single-finger owner',
+        );
+        expect(tester.takeException(), isNull);
+      },
+    );
   });
 
   group('dark dialog and sheet surfaces', () {
@@ -414,10 +423,7 @@ void main() {
       expect(find.text('夜间弹窗'), findsOneWidget);
       final dialogCard = tester.widget<Material>(
         find
-            .ancestor(
-              of: find.text('夜间弹窗'),
-              matching: find.byType(Material),
-            )
+            .ancestor(of: find.text('夜间弹窗'), matching: find.byType(Material))
             .first,
       );
       expect(dialogCard.color, MoliSemanticColors.dark.card);
@@ -461,7 +467,8 @@ void main() {
       expect(
         source.contains('palette.isDark ? 0.68 : 0.62'),
         isFalse,
-        reason: 'box artwork scrim strength must not differ between day and night',
+        reason:
+            'box artwork scrim strength must not differ between day and night',
       );
       expect(
         source.contains('palette.background.withValues(alpha: 0.62)'),
