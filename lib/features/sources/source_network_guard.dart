@@ -50,6 +50,17 @@ class SourceNetworkGuard {
   SourceHostResolver _resolver;
   final SourceConnector _connector;
 
+  /// Diagnostics for the most recent [connect] resolution, surfaced in
+  /// Settings → 书源 → 代理状态 so a user can verify how a request was
+  /// routed (TUN Fake-IP vs direct IPv4/IPv6) instead of guessing.
+  String lastHost = '';
+  List<InternetAddress> lastAnswers = const <InternetAddress>[];
+  InternetAddress? lastChosen;
+
+  /// Whether [address] is in the proxy Fake-IP pool (diagnostics label).
+  static bool isFakeIpAddress(InternetAddress address) =>
+      _isFakeIpAddress(address);
+
   /// Replace the resolver (used by tests that need a loopback test server).
   set resolver(SourceHostResolver value) => _resolver = value;
 
@@ -142,24 +153,40 @@ class SourceNetworkGuard {
       throw SourceNetworkBlocked('无法解析书源服务器地址，请检查网络后重试');
     }
 
-    InternetAddress? target;
+    // Address preference, most important first:
+    // 1. A Fake-IP answer. Its presence proves the DNS answer came from a
+    //    proxy/VPN (Clash/Mihomo TUN fake-ip mode): connecting to the
+    //    Fake-IP is what lets the tunnel recover the domain and apply its
+    //    rules. Preferring a simultaneously returned real address (the old
+    //    behaviour) silently bypassed the tunnel — Clash then saw only a
+    //    bare IP (or, for a real AAAA answer, traffic left over IPv6
+    //    outside a v4-only TUN), so proxy-only / region-gated sites failed
+    //    with 403 or timeouts while the built-in browser worked.
+    // 2. A public IPv4 answer.
+    // 3. A public IPv6 answer (last: many TUN setups and carriers have no
+    //    working IPv6 route, and there is no per-address fallback yet).
+    // The `literal == null` test is essential: an IP-literal URL never
+    // qualifies for the Fake-IP exception.
     InternetAddress? fakeIpTarget;
+    InternetAddress? publicV4;
+    InternetAddress? publicV6;
     for (final address in addresses) {
-      if (isPublicAddress(address)) {
-        // A real publicly routable answer always wins over a proxy Fake-IP,
-        // regardless of the order in which the resolver returned them.
-        target = address;
-        break;
-      }
-      // The `literal == null` test is essential: an IP-literal URL never
-      // qualifies for this DNS-only exception.
       if (literal == null &&
           fakeIpTarget == null &&
           _isFakeIpAddress(address)) {
         fakeIpTarget = address;
+      } else if (isPublicAddress(address)) {
+        if (address.rawAddress.length == 4) {
+          publicV4 ??= address;
+        } else {
+          publicV6 ??= address;
+        }
       }
     }
-    target ??= fakeIpTarget;
+    final target = fakeIpTarget ?? publicV4 ?? publicV6;
+    lastHost = host;
+    lastAnswers = List<InternetAddress>.unmodifiable(addresses);
+    lastChosen = target;
     if (target == null) {
       throw SourceNetworkBlocked('出于安全考虑，不能访问本机、内网或保留地址');
     }

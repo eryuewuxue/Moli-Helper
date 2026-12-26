@@ -104,6 +104,64 @@ class SourceHttp {
   /// Android's `http.nonProxyHosts` patterns, separated by `|`.
   static String proxyNonProxyHosts = '';
 
+  /// Registered by SourceSystemProxy: re-reads the Android system proxy
+  /// (throttled there) before each request, so toggling a proxy app or
+  /// switching nodes after Moli started takes effect without a restart.
+  /// Kept as a callback to avoid a source_http <-> source_proxy cycle.
+  static Future<void> Function()? proxyRefresher;
+
+  /// Human-readable current routing for Settings diagnostics.
+  static String get proxyDescription {
+    final proxy = proxyOverride;
+    if (proxy == null) return '直连（无系统 HTTP 代理）';
+    final host = proxy.host.contains(':') ? '[${proxy.host}]' : proxy.host;
+    return '系统代理 $host:${proxy.port}';
+  }
+
+  /// Installs a new system proxy. When it actually changes, the pooled
+  /// [HttpClient] is replaced: idle keep-alive connections were opened
+  /// under the old routing and would otherwise keep bypassing (or keep
+  /// using) a proxy for up to [HttpClient.idleTimeout] after a toggle.
+  static void setProxy(
+    ({String host, int port})? proxy, {
+    String nonProxyHosts = '',
+  }) {
+    final changed =
+        proxy != proxyOverride || nonProxyHosts != proxyNonProxyHosts;
+    proxyOverride = proxy;
+    proxyNonProxyHosts = nonProxyHosts;
+    if (changed) {
+      final old = _client;
+      _client = _newClient();
+      old.close();
+    }
+  }
+
+  /// Recent request routing lines for Settings diagnostics (newest last,
+  /// capped). Each line names the host, how it was routed (system proxy /
+  /// TUN Fake-IP / direct IP) and the outcome, so "没走代理" is checkable.
+  static final List<String> recentRoutes = <String>[];
+
+  static void _recordRoute(String line) {
+    recentRoutes.add(line);
+    if (recentRoutes.length > 8) {
+      recentRoutes.removeRange(0, recentRoutes.length - 8);
+    }
+  }
+
+  static String _routeLabel(Uri uri) {
+    if (_findProxy(uri) != 'DIRECT') return proxyDescription;
+    final guard = networkGuard;
+    final chosen = guard.lastChosen;
+    if (guard.lastHost == uri.host && chosen != null) {
+      if (SourceNetworkGuard.isFakeIpAddress(chosen)) {
+        return 'VPN/TUN Fake-IP ${chosen.address}';
+      }
+      return '直连 ${chosen.address}';
+    }
+    return '直连';
+  }
+
   static String _findProxy(Uri uri) {
     final proxy = proxyOverride;
     if (proxy == null) return 'DIRECT';
@@ -116,7 +174,8 @@ class SourceHttp {
         return 'DIRECT';
       }
     }
-    return 'PROXY ${proxy.host}:${proxy.port}';
+    final proxyHost = proxy.host.contains(':') ? '[${proxy.host}]' : proxy.host;
+    return 'PROXY $proxyHost:${proxy.port}';
   }
 
   static Future<ConnectionTask<Socket>> _openConnection(
@@ -131,12 +190,14 @@ class SourceHttp {
     return networkGuard.connect(uri);
   }
 
-  static final HttpClient _client = HttpClient()
+  static HttpClient _newClient() => HttpClient()
     ..connectionTimeout = const Duration(seconds: 30)
     ..idleTimeout = const Duration(seconds: 20)
     ..autoUncompress = true
     ..findProxy = _findProxy
     ..connectionFactory = _openConnection;
+
+  static HttpClient _client = _newClient();
 
   static const Map<String, String> _defaultHeaders = <String, String>{
     'accept-language': 'zh-CN,zh;q=0.9,en;q=0.5',
@@ -473,6 +534,11 @@ class SourceHttp {
     if (maxBytes <= 0) {
       throw ArgumentError.value(maxBytes, 'maxBytes', 'must be positive');
     }
+    // Pick up proxy toggles/node switches since startup (throttled in
+    // SourceSystemProxy; a failure there keeps the previous routing).
+    try {
+      await proxyRefresher?.call();
+    } catch (_) {}
     final watch = Stopwatch()..start();
     var currentUri = uri;
     var currentMethod = method.toUpperCase();
@@ -619,6 +685,9 @@ class SourceHttp {
           responseHeaders[name.toLowerCase()] = values.join(', ');
           responseHeaderValues[lower] = List<String>.unmodifiable(values);
         });
+        _recordRoute(
+          '${currentUri.host} · ${_routeLabel(currentUri)} · HTTP $status',
+        );
         return SourceHttpResult(
           url: currentUri.toString(),
           statusCode: status,
@@ -631,19 +700,26 @@ class SourceHttp {
           elapsedMilliseconds: watch.elapsedMilliseconds,
         );
       }
-    } on SourceHttpException {
+    } on SourceHttpException catch (e) {
+      _recordRoute('${uri.host} · ${_routeLabel(uri)} · ${e.message}');
       rethrow;
     } on SourceNetworkBlocked catch (e) {
+      _recordRoute('${uri.host} · ${_routeLabel(uri)} · ${e.message}');
       throw SourceHttpException(e.message);
     } on TimeoutException {
+      _recordRoute('${uri.host} · ${_routeLabel(uri)} · 超时');
       throw SourceHttpException('网络请求超时，请检查网络后重试');
     } on HandshakeException {
+      _recordRoute('${uri.host} · ${_routeLabel(uri)} · TLS 握手失败');
       throw SourceHttpException('无法建立安全连接，请检查网络后重试');
     } on SocketException {
+      _recordRoute('${uri.host} · ${_routeLabel(uri)} · 连接失败');
       throw SourceHttpException('网络不可用或站点无法访问，请检查网络后重试');
     } on HttpException catch (e) {
+      _recordRoute('${uri.host} · ${_routeLabel(uri)} · ${e.message}');
       throw SourceHttpException('网络请求失败：${e.message}');
     } catch (e) {
+      _recordRoute('${uri.host} · ${_routeLabel(uri)} · 失败');
       throw SourceHttpException('网络请求失败，请稍后重试');
     }
   }

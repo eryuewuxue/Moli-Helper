@@ -10,6 +10,9 @@
     <!-- 1.1.0 在线书源：只在用户添加/搜索/阅读在线书源时访问网络。
          本地书籍的导入与离线阅读完全不联网。 -->
     <uses-permission android:name="android.permission.INTERNET" />
+    <!-- 读取系统/Wi-Fi/VPN 的 HTTP 代理（LinkProperties），让书源请求
+         跟随代理；普通权限，不弹窗。 -->
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />

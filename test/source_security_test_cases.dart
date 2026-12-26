@@ -1058,7 +1058,7 @@ final List<SourceSecurityCase> sourceSecurityCases = <SourceSecurityCase>[
   ),
 
   SourceSecurityCase(
-    'Fake-IP DNS compatibility does not relax private-address blocking and public answers win mixed replies',
+    'Fake-IP DNS compatibility does not relax private-address blocking and Fake-IP wins mixed replies so TUN domain rules apply',
     (check) async {
       final server = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
       try {
@@ -1116,13 +1116,16 @@ final List<SourceSecurityCase> sourceSecurityCases = <SourceSecurityCase>[
           targets.length == 2,
           'public/Fake-IP mixed answers connected exactly once each: $targets',
         );
+        // Fake-IP presence proves DNS came from the proxy/TUN: pinning
+        // the real address instead would bypass the tunnel's domain
+        // mapping and rule matching (Clash always-on, sites 403).
         check(
-          targets[0] == '$_fixturePublicIp:18080',
-          'a real public answer wins even when the Fake-IP is listed first: ${targets[0]}',
+          targets[0] == '198.18.0.7:18080',
+          'the Fake-IP wins even when a public answer follows: ${targets[0]}',
         );
         check(
-          targets[1] == '$_fixturePublicIp:18080',
-          'a real public answer wins when listed first: ${targets[1]}',
+          targets[1] == '198.18.0.7:18080',
+          'the Fake-IP wins even when the public answer is first: ${targets[1]}',
         );
 
         await connectAndClose('fake-then-private.test');
