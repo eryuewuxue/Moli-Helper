@@ -298,7 +298,9 @@ void main() {
         BookSource(<String, dynamic>{
           'bookSourceUrl': 'http://fixture.test:${server.port}',
           'bookSourceName': '番茄空列表诊断源',
-          'searchUrl': '/search?q={{key}}',
+          'searchUrl':
+              '/search?q={{key}},'
+              '{"headers":{"X-Khronos":"1798307700","X-Medusa":"abc"}}',
           'ruleSearch': <String, dynamic>{
             'bookList': r'$.data.book_info',
             'name': 'book_name',
@@ -314,7 +316,11 @@ void main() {
               (e) =>
                   e.message.contains('列表为空') &&
                   e.message.contains('code=1101') &&
-                  e.message.contains('signature invalid'),
+                  e.message.contains('signature invalid') &&
+                  e.message.contains('HTTP 200') &&
+                  e.message.contains('响应 ') &&
+                  e.message.contains('X-Medusa') &&
+                  e.message.contains('X-Khronos 时差'),
             ),
         isTrue,
       );

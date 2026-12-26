@@ -2291,7 +2291,8 @@ class LegadoEngine {
         extra: {'key': keyword, 'page': page},
       );
       if (rawUrl.isEmpty) throw SourceRuleException('搜索链接生成失败');
-      final fetched = await _fetchPage(rawUrl);
+      final fetchedPage = await _fetchPageWithHeaders(rawUrl);
+      final fetched = fetchedPage.response;
       final finalUrl = fetched.url;
       if (_searchMatchesBookUrlPattern(finalUrl)) {
         final info = _evaluateBookInfo(fetched.body, finalUrl);
@@ -2310,7 +2311,13 @@ class LegadoEngine {
           ),
         ];
       }
-      final items = _parseBookList('search', fetched.body, baseUrl: finalUrl);
+      final items = _parseBookList(
+        'search',
+        fetched.body,
+        baseUrl: finalUrl,
+        statusCode: fetched.statusCode,
+        requestHeaders: fetchedPage.requestHeaders,
+      );
       _debug(
         '搜索',
         '关键词「$keyword」第 $page 页 → ${items.length} 本'
@@ -2338,6 +2345,8 @@ class LegadoEngine {
     String group,
     String body, {
     String? baseUrl,
+    int? statusCode,
+    Map<String, String> requestHeaders = const <String, String>{},
   }) {
     final listRule = source.rule(group, 'bookList');
     if (listRule.trim().isEmpty) return const <SourceBookItem>[];
@@ -2385,7 +2394,17 @@ class LegadoEngine {
       if (droppedNoTitle > 0 || droppedNoUrl > 0) {
         detail += '，丢弃：无书名 $droppedNoTitle、无链接 $droppedNoUrl';
       }
+      // Signed APIs (e.g. fqnovel) answer a rejected signature with
+      // HTTP 200 and an empty or error-JSON body, which looks exactly
+      // like a rule that matched nothing. Record enough to tell the
+      // cases apart from the debug log alone: status, body size and
+      // a short preview, plus which request headers actually went
+      // out (names only, never values) and the signing timestamp's
+      // skew when the source sends one (X-Khronos).
+      if (statusCode != null) detail += '，HTTP $statusCode';
+      detail += '，响应 ${body.length} 字符';
       final trimmed = body.trimLeft();
+      var codeLogged = false;
       if (trimmed.startsWith('{')) {
         try {
           final decoded = jsonDecode(body);
@@ -2394,8 +2413,26 @@ class LegadoEngine {
             detail +=
                 '，响应 code=${decoded['code']} '
                 'message=${_preview('${decoded['message'] ?? ''}')}';
+            codeLogged = true;
           }
         } catch (_) {}
+      }
+      if (!codeLogged && trimmed.isNotEmpty) {
+        detail += '，响应预览「${_preview(trimmed)}」';
+      }
+      if (requestHeaders.isNotEmpty) {
+        final names = requestHeaders.keys.toList()..sort();
+        detail += '，请求头 ${names.join('/')}';
+        for (final entry in requestHeaders.entries) {
+          if (entry.key.toLowerCase() == 'x-khronos') {
+            final khronos = int.tryParse(entry.value.trim());
+            if (khronos != null) {
+              final skew =
+                  khronos - DateTime.now().millisecondsSinceEpoch ~/ 1000;
+              detail += '，X-Khronos 时差 ${skew}s';
+            }
+          }
+        }
       }
       _debug(group == 'search' ? '搜索' : '发现', '列表为空：$detail', error: true);
     }
@@ -2488,11 +2525,14 @@ class LegadoEngine {
             .trim();
       }
       if (raw.isEmpty) return const <SourceBookItem>[];
-      final fetched = await _fetchPage(raw);
+      final fetchedPage = await _fetchPageWithHeaders(raw);
+      final fetched = fetchedPage.response;
       final items = _parseBookList(
         'explore',
         fetched.body,
         baseUrl: fetched.url,
+        statusCode: fetched.statusCode,
+        requestHeaders: fetchedPage.requestHeaders,
       );
       _debug('发现', '分类「${category.title}」第 $page 页 → ${items.length} 本');
       return items;
