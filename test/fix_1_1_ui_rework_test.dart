@@ -61,8 +61,9 @@ class _NoopExploreSource implements SourceExploreDataSource {
   @override
   Future<List<SourceCategory>> selectChannel(
     SourceCategory channel,
-    String value,
-  ) async => const [];
+    String value, {
+    Map<String, String> selectedValues = const <String, String>{},
+  }) async => const [];
 }
 
 void main() {

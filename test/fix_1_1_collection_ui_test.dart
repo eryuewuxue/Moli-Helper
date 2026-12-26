@@ -219,7 +219,10 @@ void main() {
       expect(find.text('划线'), findsWidgets);
       expect(find.widgetWithText(ChoiceChip, '划线'), findsOneWidget);
       expect(find.widgetWithText(ChoiceChip, '书签'), findsOneWidget);
-      expect(find.byType(MoliSelectionControls), findsOneWidget);
+      // Multi-select entry is the top-right icon button; the control
+      // row only appears while selecting.
+      expect(find.byTooltip('多选'), findsOneWidget);
+      expect(find.byType(MoliSelectionControls), findsNothing);
 
       // 笔记: the capsule title changes and now reports one entry.
       await tester.tap(find.widgetWithText(ChoiceChip, '笔记'));
@@ -286,7 +289,7 @@ void main() {
       await tester.pumpAndSettle();
       expect(find.byType(HighlightsScreen), findsOneWidget);
       expect(find.textContaining('已选'), findsNothing);
-      expect(find.text('多选'), findsOneWidget);
+      expect(find.byTooltip('多选'), findsOneWidget);
 
       await tester.binding.handlePopRoute();
       await tester.pumpAndSettle();

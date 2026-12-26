@@ -4,6 +4,7 @@ import 'package:file_selector/file_selector.dart';
 import 'package:flutter/material.dart';
 
 import '../../core/app_theme.dart';
+import '../../widgets/floating_button.dart';
 import '../../widgets/moli_page_route.dart';
 import '../../widgets/moli_snackbar.dart';
 import 'source_http.dart';
@@ -181,163 +182,240 @@ class _BookSourceImportScreenState extends State<BookSourceImportScreen> {
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
     final semantic = MoliSemanticColors.of(context);
+    final title = switch (widget.start) {
+      BookSourceImportStart.network => '网络导入',
+      BookSourceImportStart.local => '本地导入',
+      BookSourceImportStart.general => '导入书源',
+    };
     return Scaffold(
       backgroundColor: scheme.surface,
       body: SafeArea(
-        child: ListView(
-          padding: const EdgeInsets.fromLTRB(18, 8, 18, 40),
+        child: Column(
           children: [
-            Row(
-              children: [
-                IconButton(
-                  tooltip: '返回',
-                  onPressed: () => Navigator.of(context).pop(),
-                  icon: const Icon(Icons.arrow_back_rounded),
-                ),
-                const SizedBox(width: 4),
-                Expanded(
-                  child: Text(
-                    switch (widget.start) {
-                      BookSourceImportStart.network => '网络导入',
-                      BookSourceImportStart.local => '本地导入',
-                      BookSourceImportStart.general => '导入书源',
-                    },
-                    style: MoliType.serif(
-                      fontSize: 24,
-                      fontWeight: FontWeight.w700,
-                      color: scheme.onSurface,
-                    ),
+            // 与划线页同种风格：独立悬浮返回钮 + 居中标题药丸
+            // + 右上圆形图标钮（书源管理入口）。
+            Padding(
+              padding: const EdgeInsets.fromLTRB(14, 8, 14, 4),
+              child: Row(
+                children: [
+                  MoliFloatingButton(
+                    icon: Icons.arrow_back_rounded,
+                    tooltip: '返回',
+                    onPressed: () => Navigator.of(context).maybePop(),
                   ),
-                ),
-              ],
-            ),
-            const SizedBox(height: 18),
-            Text(
-              '粘贴书源链接导入，也支持直接粘贴书源 JSON。多个链接可以分行填写。',
-              style: MoliType.sans(
-                fontSize: 14,
-                height: 1.6,
-                color: scheme.onSurfaceVariant,
-              ),
-            ),
-            const SizedBox(height: 14),
-            TextField(
-              key: const ValueKey('source-import-url-field'),
-              controller: _controller,
-              autofocus: widget.start == BookSourceImportStart.network,
-              minLines: 3,
-              maxLines: 6,
-              keyboardType: TextInputType.url,
-              decoration: InputDecoration(
-                hintText: 'https://example.com/book-source.json',
-                filled: true,
-                fillColor: scheme.surfaceContainerHighest.withValues(alpha: 0.55),
-                border: OutlineInputBorder(
-                  borderRadius: BorderRadius.circular(16),
-                  borderSide: BorderSide.none,
-                ),
-              ),
-            ),
-            const SizedBox(height: 14),
-            FilledButton.icon(
-              key: const ValueKey('source-import-network'),
-              onPressed: _busy ? null : _importFromNetwork,
-              icon: _busy
-                  ? const SizedBox(
-                      width: 18,
-                      height: 18,
-                      child: CircularProgressIndicator(strokeWidth: 2),
-                    )
-                  : const Icon(Icons.link_rounded),
-              label: Text(_busy ? '正在导入…' : '从网络导入'),
-            ),
-            const SizedBox(height: 24),
-            Row(
-              children: [
-                Expanded(child: Divider(color: scheme.outlineVariant)),
-                Padding(
-                  padding: const EdgeInsets.symmetric(horizontal: 12),
-                  child: Text(
-                    '或',
-                    style: MoliType.sans(
-                      fontSize: 13,
-                      color: scheme.onSurfaceVariant,
-                    ),
-                  ),
-                ),
-                Expanded(child: Divider(color: scheme.outlineVariant)),
-              ],
-            ),
-            const SizedBox(height: 24),
-            OutlinedButton.icon(
-              key: const ValueKey('source-import-local'),
-              onPressed: _busy ? null : _importFromLocal,
-              icon: const Icon(Icons.folder_open_rounded),
-              label: const Text('从本地文件导入'),
-            ),
-            if (_error != null) ...[
-              const SizedBox(height: 16),
-              Text(
-                _error!,
-                key: const ValueKey('source-import-error'),
-                style: MoliType.sans(fontSize: 13.5, color: scheme.error),
-              ),
-            ],
-            if (_message != null) ...[
-              const SizedBox(height: 16),
-              Container(
-                padding: const EdgeInsets.all(14),
-                decoration: BoxDecoration(
-                  color: semantic.accentSoft,
-                  borderRadius: BorderRadius.circular(14),
-                ),
-                child: Row(
-                  children: [
-                    Icon(Icons.check_circle_outline_rounded, color: semantic.accent),
-                    const SizedBox(width: 10),
-                    Expanded(
+                  const SizedBox(width: 10),
+                  Expanded(
+                    child: MoliFloatingCapsule(
+                      alignment: Alignment.center,
                       child: Text(
-                        _message!,
-                        style: MoliType.sans(
-                          fontSize: 14,
+                        title,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        textAlign: TextAlign.center,
+                        style: MoliType.serif(
+                          fontSize: 16,
+                          fontWeight: FontWeight.w700,
                           color: scheme.onSurface,
                         ),
                       ),
                     ),
-                  ],
-                ),
+                  ),
+                  const SizedBox(width: 10),
+                  MoliFloatingButton(
+                    key: const ValueKey('source-import-manage'),
+                    icon: Icons.tune_rounded,
+                    tooltip: '书源管理',
+                    onPressed: () => Navigator.of(context).push(
+                      MoliPageRoute<void>(
+                        builder: (_) => const BookSourceManageScreen(),
+                      ),
+                    ),
+                  ),
+                ],
               ),
-            ],
-            const SizedBox(height: 28),
-            ListenableBuilder(
-              listenable: BookSourceStore.instance,
-              builder: (context, _) {
-                final count = BookSourceStore.instance.all.length;
-                if (count == 0) return const SizedBox.shrink();
-                return Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(
-                      '已有 $count 个书源',
-                      style: MoliType.sans(
-                        fontSize: 13,
-                        color: scheme.onSurfaceVariant,
+            ),
+            Expanded(
+              child: ListView(
+                padding: const EdgeInsets.fromLTRB(16, 12, 16, 40),
+                children: [
+                  Card(
+                    margin: EdgeInsets.zero,
+                    child: Padding(
+                      padding: const EdgeInsets.fromLTRB(16, 16, 16, 16),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        children: [
+                          Row(
+                            children: [
+                              Container(
+                                width: 40,
+                                height: 40,
+                                decoration: BoxDecoration(
+                                  color: semantic.accentSoft,
+                                  shape: BoxShape.circle,
+                                ),
+                                child: Icon(
+                                  Icons.link_rounded,
+                                  size: 20,
+                                  color: semantic.accent,
+                                ),
+                              ),
+                              const SizedBox(width: 12),
+                              Expanded(
+                                child: Text(
+                                  '网络导入',
+                                  style: MoliType.serif(
+                                    fontSize: 16,
+                                    fontWeight: FontWeight.w700,
+                                    color: scheme.onSurface,
+                                  ),
+                                ),
+                              ),
+                            ],
+                          ),
+                          const SizedBox(height: 10),
+                          Text(
+                            '粘贴书源链接导入，也支持直接粘贴书源 JSON。多个链接可以分行填写。',
+                            style: MoliType.sans(
+                              fontSize: 14,
+                              height: 1.6,
+                              color: scheme.onSurfaceVariant,
+                            ),
+                          ),
+                          const SizedBox(height: 14),
+                          TextField(
+                            key: const ValueKey('source-import-url-field'),
+                            controller: _controller,
+                            autofocus:
+                                widget.start == BookSourceImportStart.network,
+                            minLines: 3,
+                            maxLines: 6,
+                            keyboardType: TextInputType.url,
+                            decoration: const InputDecoration(
+                              hintText: 'https://example.com/book-source.json',
+                            ),
+                          ),
+                          const SizedBox(height: 14),
+                          FilledButton.icon(
+                            key: const ValueKey('source-import-network'),
+                            onPressed: _busy ? null : _importFromNetwork,
+                            icon: _busy
+                                ? const SizedBox(
+                                    width: 18,
+                                    height: 18,
+                                    child: CircularProgressIndicator(
+                                      strokeWidth: 2,
+                                    ),
+                                  )
+                                : const Icon(Icons.link_rounded),
+                            label: Text(_busy ? '正在导入…' : '从网络导入'),
+                          ),
+                        ],
                       ),
                     ),
-                    const SizedBox(height: 6),
-                    TextButton.icon(
-                      key: const ValueKey('source-import-manage'),
-                      onPressed: () => Navigator.of(context).push(
-                        MoliPageRoute<void>(
-                          builder: (_) => const BookSourceManageScreen(),
-                        ),
+                  ),
+                  const SizedBox(height: 12),
+                  Card(
+                    margin: EdgeInsets.zero,
+                    child: Padding(
+                      padding: const EdgeInsets.fromLTRB(16, 16, 16, 16),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        children: [
+                          Row(
+                            children: [
+                              Container(
+                                width: 40,
+                                height: 40,
+                                decoration: BoxDecoration(
+                                  color: semantic.accentSoft,
+                                  shape: BoxShape.circle,
+                                ),
+                                child: Icon(
+                                  Icons.folder_open_rounded,
+                                  size: 20,
+                                  color: semantic.accent,
+                                ),
+                              ),
+                              const SizedBox(width: 12),
+                              Expanded(
+                                child: Text(
+                                  '本地导入',
+                                  style: MoliType.serif(
+                                    fontSize: 16,
+                                    fontWeight: FontWeight.w700,
+                                    color: scheme.onSurface,
+                                  ),
+                                ),
+                              ),
+                            ],
+                          ),
+                          const SizedBox(height: 14),
+                          OutlinedButton.icon(
+                            key: const ValueKey('source-import-local'),
+                            onPressed: _busy ? null : _importFromLocal,
+                            icon: const Icon(Icons.folder_open_rounded),
+                            label: const Text('从本地文件导入'),
+                          ),
+                        ],
                       ),
-                      icon: const Icon(Icons.tune_rounded),
-                      label: const Text('书源管理'),
+                    ),
+                  ),
+                  if (_error != null) ...[
+                    const SizedBox(height: 16),
+                    Text(
+                      _error!,
+                      key: const ValueKey('source-import-error'),
+                      textAlign: TextAlign.center,
+                      style: MoliType.sans(fontSize: 13.5, color: scheme.error),
                     ),
                   ],
-                );
-              },
+                  if (_message != null) ...[
+                    const SizedBox(height: 16),
+                    Container(
+                      padding: const EdgeInsets.all(14),
+                      decoration: BoxDecoration(
+                        color: semantic.accentSoft,
+                        borderRadius: MoliRadius.mediumBorder,
+                      ),
+                      child: Row(
+                        children: [
+                          Icon(
+                            Icons.check_circle_outline_rounded,
+                            color: semantic.accent,
+                          ),
+                          const SizedBox(width: 10),
+                          Expanded(
+                            child: Text(
+                              _message!,
+                              style: MoliType.sans(
+                                fontSize: 14,
+                                color: scheme.onSurface,
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ],
+                  const SizedBox(height: 20),
+                  ListenableBuilder(
+                    listenable: BookSourceStore.instance,
+                    builder: (context, _) {
+                      final count = BookSourceStore.instance.all.length;
+                      if (count == 0) return const SizedBox.shrink();
+                      return Text(
+                        '已有 $count 个书源 · 点右上角可管理',
+                        textAlign: TextAlign.center,
+                        style: MoliType.sans(
+                          fontSize: 13,
+                          color: scheme.onSurfaceVariant,
+                        ),
+                      );
+                    },
+                  ),
+                ],
+              ),
             ),
           ],
         ),

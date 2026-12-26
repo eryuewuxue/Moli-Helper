@@ -326,8 +326,8 @@ class _ChaptersSheetState extends State<_ChaptersSheet> {
         SheetHeading(
           key: const ValueKey('toc-heading'),
           overline:
-              'CONTENTS  ·  $_chapterCount CHAPTERS'
-              '${_hasVolumes ? '  ·  $_volumeCount VOLUMES' : ''}',
+              '共 $_chapterCount 章'
+              '${_hasVolumes ? ' · 共 $_volumeCount 卷' : ''}',
           title: '目录',
           trailing: OutlinedButton.icon(
             key: const ValueKey('toc-order-toggle'),

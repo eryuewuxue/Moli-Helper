@@ -538,6 +538,22 @@ class LegadoEngine {
           } catch (_) {}
         }
       }
+      if (value is String) {
+        // Plain-text exploreUrl (no JS): one `title::url` kind
+        // per line, the original Legado format. No selects, so
+        // these render as the plain category rail.
+        final out = <SourceCategory>[];
+        for (final line in value.split('\n')) {
+          final t = line.trim();
+          final sep = t.indexOf('::');
+          if (sep <= 0) continue;
+          final title = t.substring(0, sep).trim();
+          final url = t.substring(sep + 2).trim();
+          if (title.isEmpty || url.isEmpty) continue;
+          out.add(SourceCategory(title: title, url: url));
+        }
+        return out;
+      }
       if (value is! List) return const <SourceCategory>[];
       final out = <SourceCategory>[];
       for (final raw in value) {
@@ -548,14 +564,19 @@ class LegadoEngine {
         var chars = <String>[];
         final rawChars = m['chars'];
         if (rawChars is List) {
-          chars = rawChars.map((e) => e.toString()).toList(growable: false);
+          chars = rawChars.map((e) => e.toString().trim()).toList();
         } else if (rawChars is String && rawChars.trim().isNotEmpty) {
           chars = rawChars
               .split(RegExp(r'[\n,，]'))
               .map((e) => e.trim())
-              .where((e) => e.isNotEmpty)
-              .toList(growable: false);
+              .toList();
         }
+        // Source order is the hierarchy; drop blanks/dupes so
+        // pill keys and the selected value stay unambiguous.
+        final seen = <String>{};
+        chars = chars
+            .where((e) => e.isNotEmpty && seen.add(e))
+            .toList(growable: false);
         out.add(
           SourceCategory(
             title: title,
@@ -572,13 +593,23 @@ class LegadoEngine {
   }
 
   /// Runs a select category action (e.g. 男频/女频) then returns the
-  /// refreshed category list.
-  Future<List<SourceCategory>> selectCategory(SourceCategory category, String value) {
+  /// refreshed category list. Legado hands the action an
+  /// `infoMap` of every select level's current value (keyed by
+  /// kind title), so dependent levels can read their parents;
+  /// [selectedValues] carries the UI's full selection state.
+  Future<List<SourceCategory>> selectCategory(
+    SourceCategory category,
+    String value, {
+    Map<String, String> selectedValues = const <String, String>{},
+  }) {
     return _withBudget(() async {
       if (category.action.trim().isNotEmpty) {
         js.refreshExploreRequested = false;
         js.eval(category.action, bindings: {
-          'infoMap': <String, dynamic>{category.title: value},
+          'infoMap': <String, dynamic>{
+            ...selectedValues,
+            category.title: value,
+          },
         });
       }
       return exploreCategories();
@@ -589,7 +620,12 @@ class LegadoEngine {
     return _withBudget(() async {
       if (category.url.trim().isEmpty) return const <SourceBookItem>[];
       var raw = category.url.trim();
-      if (raw.contains('{{')) {
+      if (raw.contains('{{') ||
+          raw.startsWith('@js:') ||
+          raw.startsWith('<js>')) {
+        // Kind urls may be templates or JS returning the url
+        // (select values are usually already baked in by the
+        // regenerated exploreKinds).
         raw = stringify(evaluate(raw, extra: {'page': page})).trim();
       }
       final url = resolveUrl(raw);

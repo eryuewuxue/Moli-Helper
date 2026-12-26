@@ -108,6 +108,7 @@ class MoliFloatingCapsule extends StatelessWidget {
     this.padding = const EdgeInsets.symmetric(horizontal: 16),
     this.height = 48,
     this.hugWidth = false,
+    this.alignment = Alignment.centerLeft,
   });
 
   final Widget child;
@@ -120,6 +121,10 @@ class MoliFloatingCapsule extends StatelessWidget {
   /// offered by the parent (shelf header capsule next to a Spacer).
   /// Default expands, for Expanded title capsules.
   final bool hugWidth;
+
+  /// Where the child sits inside the capsule (titles default to the
+  /// left edge; centred titles pass [Alignment.center]).
+  final Alignment alignment;
 
   @override
   Widget build(BuildContext context) {
@@ -149,7 +154,7 @@ class MoliFloatingCapsule extends StatelessWidget {
             // chrome. Width still expands when bounded (Expanded
             // title capsules) and hugs when unbounded (shelf header).
             child: Align(
-              alignment: Alignment.centerLeft,
+              alignment: alignment,
               heightFactor: 1,
               widthFactor: hugWidth ? 1 : null,
               child: child,

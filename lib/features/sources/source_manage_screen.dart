@@ -5,12 +5,14 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import '../../core/app_theme.dart';
+import '../../widgets/floating_button.dart';
 import '../../widgets/moli_dialog.dart';
 import '../../widgets/moli_page_route.dart';
 import '../../widgets/moli_sheet.dart';
 import '../../widgets/moli_snackbar.dart';
 import '../library/shelf_search_screen.dart';
 import 'book_source.dart';
+import 'source_entry.dart';
 import 'source_login_sheet.dart';
 import 'source_store.dart';
 
@@ -172,25 +174,42 @@ class BookSourceManageScreen extends StatelessWidget {
             final sources = BookSourceStore.instance.all;
             return Column(
               children: [
+                // 与划线页同种风格：独立悬浮返回钮 + 居中标题药丸
+                // + 右上圆形图标钮（导入书源入口）。
                 Padding(
-                  padding: const EdgeInsets.fromLTRB(18, 8, 18, 0),
+                  padding: const EdgeInsets.fromLTRB(14, 8, 14, 4),
                   child: Row(
                     children: [
-                      IconButton(
+                      MoliFloatingButton(
+                        icon: Icons.arrow_back_rounded,
                         tooltip: '返回',
-                        onPressed: () => Navigator.of(context).pop(),
-                        icon: const Icon(Icons.arrow_back_rounded),
+                        onPressed: () => Navigator.of(context).maybePop(),
                       ),
-                      const SizedBox(width: 4),
+                      const SizedBox(width: 10),
                       Expanded(
-                        child: Text(
-                          '书源管理',
-                          style: MoliType.serif(
-                            fontSize: 24,
-                            fontWeight: FontWeight.w700,
-                            color: scheme.onSurface,
+                        child: MoliFloatingCapsule(
+                          alignment: Alignment.center,
+                          child: Text(
+                            sources.isEmpty
+                                ? '书源管理'
+                                : '书源管理 · ${sources.length} 个',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            textAlign: TextAlign.center,
+                            style: MoliType.serif(
+                              fontSize: 16,
+                              fontWeight: FontWeight.w700,
+                              color: scheme.onSurface,
+                            ),
                           ),
                         ),
+                      ),
+                      const SizedBox(width: 10),
+                      MoliFloatingButton(
+                        key: const ValueKey('source-manage-import'),
+                        icon: Icons.add_rounded,
+                        tooltip: '导入书源',
+                        onPressed: () => openBookSourceImport(context),
                       ),
                     ],
                   ),
@@ -203,10 +222,19 @@ class BookSourceManageScreen extends StatelessWidget {
                             child: Column(
                               mainAxisSize: MainAxisSize.min,
                               children: [
-                                Icon(
-                                  Icons.auto_stories_outlined,
-                                  size: 40,
-                                  color: scheme.onSurfaceVariant,
+                                Container(
+                                  width: 72,
+                                  height: 72,
+                                  decoration: BoxDecoration(
+                                    color: MoliSemanticColors.of(context)
+                                        .accentSoft,
+                                    shape: BoxShape.circle,
+                                  ),
+                                  child: Icon(
+                                    Icons.auto_stories_outlined,
+                                    size: 34,
+                                    color: scheme.primary,
+                                  ),
                                 ),
                                 const SizedBox(height: 14),
                                 Text(
@@ -232,156 +260,155 @@ class BookSourceManageScreen extends StatelessWidget {
                           ),
                         )
                       : ListView.separated(
-                          padding: const EdgeInsets.fromLTRB(18, 12, 18, 32),
+                          padding: const EdgeInsets.fromLTRB(16, 12, 16, 28),
                           itemCount: sources.length,
                           separatorBuilder: (_, _) =>
                               const SizedBox(height: 10),
                           itemBuilder: (context, index) {
                             final s = sources[index];
-                            return Container(
-                              padding: const EdgeInsets.fromLTRB(14, 12, 4, 12),
-                              decoration: BoxDecoration(
-                                borderRadius: BorderRadius.circular(16),
-                                border: Border.all(
-                                  color: scheme.outlineVariant.withValues(
-                                    alpha: 0.55,
-                                  ),
+                            return Card(
+                              margin: EdgeInsets.zero,
+                              child: Padding(
+                                padding: const EdgeInsets.fromLTRB(
+                                  16,
+                                  12,
+                                  4,
+                                  12,
                                 ),
-                                color: scheme.surfaceContainerLow,
-                              ),
-                              child: Row(
-                                children: [
-                                  Expanded(
-                                    child: Column(
-                                      crossAxisAlignment:
-                                          CrossAxisAlignment.start,
-                                      children: [
-                                        Text(
-                                          s.bookSourceName,
-                                          style: MoliType.serif(
-                                            fontSize: 17,
-                                            fontWeight: FontWeight.w700,
-                                            color: scheme.onSurface,
+                                child: Row(
+                                  children: [
+                                    Expanded(
+                                      child: Column(
+                                        crossAxisAlignment:
+                                            CrossAxisAlignment.start,
+                                        children: [
+                                          Text(
+                                            s.bookSourceName,
+                                            style: MoliType.serif(
+                                              fontSize: 17,
+                                              fontWeight: FontWeight.w700,
+                                              color: scheme.onSurface,
+                                            ),
+                                          ),
+                                          const SizedBox(height: 3),
+                                          Text(
+                                            s.bookSourceUrl,
+                                            maxLines: 1,
+                                            overflow: TextOverflow.ellipsis,
+                                            style: MoliType.sans(
+                                              fontSize: 11.5,
+                                              color: scheme.onSurfaceVariant,
+                                            ),
+                                          ),
+                                          const SizedBox(height: 6),
+                                          Wrap(
+                                            spacing: 6,
+                                            children: [
+                                              if (s.hasSearch)
+                                                _tag(context, '搜索'),
+                                              if (s.enabledExplore)
+                                                _tag(context, '发现'),
+                                              if (!s.enabled)
+                                                _tag(context, '已停用'),
+                                            ],
+                                          ),
+                                        ],
+                                      ),
+                                    ),
+                                    Switch(
+                                      key: ValueKey('source-enable-${s.key}'),
+                                      value: s.enabled,
+                                      onChanged: (v) => BookSourceStore.instance
+                                          .setEnabled(s, v),
+                                    ),
+                                    PopupMenuButton<String>(
+                                      key: ValueKey('source-more-${s.key}'),
+                                      tooltip: '更多操作',
+                                      icon: const Icon(Icons.more_vert_rounded),
+                                      onSelected: (action) =>
+                                          _handleAction(context, s, action),
+                                      itemBuilder: (menuContext) => [
+                                        PopupMenuItem<String>(
+                                          key: ValueKey(
+                                            'source-action-top-${s.key}',
+                                          ),
+                                          value: 'top',
+                                          enabled: index > 0,
+                                          child: _menuRow(
+                                            Icons.vertical_align_top_rounded,
+                                            '置顶',
                                           ),
                                         ),
-                                        const SizedBox(height: 3),
-                                        Text(
-                                          s.bookSourceUrl,
-                                          maxLines: 1,
-                                          overflow: TextOverflow.ellipsis,
-                                          style: MoliType.sans(
-                                            fontSize: 11.5,
-                                            color: scheme.onSurfaceVariant,
+                                        PopupMenuItem<String>(
+                                          key: ValueKey(
+                                            'source-action-bottom-${s.key}',
+                                          ),
+                                          value: 'bottom',
+                                          enabled: index < sources.length - 1,
+                                          child: _menuRow(
+                                            Icons.vertical_align_bottom_rounded,
+                                            '置底',
                                           ),
                                         ),
-                                        const SizedBox(height: 6),
-                                        Wrap(
-                                          spacing: 6,
-                                          children: [
-                                            if (s.hasSearch)
-                                              _tag(context, '搜索'),
-                                            if (s.enabledExplore)
-                                              _tag(context, '发现'),
-                                            if (!s.enabled)
-                                              _tag(context, '已停用'),
-                                          ],
+                                        PopupMenuItem<String>(
+                                          key: ValueKey(
+                                            'source-action-search-${s.key}',
+                                          ),
+                                          value: 'search',
+                                          enabled: s.hasSearch,
+                                          child: _menuRow(
+                                            Icons.travel_explore_rounded,
+                                            '单源搜索',
+                                          ),
+                                        ),
+                                        PopupMenuItem<String>(
+                                          key: ValueKey(
+                                            'source-action-login-${s.key}',
+                                          ),
+                                          value: 'login',
+                                          child: _menuRow(
+                                            Icons.login_rounded,
+                                            '登录',
+                                          ),
+                                        ),
+                                        PopupMenuItem<String>(
+                                          key: ValueKey(
+                                            'source-action-export-${s.key}',
+                                          ),
+                                          value: 'export',
+                                          child: _menuRow(
+                                            Icons.ios_share_rounded,
+                                            '导出',
+                                          ),
+                                        ),
+                                        PopupMenuItem<String>(
+                                          key: ValueKey(
+                                            'source-action-explore-${s.key}',
+                                          ),
+                                          value: 'explore',
+                                          enabled: s.exploreUrl.isNotEmpty,
+                                          child: _menuRow(
+                                            s.enabledExplore
+                                                ? Icons.visibility_off_outlined
+                                                : Icons.visibility_outlined,
+                                            s.enabledExplore ? '禁用发现' : '启用发现',
+                                          ),
+                                        ),
+                                        PopupMenuItem<String>(
+                                          key: ValueKey(
+                                            'source-action-delete-${s.key}',
+                                          ),
+                                          value: 'delete',
+                                          child: _menuRow(
+                                            Icons.delete_outline_rounded,
+                                            '删除',
+                                            color: scheme.error,
+                                          ),
                                         ),
                                       ],
                                     ),
-                                  ),
-                                  Switch(
-                                    key: ValueKey('source-enable-${s.key}'),
-                                    value: s.enabled,
-                                    onChanged: (v) => BookSourceStore.instance
-                                        .setEnabled(s, v),
-                                  ),
-                                  PopupMenuButton<String>(
-                                    key: ValueKey('source-more-${s.key}'),
-                                    tooltip: '更多操作',
-                                    icon: const Icon(Icons.more_vert_rounded),
-                                    onSelected: (action) =>
-                                        _handleAction(context, s, action),
-                                    itemBuilder: (menuContext) => [
-                                      PopupMenuItem<String>(
-                                        key: ValueKey(
-                                          'source-action-top-${s.key}',
-                                        ),
-                                        value: 'top',
-                                        enabled: index > 0,
-                                        child: _menuRow(
-                                          Icons.vertical_align_top_rounded,
-                                          '置顶',
-                                        ),
-                                      ),
-                                      PopupMenuItem<String>(
-                                        key: ValueKey(
-                                          'source-action-bottom-${s.key}',
-                                        ),
-                                        value: 'bottom',
-                                        enabled: index < sources.length - 1,
-                                        child: _menuRow(
-                                          Icons.vertical_align_bottom_rounded,
-                                          '置底',
-                                        ),
-                                      ),
-                                      PopupMenuItem<String>(
-                                        key: ValueKey(
-                                          'source-action-search-${s.key}',
-                                        ),
-                                        value: 'search',
-                                        enabled: s.hasSearch,
-                                        child: _menuRow(
-                                          Icons.travel_explore_rounded,
-                                          '单源搜索',
-                                        ),
-                                      ),
-                                      PopupMenuItem<String>(
-                                        key: ValueKey(
-                                          'source-action-login-${s.key}',
-                                        ),
-                                        value: 'login',
-                                        child: _menuRow(
-                                          Icons.login_rounded,
-                                          '登录',
-                                        ),
-                                      ),
-                                      PopupMenuItem<String>(
-                                        key: ValueKey(
-                                          'source-action-export-${s.key}',
-                                        ),
-                                        value: 'export',
-                                        child: _menuRow(
-                                          Icons.ios_share_rounded,
-                                          '导出',
-                                        ),
-                                      ),
-                                      PopupMenuItem<String>(
-                                        key: ValueKey(
-                                          'source-action-explore-${s.key}',
-                                        ),
-                                        value: 'explore',
-                                        enabled: s.exploreUrl.isNotEmpty,
-                                        child: _menuRow(
-                                          s.enabledExplore
-                                              ? Icons.visibility_off_outlined
-                                              : Icons.visibility_outlined,
-                                          s.enabledExplore ? '禁用发现' : '启用发现',
-                                        ),
-                                      ),
-                                      PopupMenuItem<String>(
-                                        key: ValueKey(
-                                          'source-action-delete-${s.key}',
-                                        ),
-                                        value: 'delete',
-                                        child: _menuRow(
-                                          Icons.delete_outline_rounded,
-                                          '删除',
-                                          color: scheme.error,
-                                        ),
-                                      ),
-                                    ],
-                                  ),
-                                ],
+                                  ],
+                                ),
                               ),
                             );
                           },
@@ -391,6 +418,7 @@ class BookSourceManageScreen extends StatelessWidget {
                   padding: const EdgeInsets.fromLTRB(18, 0, 18, 10),
                   child: Text(
                     '共 ${sources.length} 个书源 · 开启后可用于书架搜索与发现',
+                    textAlign: TextAlign.center,
                     style: MoliType.sans(
                       fontSize: 12,
                       color: scheme.onSurfaceVariant,
@@ -416,16 +444,20 @@ class BookSourceManageScreen extends StatelessWidget {
   }
 
   Widget _tag(BuildContext context, String text) {
-    final scheme = Theme.of(context).colorScheme;
+    final semantic = MoliSemanticColors.of(context);
     return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
+      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
       decoration: BoxDecoration(
-        color: scheme.surfaceContainerHighest,
+        color: semantic.accentSoft,
         borderRadius: BorderRadius.circular(999),
       ),
       child: Text(
         text,
-        style: MoliType.sans(fontSize: 10.5, color: scheme.onSurfaceVariant),
+        style: MoliType.sans(
+          fontSize: 10.5,
+          fontWeight: FontWeight.w600,
+          color: semantic.accent,
+        ),
       ),
     );
   }
@@ -510,10 +542,10 @@ class _ExportOption extends StatelessWidget {
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
     return Material(
-      color: scheme.surfaceContainerLow,
+      color: MoliSemanticColors.of(context).card,
       shape: RoundedRectangleBorder(
-        borderRadius: BorderRadius.circular(16),
-        side: BorderSide(color: scheme.outlineVariant.withValues(alpha: 0.65)),
+        borderRadius: MoliRadius.mediumBorder,
+        side: BorderSide(color: MoliSemanticColors.of(context).hairline),
       ),
       clipBehavior: Clip.antiAlias,
       child: InkWell(

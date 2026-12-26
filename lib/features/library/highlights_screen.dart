@@ -55,7 +55,8 @@ String buildHighlightsExport(
 /// delete, or export everything as a text file.
 ///
 /// Top bar follows the standalone-floating-button rule: back button,
-/// title capsule and export button are separate floating surfaces.
+/// centred title capsule and multi-select button are separate
+/// floating surfaces.
 class HighlightsScreen extends StatefulWidget {
   const HighlightsScreen({super.key, required this.repository, this.bookId});
 
@@ -171,23 +172,6 @@ class _HighlightsScreenState extends State<HighlightsScreen> {
       ),
     );
     if (mounted) await _load();
-  }
-
-  Future<void> _export() async {
-    if (_visible.isEmpty) {
-      _toast(_notesOnly ? '还没有笔记可导出' : '还没有划线可导出');
-      return;
-    }
-    final message = await saveTextFile(
-      context,
-      fileName: '茉莉阅读-划线笔记.txt',
-      text: buildHighlightsExport(
-        _visible,
-        _books,
-        chapterTitlesByBook: _chapterTitles,
-      ),
-    );
-    if (message != null && mounted) _toast(message);
   }
 
   void _toast(String message) => showMoliSnackBar(context, message);
@@ -667,6 +651,7 @@ class _HighlightsScreenState extends State<HighlightsScreen> {
                     const SizedBox(width: 10),
                     Expanded(
                       child: MoliFloatingCapsule(
+                        alignment: Alignment.center,
                         child: Text(
                           '${_tab == 2
                               ? '书签'
@@ -675,6 +660,7 @@ class _HighlightsScreenState extends State<HighlightsScreen> {
                               : '划线'}${_tab == 2 || _visible.isEmpty ? '' : ' · ${_visible.length} 条'}',
                           maxLines: 1,
                           overflow: TextOverflow.ellipsis,
+                          textAlign: TextAlign.center,
                           style: MoliType.serif(
                             fontSize: 16,
                             fontWeight: FontWeight.w700,
@@ -684,70 +670,93 @@ class _HighlightsScreenState extends State<HighlightsScreen> {
                       ),
                     ),
                     const SizedBox(width: 10),
-                    MoliFloatingButton(
-                      icon: Icons.ios_share_rounded,
-                      tooltip: '导出为文本文件',
-                      onPressed: _export,
-                    ),
+                    // Multi-select entry (icon form) in the top-right
+                    // floating slot; the bookmarks tab keeps its own
+                    // selection controls inside BookmarksList, so the
+                    // slot stays as a same-width spacer there to keep
+                    // the title capsule centred.
+                    if (_tab < 2)
+                      MoliFloatingButton(
+                        icon: Icons.checklist_rounded,
+                        tooltip: _selecting ? '退出多选' : '多选',
+                        background: _selecting
+                            ? MoliSemanticColors.of(context).accentSoft
+                            : null,
+                        foreground: _selecting ? scheme.primary : null,
+                        onPressed: () => _selecting
+                            ? _clearSelection()
+                            : setState(() => _selectMode = true),
+                      )
+                    else
+                      const SizedBox(width: 48),
                   ],
                 ),
               ),
               Padding(
                 padding: const EdgeInsets.fromLTRB(14, 6, 14, 2),
-                child: SingleChildScrollView(
-                  scrollDirection: Axis.horizontal,
-                  child: Row(
-                    children: [
-                      for (final (index, label) in const [
-                        (0, '划线'),
-                        (1, '笔记'),
-                        (2, '书签'),
-                      ]) ...[
-                        ChoiceChip(
-                          label: Text(label),
-                          selected: _tab == index,
-                          onSelected: (_) {
-                            setState(() {
-                              _tab = index;
-                              _selected.clear();
-                              _selectMode = false;
-                            });
-                            _pageController.animateToPage(
-                              index,
-                              duration: MoliMotion.normal,
-                              curve: MoliMotion.curve,
-                            );
-                          },
-                        ),
-                        const SizedBox(width: 8),
-                      ],
-                      const SizedBox(width: 24),
-                      if (_tab < 2)
-                        MoliSelectionControls(
-                          selecting: _selecting,
-                          selectedCount: _selected.length,
-                          unit: '条',
-                          onSelectAll: () => setState(() {
-                            _selected
-                              ..clear()
-                              ..addAll(_visible.map((h) => h.id));
-                          }),
-                          onInvert: () => setState(() {
-                            final inverted = invertSelectionIds(
-                              _visible.map((h) => h.id).toSet(),
-                              _selected,
-                            );
-                            _selected
-                              ..clear()
-                              ..addAll(inverted);
-                          }),
-                          onShare: _shareChosen,
-                          onDelete: _deleteChosen,
-                          onCancel: _clearSelection,
-                          onStartSelect: () =>
-                              setState(() => _selectMode = true),
-                        ),
-                    ],
+                child: LayoutBuilder(
+                  builder: (context, constraints) => SingleChildScrollView(
+                    scrollDirection: Axis.horizontal,
+                    child: ConstrainedBox(
+                      constraints: BoxConstraints(
+                        minWidth: constraints.maxWidth,
+                      ),
+                      child: Row(
+                        mainAxisAlignment: MainAxisAlignment.center,
+                        children: [
+                          for (final (index, label) in const [
+                            (0, '划线'),
+                            (1, '笔记'),
+                            (2, '书签'),
+                          ]) ...[
+                            ChoiceChip(
+                              label: Text(label),
+                              selected: _tab == index,
+                              onSelected: (_) {
+                                setState(() {
+                                  _tab = index;
+                                  _selected.clear();
+                                  _selectMode = false;
+                                });
+                                _pageController.animateToPage(
+                                  index,
+                                  duration: MoliMotion.normal,
+                                  curve: MoliMotion.curve,
+                                );
+                              },
+                            ),
+                            if (index < 2) const SizedBox(width: 8),
+                          ],
+                          if (_tab < 2 && _selecting) ...[
+                            const SizedBox(width: 24),
+                            MoliSelectionControls(
+                              selecting: _selecting,
+                              selectedCount: _selected.length,
+                              unit: '条',
+                              onSelectAll: () => setState(() {
+                                _selected
+                                  ..clear()
+                                  ..addAll(_visible.map((h) => h.id));
+                              }),
+                              onInvert: () => setState(() {
+                                final inverted = invertSelectionIds(
+                                  _visible.map((h) => h.id).toSet(),
+                                  _selected,
+                                );
+                                _selected
+                                  ..clear()
+                                  ..addAll(inverted);
+                              }),
+                              onShare: _shareChosen,
+                              onDelete: _deleteChosen,
+                              onCancel: _clearSelection,
+                              onStartSelect: () =>
+                                  setState(() => _selectMode = true),
+                            ),
+                          ],
+                        ],
+                      ),
+                    ),
                   ),
                 ),
               ),

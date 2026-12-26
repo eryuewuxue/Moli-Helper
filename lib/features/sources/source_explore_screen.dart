@@ -5,6 +5,7 @@ import 'package:provider/provider.dart';
 
 import '../../core/app_theme.dart';
 import '../../widgets/edge_blur_band.dart';
+import '../../widgets/floating_button.dart';
 import '../../widgets/moli_page_route.dart';
 import '../../widgets/moli_snackbar.dart';
 import '../library/book_detail_screen.dart';
@@ -25,8 +26,9 @@ abstract class SourceExploreDataSource {
 
   Future<List<SourceCategory>> selectChannel(
     SourceCategory channel,
-    String value,
-  );
+    String value, {
+    Map<String, String> selectedValues = const <String, String>{},
+  });
 
   Future<List<SourceBookItem>> loadBooks(SourceCategory category, int page);
 }
@@ -44,8 +46,14 @@ class _ServiceExploreDataSource implements SourceExploreDataSource {
   @override
   Future<List<SourceCategory>> selectChannel(
     SourceCategory channel,
-    String value,
-  ) => service.selectCategory(source, channel, value);
+    String value, {
+    Map<String, String> selectedValues = const <String, String>{},
+  }) => service.selectCategory(
+    source,
+    channel,
+    value,
+    selectedValues: selectedValues,
+  );
 
   @override
   Future<List<SourceBookItem>> loadBooks(SourceCategory category, int page) =>
@@ -63,6 +71,7 @@ class SourceExploreScreen extends StatefulWidget {
     this.embedded = false,
     this.switcherSources,
     this.onSourceSelected,
+    this.onBack,
     this.bottomInset = 32,
     this.blurEnabled = false,
   });
@@ -73,6 +82,11 @@ class SourceExploreScreen extends StatefulWidget {
   final bool embedded;
   final List<BookSource>? switcherSources;
   final ValueChanged<BookSource>? onSourceSelected;
+
+  /// Top-left back action. Pushed discovery pops the route;
+  /// the embedded discover root has no route to pop, so the
+  /// shell passes a callback that returns to the shelf tab.
+  final VoidCallback? onBack;
   final double bottomInset;
 
   /// Shell's half of the root-page blur contract (embedded
@@ -90,7 +104,15 @@ class _SourceExploreScreenState extends State<SourceExploreScreen> {
 
   late final SourceExploreDataSource _data;
   final ScrollController _scroll = ScrollController();
+  final ScrollController _switcherScroll = ScrollController();
   final Map<String, String> _selectedValues = <String, String>{};
+
+  /// Last `default` seen per select title. When a refresh
+  /// returns a different default, the source is signalling a
+  /// dependent-level reset and the new default wins; an
+  /// unchanged default keeps the user's own pick (some sources
+  /// always return their static initial default).
+  final Map<String, String> _lastDefaults = <String, String>{};
 
   List<SourceCategory> _categories = const <SourceCategory>[];
   SourceCategory? _active;
@@ -144,6 +166,19 @@ class _SourceExploreScreenState extends State<SourceExploreScreen> {
     }
     _scroll.addListener(_onScroll);
     _init();
+    // Keep the selected source visible inside the switcher
+    // pill when several sources overflow it.
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || !_switcherScroll.hasClients) return;
+      final sources = _switcherSources();
+      final index = sources.indexWhere((s) => s.key == widget.source.key);
+      if (index <= 0 || sources.length < 2) return;
+      final position = _switcherScroll.position;
+      if (position.maxScrollExtent <= 0) return;
+      _switcherScroll.jumpTo(
+        position.maxScrollExtent * index / (sources.length - 1),
+      );
+    });
   }
 
   @override
@@ -152,6 +187,7 @@ class _SourceExploreScreenState extends State<SourceExploreScreen> {
     _blurReturnTimer?.cancel();
     _scrolling.dispose();
     _scroll.dispose();
+    _switcherScroll.dispose();
     super.dispose();
   }
 
@@ -190,6 +226,12 @@ class _SourceExploreScreenState extends State<SourceExploreScreen> {
     return normals.isEmpty ? null : normals.first;
   }
 
+  /// Reconciles local selection with a fresh exploreKinds list,
+  /// in source order: a level whose options no longer contain
+  /// the pick (parent changed) or whose source `default`
+  /// changed (dependent reset) falls back to the source
+  /// default, else the first option. Levels the source dropped
+  /// are forgotten.
   void _syncSelectedValues(List<SourceCategory> categories) {
     final channels = categories.where((c) => c.isSelect).toList();
     final keep = <String>{};
@@ -197,13 +239,22 @@ class _SourceExploreScreenState extends State<SourceExploreScreen> {
       if (channel.chars.isEmpty) continue;
       keep.add(channel.title);
       final current = _selectedValues[channel.title];
-      if (current != null && channel.chars.contains(current)) continue;
+      final defaultChanged =
+          _lastDefaults.containsKey(channel.title) &&
+          _lastDefaults[channel.title] != channel.defaultValue;
+      _lastDefaults[channel.title] = channel.defaultValue;
+      if (current != null &&
+          channel.chars.contains(current) &&
+          !defaultChanged) {
+        continue;
+      }
       _selectedValues[channel.title] =
           channel.chars.contains(channel.defaultValue)
           ? channel.defaultValue
           : channel.chars.first;
     }
     _selectedValues.removeWhere((key, _) => !keep.contains(key));
+    _lastDefaults.removeWhere((key, _) => !keep.contains(key));
   }
 
   Future<void> _init() async {
@@ -253,8 +304,16 @@ class _SourceExploreScreenState extends State<SourceExploreScreen> {
       _hasMore = false;
     });
     try {
-      final categories = await _data.selectChannel(channel, value);
+      final categories = await _data.selectChannel(
+        channel,
+        value,
+        selectedValues: Map<String, String>.of(_selectedValues),
+      );
       if (!mounted || generation != _generation) return;
+      // Dependent levels may have new options/defaults after
+      // the parent change; reconcile before picking the
+      // active category so pills and ranking state agree.
+      _syncSelectedValues(categories);
       final next = _pickActive(categories);
       setState(() {
         _categories = categories;
@@ -375,16 +434,12 @@ class _SourceExploreScreenState extends State<SourceExploreScreen> {
         if (widget.embedded) SizedBox(height: insets.top + 74),
         _header(),
         if (_loadingCategories)
-          const Expanded(child: Center(child: CircularProgressIndicator()))
+          Expanded(child: _skeleton())
         else if (_categoriesError != null)
           Expanded(child: _errorView(_categoriesError!, _init))
         else ...[
-          if (_channelCategories.isNotEmpty) _channelBar(),
+          ..._filterBars(),
           if (_normalCategories.isNotEmpty) _categoryBar(),
-          Divider(
-            height: 1,
-            color: scheme.outlineVariant.withValues(alpha: 0.4),
-          ),
           Expanded(child: _booksArea()),
         ],
       ],
@@ -432,164 +487,267 @@ class _SourceExploreScreenState extends State<SourceExploreScreen> {
     final scheme = Theme.of(context).colorScheme;
     final semantic = MoliSemanticColors.of(context);
     final sources = _switcherSources();
+    // Highlights-page top bar: back at the top-left, search at
+    // the top-right with login immediately to its left, source
+    // switcher capsules centred between them. The login slot is
+    // always reserved (a same-width spacer when the source has
+    // no login) and mirrored on the left, so the switcher stays
+    // screen-centred and nothing shifts between sources.
+    // Tight 12dp edges + 6dp gaps stretch the switcher pill
+    // as long as the side buttons allow (about 178dp on a
+    // 412dp screen, up from ~148dp) without squeezing them;
+    // the 48dp mirror spacer equals the login button, so the
+    // pill stays exactly screen-centred.
     return Padding(
-      padding: EdgeInsets.fromLTRB(
-        widget.embedded ? 14 : 6,
-        widget.embedded ? 4 : 6,
-        8,
-        4,
-      ),
+      padding: EdgeInsets.fromLTRB(12, widget.embedded ? 4 : 6, 12, 6),
       child: Row(
         children: [
-          if (!widget.embedded)
-            IconButton(
-              tooltip: '返回',
-              onPressed: () => Navigator.of(context).pop(),
-              icon: const Icon(Icons.arrow_back_rounded),
-            ),
+          MoliFloatingButton(
+            key: const ValueKey('source-explore-back'),
+            tooltip: '返回',
+            icon: Icons.arrow_back_rounded,
+            onPressed: widget.onBack ?? () => Navigator.of(context).maybePop(),
+          ),
+          const SizedBox(width: 6),
+          const SizedBox(width: 48, height: 48),
+          const SizedBox(width: 6),
+          Expanded(child: _switcherPill(sources, scheme, semantic)),
+          const SizedBox(width: 6),
           if (widget.source.supportsLogin)
-            IconButton(
+            MoliFloatingButton(
               key: const ValueKey('source-explore-login'),
               tooltip: '登录',
+              icon: Icons.login_rounded,
               onPressed: () => _openLogin(widget.source),
-              icon: const Icon(Icons.login_rounded),
-            ),
-          const SizedBox(width: 2),
-          Expanded(
-            child: SizedBox(
-              height: 42,
-              child: ListView.separated(
-                key: const ValueKey('source-explore-switcher'),
-                scrollDirection: Axis.horizontal,
-                itemCount: sources.length,
-                separatorBuilder: (_, _) => const SizedBox(width: 8),
-                itemBuilder: (context, index) {
-                  final source = sources[index];
-                  final selected = source.key == widget.source.key;
-                  final label = source.bookSourceName.isEmpty
-                      ? '未命名书源'
-                      : source.bookSourceName;
-                  return Center(
-                    child: Material(
-                      color: selected ? scheme.primaryContainer : semantic.card,
-                      elevation: selected ? 1.5 : 0.5,
-                      shadowColor: scheme.shadow.withValues(alpha: 0.28),
-                      shape: StadiumBorder(
-                        side: BorderSide(
-                          color: selected
-                              ? scheme.primary.withValues(alpha: 0.55)
-                              : semantic.hairline,
-                          width: 0.8,
-                        ),
-                      ),
-                      clipBehavior: Clip.antiAlias,
-                      child: InkWell(
-                        key: ValueKey('source-explore-source-${source.key}'),
-                        onTap: selected
-                            ? null
-                            : () => widget.onSourceSelected?.call(source),
-                        child: Padding(
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 14,
-                            vertical: 8,
-                          ),
-                          child: Text(
-                            label,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: MoliType.sans(
-                              fontSize: 13,
-                              fontWeight: selected
-                                  ? FontWeight.w700
-                                  : FontWeight.w600,
-                              color: selected
-                                  ? scheme.onPrimaryContainer
-                                  : scheme.onSurfaceVariant,
-                            ),
-                          ),
-                        ),
-                      ),
-                    ),
-                  );
-                },
-              ),
-            ),
-          ),
-          const SizedBox(width: 4),
-          IconButton(
+            )
+          else
+            const SizedBox(width: 48, height: 48),
+          const SizedBox(width: 6),
+          MoliFloatingButton(
             key: const ValueKey('source-explore-search'),
             tooltip: '搜索此书源',
+            icon: Icons.search_rounded,
             onPressed: widget.source.hasSearch
                 ? () => _openSourceSearch(widget.source)
                 : null,
-            icon: const Icon(Icons.search_rounded),
           ),
         ],
       ),
     );
   }
 
-  Widget _channelBar() {
-    final scheme = Theme.of(context).colorScheme;
-    final channels = _channelCategories;
-    return Padding(
-      padding: const EdgeInsets.fromLTRB(18, 12, 18, 4),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          for (var i = 0; i < channels.length; i++) ...[
-            if (i > 0) const SizedBox(height: 8),
-            Wrap(
-              spacing: 8,
-              runSpacing: 6,
-              crossAxisAlignment: WrapCrossAlignment.center,
-              children: [
-                Text(
-                  channels[i].title,
-                  style: MoliType.sans(
-                    fontSize: 12,
-                    fontWeight: FontWeight.w700,
-                    color: scheme.onSurfaceVariant,
+  /// Source switcher as one long centred pill (like the title
+  /// capsule on other pages): source names live inside the
+  /// pill, horizontally scrollable when there are several, the
+  /// selected one highlighted. One source reads as a centred
+  /// title inside the long block.
+  Widget _switcherPill(
+    List<BookSource> sources,
+    ColorScheme scheme,
+    MoliSemanticColors semantic,
+  ) {
+    return DecoratedBox(
+      decoration: BoxDecoration(
+        borderRadius: MoliRadius.pillBorder,
+        boxShadow: MoliShadow.floating(Theme.of(context).brightness),
+      ),
+      child: Material(
+        key: const ValueKey('source-explore-switcher'),
+        color: semantic.card,
+        shape: RoundedRectangleBorder(
+          borderRadius: MoliRadius.pillBorder,
+          side: BorderSide(color: semantic.hairline, width: 0.8),
+        ),
+        clipBehavior: Clip.antiAlias,
+        child: SizedBox(
+          height: 48,
+          child: LayoutBuilder(
+            builder: (context, constraints) {
+              return SingleChildScrollView(
+                controller: _switcherScroll,
+                scrollDirection: Axis.horizontal,
+                padding: const EdgeInsets.symmetric(horizontal: 4),
+                child: ConstrainedBox(
+                  constraints: BoxConstraints(
+                    minWidth: constraints.maxWidth - 8,
+                  ),
+                  child: Row(
+                    mainAxisAlignment: MainAxisAlignment.center,
+                    children: [
+                      for (var i = 0; i < sources.length; i++) ...[
+                        if (i > 0) const SizedBox(width: 4),
+                        _sourceCapsule(sources[i], scheme, semantic),
+                      ],
+                    ],
                   ),
                 ),
-                for (final value in channels[i].chars)
-                  ChoiceChip(
-                    key: ValueKey(
-                      'source-explore-channel-${channels[i].title}-$value',
-                    ),
-                    label: Text(value),
-                    selected: _selectedValues[channels[i].title] == value,
-                    onSelected: (_) => _selectChannel(channels[i], value),
-                    showCheckmark: false,
-                    visualDensity: VisualDensity.compact,
-                  ),
-              ],
+              );
+            },
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _sourceCapsule(
+    BookSource source,
+    ColorScheme scheme,
+    MoliSemanticColors semantic,
+  ) {
+    final selected = source.key == widget.source.key;
+    final label = source.bookSourceName.isEmpty
+        ? '未命名书源'
+        : source.bookSourceName;
+    return Material(
+      color: selected ? semantic.accentSoft : Colors.transparent,
+      elevation: 0,
+      shape: const StadiumBorder(),
+      clipBehavior: Clip.antiAlias,
+      child: InkWell(
+        key: ValueKey('source-explore-source-${source.key}'),
+        onTap: selected ? null : () => widget.onSourceSelected?.call(source),
+        child: Container(
+          height: 40,
+          alignment: Alignment.center,
+          padding: const EdgeInsets.symmetric(horizontal: 16),
+          child: Text(
+            label,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: MoliType.sans(
+              fontSize: 14,
+              fontWeight: selected ? FontWeight.w700 : FontWeight.w600,
+              color: selected ? scheme.primary : scheme.onSurfaceVariant,
             ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  /// One floating pill in the merged channel/board row or the
+  /// subcategory row. Selected = accent fill with onPrimary text
+  /// (white by day, deep ink on the pale night accent).
+  Widget _filterPill({
+    required Key key,
+    required String label,
+    required bool selected,
+    required VoidCallback onTap,
+    bool small = false,
+  }) {
+    final scheme = Theme.of(context).colorScheme;
+    final semantic = MoliSemanticColors.of(context);
+    return Material(
+      color: selected ? scheme.primary : semantic.card,
+      shape: StadiumBorder(
+        side: BorderSide(
+          color: selected ? scheme.primary : semantic.hairline,
+          width: 0.8,
+        ),
+      ),
+      clipBehavior: Clip.antiAlias,
+      child: InkWell(
+        key: key,
+        onTap: onTap,
+        child: Padding(
+          padding: EdgeInsets.symmetric(
+            horizontal: small ? 12 : 16,
+            vertical: small ? 6 : 9,
+          ),
+          child: Text(
+            label,
+            maxLines: 1,
+            style: MoliType.sans(
+              fontSize: small ? 12.5 : 14,
+              fontWeight: selected ? FontWeight.w700 : FontWeight.w600,
+              color: selected ? scheme.onPrimary : scheme.onSurfaceVariant,
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  /// Select levels in source order (exploreKinds hierarchy):
+  /// the first two levels share the merged top row of floating
+  /// pills (e.g. 男频 女频 | 标签 分类 榜单, divider between
+  /// groups); every deeper level gets its own row of smaller
+  /// capsules, like the subcategory row. One level = one row,
+  /// none = no filter rows (plain category rail only).
+  List<Widget> _filterBars() {
+    final channels = _channelCategories
+        .where((c) => c.chars.isNotEmpty)
+        .toList();
+    if (channels.isEmpty) return const <Widget>[];
+    final merged = channels.take(2).toList();
+    return <Widget>[
+      _selectRow(merged, small: false),
+      for (final channel in channels.skip(2))
+        _selectRow(<SourceCategory>[channel], small: true),
+    ];
+  }
+
+  Widget _selectRow(List<SourceCategory> groups, {required bool small}) {
+    final semantic = MoliSemanticColors.of(context);
+    return SizedBox(
+      height: small ? 40 : 52,
+      child: ListView(
+        scrollDirection: Axis.horizontal,
+        padding: EdgeInsets.symmetric(horizontal: 18, vertical: small ? 4 : 6),
+        children: [
+          for (var i = 0; i < groups.length; i++) ...[
+            if (i > 0) ...[
+              const SizedBox(width: 14),
+              Center(
+                child: Container(
+                  width: 1,
+                  height: 20,
+                  color: semantic.hairline,
+                ),
+              ),
+              const SizedBox(width: 14),
+            ],
+            for (var j = 0; j < groups[i].chars.length; j++) ...[
+              if (j > 0) const SizedBox(width: 8),
+              Center(
+                child: _filterPill(
+                  key: ValueKey(
+                    'source-explore-channel-${groups[i].title}-${groups[i].chars[j]}',
+                  ),
+                  label: groups[i].chars[j],
+                  selected:
+                      _selectedValues[groups[i].title] == groups[i].chars[j],
+                  onTap: () => _selectChannel(groups[i], groups[i].chars[j]),
+                  small: small,
+                ),
+              ),
+            ],
           ],
         ],
       ),
     );
   }
 
+  /// Subcategories: one row of smaller capsules under the
+  /// channel/board row.
   Widget _categoryBar() {
     final categories = _normalCategories;
     return SizedBox(
-      height: 48,
+      height: 40,
       child: ListView.separated(
         scrollDirection: Axis.horizontal,
-        padding: const EdgeInsets.symmetric(horizontal: 18),
+        padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 4),
         itemCount: categories.length,
         separatorBuilder: (_, _) => const SizedBox(width: 8),
         itemBuilder: (context, index) {
           final category = categories[index];
           return Center(
-            child: ChoiceChip(
+            child: _filterPill(
               key: ValueKey('source-explore-cat-$index'),
-              label: Text(category.title),
+              label: category.title,
               selected: _active?.title == category.title,
-              onSelected: (_) => _selectCategory(category),
-              showCheckmark: false,
-              visualDensity: VisualDensity.compact,
+              onTap: () => _selectCategory(category),
+              small: true,
             ),
           );
         },
@@ -597,35 +755,151 @@ class _SourceExploreScreenState extends State<SourceExploreScreen> {
     );
   }
 
+  /// Ranked lists have no flag in the source data model; the
+  /// active subcategory title or a selected channel value
+  /// containing 榜 (榜单/必读榜/推荐榜…) is the signal.
+  bool get _isRanking {
+    if ((_active?.title ?? '').contains('榜')) return true;
+    return _selectedValues.values.any((v) => v.contains('榜'));
+  }
+
+  Widget _skeleton() {
+    final semantic = MoliSemanticColors.of(context);
+    Widget block(double height, {double? width}) => Container(
+      width: width,
+      height: height,
+      decoration: BoxDecoration(
+        color: semantic.accentSoft.withValues(alpha: 0.55),
+        borderRadius: BorderRadius.circular(12),
+      ),
+    );
+    return ListView(
+      padding: const EdgeInsets.fromLTRB(18, 14, 18, 24),
+      physics: const NeverScrollableScrollPhysics(),
+      children: [
+        for (var i = 0; i < 5; i++) ...[
+          Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              block(78, width: 56),
+              const SizedBox(width: 14),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    block(16, width: 150),
+                    const SizedBox(height: 10),
+                    block(12, width: 90),
+                    const SizedBox(height: 8),
+                    block(12, width: 120),
+                  ],
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 22),
+        ],
+      ],
+    );
+  }
+
   Widget _booksArea() {
-    final scheme = Theme.of(context).colorScheme;
-    if (_loadingBooks) {
-      return const Center(child: CircularProgressIndicator());
-    }
+    if (_loadingBooks) return _skeleton();
     if (_booksError != null && _books.isEmpty) {
       return _errorView(_booksError!, () => _loadBooks(reset: true));
     }
-    if (_books.isEmpty) {
-      return Center(
-        child: Text(
-          _active == null ? '这个书源没有可浏览的分类' : '这个分类暂时没有书',
-          style: MoliType.sans(fontSize: 14, color: scheme.onSurfaceVariant),
-        ),
-      );
-    }
-    return ListView.separated(
+    if (_books.isEmpty) return _emptyView();
+    final ranking = _isRanking;
+    return CustomScrollView(
       key: const ValueKey('source-explore-list'),
       controller: _scroll,
-      padding: EdgeInsets.fromLTRB(18, 4, 18, widget.bottomInset),
-      itemCount: _books.length + 1,
-      separatorBuilder: (_, _) => Divider(
-        height: 1,
-        color: scheme.outlineVariant.withValues(alpha: 0.35),
+      slivers: [
+        SliverPadding(
+          padding: const EdgeInsets.fromLTRB(18, 10, 18, 0),
+          sliver: ranking
+              ? SliverList.separated(
+                  itemCount: _books.length,
+                  separatorBuilder: (_, _) => const SizedBox(height: 10),
+                  itemBuilder: (context, index) =>
+                      _rankTile(index, _books[index]),
+                )
+              : SliverGrid.builder(
+                  gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
+                    crossAxisCount: 3,
+                    mainAxisSpacing: 18,
+                    crossAxisSpacing: 14,
+                    childAspectRatio: 0.52,
+                  ),
+                  itemCount: _books.length,
+                  itemBuilder: (context, index) =>
+                      _gridTile(index, _books[index]),
+                ),
+        ),
+        SliverPadding(
+          padding: EdgeInsets.fromLTRB(18, 0, 18, widget.bottomInset),
+          sliver: SliverToBoxAdapter(child: _footer()),
+        ),
+      ],
+    );
+  }
+
+  Widget _emptyView() {
+    final scheme = Theme.of(context).colorScheme;
+    final semantic = MoliSemanticColors.of(context);
+    final categories = _normalCategories;
+    final canSwitch = categories.length > 1 && _active != null;
+    return Center(
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(32, 24, 32, 80),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Container(
+              width: 72,
+              height: 72,
+              decoration: BoxDecoration(
+                color: semantic.accentSoft,
+                shape: BoxShape.circle,
+              ),
+              child: Icon(
+                Icons.menu_book_rounded,
+                size: 32,
+                color: scheme.primary,
+              ),
+            ),
+            const SizedBox(height: 16),
+            Text(
+              _active == null ? '这个书源没有可浏览的分类' : '这个分类暂时没有书',
+              style: MoliType.sans(
+                fontSize: 15,
+                fontWeight: FontWeight.w600,
+                color: scheme.onSurface,
+              ),
+            ),
+            const SizedBox(height: 6),
+            Text(
+              '换个频道、板块或分类看看',
+              style: MoliType.sans(
+                fontSize: 12.5,
+                color: scheme.onSurfaceVariant,
+              ),
+            ),
+            if (canSwitch) ...[
+              const SizedBox(height: 18),
+              FilledButton(
+                key: const ValueKey('source-explore-empty-switch'),
+                onPressed: () {
+                  final index = categories.indexWhere(
+                    (c) => c.title == _active!.title,
+                  );
+                  _selectCategory(categories[(index + 1) % categories.length]);
+                },
+                child: const Text('换个分类'),
+              ),
+            ],
+          ],
+        ),
       ),
-      itemBuilder: (context, index) {
-        if (index == _books.length) return _footer();
-        return _bookTile(index, _books[index]);
-      },
     );
   }
 
@@ -720,11 +994,11 @@ class _SourceExploreScreenState extends State<SourceExploreScreen> {
     );
   }
 
-  Widget _cover(String url) {
+  Widget _cover(String url, {double width = 56, double height = 78}) {
     final scheme = Theme.of(context).colorScheme;
     final fallback = Container(
-      width: 56,
-      height: 78,
+      width: width,
+      height: height,
       color: scheme.surfaceContainerHighest,
       child: Icon(
         Icons.menu_book_rounded,
@@ -738,8 +1012,8 @@ class _SourceExploreScreenState extends State<SourceExploreScreen> {
           ? fallback
           : Image.network(
               url.trim(),
-              width: 56,
-              height: 78,
+              width: width,
+              height: height,
               fit: BoxFit.cover,
               errorBuilder: (_, _, _) => fallback,
             ),
@@ -754,72 +1028,122 @@ class _SourceExploreScreenState extends State<SourceExploreScreen> {
     ].join(' · ');
   }
 
-  Widget _bookTile(int index, SourceBookItem item) {
+  /// Ranking row: cover, title and author/meta.
+  Widget _rankTile(int index, SourceBookItem item) {
     final scheme = Theme.of(context).colorScheme;
+    final semantic = MoliSemanticColors.of(context);
     final meta = _meta(item);
+    return Material(
+      color: semantic.card,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(18),
+        side: BorderSide(color: semantic.hairline, width: 0.8),
+      ),
+      clipBehavior: Clip.antiAlias,
+      child: InkWell(
+        key: ValueKey('source-explore-book-$index'),
+        onTap: () => _openBook(item),
+        child: Padding(
+          padding: const EdgeInsets.all(12),
+          child: Row(
+            children: [
+              _cover(item.coverUrl),
+              const SizedBox(width: 14),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      item.title.trim().isEmpty ? '未命名' : item.title.trim(),
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                      style: MoliType.serif(
+                        fontSize: 16.5,
+                        fontWeight: FontWeight.w700,
+                        color: scheme.onSurface,
+                        height: 1.3,
+                      ),
+                    ),
+                    if (meta.isNotEmpty) ...[
+                      const SizedBox(height: 5),
+                      Text(
+                        meta,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: MoliType.sans(
+                          fontSize: 12.5,
+                          color: scheme.onSurfaceVariant,
+                        ),
+                      ),
+                    ],
+                    if (item.lastChapter.trim().isNotEmpty) ...[
+                      const SizedBox(height: 4),
+                      Text(
+                        '最新：${item.lastChapter.trim()}',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: MoliType.sans(
+                          fontSize: 12,
+                          color: scheme.onSurfaceVariant,
+                        ),
+                      ),
+                    ],
+                  ],
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  /// Category/tag grid cell: cover on top, title and author
+  /// under it, shelf-style.
+  Widget _gridTile(int index, SourceBookItem item) {
+    final scheme = Theme.of(context).colorScheme;
     return InkWell(
       key: ValueKey('source-explore-book-$index'),
       onTap: () => _openBook(item),
-      child: Padding(
-        padding: const EdgeInsets.symmetric(vertical: 12),
-        child: Row(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            _cover(item.coverUrl),
-            const SizedBox(width: 14),
-            Expanded(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(
-                    item.title.trim().isEmpty ? '未命名' : item.title.trim(),
-                    maxLines: 2,
-                    overflow: TextOverflow.ellipsis,
-                    style: MoliType.serif(
-                      fontSize: 17,
-                      fontWeight: FontWeight.w700,
-                      color: scheme.onSurface,
-                      height: 1.3,
-                    ),
-                  ),
-                  if (meta.isNotEmpty) ...[
-                    const SizedBox(height: 5),
-                    Text(
-                      meta,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: MoliType.sans(
-                        fontSize: 12.5,
-                        color: scheme.onSurfaceVariant,
-                      ),
-                    ),
-                  ],
-                  if (item.lastChapter.trim().isNotEmpty) ...[
-                    const SizedBox(height: 4),
-                    Text(
-                      '最新：${item.lastChapter.trim()}',
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: MoliType.sans(
-                        fontSize: 12,
-                        color: scheme.onSurfaceVariant,
-                      ),
-                    ),
-                  ],
-                ],
+      borderRadius: BorderRadius.circular(12),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          AspectRatio(
+            aspectRatio: 3 / 4,
+            child: LayoutBuilder(
+              builder: (context, constraints) => _cover(
+                item.coverUrl,
+                width: constraints.maxWidth,
+                height: constraints.maxHeight,
               ),
             ),
-            const SizedBox(width: 8),
-            Padding(
-              padding: const EdgeInsets.only(top: 20),
-              child: Icon(
-                Icons.chevron_right_rounded,
-                size: 20,
+          ),
+          const SizedBox(height: 8),
+          Text(
+            item.title.trim().isEmpty ? '未命名' : item.title.trim(),
+            maxLines: 2,
+            overflow: TextOverflow.ellipsis,
+            style: MoliType.serif(
+              fontSize: 14,
+              fontWeight: FontWeight.w700,
+              color: scheme.onSurface,
+              height: 1.3,
+            ),
+          ),
+          if (item.author.trim().isNotEmpty) ...[
+            const SizedBox(height: 3),
+            Text(
+              item.author.trim(),
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: MoliType.sans(
+                fontSize: 12,
                 color: scheme.onSurfaceVariant,
               ),
             ),
           ],
-        ),
+        ],
       ),
     );
   }
@@ -997,11 +1321,16 @@ class SourceDiscoverRoot extends StatefulWidget {
     super.key,
     this.embedded = true,
     this.initialSourceKey,
+    this.onBack,
     this.blurEnabled = false,
   });
 
   final bool embedded;
   final String? initialSourceKey;
+
+  /// Embedded-root back action (shell returns to the shelf
+  /// tab); pushed discovery pops its route instead.
+  final VoidCallback? onBack;
 
   /// Root-page blur gate from the shell (tab 1 settled, no
   /// route transition), same contract as stats/settings.
@@ -1045,6 +1374,19 @@ class _SourceDiscoverRootState extends State<SourceDiscoverRoot> {
                             tooltip: '返回',
                             onPressed: () => Navigator.of(context).pop(),
                             icon: const Icon(Icons.arrow_back_rounded),
+                          ),
+                        )
+                      else if (widget.onBack != null)
+                        Positioned(
+                          left: 18,
+                          // Inside SafeArea: same row as the
+                          // embedded header (74 + top:4).
+                          top: 74 + 4,
+                          child: MoliFloatingButton(
+                            key: const ValueKey('source-explore-back'),
+                            tooltip: '返回',
+                            icon: Icons.arrow_back_rounded,
+                            onPressed: widget.onBack,
                           ),
                         ),
                       Center(
@@ -1102,6 +1444,7 @@ class _SourceDiscoverRootState extends State<SourceDiscoverRoot> {
             if (!mounted) return;
             setState(() => _selectedKey = source.key);
           },
+          onBack: widget.onBack,
           bottomInset:
               MediaQuery.paddingOf(context).bottom +
               (widget.embedded ? 112 : 28),

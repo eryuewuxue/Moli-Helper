@@ -168,6 +168,36 @@ void main() {
     engine.dispose();
   });
 
+  test('plain-text exploreUrl parses title::url lines', () async {
+    final source = baseSource()
+      ..['exploreUrl'] = '玄幻::/list?c=1\n都市::/list?c=2\n坏行没有分隔符';
+    final engine = LegadoEngine(BookSource(source));
+    final cats = await engine.exploreCategories();
+    expect(cats.map((c) => c.title), <String>['玄幻', '都市']);
+    expect(cats.every((c) => !c.isSelect), isTrue);
+    engine.dispose();
+  });
+
+  test('select action infoMap carries every level value', () async {
+    final box = <String, String>{};
+    final source = baseSource()
+      ..['exploreUrl'] =
+          r'''@js:[{title:'频道',type:'select',chars:['男频','女频'],default:'男频',action:"source.setVariable(infoMap['频道']+'/'+infoMap['板块'])"},{title:'板块',type:'select',chars:['分类','榜单'],default:'榜单',action:"source.setVariable(infoMap['频道']+'/'+infoMap['板块'])"},{title:'玄幻',url:'/list'}]''';
+    final engine = LegadoEngine(
+      BookSource(source),
+      readVariable: () => box['v'] ?? '',
+      writeVariable: (v) => box['v'] = v,
+    );
+    final cats = await engine.exploreCategories();
+    await engine.selectCategory(
+      cats.first,
+      '女频',
+      selectedValues: const <String, String>{'频道': '女频', '板块': '分类'},
+    );
+    expect(box['v'], '女频/分类');
+    engine.dispose();
+  });
+
   test('bookInfo init -> toc -> content with replaceRegex', () async {
     final engine = LegadoEngine(BookSource(baseSource()));
     final info = await engine.bookInfo('http://$fixtureHost:$port/book/1');

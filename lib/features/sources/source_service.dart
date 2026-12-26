@@ -156,8 +156,11 @@ class SourceService {
   Future<List<SourceCategory>> selectCategory(
     BookSource source,
     SourceCategory category,
-    String value,
-  ) => engineFor(source).selectCategory(category, value);
+    String value, {
+    Map<String, String> selectedValues = const <String, String>{},
+  }) =>
+      engineFor(source)
+          .selectCategory(category, value, selectedValues: selectedValues);
 
   Future<List<SourceBookItem>> exploreList(
     BookSource source,
