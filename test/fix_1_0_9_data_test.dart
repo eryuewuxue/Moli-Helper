@@ -353,30 +353,30 @@ void main() {
       expect(viaStream, hasLength(4));
     });
 
-    test('healthy copy already shelved: re-import copies nothing', () async {
+    test('non-seekable EPUB: refused twice, never copied', () async {
+      // Since 9e4ff18 the private-copy fallback is removed on
+      // purpose: a document that cannot be read in place is
+      // refused with guidance, and retrying it must not copy
+      // the whole book either.
       final original = File('${tempDir.path}/原文件.epub');
       await original.writeAsBytes(epubBytes(gbkChapter: false));
       const uri = 'content://docs/nonseekable';
       access.register(uri, original);
-      access.seekable = false; // forces the copy fallback
+      access.seekable = false;
 
-      final first = await service.importReferencedBook(
-        uri: uri,
-        displayName: '原文件.epub',
-        booksDirectory: booksDir,
-      );
-      expect(first.isSuccess, isTrue, reason: first.message);
-      expect(access.copyCount, 1);
-
-      // Same document again: reference still unreadable in place,
-      // but the shelved copy is healthy — duplicate, no re-copy.
-      final second = await service.importReferencedBook(
-        uri: uri,
-        displayName: '原文件.epub',
-        booksDirectory: booksDir,
-      );
-      expect(second.status, ImportStatus.duplicate);
-      expect(access.copyCount, 1, reason: 'must not copy the book again');
+      for (var attempt = 0; attempt < 2; attempt++) {
+        final outcome = await service.importReferencedBook(
+          uri: uri,
+          displayName: '原文件.epub',
+          booksDirectory: booksDir,
+        );
+        expect(outcome.status, ImportStatus.failed);
+        expect(outcome.failureKind, BookImportFailureKind.unreadable);
+        expect(outcome.message, contains('保存到本地存储'));
+      }
+      expect(access.copyCount, 0, reason: 'must not copy the book');
+      expect(await booksDir.list().length, 0);
+      expect(await repo.listShelf(), isEmpty);
     });
   });
 }

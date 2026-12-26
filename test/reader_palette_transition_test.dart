@@ -11,50 +11,40 @@ void main() {
     return (a > b ? a + 0.05 : b + 0.05) / (a > b ? b + 0.05 : a + 0.05);
   }
 
-  test('日间到夜间：背景平滑，正文只在高对比的深/浅字之间交接，不经过灰字', () {
-    final from = readingPalettes[0];
-    final semantic = MoliSemanticColors.dark;
-    final to = ReadingPalette(
-      id: 'night',
-      name: '黑夜',
-      description: '',
-      background: semantic.paper,
-      surface: semantic.card,
-      text: semantic.ink,
-      secondary: semantic.secondary,
-      divider: semantic.hairline,
-      brightness: Brightness.dark,
-    );
-    expect(lerpReaderPaletteForTesting(from, to, 0).text, from.text);
-    expect(lerpReaderPaletteForTesting(from, to, 1).text, to.text);
-    final seen = <Color>{};
-    for (var i = 1; i < 100; i++) {
-      final step = i / 100;
-      final mid = lerpReaderPaletteForTesting(from, to, step);
-      expect(mid.text == from.text || mid.text == to.text, isTrue);
-      expect(contrast(mid.background, mid.text), greaterThan(3.7));
-      seen.add(mid.text);
+  // Day/night switching is instant: there is no interpolated palette
+  // frame. The first frame after the switch already paints the full
+  // target endpoint — background, surface and ink together.
+  test('日间到夜间：第一帧即夜间终点色，无中间帧', () {
+    for (final base in readingPalettes) {
+      final settings = ReaderSettings(paletteId: base.id);
+      final night = readerPaletteFor(
+        settings: settings,
+        brightness: Brightness.dark,
+        semantic: MoliSemanticColors.dark,
+      );
+      expect(night.background, MoliSemanticColors.dark.paper);
+      expect(night.surface, MoliSemanticColors.dark.card);
+      expect(night.text, MoliSemanticColors.dark.ink);
+      expect(night.secondary, MoliSemanticColors.dark.secondary);
+      expect(night.isDark, isTrue);
+      expect(contrast(night.background, night.text), greaterThan(3.7));
     }
-    expect(seen, {from.text, to.text});
   });
 
-  test('夜间到日间使用同一高对比交接规则', () {
-    final from = ReadingPalette(
-      id: 'night',
-      name: '黑夜',
-      description: '',
-      background: MoliSemanticColors.dark.paper,
-      surface: MoliSemanticColors.dark.card,
-      text: MoliSemanticColors.dark.ink,
-      secondary: MoliSemanticColors.dark.secondary,
-      divider: MoliSemanticColors.dark.hairline,
-      brightness: Brightness.dark,
-    );
-    final to = readingPalettes[2];
-    expect(lerpReaderPaletteForTesting(from, to, 0.25).text, from.text);
-    expect(lerpReaderPaletteForTesting(from, to, 0.75).text, to.text);
-    final mid = lerpReaderPaletteForTesting(from, to, 0.5);
-    expect(mid.text == from.text || mid.text == to.text, isTrue);
-    expect(contrast(mid.background, mid.text), greaterThan(3.7));
+  test('夜间到日间：第一帧即日间终点色，无中间帧', () {
+    for (final base in readingPalettes) {
+      final settings = ReaderSettings(paletteId: base.id);
+      final day = readerPaletteFor(
+        settings: settings,
+        brightness: Brightness.light,
+        semantic: MoliSemanticColors.light,
+      );
+      expect(day.background, base.background);
+      expect(day.surface, base.surface);
+      expect(day.text, base.text);
+      expect(day.secondary, base.secondary);
+      expect(day.isDark, isFalse);
+      expect(contrast(day.background, day.text), greaterThan(3.7));
+    }
   });
 }

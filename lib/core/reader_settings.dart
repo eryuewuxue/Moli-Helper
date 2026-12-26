@@ -58,9 +58,6 @@ class ReadingPalette {
     this.accent = MoliColors.accent,
     required this.brightness,
     this.usesResolvedInk = false,
-    this.isTransitioning = false,
-    this.transitionFrom,
-    this.transitionTo,
   });
 
   final String id;
@@ -80,28 +77,13 @@ class ReadingPalette {
   final Brightness brightness;
 
   /// True when [text] and [secondary] already are the effective ink
-  /// for this palette (a resolved custom background, or a colour
-  /// animation frame). Raw light palettes leave this false so callers
+  /// for this palette (a resolved custom background). Raw light
+  /// palettes leave this false so callers
   /// keep consulting [ReaderSettings.effectiveTextColor].
   ///
   /// This is deliberately UI state, not a persisted setting: the
   /// stored palette remains the three built-in light choices.
   final bool usesResolvedInk;
-
-  /// True only for frames produced by the day/night colour animation.
-  /// [isDark] follows the target immediately; custom info colours
-  /// must wait until the animated background has reached that target.
-  final bool isTransitioning;
-
-  /// Endpoint palettes that an animated colour frame is moving between.
-  ///
-  /// Publisher colours are contrast-adapted for an endpoint, not for every
-  /// intermediate grey the cross-fade happens to paint. Keeping the two
-  /// endpoints here lets the renderer hold a stable adapted shade instead of
-  /// re-deriving a different (often near-black) colour from a transient
-  /// background. Both are null for ordinary palettes.
-  final ReadingPalette? transitionFrom;
-  final ReadingPalette? transitionTo;
 
   bool get isDark => brightness == Brightness.dark;
 
@@ -110,9 +92,6 @@ class ReadingPalette {
     Color? text,
     Color? secondary,
     bool? usesResolvedInk,
-    bool? isTransitioning,
-    ReadingPalette? transitionFrom,
-    ReadingPalette? transitionTo,
   }) => ReadingPalette(
     id: id,
     name: name,
@@ -125,9 +104,6 @@ class ReadingPalette {
     accent: accent ?? this.accent,
     brightness: brightness,
     usesResolvedInk: usesResolvedInk ?? this.usesResolvedInk,
-    isTransitioning: isTransitioning ?? this.isTransitioning,
-    transitionFrom: transitionFrom ?? this.transitionFrom,
-    transitionTo: transitionTo ?? this.transitionTo,
   );
 }
 

@@ -20,6 +20,7 @@ import 'package:moli_reader/data/reading_stats.dart';
 import 'package:moli_reader/features/library/library_controller.dart';
 import 'package:moli_reader/features/library/library_screen.dart';
 import 'package:moli_reader/features/library/settings_screen.dart';
+import 'package:moli_reader/features/library/stats_profile.dart';
 import 'package:moli_reader/features/library/stats_screen.dart';
 import 'package:moli_reader/import/import_service.dart';
 import 'package:moli_reader/widgets/edge_blur_band.dart';
@@ -263,6 +264,55 @@ void main() {
     });
   });
 
+  group('资料头像缓存：切换页面不闪', () {
+    // 1x1 transparent PNG.
+    const pngA =
+        'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8Xw8AAwMCAO+ip1sAAAAASUVORK5CYII=';
+    const pngB =
+        'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=';
+
+    setUp(debugResetStatsProfileCache);
+    tearDown(debugResetStatsProfileCache);
+
+    test('同一图片跨实例只解码一次，Provider 实例稳定', () {
+      const a = StatsProfile(avatarImageBase64: pngA);
+      const b = StatsProfile(avatarImageBase64: pngA);
+      expect(identical(a.avatarImageBytes, b.avatarImageBytes), isTrue);
+      expect(identical(a.avatarImageProvider, b.avatarImageProvider), isTrue);
+    });
+
+    test('换图片后字节与 Provider 刷新，损坏值回落预设', () {
+      const a = StatsProfile(avatarImageBase64: pngA);
+      const b = StatsProfile(avatarImageBase64: pngB);
+      final providerA = a.avatarImageProvider;
+      expect(identical(providerA, b.avatarImageProvider), isFalse);
+      expect(b.avatarImageBytes, isNot(a.avatarImageBytes));
+      const corrupt = StatsProfile(avatarImageBase64: '!!!not-base64!!!');
+      expect(corrupt.avatarImageBytes, isNull);
+      expect(corrupt.avatarImageProvider, isNull);
+      // Corrupt value stays cached as corrupt, no retry storm.
+      expect(corrupt.avatarImageBytes, isNull);
+      expect(const StatsProfile().avatarImageProvider, isNull);
+    });
+
+    test('load/save 后缓存资料，重进页面首帧即真实头像', () async {
+      final db = AppDatabase(NativeDatabase.memory());
+      addTearDown(db.close);
+      final repo = LibraryRepository(db);
+      expect(cachedStatsProfile, isNull);
+      await saveStatsProfile(
+        repo,
+        const StatsProfile(name: '小茉', avatarImageBase64: pngA),
+      );
+      expect(cachedStatsProfile?.name, '小茉');
+      expect(cachedStatsProfile?.hasCustomImage, isTrue);
+      debugResetStatsProfileCache();
+      final loaded = await loadStatsProfile(repo);
+      expect(loaded.name, '小茉');
+      expect(cachedStatsProfile?.avatarImageBase64, pngA);
+    });
+  });
+
   group('统计页', () {
     late AppDatabase db;
     late LibraryRepository repo;
@@ -381,6 +431,19 @@ void main() {
       await tester.pump();
       final selected = find.byKey(const ValueKey('stats-heatmap-selected'));
       expect(tester.widget<Text>(selected).data, contains('（今天） · 42分钟'));
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets('趋势页头：窄屏大字体完整显示不截断，周月切换保留', (tester) async {
+      await seedReading();
+      await pumpStats(tester, size: const Size(320, 700), textScale: 1.6);
+      await tester.tap(find.text('趋势'));
+      await tester.pump();
+      final header = find.textContaining('每根柱子是一天');
+      expect(header, findsOneWidget);
+      expect(tester.widget<Text>(header).overflow, isNull);
+      expect(find.text('周'), findsOneWidget);
+      expect(find.text('月'), findsOneWidget);
       expect(tester.takeException(), isNull);
     });
 

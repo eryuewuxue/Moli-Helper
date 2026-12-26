@@ -102,7 +102,9 @@ class _StatsScreenState extends State<StatsScreen> with WidgetsBindingObserver {
   }
 
   ReadingStatsSnapshot? _snapshot;
-  StatsProfile _profile = const StatsProfile();
+  // Paint the last known profile on the first frame so
+  // re-entering the page does not flash the default avatar.
+  StatsProfile _profile = cachedStatsProfile ?? const StatsProfile();
   List<_BookDuration> _bookDurations = const [];
   bool _loading = true;
   bool _failed = false;
@@ -434,13 +436,17 @@ class _StatsScreenState extends State<StatsScreen> with WidgetsBindingObserver {
             children: [
               Expanded(
                 child: ExcludeSemantics(
-                  child: Text(
-                    '每根柱子是一天 · 刻度 $scale 分钟',
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: MoliType.sans(
-                      fontSize: 12.5,
-                      color: scheme.onSurfaceVariant,
+                  child: FittedBox(
+                    fit: BoxFit.scaleDown,
+                    alignment: Alignment.centerLeft,
+                    child: Text(
+                      '每根柱子是一天 · 刻度 $scale 分钟',
+                      maxLines: 1,
+                      softWrap: false,
+                      style: MoliType.sans(
+                        fontSize: 12.5,
+                        color: scheme.onSurfaceVariant,
+                      ),
                     ),
                   ),
                 ),
@@ -1044,10 +1050,9 @@ class _BookDurationRow extends StatelessWidget {
   }
 }
 
-/// 足迹热力图：近 15 周（约半年）。选 26 周而非一年是因为
-/// 手机宽度下 52 列格子只有约 6dp，点按和辨色都吃力；26 列
-/// 每格约 12dp。顶部月份标签、左侧星期标签、今天描边、点按
-/// 某格在图下方读出日期与时长。
+/// 足迹热力图：近 15 周。不带月份标签（每月周数/天数不一，
+/// 月份与周列对不齐看着乱），只按周列统计；左侧星期标签
+/// （一三五日）、今天描边、点按某格在图下方读出日期与时长。
 class _HeatmapCard extends StatefulWidget {
   const _HeatmapCard({required this.snapshot});
 
@@ -1080,14 +1085,25 @@ class _HeatmapCardState extends State<_HeatmapCard> {
         )
         .length;
     // 未读是明确的浅灰蓝，和「无记录/未来」的空白区分开；
-    // 读得越多蓝越深，共 5 档。
-    final levelColors = <Color>[
-      isDark ? const Color(0xFF2E4470) : const Color(0xFFC4D6EF),
-      scheme.primary.withValues(alpha: isDark ? 0.35 : 0.3),
-      scheme.primary.withValues(alpha: isDark ? 0.55 : 0.5),
-      scheme.primary.withValues(alpha: isDark ? 0.78 : 0.72),
-      scheme.primary,
-    ];
+    // 读得越多蓝越深，共 5 档。色阶用显式色值拉开相邻档差距
+    // （透明度叠白/叠深卡时相邻档太接近，肉眼难辨）：
+    // 浅色从近白的浅蓝一路压到 accentDeep，深色从发丝色
+    // 一路提到 nightHighlight，最高档最醒目。
+    final levelColors = isDark
+        ? const <Color>[
+            Color(0xFF22314A),
+            Color(0xFF2E4F86),
+            Color(0xFF3D6FB8),
+            Color(0xFF5B93E8),
+            Color(0xFFA9C8FF),
+          ]
+        : const <Color>[
+            Color(0xFFDCE8F7),
+            Color(0xFFA9C8F5),
+            Color(0xFF6FA3EE),
+            Color(0xFF2E78E6),
+            Color(0xFF0F4FB8),
+          ];
 
     final selected = _selectedDay;
     final String selectedText;
@@ -1138,16 +1154,6 @@ class _HeatmapCardState extends State<_HeatmapCard> {
       ),
     );
 
-    // Month label at the first column whose Monday starts a new
-    // month (plus the first column), like GitHub's graph.
-    final monthMarks = <int, String>{};
-    for (var i = 0; i < weeks.length; i++) {
-      final monday = weeks[i].first;
-      if (i == 0 || monday.month != weeks[i - 1].first.month) {
-        monthMarks[i] = '${monday.month}月';
-      }
-    }
-
     return _Card(
       child: Semantics(
         container: true,
@@ -1173,7 +1179,6 @@ class _HeatmapCardState extends State<_HeatmapCard> {
                         width: weekdayWidth,
                         child: Column(
                           children: [
-                            const SizedBox(height: 18),
                             for (var row = 0; row < 7; row++)
                               SizedBox(
                                 height: slot,
@@ -1192,53 +1197,33 @@ class _HeatmapCardState extends State<_HeatmapCard> {
                         ),
                       ),
                       Expanded(
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.stretch,
-                          children: [
-                            SizedBox(
-                              height: 18,
-                              child: Stack(
-                                children: [
-                                  for (final mark in monthMarks.entries)
-                                    Positioned(
-                                      left: mark.key * slot,
-                                      child: Text(
-                                        mark.value,
-                                        style: labelStyle,
-                                      ),
-                                    ),
-                                ],
+                        child: GestureDetector(
+                          key: const ValueKey('stats-heatmap-chart'),
+                          behavior: HitTestBehavior.opaque,
+                          onTapDown: (details) {
+                            final column = (details.localPosition.dx / slot)
+                                .floor()
+                                .clamp(0, weeks.length - 1);
+                            final row = (details.localPosition.dy / slot)
+                                .floor()
+                                .clamp(0, 6);
+                            final day = weeks[column][row];
+                            if (day.isAfter(todayDate)) return;
+                            setState(() => _selectedDay = day);
+                          },
+                          child: RepaintBoundary(
+                            child: CustomPaint(
+                              size: Size(chartWidth, chartHeight),
+                              painter: _HeatmapPainter(
+                                weeks: weeks,
+                                byDay: snapshot.byDay,
+                                today: todayDate,
+                                selectedDay: selected,
+                                levelColors: levelColors,
+                                outlineColor: scheme.onSurface,
                               ),
                             ),
-                            GestureDetector(
-                              key: const ValueKey('stats-heatmap-chart'),
-                              behavior: HitTestBehavior.opaque,
-                              onTapDown: (details) {
-                                final column = (details.localPosition.dx / slot)
-                                    .floor()
-                                    .clamp(0, weeks.length - 1);
-                                final row = (details.localPosition.dy / slot)
-                                    .floor()
-                                    .clamp(0, 6);
-                                final day = weeks[column][row];
-                                if (day.isAfter(todayDate)) return;
-                                setState(() => _selectedDay = day);
-                              },
-                              child: RepaintBoundary(
-                                child: CustomPaint(
-                                  size: Size(chartWidth, chartHeight),
-                                  painter: _HeatmapPainter(
-                                    weeks: weeks,
-                                    byDay: snapshot.byDay,
-                                    today: todayDate,
-                                    selectedDay: selected,
-                                    levelColors: levelColors,
-                                    outlineColor: scheme.onSurface,
-                                  ),
-                                ),
-                              ),
-                            ),
-                          ],
+                          ),
                         ),
                       ),
                     ],

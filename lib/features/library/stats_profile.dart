@@ -126,14 +126,14 @@ class StatsProfile {
   bool get hasCustomImage =>
       avatarImageBase64 != null && avatarImageBase64!.isNotEmpty;
 
-  Uint8List? get avatarImageBytes {
-    if (!hasCustomImage) return null;
-    try {
-      return base64Decode(avatarImageBase64!);
-    } catch (_) {
-      return null; // corrupt stored value falls back to the preset
-    }
-  }
+  Uint8List? get avatarImageBytes => _decodeAvatarImage(avatarImageBase64);
+
+  /// Stable [ImageProvider] for the custom photo: the same
+  /// instance is returned while the stored image is unchanged,
+  /// so Flutter's image cache hits and the avatar does not
+  /// re-decode (and flash) on every rebuild or page switch.
+  ImageProvider? get avatarImageProvider =>
+      _avatarImageProvider(avatarImageBase64);
 
   StatsProfile copyWith({
     String? name,
@@ -151,22 +151,72 @@ class StatsProfile {
   }
 }
 
+/// Single-entry decode cache for the custom avatar. Decoding
+/// the base64 on every build produced a fresh byte list each
+/// time, so [MemoryImage] never hit the image cache and the
+/// avatar re-decoded (flashing) on every rebuild/page switch.
+String? _avatarCacheKey;
+Uint8List? _avatarCacheBytes;
+MemoryImage? _avatarCacheProvider;
+bool _avatarCacheCorrupt = false;
+
+Uint8List? _decodeAvatarImage(String? base64) {
+  if (base64 == null || base64.isEmpty) return null;
+  if (base64 == _avatarCacheKey) {
+    return _avatarCacheCorrupt ? null : _avatarCacheBytes;
+  }
+  _avatarCacheKey = base64;
+  _avatarCacheProvider = null;
+  try {
+    _avatarCacheBytes = base64Decode(base64);
+    _avatarCacheCorrupt = false;
+  } catch (_) {
+    _avatarCacheBytes = null;
+    _avatarCacheCorrupt = true; // corrupt value falls back to preset
+  }
+  return _avatarCacheBytes;
+}
+
+MemoryImage? _avatarImageProvider(String? base64) {
+  final bytes = _decodeAvatarImage(base64);
+  if (bytes == null) return null;
+  return _avatarCacheProvider ??= MemoryImage(bytes);
+}
+
+/// Last loaded/saved profile, so re-entering the stats page
+/// paints the real nickname/avatar on the first frame instead
+/// of flashing the default profile while settings load.
+StatsProfile? _cachedProfile;
+StatsProfile? get cachedStatsProfile => _cachedProfile;
+
+@visibleForTesting
+void debugResetStatsProfileCache() {
+  _cachedProfile = null;
+  _avatarCacheKey = null;
+  _avatarCacheBytes = null;
+  _avatarCacheProvider = null;
+  _avatarCacheCorrupt = false;
+}
+
 Future<StatsProfile> loadStatsProfile(LibraryRepository repository) async {
   final name = await repository.getSetting(statsProfileNameKey);
   final avatarId = await repository.getSetting(statsProfileAvatarKey);
   final image = await repository.getSetting(statsProfileAvatarImageKey);
   final cleanName = name?.trim() ?? '';
-  return StatsProfile(
+  final profile = StatsProfile(
     name: cleanName.isEmpty ? statsProfileDefaultName : cleanName,
     avatarId: statsAvatarPresetById(avatarId).id,
     avatarImageBase64: (image == null || image.isEmpty) ? null : image,
   );
+  _cachedProfile = profile;
+  return profile;
 }
 
 Future<void> saveStatsProfile(
   LibraryRepository repository,
   StatsProfile profile,
 ) async {
+  _cachedProfile = profile;
   await repository.setSetting(statsProfileNameKey, profile.name);
   await repository.setSetting(statsProfileAvatarKey, profile.avatarId);
   await repository.setSetting(
@@ -185,14 +235,17 @@ class StatsAvatar extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final bytes = profile.avatarImageBytes;
-    if (bytes != null) {
+    final provider = profile.avatarImageProvider;
+    if (provider != null) {
       return ClipOval(
-        child: Image.memory(
-          bytes,
+        child: Image(
+          image: provider,
           width: size,
           height: size,
           fit: BoxFit.cover,
+          // Keep the current frame while a changed avatar
+          // decodes, instead of flashing blank/preset.
+          gaplessPlayback: true,
           errorBuilder: (_, _, _) => _presetDisc(),
         ),
       );

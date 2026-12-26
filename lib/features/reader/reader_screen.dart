@@ -316,14 +316,6 @@ ReadingPalette readerPaletteFor({
   );
 }
 
-/// 供阅读器日/夜间切换的纯颜色单元测试直接检查中间帧。
-@visibleForTesting
-ReadingPalette lerpReaderPaletteForTesting(
-  ReadingPalette from,
-  ReadingPalette to,
-  double t,
-) => _ReaderScreenState._lerpPalette(from, to, t);
-
 /// System-bar insets the reader layout is allowed to see (1.0.11).
 ///
 /// Root cause of the menu-open reflow: reading hides the status
@@ -807,37 +799,23 @@ class _ReaderScreenState extends State<ReaderScreen>
   bool? _lastVolumeSent;
   double? _lastBrightnessSent;
 
-  /// Palette colour animation (night switch): colours lerp from the
-  /// palette on screen when the switch happened to the new palette.
-  ReadingPalette? _paletteAnimFrom;
+  /// Palette currently painted, for footnote/selection styles built
+  /// outside build. Day/night switching is instant: this is always a
+  /// settled endpoint palette, never an interpolated frame.
   ReadingPalette? _displayPalette;
 
-  /// 1.1.0: explicit endpoint of the running day/night cross-fade.
-  /// The old build re-derived its target from Theme.of(context).brightness,
-  /// which only flips at the theme animation's midpoint: a day→night switch
-  /// therefore did nothing for the first half and then jumped. While this is
-  /// set both directions lerp the same from → to curve; null for other
-  /// palette changes (settings picker), which keep deriving their target.
-  ReadingPalette? _paletteAnimTo;
+  /// Endpoint palette pinned while the app-wide AnimatedTheme (250ms)
+  /// is still cross-fading the rest of the app. The reader itself
+  /// switches instantly on the first frame — background, text and
+  /// chrome all jump straight to the target — so it must not derive
+  /// its colours from the theme's interpolated semantic colours
+  /// during that window. The pin clears in build once the theme has
+  /// reached the same endpoint; other pages keep their cross-fade.
+  ReadingPalette? _palettePin;
 
   /// 1.1.0: a top-bar refresh is in flight → show a small spinner and
   /// ignore repeat taps instead of firing another reload.
   bool _refreshingPage = false;
-
-  /// Page-widget cache epoch for palette animation (1.0.16): the
-  /// cache token keys on the TARGET palette id, not the
-  /// interpolated ARGBs, so a day/night switch no longer rebuilds
-  /// every cached page's span tree on every animation frame.
-  /// Background/chrome/menu colours still lerp per frame (they
-  /// are not page-cached); page text rebuilds exactly twice —
-  /// once at the animation midpoint (so ink never sits at full
-  /// old-palette contrast against a fully-flipped ground) and
-  /// once at the end with the exact target colours.
-  int _paletteCacheEpoch = 0;
-  bool _paletteMidpointRebuilt = false;
-  bool _paletteEndRebuilt = false;
-  late final AnimationController _paletteAnimController;
-  late final CurvedAnimation _paletteAnimCurve;
 
   /// Cold start: the loading spinner only appears if opening actually
   /// takes a while, so a fast open goes straight to the saved page
@@ -1433,15 +1411,13 @@ class _ReaderScreenState extends State<ReaderScreen>
   /// Non-page-motion blur holds (1.0.16): while the reader's own
   /// route transition runs (enter, predictive-back swipe, pop)
   /// or a sheet/dialog/page above it is animating in/out
-  /// (secondaryAnimation), and while the day/night palette
-  /// animation runs, the edge bands paint gradient only — four
+  /// (secondaryAnimation), the edge bands paint gradient only — four
   /// backdrop passes re-blurring under a full-screen transition
   /// were pure heat. Release goes through the same quiet-window
   /// resume as page motion, so blur fades back (1.0.15) instead
   /// of hard-cutting the frame the transition lands.
   bool _routeAnimating = false;
-  bool _paletteAnimating = false;
-  bool get _blurHeld => _routeAnimating || _paletteAnimating;
+  bool get _blurHeld => _routeAnimating;
 
   void _syncBlurHold() {
     if (_disposed) return;
@@ -1549,37 +1525,38 @@ class _ReaderScreenState extends State<ReaderScreen>
     _onRouteAnimationChanged();
   }
 
-  // --- Palette-animation blur hold + cache epoch (1.0.16) ----------
-  void _onPaletteAnimationTick() {
-    if (_disposed) return;
-    final value = _paletteAnimCurve.value;
-    final running = _paletteAnimController.isAnimating;
-    if (running != _paletteAnimating) {
-      _paletteAnimating = running;
-      _syncBlurHold();
-    }
-    if (running && value >= 0.5 && !_paletteMidpointRebuilt) {
-      _paletteMidpointRebuilt = true;
-      _paletteCacheEpoch++;
-    }
-    if (value >= 1 && !_paletteEndRebuilt) {
-      _paletteEndRebuilt = true;
-      _paletteCacheEpoch++;
-      // The explicit target is only needed while the cross-fade runs;
-      // afterwards the theme's own brightness/semantic colours are final.
-      _paletteAnimTo = null;
-    }
+  // --- Instant day/night palette pin ---------------------------------
+  Brightness _appearanceBrightness() => switch (MoliAppearance.mode.value) {
+    MoliAppearanceMode.light => Brightness.light,
+    MoliAppearanceMode.dark => Brightness.dark,
+    MoliAppearanceMode.system =>
+      WidgetsBinding.instance.platformDispatcher.platformBrightness,
+  };
+
+  /// Pins the endpoint palette for the current appearance choice so
+  /// the next build paints it immediately, ahead of the app-wide
+  /// AnimatedTheme cross-fade.
+  void _pinPaletteForAppearance() {
+    final brightness = _appearanceBrightness();
+    _palettePin = readerPaletteFor(
+      settings: _settings,
+      brightness: brightness,
+      semantic: brightness == Brightness.dark
+          ? MoliSemanticColors.dark
+          : MoliSemanticColors.light,
+    );
   }
 
-  /// Starts the day/night colour animation from whatever palette
-  /// is on screen; resets the twice-per-switch page rebuilds.
-  void _startPaletteAnimation({ReadingPalette? to}) {
-    _paletteAnimTo = to;
-    _paletteMidpointRebuilt = false;
-    _paletteEndRebuilt = false;
-    _paletteAnimating = true;
-    _syncBlurHold();
-    _paletteAnimController.forward(from: 0);
+  void _onAppearanceChanged() {
+    if (_disposed) return;
+    _pinPaletteForAppearance();
+  }
+
+  @override
+  void didChangePlatformBrightness() {
+    if (MoliAppearance.mode.value == MoliAppearanceMode.system) {
+      _pinPaletteForAppearance();
+    }
   }
 
   // Boundary overscroll/recoil moves pixels via _boundaryDispPx, not
@@ -1623,22 +1600,13 @@ class _ReaderScreenState extends State<ReaderScreen>
       vsync: this,
       duration: _chapterTurnDuration,
     );
-    _paletteAnimController = AnimationController(
-      vsync: this,
-      duration: MoliMotion.normal,
-      value: 1,
-    );
-    _paletteAnimCurve = CurvedAnimation(
-      parent: _paletteAnimController,
-      curve: MoliMotion.curve,
-    );
     if (!_frameClockArmed) {
       _frameClockArmed = true;
       WidgetsBinding.instance.addPersistentFrameCallback((timeStamp) {
         _sharedFrameClock = timeStamp;
       });
     }
-    _paletteAnimController.addListener(_onPaletteAnimationTick);
+    MoliAppearance.mode.addListener(_onAppearanceChanged);
     _pageController.addListener(_notePageMotion);
     _chapterSlideController.addListener(_notePageMotion);
     _boundaryDispPx.addListener(_noteBoundaryMotion);
@@ -3155,7 +3123,7 @@ class _ReaderScreenState extends State<ReaderScreen>
     _paginationJobGeneration++;
     _paginationJobSignature = null;
     _detachRouteAnimations();
-    _paletteAnimController.removeListener(_onPaletteAnimationTick);
+    MoliAppearance.mode.removeListener(_onAppearanceChanged);
     _seekSliderValue.dispose();
     _brightnessDragValue.dispose();
     _infoClock.dispose();
@@ -3190,8 +3158,6 @@ class _ReaderScreenState extends State<ReaderScreen>
     _pageController.removeListener(_notePageMotion);
     _pageController.dispose();
     _chapterSlideController.dispose();
-    _paletteAnimCurve.dispose();
-    _paletteAnimController.dispose();
     if (_turnSettled != null && !_turnSettled!.isCompleted) {
       _turnSettled!.complete();
     }
@@ -3368,15 +3334,10 @@ class _ReaderScreenState extends State<ReaderScreen>
     }
     // Palette / title-align changes are paint-only: they must not
     // clear the pagination signature and re-measure the chapter
-    // (1.0.5). A palette change animates colours implicitly from
-    // whatever is on screen right now (1.0.9 night switch), so the
-    // page cross-fades instead of hard-inverting.
+    // (1.0.5). A palette change paints instantly on the next frame;
+    // no colour animation runs.
     final layoutChanged = !next.samePaginationLayoutAs(_settings);
     if (layoutChanged) _neighbourSnapshots.clear();
-    if (next.paletteId != _settings.paletteId) {
-      _paletteAnimFrom = _displayPalette ?? _settings.palette;
-      _startPaletteAnimation();
-    }
     // Session fields can also change through this path (restore
     // defaults, sheet close): their side effects must follow.
     final sessionChanged =
@@ -7979,16 +7940,18 @@ class _ReaderScreenState extends State<ReaderScreen>
   /// The chosen light palette （素白/月灰/宣纸） is untouched and returns
   /// exactly as left when switching back to 白天.
   void _toggleNight() {
-    final isDark = Theme.of(context).brightness == Brightness.dark;
+    // Base the toggle on the palette actually painted: during the
+    // app-wide theme cross-fade Theme brightness still reports the
+    // old endpoint for its first half, which would swallow a quick
+    // second tap.
+    final isDark =
+        _palettePin?.isDark ??
+        _displayPalette?.isDark ??
+        Theme.of(context).brightness == Brightness.dark;
     final next = isDark ? MoliAppearanceMode.light : MoliAppearanceMode.dark;
-    final nextIsDark = next == MoliAppearanceMode.dark;
-    final target = readerPaletteFor(
-      settings: _settings,
-      brightness: nextIsDark ? Brightness.dark : Brightness.light,
-      semantic: nextIsDark ? MoliSemanticColors.dark : MoliSemanticColors.light,
-    );
-    _paletteAnimFrom = _displayPalette ?? _settings.palette;
-    _startPaletteAnimation(to: target);
+    // Setting the mode fires _onAppearanceChanged, which pins the
+    // endpoint palette; the whole reader page switches instantly on
+    // the next frame while the rest of the app cross-fades.
     MoliAppearance.mode.value = next;
     unawaited(
       widget.repository
@@ -8578,113 +8541,36 @@ class _ReaderScreenState extends State<ReaderScreen>
   // Build
   // ---------------------------------------------------------------------------
 
-  /// Palette with colours lerped [t] of the way from [from] to [to]
-  /// (night-switch implicit animation, 1.0.9). Identity fields come
-  /// from the target so isDark/overlay flip immediately while the
-  /// painted colours cross-fade.
-  static ReadingPalette _lerpPalette(
-    ReadingPalette from,
-    ReadingPalette to,
-    double t,
-  ) {
-    if (t >= 1 || identical(from, to)) return to;
-    Color mix(Color a, Color b) => Color.lerp(a, b, t) ?? b;
-    double contrast(Color background, Color foreground) {
-      final a = background.computeLuminance();
-      final b = foreground.computeLuminance();
-      return (math.max(a, b) + 0.05) / (math.min(a, b) + 0.05);
-    }
-
-    final background = mix(from.background, to.background);
-    // 正文文字不做黑→灰→白的线性插值：中段灰色既发灰又失去对比度。
-    // 背景仍平滑过渡，文字始终采用当前背景上清晰的一端，形成利落的
-    // “亮底深字 ↔ 暗底浅字”交接，而不是在中间长时间停留在灰字。
-    final fromContrast = contrast(background, from.text);
-    final toContrast = contrast(background, to.text);
-    final useTargetText = toContrast >= fromContrast;
-    var primary = useTargetText ? to.text : from.text;
-    // Both reading palettes can be gentler than pure black/white (for
-    // example 宣纸's warm brown ink fading into the night ink crosses a
-    // mid-ground where neither reaches 3.7:1). When that happens the
-    // body briefly borrows the extreme ink with the higher contrast
-    // instead of dwelling below the palette test's readability floor.
-    // This is still solid ink, never a grey linear text interpolation.
-    if (math.max(fromContrast, toContrast) < 3.7) {
-      const dark = Color(0xFF000000);
-      const light = Color(0xFFFFFFFF);
-      primary = contrast(background, light) >= contrast(background, dark)
-          ? light
-          : dark;
-    }
-    // Muted ink cannot simply stay on its old lightness curve: in the
-    // middle of a cross-fade both the daytime secondary and the night
-    // secondary sit too close to the mixed background. Derive it from
-    // the primary ink instead, dimming only as far as readable. Near
-    // either endpoint this meets the normal palette secondary; through
-    // the middle it stays closer to the body ink.
-    Color readableSecondary(Color ink) {
-      const preferredDim = 0.38;
-      const minimumContrast = 4.5;
-      final candidate = Color.lerp(ink, background, preferredDim)!;
-      if (contrast(background, candidate) >= minimumContrast) return candidate;
-      var lower = 0.0;
-      var upper = preferredDim;
-      for (var i = 0; i < 10; i++) {
-        final middle = (lower + upper) / 2;
-        final sample = Color.lerp(ink, background, middle)!;
-        if (contrast(background, sample) >= minimumContrast) {
-          lower = middle;
-        } else {
-          upper = middle;
-        }
-      }
-      return Color.lerp(ink, background, lower)!;
-    }
-
-    return ReadingPalette(
-      id: to.id,
-      name: to.name,
-      description: to.description,
-      background: background,
-      surface: mix(from.surface, to.surface),
-      text: primary,
-      secondary: readableSecondary(primary),
-      divider: mix(from.divider, to.divider),
-      accent: mix(from.accent, to.accent),
-      brightness: to.brightness,
-      usesResolvedInk: true,
-      isTransitioning: true,
-      // A reversal can start from a frame that is itself mid-fade. Reuse
-      // its stable endpoints so repeated toggles never build a nested
-      // chain of references or mistake a transient grey for a palette.
-      transitionFrom: from.isTransitioning ? from.transitionFrom : from,
-      transitionTo: to.isTransitioning ? to.transitionTo : to,
-    );
-  }
-
   @override
   Widget build(BuildContext context) {
-    // Implicit colour animation on palette change (1.0.9): framework
-    // AnimationController + M3 easing token, colours only — layout,
-    // pagination and gestures are untouched, and the page subtree is
-    // never remounted.
-    return AnimatedBuilder(
-      animation: _paletteAnimCurve,
-      builder: (context, _) {
-        final target = readerPaletteFor(
-          settings: _settings,
-          brightness: Theme.of(context).brightness,
-          semantic: MoliSemanticColors.of(context),
-        );
-        final palette = _lerpPalette(
-          _paletteAnimFrom ?? target,
-          _paletteAnimTo ?? target,
-          _paletteAnimCurve.value,
-        );
-        _displayPalette = palette;
-        return _buildWithPalette(context, palette);
-      },
+    // Instant day/night switch: paint the endpoint palette on the
+    // first frame. The app-wide AnimatedTheme still cross-fades
+    // other pages for 250ms, interpolating the semantic colours;
+    // deriving the reader palette from those would gradient the
+    // reading background, so snap to the endpoint semantic set and
+    // honour the pin set when the appearance changed.
+    final theme = Theme.of(context);
+    final semantic = MoliSemanticColors.of(context);
+    final endpointSemantic = theme.brightness == Brightness.dark
+        ? MoliSemanticColors.dark
+        : MoliSemanticColors.light;
+    final derived = readerPaletteFor(
+      settings: _settings,
+      brightness: theme.brightness,
+      semantic: endpointSemantic,
     );
+    var palette = _palettePin ?? derived;
+    if (_palettePin != null &&
+        theme.brightness == _palettePin!.brightness &&
+        semantic.paper == endpointSemantic.paper &&
+        semantic.ink == endpointSemantic.ink) {
+      // The theme has reached the pinned endpoint; deriving from it
+      // now yields the same colours, so the pin can go.
+      _palettePin = null;
+      palette = derived;
+    }
+    _displayPalette = palette;
+    return _buildWithPalette(context, palette);
   }
 
   Widget _buildWithPalette(BuildContext context, ReadingPalette palette) {
@@ -9329,21 +9215,12 @@ class _ReaderScreenState extends State<ReaderScreen>
       _fontVersion,
       identityHashCode(_backgroundBytes),
       _backgroundSvgText,
-      // Target palette identity, NOT interpolated colours
-      // (1.0.16): during the day/night animation palette.id is
-      // already the target's while ARGBs lerp every frame, and
-      // keying on ARGB rebuilt every cached page per frame.
-      // Primary ink is the one colour-sized exception: it hands over
-      // between the endpoint inks at peak contrast, not necessarily
-      // at the midpoint. Rebuild when it changes so cached pages do
-      // not keep dark ink after the ground has turned dark (or light
-      // ink after it has turned light). _paletteCacheEpoch still
-      // bumps at the midpoint and the end; background, chrome and
-      // menu colours (not page-cached) lerp freely.
+      // Palette identity + ink: day/night and palette changes paint
+      // instantly, so a switch changes these once and cached pages
+      // rebuild exactly once with the endpoint colours.
       palette.id,
       palette.brightness,
       palette.text,
-      _paletteCacheEpoch,
       layout.width,
       layout.height,
       layout.contentWidth,
@@ -9566,7 +9443,7 @@ class _ReaderScreenState extends State<ReaderScreen>
               // Page background bottom layer (1.0.10): palette
               // colour + the active custom background image. The
               // page layers above stay opaque palette while no
-              // custom image is active (palette animation), and go
+              // custom image is active, and go
               // transparent over a custom image so it shows through
               // fixed while pages slide over it.
               Positioned.fill(
@@ -10721,17 +10598,15 @@ class _ReaderPageChrome extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    // Custom info colours win; the defaults follow the (animated)
-    // palette, blended toward the body ink with no alpha (1.0.5
+    // Custom info colours win; the defaults follow the palette,
+    // blended toward the body ink with no alpha (1.0.5
     // contrast rule) — the same derivation as
     // ReaderSettings.effectiveInfoTextColor on the target palette.
     // 黑夜 ignores user-picked info colours too (1.0.13): one
     // dedicated night ink/divider, always readable.
-    // Derive from the palette actually being painted. In particular,
-    // night->day frames still have light-on-dark ink at the start; the
-    // settled daytime settings ink must not leak onto them. Custom
-    // info colours wait for a settled light palette, just as before.
-    final animated = palette.isDark || palette.isTransitioning;
+    // Derive from the palette actually being painted. Custom info
+    // colours apply on a light palette only, just as before.
+    final animated = palette.isDark;
     final defaultInfoColor = Color.lerp(palette.secondary, palette.text, 0.38)!;
     final infoColor = !animated && settings.infoTextColorArgb != null
         ? Color(settings.infoTextColorArgb!)
@@ -12996,9 +12871,8 @@ class _RichTextState extends State<_RichText> {
         oldWidget.end == widget.end &&
         oldWidget.styles.settings == widget.styles.settings &&
         oldWidget.styles.palette.id == widget.styles.palette.id &&
-        // Colour values too: during the night-switch implicit
-        // animation the id is already the target's while colours
-        // are still lerping (1.0.9).
+        // Colour values too: palettes sharing an id (custom
+        // backgrounds, accent swaps) can still paint differently.
         oldWidget.styles.palette.text == widget.styles.palette.text &&
         oldWidget.styles.palette.background ==
             widget.styles.palette.background &&

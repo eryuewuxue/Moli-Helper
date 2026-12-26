@@ -239,6 +239,16 @@ class _SettingsScreenState extends State<SettingsScreen> {
                       ValueListenableBuilder<MoliAppearanceMode>(
                         valueListenable: MoliAppearance.mode,
                         builder: (context, mode, _) => _ChoiceRow(
+                          // Endpoint brightness of the choice just made,
+                          // so the pills paint their final colours on
+                          // the first frame instead of riding the
+                          // app-wide AnimatedTheme cross-fade.
+                          brightness: switch (mode) {
+                            MoliAppearanceMode.light => Brightness.light,
+                            MoliAppearanceMode.dark => Brightness.dark,
+                            MoliAppearanceMode.system =>
+                              MediaQuery.platformBrightnessOf(context),
+                          },
                           options: [
                             for (final option in MoliAppearanceMode.values)
                               (
@@ -507,15 +517,30 @@ typedef _Choice = ({
 /// Equal-width pill choices, 48dp tall, selected = pale-blue /
 /// deep-blue soft surface with accent ring — the chip language
 /// of the theme.
+///
+/// Colours come from the endpoint semantic set for [brightness],
+/// never from the ambient theme: switching appearance starts the
+/// app-wide 250ms AnimatedTheme cross-fade, and pills reading the
+/// interpolated semantic colours showed their borders drifting
+/// through intermediate colours (the unselected hairline most
+/// visibly) while the rest of the page faded. Pinning the
+/// endpoint — the same approach as the reader's instant day/night
+/// switch — makes selected/unselected borders land on their final
+/// colour on the first frame and stay there.
 class _ChoiceRow extends StatelessWidget {
-  const _ChoiceRow({required this.options});
+  const _ChoiceRow({required this.options, required this.brightness});
 
   final List<_Choice> options;
 
+  /// Brightness the current choice resolves to (system already
+  /// resolved against the platform by the caller).
+  final Brightness brightness;
+
   @override
   Widget build(BuildContext context) {
-    final scheme = Theme.of(context).colorScheme;
-    final semantic = MoliSemanticColors.of(context);
+    final semantic = brightness == Brightness.dark
+        ? MoliSemanticColors.dark
+        : MoliSemanticColors.light;
     return Padding(
       padding: const EdgeInsets.all(MoliSpace.lg),
       child: Row(
@@ -529,6 +554,14 @@ class _ChoiceRow extends StatelessWidget {
                 label: options[i].semanticsLabel,
                 child: ExcludeSemantics(
                   child: Material(
+                    // No implicit shape/colour morph: Material's
+                    // default 200ms animation tweened the border
+                    // side colour/width between accent and hairline
+                    // on every selection change, so the pill that
+                    // lost selection flashed through intermediate
+                    // border colours even when brightness did not
+                    // change at all (跟随系统 <-> 白天).
+                    animationDuration: Duration.zero,
                     color: options[i].selected
                         ? semantic.accentSoft
                         : Colors.transparent,
@@ -542,6 +575,11 @@ class _ChoiceRow extends StatelessWidget {
                     ),
                     child: InkWell(
                       customBorder: const StadiumBorder(),
+                      // Splash/highlight from the endpoint accent too,
+                      // matching the theme's alphas, so the tap
+                      // feedback does not ride the cross-fade either.
+                      splashColor: semantic.accent.withValues(alpha: 0.12),
+                      highlightColor: semantic.accent.withValues(alpha: 0.06),
                       onTap: options[i].onTap,
                       child: ConstrainedBox(
                         constraints: const BoxConstraints(
@@ -562,9 +600,12 @@ class _ChoiceRow extends StatelessWidget {
                                 fontWeight: options[i].selected
                                     ? FontWeight.w700
                                     : FontWeight.w500,
+                                // ink/secondary are exactly the
+                                // scheme's onSurface/onSurfaceVariant
+                                // at both endpoints.
                                 color: options[i].selected
-                                    ? scheme.onSurface
-                                    : scheme.onSurfaceVariant,
+                                    ? semantic.ink
+                                    : semantic.secondary,
                               ),
                             ),
                           ),

@@ -712,27 +712,21 @@ class ReaderStyles {
   /// background colour, which on the night background was dark-on-
   /// dark and unreadable (1.0.13). In 白天 a custom background's
   /// own colour (or contrast-protection light ink) wins.
-  /// During a day/night fade the palette already carries the ink that
-  /// was chosen for its interpolated background; follow it instead of
-  /// switching to the daytime settings ink on the first dark frame.
+  /// At night the palette carries the night ink; follow it instead of
+  /// the daytime settings ink.
   Color get _textColor => palette.isDark || palette.usesResolvedInk
       ? palette.text
       : settings.effectiveTextColor;
 
   /// Muted companion of [_textColor] for quotes/captions: the
   /// palette secondary on plain palettes, a blend toward the
-  /// background base colour on custom backgrounds.
-  ///
-  /// Paginated text lives in cached widgets that repaint only when
-  /// the primary ink crosses over (or the animation settles). Keep
-  /// quotes on that same primary during the fade: the palette's
-  /// animated secondary changes every frame, so a cached copy would
-  /// fade below readable contrast between cache refreshes.
-  Color get _secondaryColor => palette.isTransitioning
-      ? palette.text
-      : palette.isDark ||
-            palette.usesResolvedInk ||
-            settings.customBackground == null
+  /// background base colour on custom backgrounds. Day/night
+  /// switching is instant (no colour animation), so this is always
+  /// the settled endpoint colour.
+  Color get _secondaryColor =>
+      palette.isDark ||
+          palette.usesResolvedInk ||
+          settings.customBackground == null
       ? palette.secondary
       : Color.lerp(_textColor, palette.background, 0.38)!;
 
@@ -887,49 +881,6 @@ class ReaderStyles {
   int effectiveBackgroundArgb(ContentBlock block) =>
       adaptedBoxBackgroundArgb(block) ?? pageBackgroundArgb;
 
-  /// Resolves a publisher-authored colour for an implicit day/night fade.
-  ///
-  /// Ordinary frames keep the existing contrast adaptation against their
-  /// actual background. For a transition, however, that background can be
-  /// a temporary mid-grey for which neither the day nor the night shade is
-  /// intended: pushing teal toward black there produced a visible
-  /// green→black→green flash. Resolve the authored colour once for each
-  /// stable endpoint instead, then show whichever of those two shades has
-  /// the stronger contrast on the current frame. Both candidates already
-  /// passed the publisher-colour contrast rule for their own endpoint, so
-  /// only their lightness changes, never the hue family.
-  int _authoredForegroundArgb(
-    int authored, {
-    required int currentBackground,
-    required int Function(ReadingPalette palette) backgroundForPalette,
-    required double minContrast,
-  }) {
-    final from = palette.isTransitioning ? palette.transitionFrom : null;
-    final to = palette.isTransitioning ? palette.transitionTo : null;
-    if (from == null || to == null) {
-      return adaptArgbForBackground(
-        authored,
-        currentBackground,
-        minContrast: minContrast,
-      );
-    }
-    final fromArgb = adaptArgbForBackground(
-      authored,
-      backgroundForPalette(from),
-      minContrast: minContrast,
-    );
-    final toArgb = adaptArgbForBackground(
-      authored,
-      backgroundForPalette(to),
-      minContrast: minContrast,
-    );
-    if (fromArgb == toArgb) return fromArgb;
-    return argbContrastRatio(toArgb, currentBackground) >=
-            argbContrastRatio(fromArgb, currentBackground)
-        ? toArgb
-        : fromArgb;
-  }
-
   Color? boxBackgroundColor(ContentBlock block) {
     final argb = adaptedBoxBackgroundArgb(block);
     return argb == null ? null : Color(argb);
@@ -1018,8 +969,7 @@ class ReaderStyles {
     );
   }
 
-  int _highlightArgb(int highlight, {ReadingPalette? forPalette}) {
-    final palette = forPalette ?? this.palette;
+  int _highlightArgb(int highlight) {
     if (palette.isDark) {
       // Lower the glare: blend toward the page before contrast-checking
       // the foreground against the result.
@@ -1343,9 +1293,7 @@ class ReaderStyles {
     final base = styleFor(block);
     return base.copyWith(
       color: block.markerColorArgb == null
-          ? palette.isTransitioning
-                ? palette.text
-                : palette.secondary
+          ? palette.secondary
           : Color(block.markerColorArgb!),
       fontSize: (base.fontSize ?? _em) * 0.94,
       fontWeight: FontWeight.w600,
@@ -1517,12 +1465,9 @@ class ReaderStyles {
       // title. Decoration is exempt from readability boosting.
       foreground = block.colorArgb!;
     } else if (block.colorArgb != null) {
-      foreground = _authoredForegroundArgb(
+      foreground = adaptArgbForBackground(
         block.colorArgb!,
-        currentBackground: background,
-        backgroundForPalette: (endpoint) =>
-            _adaptedBoxBackgroundForPalette(block, endpoint) ??
-            argbOfColor(endpoint.background),
+        background,
         minContrast: isHeading ? 3.0 : 4.5,
       );
     } else if (adaptedBoxBackgroundArgb(block) != null) {
@@ -1827,7 +1772,6 @@ class ReaderStyles {
     TextStyle base,
     InlineStyle data, {
     required int effectiveBackground,
-    int Function(ReadingPalette palette)? backgroundForPalette,
     required bool isHeading,
     bool keepFaintColor = false,
     bool preserveDeclaredHeight = false,
@@ -1845,17 +1789,9 @@ class ReaderStyles {
     if (data.colorArgb != null && keepFaintColor) {
       foreground = data.colorArgb!;
     } else if (data.colorArgb != null) {
-      foreground = _authoredForegroundArgb(
+      foreground = adaptArgbForBackground(
         data.colorArgb!,
-        currentBackground: behind,
-        backgroundForPalette: (endpoint) {
-          final authoredHighlight = data.backgroundArgb;
-          if (authoredHighlight != null) {
-            return _highlightArgb(authoredHighlight, forPalette: endpoint);
-          }
-          return backgroundForPalette?.call(endpoint) ??
-              argbOfColor(endpoint.background);
-        },
+        behind,
         minContrast: isHeading ? 3.0 : 4.5,
       );
     } else if (isLink) {
@@ -1968,7 +1904,6 @@ class ReaderStyles {
     required List<InlineSpanData> spans,
     required TextStyle baseStyle,
     required int effectiveBackground,
-    int Function(ReadingPalette palette)? backgroundForPalette,
     bool isHeading = false,
     bool keepFaintColor = false,
     String prefixText = '',
@@ -2125,7 +2060,6 @@ class ReaderStyles {
         baseStyle,
         data,
         effectiveBackground: effectiveBackground,
-        backgroundForPalette: backgroundForPalette,
         isHeading: isHeading,
         keepFaintColor: keepFaintColor,
         preserveDeclaredHeight: preserveDeclaredHeight,
@@ -2421,9 +2355,6 @@ class ReaderStyles {
       ),
       baseStyle: baseStyle,
       effectiveBackground: effectiveBackgroundArgb(block),
-      backgroundForPalette: (endpoint) =>
-          _adaptedBoxBackgroundForPalette(block, endpoint) ??
-          argbOfColor(endpoint.background),
       isHeading: block.type == BlockType.heading,
       keepFaintColor: isDecorativeWatermarkBlock(block),
       // Every body paragraph uses the same measured placeholder, whether
@@ -2676,11 +2607,9 @@ class ReaderStyles {
     final scale = shrink * (cell.fontScale ?? 1.0).clamp(0.5, 2.0);
     final cellBackground = _cellBackgroundForPalette(block, cell, palette);
     final foreground = cell.colorArgb != null
-        ? _authoredForegroundArgb(
+        ? adaptArgbForBackground(
             cell.colorArgb!,
-            currentBackground: cellBackground,
-            backgroundForPalette: (endpoint) =>
-                _cellBackgroundForPalette(block, cell, endpoint),
+            cellBackground,
             minContrast: 4.5,
           )
         : adaptArgbForBackground(
@@ -2756,8 +2685,6 @@ class ReaderStyles {
       spans: mergeHighlightSpans(cell.spans, highlights, 0, cell.text.length),
       baseStyle: cellStyle(block, cell, shrink),
       effectiveBackground: cellBackgroundArgb(block, cell),
-      backgroundForPalette: (endpoint) =>
-          _cellBackgroundForPalette(block, cell, endpoint),
       onLinkTap: onLinkTap,
       ignoreRunVerticalAlign: true,
     );

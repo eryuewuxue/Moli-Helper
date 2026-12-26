@@ -239,7 +239,7 @@ class ReaderBackgroundLayer extends StatefulWidget {
 
   final ReaderSettings settings;
 
-  /// Effective (possibly animated) reading palette. 黑夜 paints
+  /// Effective reading palette (endpoint colours; switching is instant). 黑夜 paints
   /// only this dedicated night background — the imported custom
   /// image is not painted at all at night (1.0.13), so the
   /// day/night toggle always visibly works and night text always

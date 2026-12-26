@@ -18,7 +18,7 @@ double _contrast(int a, int b) => argbContrastRatio(a, b);
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
-  test('authored text colour stays on its two endpoint shades in a fade', () {
+  test('authored text colour switches to target shade with no animation', () {
     const settings = ReaderSettings();
     final day = readerPaletteFor(
       settings: settings,
@@ -79,32 +79,22 @@ void main() {
         reason: '$label must still pass its static night endpoint',
       );
 
-      for (final (direction, from, to) in [
-        ('day to night', day, night),
-        ('night to day', night, day),
+      // No-animation switch: the painted palette is the target
+      // endpoint from the first frame, so the authored ink is the
+      // target endpoint shade in both directions.
+      for (final (direction, to, targetInk) in [
+        ('day to night', night, nightInk),
+        ('night to day', day, dayInk),
       ]) {
-        final seen = <int>{};
-        for (var step = 0; step <= 100; step++) {
-          final palette = lerpReaderPaletteForTesting(from, to, step / 100);
-          final styles = ReaderStyles(settings: settings, palette: palette);
-          final painted = _argb(styles.styleFor(block).color!);
-          seen.add(painted);
-          expect(
-            {dayInk, nightInk},
-            contains(painted),
-            reason:
-                '$label $direction t=${step / 100}: transient publisher ink '
-                'must be one of the endpoint-adapted shades, not a colour '
-                'invented from a temporary grey background',
-          );
-        }
+        final styles = ReaderStyles(settings: settings, palette: to);
+        final painted = _argb(styles.styleFor(block).color!);
         expect(
-          seen.length,
-          lessThanOrEqualTo(2),
-          reason: '$label $direction changed colour family during the fade',
+          painted,
+          targetInk,
+          reason:
+              '$label $direction: publisher ink must switch straight '
+              'to the target shade with no animation',
         );
-        expect(seen, contains(dayInk));
-        expect(seen, contains(nightInk));
       }
     }
   });
@@ -123,34 +113,32 @@ void main() {
     );
     // The small teal text under p.zhizuopA1 inherits 4.5:1 protection. On
     // either endpoint this hue is brightened/darkened toward the nearer
-    // extreme; during the fade it must stay teal (green/blue dominate red),
-    // never collapse to grey/black.
+    // extreme; it must stay teal (green/blue dominate red), never
+    // collapse to grey/black. Switching is instant, so only the two
+    // endpoint palettes are ever painted.
     const block = ContentBlock.paragraph(
       '克苏鲁',
       colorArgb: _teal,
       backgroundArgb: _paperBox,
     );
-    for (var step = 0; step <= 100; step++) {
-      final styles = ReaderStyles(
-        settings: settings,
-        palette: lerpReaderPaletteForTesting(day, night, step / 100),
-      );
+    for (final (label, palette) in [('day', day), ('night', night)]) {
+      final styles = ReaderStyles(settings: settings, palette: palette);
       final ink = styles.styleFor(block).color!;
       final rgb = ink.toARGB32();
       final r = (rgb >> 16) & 0xFF;
       final g = (rgb >> 8) & 0xFF;
       final b = rgb & 0xFF;
-      expect(g, greaterThan(r), reason: 't=${step / 100} lost green hue');
-      expect(b, greaterThan(r), reason: 't=${step / 100} lost blue hue');
+      expect(g, greaterThan(r), reason: '$label lost green hue');
+      expect(b, greaterThan(r), reason: '$label lost blue hue');
       expect(
         math.max(g, b) - math.min(g, b),
         lessThanOrEqualTo(24),
-        reason: 't=${step / 100} teal drifted off-hue',
+        reason: '$label teal drifted off-hue',
       );
     }
   });
 
-  test('inline publisher spans use the same stable endpoint shades', () {
+  test('inline publisher spans switch to target shade with no animation', () {
     const settings = ReaderSettings();
     final day = readerPaletteFor(
       settings: settings,
@@ -195,18 +183,15 @@ void main() {
     );
     expect(dayInk, isNotNull);
     expect(nightInk, isNotNull);
-    for (var step = 0; step <= 100; step++) {
-      final ink = paintedSpanInk(
-        ReaderStyles(
-          settings: settings,
-          palette: lerpReaderPaletteForTesting(day, night, step / 100),
-        ),
-      );
-      expect(
-        {dayInk, nightInk},
-        contains(ink),
-        reason: 'inline t=${step / 100} flashed a third, transient ink',
-      );
-    }
+    // Instant switch: the night endpoint palette is painted from the
+    // first frame, so the inline span already carries the night shade.
+    final ink = paintedSpanInk(
+      ReaderStyles(settings: settings, palette: night),
+    );
+    expect(
+      ink,
+      nightInk,
+      reason: 'inline span must switch straight to the night shade',
+    );
   });
 }
