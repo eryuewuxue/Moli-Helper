@@ -1,6 +1,9 @@
 import 'dart:async';
 
 import 'package:flutter/material.dart';
+
+import '../../widgets/moli_spinner.dart';
+
 import 'package:flutter/services.dart';
 import 'package:provider/provider.dart';
 
@@ -487,46 +490,53 @@ class _BookDetailScreenState extends State<BookDetailScreen> {
   }
 
   /// 目录 for a network book not on the shelf yet: same left capsule
-  /// as local books. Fetches the source toc, lists it in the shared
-  /// drawer, and picking a chapter opens the preview reader there
-  /// without adding the book to the shelf.
+  /// as local books. Opens the drawer immediately with the reader's own
+  /// loading indicator while the source TOC loads (or comes from the
+  /// persistent TOC cache), then lists the chapters; picking one opens
+  /// the preview reader there without adding the book to the shelf.
   Future<void> _openOnlineToc() async {
     if (_busy || _adding || _openingToc) return;
     final source = _previewSource ?? _onlineSource ?? widget.source;
     final seed = _previewSeed ?? widget.item;
     if (source == null || seed == null) return;
     final controller = context.read<LibraryController>();
-    _openingToc = true;
-    try {
-      final service = SourceService.instanceFor(controller.repository);
+    final service = SourceService.instanceFor(controller.repository);
+    final bookUrl = _firstNonEmpty([
+      seed.bookUrl,
+      _onlineMeta?.bookUrl,
+      widget.item?.bookUrl,
+      _onlineInfo?.bookUrl,
+    ], '');
+    Future<List<SourceChapterItem>> loadChapters() async {
       var info = _onlineInfo;
       info ??= widget.onlineInfoLoader != null
           ? await widget.onlineInfoLoader!(source, seed.bookUrl)
-          : await service.bookInfo(source, seed.bookUrl);
-      if (!mounted) return;
-      setState(() => _onlineInfo = info);
-      final chapters = widget.onlineTocLoader != null
-          ? await widget.onlineTocLoader!(source, info)
-          : await service.chapters(source, info);
-      if (!mounted || ModalRoute.of(context)?.isCurrent != true) return;
-      if (chapters.isEmpty) {
-        showMoliSnackBar(context, '这本书暂无目录');
-        return;
+          : await service.bookInfo(
+              source,
+              seed.bookUrl.isEmpty ? bookUrl : seed.bookUrl,
+            );
+      final resolved = info;
+      if (mounted && _onlineInfo == null) {
+        setState(() => _onlineInfo = resolved);
       }
+      if (widget.onlineTocLoader != null) {
+        return widget.onlineTocLoader!(source, resolved);
+      }
+      return service.chaptersWithCache(
+        source,
+        bookUrl.isEmpty ? resolved.bookUrl : bookUrl,
+        info: resolved,
+      );
+    }
+
+    _openingToc = true;
+    try {
       final picked = await showMoliSheet<int>(
         context: context,
-        builder: (_) => _OnlineTocSheet(chapters: chapters),
+        builder: (_) => _OnlineTocSheet(load: loadChapters),
       );
       if (!mounted || picked == null) return;
       await _openReaderPreview(chapterIndex: picked);
-    } catch (error) {
-      if (mounted) {
-        showMoliSnackBar(
-          context,
-          sourceDetailErrorMessage(error),
-          isError: true,
-        );
-      }
     } finally {
       _openingToc = false;
     }
@@ -923,14 +933,16 @@ class _BookDetailScreenState extends State<BookDetailScreen> {
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.stretch,
                     children: [
-                      _DetailHero(
-                        title: title,
-                        author: author,
-                        overline: widget.source != null || format == 'online'
-                            ? '在线书源 · $sourceName'
-                            : '本地藏书 · ${format.toUpperCase()}',
-                        coverSeed: coverSeed,
-                        coverBytes: coverBytes,
+                      RepaintBoundary(
+                        child: _DetailHero(
+                          title: title,
+                          author: author,
+                          overline: widget.source != null || format == 'online'
+                              ? '在线书源 · $sourceName'
+                              : '本地藏书 · ${format.toUpperCase()}',
+                          coverSeed: coverSeed,
+                          coverBytes: coverBytes,
+                        ),
                       ),
                       if (_onlineLoading || _onlineError != null) ...[
                         const SizedBox(height: 20),
@@ -989,14 +1001,19 @@ class _BookDetailScreenState extends State<BookDetailScreen> {
                       ],
                       if (widget.source != null || format == 'online') ...[
                         const SizedBox(height: 24),
-                        _OnlineOverview(
-                          intro: intro,
-                          kind: kind,
-                          lastChapter: lastChapter,
-                          sourceName: sourceName,
-                          bookUrl: onlineBookUrl,
-                          loading:
-                              _onlineLoading && info == null && intro.isEmpty,
+                        // Blurb + source facts are static once loaded; keep
+                        // them in their own layer so scrolling or the sync
+                        // notice never re-records this text-heavy block.
+                        RepaintBoundary(
+                          child: _OnlineOverview(
+                            intro: intro,
+                            kind: kind,
+                            lastChapter: lastChapter,
+                            sourceName: sourceName,
+                            bookUrl: onlineBookUrl,
+                            loading:
+                                _onlineLoading && info == null && intro.isEmpty,
+                          ),
                         ),
                       ],
                       if (item != null) ...[
@@ -1806,12 +1823,15 @@ class _OnlineSyncNotice extends StatelessWidget {
       padding: const EdgeInsets.symmetric(vertical: 4),
       child: Row(
         children: [
-          SizedBox(
-            width: 15,
-            height: 15,
-            child: CircularProgressIndicator(
-              strokeWidth: 2,
-              color: scheme.primary,
+          // The indeterminate spinner ticks every frame; keep its repaint to
+          // this 15dp box so the scrollable detail body is not re-recorded
+          // each tick while the source details load (scroll jank that
+          // clears once loading finishes).
+          RepaintBoundary(
+            child: SizedBox(
+              width: 15,
+              height: 15,
+              child: MoliSpinner(strokeWidth: 2, color: scheme.primary),
             ),
           ),
           const SizedBox(width: 10),
@@ -1854,7 +1874,7 @@ class _OnlineOverview extends StatelessWidget {
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
     final semantic = MoliSemanticColors.of(context);
-    final blurb = intro.trim();
+    final blurb = cleanSourceIntro(intro).trim();
     return Column(
       key: const ValueKey('detail-online-overview'),
       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -1935,15 +1955,58 @@ class _OnlineOverview extends StatelessWidget {
 /// Toc drawer for a network book not on the shelf yet: same drawer
 /// language as the reader contents sheet （共 N 章 header, chapter
 /// rows), picking returns the chapter index to the detail page.
-class _OnlineTocSheet extends StatelessWidget {
-  const _OnlineTocSheet({required this.chapters});
+/// The drawer opens at once with the reader's rotating refresh
+/// indicator while the source TOC loads (or comes from the
+/// persistent TOC cache); failures offer an in-place retry.
+class _OnlineTocSheet extends StatefulWidget {
+  const _OnlineTocSheet({required this.load});
 
-  final List<SourceChapterItem> chapters;
+  final Future<List<SourceChapterItem>> Function() load;
+
+  @override
+  State<_OnlineTocSheet> createState() => _OnlineTocSheetState();
+}
+
+class _OnlineTocSheetState extends State<_OnlineTocSheet> {
+  List<SourceChapterItem>? _chapters;
+  Object? _error;
+  int _loadToken = 0;
+
+  @override
+  void initState() {
+    super.initState();
+    _load();
+  }
+
+  void _load() {
+    final token = ++_loadToken;
+    widget.load().then(
+      (chapters) {
+        if (!mounted || token != _loadToken) return;
+        setState(() => _chapters = chapters);
+      },
+      onError: (Object error) {
+        if (!mounted || token != _loadToken) return;
+        setState(() => _error = error);
+      },
+    );
+  }
+
+  void _retry() {
+    setState(() {
+      _chapters = null;
+      _error = null;
+    });
+    _load();
+  }
 
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
     final semantic = MoliSemanticColors.of(context);
+    final chapters = _chapters;
+    final error = _error;
+    final loading = chapters == null && error == null;
     return SafeArea(
       top: false,
       child: ConstrainedBox(
@@ -1968,39 +2031,92 @@ class _OnlineTocSheet extends StatelessWidget {
                     ),
                   ),
                   const SizedBox(width: 10),
-                  Text(
-                    '共 ${chapters.length} 章',
-                    style: MoliType.sans(
-                      fontSize: 13,
-                      color: scheme.onSurfaceVariant,
+                  if (chapters != null)
+                    Text(
+                      '共 ${chapters.length} 章',
+                      style: MoliType.sans(
+                        fontSize: 13,
+                        color: scheme.onSurfaceVariant,
+                      ),
                     ),
-                  ),
                 ],
               ),
             ),
-            Flexible(
-              child: ListView.separated(
-                shrinkWrap: true,
-                padding: const EdgeInsets.fromLTRB(12, 0, 12, 16),
-                itemCount: chapters.length,
-                separatorBuilder: (_, _) =>
-                    Divider(height: 1, color: semantic.hairline),
-                itemBuilder: (context, index) => ListTile(
-                  key: ValueKey('online-toc-chapter-$index'),
-                  dense: true,
-                  title: Text(
-                    chapters[index].title,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: MoliType.sans(
-                      fontSize: 14.5,
-                      color: scheme.onSurface,
+            if (loading)
+              Padding(
+                padding: const EdgeInsets.symmetric(vertical: 44),
+                child: Center(
+                  child: ReaderPageRefreshIndicator(
+                    key: const ValueKey('online-toc-loading'),
+                    palette: readerPaletteFor(
+                      settings: const ReaderSettings(),
+                      brightness: Theme.of(context).brightness,
+                      semantic: semantic,
                     ),
                   ),
-                  onTap: () => Navigator.of(context).pop(index),
+                ),
+              )
+            else if (error != null)
+              Padding(
+                padding: const EdgeInsets.fromLTRB(20, 16, 20, 28),
+                child: Column(
+                  key: const ValueKey('online-toc-error'),
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Text(
+                      sourceDetailErrorMessage(error),
+                      textAlign: TextAlign.center,
+                      style: MoliType.sans(
+                        fontSize: 13.5,
+                        height: 1.6,
+                        color: scheme.onSurfaceVariant,
+                      ),
+                    ),
+                    const SizedBox(height: 12),
+                    TextButton(
+                      key: const ValueKey('online-toc-retry'),
+                      onPressed: _retry,
+                      child: const Text('重试'),
+                    ),
+                  ],
+                ),
+              )
+            else if (chapters!.isEmpty)
+              Padding(
+                padding: const EdgeInsets.fromLTRB(20, 16, 20, 28),
+                child: Text(
+                  '这本书暂无目录',
+                  textAlign: TextAlign.center,
+                  style: MoliType.sans(
+                    fontSize: 13.5,
+                    color: scheme.onSurfaceVariant,
+                  ),
+                ),
+              )
+            else
+              Flexible(
+                child: ListView.separated(
+                  shrinkWrap: true,
+                  padding: const EdgeInsets.fromLTRB(12, 0, 12, 16),
+                  itemCount: chapters.length,
+                  separatorBuilder: (_, _) =>
+                      Divider(height: 1, color: semantic.hairline),
+                  itemBuilder: (context, index) => ListTile(
+                    key: ValueKey('online-toc-chapter-$index'),
+                    dense: true,
+                    title: Text(
+                      chapters[index].title,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: MoliType.sans(
+                        fontSize: 14.5,
+                        color: scheme.onSurface,
+                      ),
+                    ),
+                    onTap: () => Navigator.of(context).pop(index),
+                  ),
                 ),
               ),
-            ),
           ],
         ),
       ),

@@ -2,6 +2,8 @@ import 'dart:typed_data' show Uint8List;
 
 import 'package:flutter/material.dart';
 
+import '../../widgets/moli_spinner.dart';
+
 import '../../core/app_theme.dart';
 import '../../core/moli_date.dart';
 import '../../data/library_repository.dart';
@@ -209,9 +211,7 @@ class _BookmarksListState extends State<BookmarksList> {
       return Center(
         child: Semantics(
           label: '正在加载书签',
-          child: ExcludeSemantics(
-            child: CircularProgressIndicator(strokeWidth: 2),
-          ),
+          child: ExcludeSemantics(child: MoliSpinner(strokeWidth: 2)),
         ),
       );
     }

@@ -2,6 +2,8 @@ import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
 
+import '../../widgets/moli_spinner.dart';
+
 import '../../core/app_theme.dart';
 import '../../data/library_repository.dart';
 import '../../widgets/moli_sheet.dart';
@@ -15,11 +17,16 @@ class TtsScreen extends StatefulWidget {
     required this.repository,
     required this.book,
     required this.chapterIndex,
+    this.chapterSource,
   });
 
   final LibraryRepository repository;
   final Book book;
   final int chapterIndex;
+
+  /// Supplied by the reader: the online preview TOC + current chapter blocks
+  /// so offline preview books and slow source fetches start speaking at once.
+  final TtsChapterSource? chapterSource;
 
   @override
   State<TtsScreen> createState() => _TtsScreenState();
@@ -37,6 +44,7 @@ class _TtsScreenState extends State<TtsScreen> {
         repository: widget.repository,
         book: widget.book,
         chapterIndex: widget.chapterIndex,
+        chapterSource: widget.chapterSource,
       );
     });
   }
@@ -280,7 +288,7 @@ class _TtsScreenState extends State<TtsScreen> {
                 child: Column(
                   mainAxisSize: MainAxisSize.min,
                   children: [
-                    CircularProgressIndicator(color: colors.accent),
+                    MoliSpinner(color: colors.accent),
                     const SizedBox(height: 16),
                     Text(
                       controller.loading ? '正在准备章节…' : '正在调起朗读…',
@@ -450,7 +458,7 @@ class _TtsScreenState extends State<TtsScreen> {
                   ? SizedBox(
                       width: 26,
                       height: 26,
-                      child: CircularProgressIndicator(
+                      child: MoliSpinner(
                         strokeWidth: 2.5,
                         color: darkOnAccent(colors.accent),
                       ),

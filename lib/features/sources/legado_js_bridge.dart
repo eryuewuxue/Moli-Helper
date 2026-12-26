@@ -144,81 +144,109 @@ class JsAjaxResponse {
 /// operation can continue. Thrown only on the Dart side, never
 /// through the QuickJS FFI callback.
 class NeedJsAjax implements Exception {
-  NeedJsAjax(this.request);
+  NeedJsAjax(this.request, {this.slot = -1});
   final JsAjaxRequest request;
+
+  /// Position of this request in the current replay transcript, assigned by
+  /// [JsAjaxCache.lookup]. [runWithAjaxReplay] stores the fetched response
+  /// under the same slot so the next pass resumes in order.
+  final int slot;
   @override
   String toString() => 'NeedJsAjax($request)';
 }
 
 /// Response cache for one public source operation.
 ///
-/// Entries are keyed by request spec plus an occurrence counter:
-/// the Nth identical ajax call within one run maps to the Nth
-/// cached response, so a rule that deliberately polls the same URL
-/// twice still gets two fetches, while replays reproduce the exact
-/// same sequence. [beginRun] resets the counters before each replay.
+/// A host ajax miss aborts the JS evaluation and [runWithAjaxReplay]
+/// re-runs the whole operation after fetching. Modern jsLibs sign
+/// requests with timestamps or persisted random device ids, so the
+/// replayed call is usually not byte-identical to the fetched one.
+/// Responses are therefore matched by their *position* in the run
+/// (a transcript of the Nth HTTP request), which reproduces Legado's
+/// single-pass synchronous bridge: every pass issues the same sequence
+/// of calls, only volatile fields differ. A cached error for the same
+/// position is rethrown as [JsAjaxFetchException].
+///
+/// [beginOperation] clears the transcript before a new operation,
+/// [beginRun] rewinds the cursor for the next replay pass.
 class JsAjaxCache {
-  final Map<String, JsAjaxResponse> _responses = <String, JsAjaxResponse>{};
-  final Map<String, String> _errors = <String, String>{};
-  final Map<String, int> _occurrences = <String, int>{};
+  final List<_JsAjaxSlot> _slots = <_JsAjaxSlot>[];
+  int _cursor = 0;
 
   void clear() {
-    _responses.clear();
-    _errors.clear();
-    _occurrences.clear();
+    _slots.clear();
+    _cursor = 0;
   }
 
-  void beginRun() => _occurrences.clear();
+  void beginOperation() {
+    _slots.clear();
+    _cursor = 0;
+  }
 
-  int get size => _responses.length + _errors.length;
+  void beginRun() => _cursor = 0;
 
-  String _nextKey(JsAjaxRequest request) {
-    final base = request.cacheKey;
-    final occ = _occurrences[base] ?? 0;
-    _occurrences[base] = occ + 1;
-    return '$base#$occ';
+  int get size => _slots.length;
+
+  _JsAjaxSlot _slotAt(int index) {
+    while (_slots.length <= index) {
+      _slots.add(_JsAjaxSlot());
+    }
+    return _slots[index];
   }
 
   /// Returns the cached response, rethrows a cached fetch error as
   /// [JsAjaxFetchException], or throws [NeedJsAjax] on a miss.
   JsAjaxResponse lookup(JsAjaxRequest request) {
-    final key = _nextKey(request);
-    final error = _errors[key];
+    final index = _cursor++;
+    final slot = _slotAt(index);
+    final error = slot.error;
     if (error != null) throw JsAjaxFetchException(error);
-    final response = _responses[key];
-    if (response == null) throw NeedJsAjax(request);
-    return response;
+    final response = slot.response;
+    if (response != null) return response;
+    slot.request = request;
+    throw NeedJsAjax(request, slot: index);
   }
 
   /// Like [lookup] but returns null on a miss instead of throwing
   /// [NeedJsAjax] (used for the engine's own page fetches, which
   /// are async and can simply go to the network).
   JsAjaxResponse? lookupOrNull(JsAjaxRequest request) {
-    final key = _nextKey(request);
-    final error = _errors[key];
+    final index = _cursor++;
+    final slot = _slotAt(index);
+    slot.request ??= request;
+    final error = slot.error;
     if (error != null) throw JsAjaxFetchException(error);
-    return _responses[key];
+    return slot.response;
   }
 
-  void store(JsAjaxRequest request, JsAjaxResponse response) {
-    // The occurrence that missed is the one just consumed by
-    // lookup(); store under that same slot.
-    final base = request.cacheKey;
-    final occ = (_occurrences[base] ?? 1) - 1;
-    _responses['$base#${occ < 0 ? 0 : occ}'] = response;
+  /// Stores [response] in the slot [lookup] missed (or the slot the cursor
+  /// just passed when [slot] is negative).
+  void store(JsAjaxRequest request, JsAjaxResponse response, {int slot = -1}) {
+    final index = slot >= 0 ? slot : (_cursor > 0 ? _cursor - 1 : 0);
+    _slotAt(index)
+      ..request = request
+      ..response = response
+      ..error = null;
   }
 
-  void storeError(JsAjaxRequest request, String message) {
-    final base = request.cacheKey;
-    final occ = (_occurrences[base] ?? 1) - 1;
-    _errors['$base#${occ < 0 ? 0 : occ}'] = message;
+  void storeError(JsAjaxRequest request, String message, {int slot = -1}) {
+    final index = slot >= 0 ? slot : (_cursor > 0 ? _cursor - 1 : 0);
+    _slotAt(index)
+      ..request = request
+      ..response = null
+      ..error = message;
   }
 
   /// Stores a response fetched outside the lookup flow (engine page
-  /// fetch) under the occurrence slot just consumed by
-  /// [lookupOrNull].
+  /// fetch) in the slot its [lookupOrNull] just consumed.
   void storeFetched(JsAjaxRequest request, JsAjaxResponse response) =>
       store(request, response);
+}
+
+class _JsAjaxSlot {
+  JsAjaxRequest? request;
+  JsAjaxResponse? response;
+  String? error;
 }
 
 /// A cached ajax fetch failure. The JS prelude decides its exposure: Legado's
@@ -427,6 +455,7 @@ Future<T> runWithAjaxReplay<T>(
 }) async {
   var fetches = 0;
   var effectiveDeadline = deadline;
+  cache.beginOperation();
   while (true) {
     cache.beginRun();
     verificationCache?.beginRun();
@@ -506,7 +535,7 @@ Future<T> runWithAjaxReplay<T>(
         }
         try {
           final response = await fetcher(current.request);
-          cache.store(current.request, response);
+          cache.store(current.request, response, slot: current.slot);
           break;
         } on NeedJsVerification catch (inner) {
           // loginCheckJs asked for a captcha mid-fetch: prompt
@@ -515,7 +544,11 @@ Future<T> runWithAjaxReplay<T>(
           final vCache = verificationCache;
           final handler = verificationHandler;
           if (vCache == null || handler == null) {
-            cache.storeError(current.request, '当前环境无法显示图形验证码弹窗');
+            cache.storeError(
+              current.request,
+              '当前环境无法显示图形验证码弹窗',
+              slot: current.slot,
+            );
             break;
           }
           final watch = Stopwatch()..start();
@@ -550,7 +583,11 @@ Future<T> runWithAjaxReplay<T>(
           final bCache = browserCache;
           final handler = browserHandler;
           if (bCache == null || handler == null) {
-            cache.storeError(current.request, '当前环境无法打开内置浏览器页面');
+            cache.storeError(
+              current.request,
+              '当前环境无法打开内置浏览器页面',
+              slot: current.slot,
+            );
             break;
           }
           final watch = Stopwatch()..start();
@@ -581,7 +618,11 @@ Future<T> runWithAjaxReplay<T>(
           // it and its loginCheckJs then hits the inner cache.
           current = inner;
         } catch (e) {
-          cache.storeError(current.request, _fetchErrorMessage(e));
+          cache.storeError(
+            current.request,
+            _fetchErrorMessage(e),
+            slot: current.slot,
+          );
           break;
         }
       }

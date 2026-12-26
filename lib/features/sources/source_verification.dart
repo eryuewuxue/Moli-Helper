@@ -2,6 +2,8 @@ import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
 
+import '../../widgets/moli_spinner.dart';
+
 import '../../core/app_theme.dart';
 import '../../widgets/floating_button.dart';
 import '../../widgets/moli_page_route.dart';
@@ -226,7 +228,7 @@ class _SourceVerificationSheetState extends State<SourceVerificationSheet> {
                       ? const SizedBox(
                           width: 22,
                           height: 22,
-                          child: CircularProgressIndicator(strokeWidth: 2),
+                          child: MoliSpinner(strokeWidth: 2),
                         )
                       : _imageBytes != null
                       ? ClipRRect(

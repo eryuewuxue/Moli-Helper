@@ -2,6 +2,8 @@ import 'dart:async';
 
 import 'package:flutter/material.dart';
 
+import '../../widgets/moli_spinner.dart';
+
 import '../../core/app_theme.dart';
 import '../../data/library_repository.dart';
 import '../../widgets/floating_button.dart';
@@ -189,7 +191,7 @@ class _BookSearchScreenState extends State<BookSearchScreen> {
                 child: SizedBox(
                   width: 20,
                   height: 20,
-                  child: CircularProgressIndicator(strokeWidth: 2),
+                  child: MoliSpinner(strokeWidth: 2),
                 ),
               )
             else if (_searchedQuery.isNotEmpty)

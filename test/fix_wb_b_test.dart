@@ -9,6 +9,7 @@ import 'package:drift/drift.dart' show Value;
 import 'package:drift/native.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:moli_reader/widgets/moli_spinner.dart';
 import 'package:moli_reader/core/app_theme.dart';
 import 'package:moli_reader/data/database.dart';
 import 'package:moli_reader/data/library_repository.dart';
@@ -174,7 +175,7 @@ void main() {
       ),
     );
     await tester.pumpAndSettle();
-    expect(find.byType(CircularProgressIndicator), findsNothing);
+    expect(find.byType(MoliSpinner), findsNothing);
     expect(find.text('搜索失败，请重试。'), findsOneWidget);
     expect(find.textContaining('Sqlite'), findsNothing);
     expect(find.textContaining('/data/user/'), findsNothing);

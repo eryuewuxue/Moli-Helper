@@ -4,6 +4,7 @@ import 'package:drift/native.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:moli_reader/widgets/moli_spinner.dart';
 import 'package:moli_reader/core/app_theme.dart';
 import 'package:moli_reader/core/content_block.dart';
 import 'package:moli_reader/core/reader_settings.dart';
@@ -342,10 +343,10 @@ void main() {
         ),
       );
       // First frame: palette background, no spinner.
-      expect(find.byType(CircularProgressIndicator), findsNothing);
+      expect(find.byType(MoliSpinner), findsNothing);
       await settle(tester);
       expect(find.textContaining('标记0-0'), findsWidgets);
-      expect(find.byType(CircularProgressIndicator), findsNothing);
+      expect(find.byType(MoliSpinner), findsNothing);
     });
 
     testWidgets(

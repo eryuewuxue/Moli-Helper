@@ -3,6 +3,8 @@ import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
 
+import '../../widgets/moli_spinner.dart';
+
 import '../../core/app_theme.dart';
 import '../../core/highlight_colors.dart';
 import '../../core/volume_title.dart';
@@ -814,7 +816,7 @@ class _ReaderHighlightsPageState extends State<_ReaderHighlightsPage> {
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
     if (_loading) {
-      return const Center(child: CircularProgressIndicator(strokeWidth: 2));
+      return const Center(child: MoliSpinner(strokeWidth: 2));
     }
     if (_loadError != null) {
       return Center(

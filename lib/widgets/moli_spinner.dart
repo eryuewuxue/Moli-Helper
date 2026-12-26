@@ -1,0 +1,108 @@
+import 'dart:math' as math;
+
+import 'package:flutter/material.dart';
+
+/// One full turn of every in-app loading spinner (1.1.1).
+///
+/// The framework's indeterminate [CircularProgressIndicator] needs well over
+/// a second per cycle and reads as sluggish on device; every loading ring in
+/// the app uses this 100ms period instead so spinners spin immediately.
+const Duration moliSpinnerPeriod = Duration(milliseconds: 100);
+
+/// A lightweight circular loading spinner painting a rotating arc.
+///
+/// Drop-in replacement for the framework [CircularProgressIndicator] so the
+/// whole app shares one fast period ([moliSpinnerPeriod]). Sizing matches the
+/// old indicator: an explicit [size] (or 36dp default) bounded by any tight
+/// parent constraints (e.g. a `SizedBox(width: 16, height: 16)` wraps it).
+class MoliSpinner extends StatefulWidget {
+  const MoliSpinner({
+    super.key,
+    this.size,
+    this.strokeWidth = 4,
+    this.color,
+    this.semanticsLabel,
+  });
+
+  /// Diameter used when the parent does not impose a tight size; defaults to
+  /// the framework indicator's 36dp footprint.
+  final double? size;
+  final double strokeWidth;
+  final Color? color;
+  final String? semanticsLabel;
+
+  @override
+  State<MoliSpinner> createState() => _MoliSpinnerState();
+}
+
+class _MoliSpinnerState extends State<MoliSpinner>
+    with SingleTickerProviderStateMixin {
+  late final AnimationController _controller = AnimationController(
+    vsync: this,
+    duration: moliSpinnerPeriod,
+  )..repeat();
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final color = widget.color ?? Theme.of(context).colorScheme.primary;
+    final diameter = widget.size ?? 36.0;
+    return Semantics(
+      label: widget.semanticsLabel ?? '加载中',
+      child: SizedBox(
+        width: diameter,
+        height: diameter,
+        // The ticking rotation stays in its own layer so surrounding pages
+        // are never re-recorded once per spinner frame.
+        child: RepaintBoundary(
+          child: RotationTransition(
+            turns: _controller,
+            child: CustomPaint(
+              painter: _MoliSpinnerPainter(
+                color: color,
+                strokeWidth: widget.strokeWidth,
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _MoliSpinnerPainter extends CustomPainter {
+  _MoliSpinnerPainter({required this.color, required this.strokeWidth});
+
+  final Color color;
+  final double strokeWidth;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final side = math.min(size.width, size.height);
+    if (side <= 0) return;
+    final stroke = math.min(strokeWidth, side / 3);
+    final extent = (side - stroke) / 2;
+    if (extent <= 0) return;
+    final rect = Rect.fromCircle(
+      center: Offset(size.width / 2, size.height / 2),
+      radius: extent,
+    );
+    final paint = Paint()
+      ..color = color
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = stroke
+      ..strokeCap = StrokeCap.round
+      ..isAntiAlias = true;
+    // A 3/4 arc leaves a clear gap so the fast turn reads as motion.
+    canvas.drawArc(rect, -math.pi / 2, math.pi * 1.5, false, paint);
+  }
+
+  @override
+  bool shouldRepaint(covariant _MoliSpinnerPainter oldDelegate) =>
+      oldDelegate.color != color || oldDelegate.strokeWidth != strokeWidth;
+}

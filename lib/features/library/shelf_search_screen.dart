@@ -1,4 +1,7 @@
 import 'package:flutter/material.dart';
+
+import '../../widgets/moli_spinner.dart';
+
 import 'package:provider/provider.dart';
 
 import '../../core/app_theme.dart';
@@ -20,10 +23,19 @@ import 'search_history.dart';
 /// enabled book sources. Every scope is checked on first open; tapping a
 /// scope chip toggles it, long-pressing a source chip searches only it.
 class ShelfSearchScreen extends StatefulWidget {
-  const ShelfSearchScreen({super.key, this.onlySource});
+  const ShelfSearchScreen({super.key, this.onlySource, this.searchLoader});
 
   /// When set, this page is the source's own search: scope is fixed to it.
   final BookSource? onlySource;
+
+  /// Optional seam replacing [SourceService.search] (page 1 = first page),
+  /// so infinite-scroll paging can be driven without real sources.
+  final Future<List<SourceBookItem>> Function(
+    BookSource source,
+    String keyword,
+    int page,
+  )?
+  searchLoader;
 
   @override
   State<ShelfSearchScreen> createState() => _ShelfSearchScreenState();
@@ -45,6 +57,17 @@ class _ShelfSearchScreenState extends State<ShelfSearchScreen> {
   final Map<String, List<SourceBookItem>> _onlineResults =
       <String, List<SourceBookItem>>{};
   final Map<String, String> _onlineErrors = <String, String>{};
+  // Per-source pagination for the online results: last loaded page, whether
+  // the source can yield more, dedupe keys already shown, and in-flight
+  // load-more state (same paging semantics as the 发现页 list).
+  final Map<String, int> _onlinePages = <String, int>{};
+  final Map<String, bool> _onlineHasMore = <String, bool>{};
+  final Map<String, Set<String>> _onlineSeen = <String, Set<String>>{};
+  final Set<String> _loadingMoreSources = <String>{};
+  final Map<String, String> _moreErrors = <String, String>{};
+
+  static String _bookKey(SourceBookItem item) =>
+      '${item.bookUrl}\n${item.title}\n${item.author}';
 
   @override
   void initState() {
@@ -95,6 +118,15 @@ class _ShelfSearchScreenState extends State<ShelfSearchScreen> {
     _onlineLoading = false;
     _onlineResults.clear();
     _onlineErrors.clear();
+    _resetOnlinePaging();
+  }
+
+  void _resetOnlinePaging() {
+    _onlinePages.clear();
+    _onlineHasMore.clear();
+    _onlineSeen.clear();
+    _loadingMoreSources.clear();
+    _moreErrors.clear();
   }
 
   String _friendlyError(Object error) {
@@ -126,6 +158,7 @@ class _ShelfSearchScreenState extends State<ShelfSearchScreen> {
         _onlineLoading = false;
         _onlineResults.clear();
         _onlineErrors.clear();
+        _resetOnlinePaging();
       });
       return;
     }
@@ -133,6 +166,7 @@ class _ShelfSearchScreenState extends State<ShelfSearchScreen> {
       _onlineLoading = true;
       _onlineResults.clear();
       _onlineErrors.clear();
+      _resetOnlinePaging();
     });
     final service = SourceService.instanceFor(library.repository);
     final results = <String, List<SourceBookItem>>{};
@@ -140,7 +174,10 @@ class _ShelfSearchScreenState extends State<ShelfSearchScreen> {
     await Future.wait(
       sources.map((source) async {
         try {
-          results[source.key] = await service.search(source, term);
+          final loader = widget.searchLoader;
+          results[source.key] = loader != null
+              ? await loader(source, term, 1)
+              : await service.search(source, term, page: 1);
         } catch (error) {
           errors[source.key] = _friendlyError(error);
         }
@@ -151,7 +188,91 @@ class _ShelfSearchScreenState extends State<ShelfSearchScreen> {
       _onlineLoading = false;
       _onlineResults.addAll(results);
       _onlineErrors.addAll(errors);
+      for (final entry in results.entries) {
+        _onlineSeen[entry.key] = <String>{
+          for (final item in entry.value) _bookKey(item),
+        };
+        _onlinePages[entry.key] = 1;
+        // Legado keeps paging until a page comes back empty or repeats:
+        // page sizes vary per source, so a non-empty page means "maybe more"
+        // and the next page's dedupe result decides.
+        _onlineHasMore[entry.key] = entry.value.isNotEmpty;
+      }
     });
+  }
+
+  void _onResultsScroll(ScrollNotification notification) {
+    if (notification.metrics.axis != Axis.vertical) return;
+    if (notification.metrics.maxScrollExtent <= 0) return;
+    if (notification.metrics.pixels >=
+        notification.metrics.maxScrollExtent - 280) {
+      _loadMoreOnline();
+    }
+  }
+
+  /// Loads the next result page for every selected source that still has
+  /// more, appending fresh items (deduped) to that source's visible list.
+  Future<void> _loadMoreOnline({String? onlySourceKey}) async {
+    if (_onlineLoading) return;
+    final term = _submittedQuery;
+    if (term.isEmpty || _query != term) return;
+    final single = widget.onlySource;
+    final sources = single != null
+        ? <BookSource>[single]
+        : BookSourceStore.instance.searchableSources
+              .where((s) => _selectedSourceKeys.contains(s.key))
+              .toList(growable: false);
+    final candidates = sources
+        .where(
+          (s) =>
+              (onlySourceKey == null || s.key == onlySourceKey) &&
+              (_onlineHasMore[s.key] ?? false) &&
+              !_loadingMoreSources.contains(s.key),
+        )
+        .toList(growable: false);
+    if (candidates.isEmpty) return;
+    final generation = _generation;
+    final library = context.read<LibraryController>();
+    final service = SourceService.instanceFor(library.repository);
+    setState(() {
+      for (final source in candidates) {
+        _loadingMoreSources.add(source.key);
+        _moreErrors.remove(source.key);
+      }
+    });
+    await Future.wait(
+      candidates.map((source) async {
+        try {
+          final nextPage = (_onlinePages[source.key] ?? 1) + 1;
+          final loader = widget.searchLoader;
+          final list = loader != null
+              ? await loader(source, term, nextPage)
+              : await service.search(source, term, page: nextPage);
+          if (!mounted || generation != _generation) return;
+          setState(() {
+            final seen = _onlineSeen.putIfAbsent(source.key, () => <String>{});
+            final fresh = <SourceBookItem>[];
+            for (final item in list) {
+              if (seen.add(_bookKey(item))) fresh.add(item);
+            }
+            _onlineResults[source.key] = <SourceBookItem>[
+              ...?_onlineResults[source.key],
+              ...fresh,
+            ];
+            _onlinePages[source.key] = nextPage;
+            _onlineHasMore[source.key] = fresh.isNotEmpty;
+            _loadingMoreSources.remove(source.key);
+            _moreErrors.remove(source.key);
+          });
+        } catch (error) {
+          if (!mounted || generation != _generation) return;
+          setState(() {
+            _loadingMoreSources.remove(source.key);
+            _moreErrors[source.key] = _friendlyError(error);
+          });
+        }
+      }),
+    );
   }
 
   Future<void> _removeHistoryTerm(BuildContext context, String term) async {
@@ -688,6 +809,56 @@ class _ShelfSearchScreenState extends State<ShelfSearchScreen> {
     );
   }
 
+  Widget _sourceMoreFooter(BookSource source) {
+    final scheme = Theme.of(context).colorScheme;
+    final key = source.key;
+    if (_loadingMoreSources.contains(key)) {
+      return const Padding(
+        padding: EdgeInsets.symmetric(vertical: 14),
+        child: Center(
+          child: SizedBox(
+            width: 16,
+            height: 16,
+            child: MoliSpinner(strokeWidth: 2),
+          ),
+        ),
+      );
+    }
+    final error = _moreErrors[key];
+    if (error != null) {
+      return Padding(
+        padding: const EdgeInsets.symmetric(vertical: 6),
+        child: Column(
+          children: [
+            Text(
+              error,
+              textAlign: TextAlign.center,
+              style: MoliType.sans(fontSize: 12.5, color: scheme.error),
+            ),
+            TextButton(
+              key: ValueKey('shelf-search-more-retry-$key'),
+              onPressed: () => _loadMoreOnline(onlySourceKey: key),
+              child: const Text('重试'),
+            ),
+          ],
+        ),
+      );
+    }
+    if (_onlineHasMore[key] ?? false) {
+      return Padding(
+        padding: const EdgeInsets.symmetric(vertical: 4),
+        child: Center(
+          child: TextButton(
+            key: ValueKey('shelf-search-more-$key'),
+            onPressed: () => _loadMoreOnline(onlySourceKey: key),
+            child: const Text('加载更多'),
+          ),
+        ),
+      );
+    }
+    return const SizedBox.shrink();
+  }
+
   Widget _results(BuildContext context, LibraryController controller) {
     final scheme = Theme.of(context).colorScheme;
     final q = _query.toLowerCase();
@@ -739,7 +910,7 @@ class _ShelfSearchScreenState extends State<ShelfSearchScreen> {
                 const SizedBox(
                   width: 16,
                   height: 16,
-                  child: CircularProgressIndicator(strokeWidth: 2),
+                  child: MoliSpinner(strokeWidth: 2),
                 ),
                 const SizedBox(width: 10),
                 Text(
@@ -777,6 +948,7 @@ class _ShelfSearchScreenState extends State<ShelfSearchScreen> {
           for (final item in list) {
             children.add(_sourceTile(source, item, controller));
           }
+          children.add(_sourceMoreFooter(source));
         }
       }
     }
@@ -791,9 +963,16 @@ class _ShelfSearchScreenState extends State<ShelfSearchScreen> {
         ),
       );
     }
-    return ListView(
-      padding: const EdgeInsets.only(top: 14, bottom: 32),
-      children: children,
+    return NotificationListener<ScrollNotification>(
+      onNotification: (notification) {
+        _onResultsScroll(notification);
+        return false;
+      },
+      child: ListView(
+        key: const ValueKey('shelf-search-results'),
+        padding: const EdgeInsets.only(top: 14, bottom: 32),
+        children: children,
+      ),
     );
   }
 

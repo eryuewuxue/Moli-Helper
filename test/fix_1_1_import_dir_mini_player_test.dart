@@ -2,6 +2,7 @@ import 'package:drift/native.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:moli_reader/widgets/moli_spinner.dart';
 import 'package:moli_reader/core/app_theme.dart';
 import 'package:moli_reader/data/database.dart';
 import 'package:moli_reader/data/library_repository.dart';
@@ -204,7 +205,7 @@ void main() {
       }
       await pumpMini(tester, state: 'preparing');
       expect(find.byKey(const ValueKey('tts-mini-player')), findsOneWidget);
-      expect(find.byType(CircularProgressIndicator), findsOneWidget);
+      expect(find.byType(MoliSpinner), findsOneWidget);
       final toggle = tester.widget<IconButton>(
         find.byKey(const ValueKey('tts-mini-player-toggle')),
       );

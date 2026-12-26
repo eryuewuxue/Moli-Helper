@@ -2,6 +2,8 @@ import 'dart:ui' as ui;
 
 import 'package:flutter/material.dart';
 
+import '../../widgets/moli_spinner.dart';
+
 import '../../core/app_theme.dart';
 import '../../widgets/floating_button.dart';
 import '../../widgets/moli_mark.dart';
@@ -405,7 +407,7 @@ class _WelcomeFlowState extends State<WelcomeFlow>
                       ? SizedBox(
                           width: 22,
                           height: 22,
-                          child: CircularProgressIndicator(
+                          child: MoliSpinner(
                             strokeWidth: 2.4,
                             color: scheme.onPrimary,
                           ),

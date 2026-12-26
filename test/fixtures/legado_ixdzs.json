@@ -1,0 +1,62 @@
+[
+  {
+    "bookSourceGroup": "繁体",
+    "bookSourceName": "愛下電子書",
+    "bookSourceType": 0,
+    "bookSourceUrl": "https://ixdzs.tw",
+    "bookUrlPattern": "https://ixdzs\\.tw/read/\\d+/?",
+    "customButton": false,
+    "customOrder": 2,
+    "enabled": true,
+    "enabledCookieJar": true,
+    "enabledExplore": true,
+    "eventListener": false,
+    "exploreUrl": "[{\"title\": \"熱門總榜\", \"url\": \"https://ixdzs.tw/hot/?page={{page}}\"}, {\"title\": \"日榜\", \"url\": \"https://ixdzs.tw/hot/day/?page={{page}}\"}, {\"title\": \"月榜\", \"url\": \"https://ixdzs.tw/hot/month/?page={{page}}\"}, {\"title\": \"最近更新\", \"url\": \"https://ixdzs.tw/new/?page={{page}}\"}, {\"title\": \"全本完結\", \"url\": \"https://ixdzs.tw/end/?page={{page}}\"}, {\"title\": \"玄幻奇幻\", \"url\": \"https://ixdzs.tw/sort/1/index-0-0-0-{{page}}.html\"}, {\"title\": \"仙俠\", \"url\": \"https://ixdzs.tw/sort/2/index-0-0-0-{{page}}.html\"}, {\"title\": \"都市\", \"url\": \"https://ixdzs.tw/sort/3/index-0-0-0-{{page}}.html\"}, {\"title\": \"歷史\", \"url\": \"https://ixdzs.tw/sort/4/index-0-0-0-{{page}}.html\"}, {\"title\": \"遊戲\", \"url\": \"https://ixdzs.tw/sort/5/index-0-0-0-{{page}}.html\"}, {\"title\": \"科幻\", \"url\": \"https://ixdzs.tw/sort/6/index-0-0-0-{{page}}.html\"}, {\"title\": \"言情\", \"url\": \"https://ixdzs.tw/sort/7/index-0-0-0-{{page}}.html\"}, {\"title\": \"耽美\", \"url\": \"https://ixdzs.tw/sort/8/index-0-0-0-{{page}}.html\"}, {\"title\": \"古言\", \"url\": \"https://ixdzs.tw/sort/9/index-0-0-0-{{page}}.html\"}, {\"title\": \"武俠\", \"url\": \"https://ixdzs.tw/sort/10/index-0-0-0-{{page}}.html\"}, {\"title\": \"懸疑\", \"url\": \"https://ixdzs.tw/sort/12/index-0-0-0-{{page}}.html\"}, {\"title\": \"同人\", \"url\": \"https://ixdzs.tw/sort/18/index-0-0-0-{{page}}.html\"}]",
+    "header": "{\"User-Agent\": \"Mozilla/5.0 (Linux; Android 13; M2102J2SC) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36\", \"Accept-Language\": \"zh-TW,zh;q=0.9,en;q=0.8\"}",
+    "lastUpdateTime": 1797684734240,
+    "loginCheckJs": "(function(){\ntry{\nvar b=String(result.body()||'');\nif(b.length<3000 && b.indexOf('__cn_v')>=0 && b.indexOf('.toString(36)')>=0){\nvar m=b.match(/\\((\\d+)\\)\\.toString\\(36\\)\\s*\\+\\s*\"_\"\\s*\\+\\s*\\((\\d+)\\)\\.toString\\(36\\)/);\nif(m){\nvar v=(parseInt(m[1],10)).toString(36)+'_'+(parseInt(m[2],10)).toString(36);\ncookie.setCookie(baseUrl,'__cn_v='+v);\nresult=java.getStrResponse();\n}\n}\n}catch(e){}\nreturn result;\n})()",
+    "respondTime": 180000,
+    "ruleBookInfo": {
+      "author": "class.bauthor.0@text",
+      "coverUrl": "class.n-img@tag.img@src",
+      "intro": "id.intro@text",
+      "kind": "class.nsort@text",
+      "lastChapter": "<js>(function(){var m=String(result).match(/最新：\\s*<a[^>]*>([\\s\\S]*?)<\\/a>/);return m?m[1].trim():'';})()</js>",
+      "name": "tag.h1@text",
+      "wordCount": "class.nsize@text"
+    },
+    "ruleContent": {
+      "content": "class.page-content@tag.section@html"
+    },
+    "ruleExplore": {
+      "author": "class.bauthor@tag.a@text",
+      "bookList": "@css:ul.u-list li.burl",
+      "bookUrl": "class.bname@tag.a@href",
+      "coverUrl": "class.l-img@tag.img@src",
+      "intro": "class.l-p2@text",
+      "kind": "class.lz@text",
+      "lastChapter": "class.l-chapter@text",
+      "name": "class.bname@tag.a@text",
+      "wordCount": "class.size@text"
+    },
+    "ruleSearch": {
+      "author": "class.bauthor@tag.a@text",
+      "bookList": "@css:ul.u-list li.burl",
+      "bookUrl": "class.bname@tag.a@href",
+      "checkKeyWord": "斗破",
+      "coverUrl": "class.l-img@tag.img@src",
+      "intro": "class.l-p2@text",
+      "kind": "class.lz@text",
+      "lastChapter": "class.l-chapter@text",
+      "name": "class.bname@tag.a@text",
+      "wordCount": "class.size@text"
+    },
+    "ruleToc": {
+      "chapterList": "<js>(function(){\nvar base=String(baseUrl||'');\nvar m=base.match(/\\/read\\/(\\d+)/);\nvar bid=m?m[1]:'';\nif(!bid){var mm=String(result||'').match(/\\/read\\/(\\d+)\\//);if(mm)bid=mm[1];}\nif(!bid)return [];\nvar opt=JSON.stringify({method:'POST',body:'bid='+bid,headers:{'X-Requested-With':'XMLHttpRequest','Referer':base,'Content-Type':'application/x-www-form-urlencoded'}});\nvar h=java.ajax('https://ixdzs.tw/novel/html,'+opt);\nvar s=String(h||'');\nreturn s.match(/<a[^>]*href=\"[^\"]+\"[^>]*>[^<]*<\\/a>/g)||[];\n})()</js>",
+      "chapterName": "tag.a@text",
+      "chapterUrl": "tag.a@href"
+    },
+    "searchUrl": "https://ixdzs.tw/bsearch?q={{key}}&page={{page}}",
+    "weight": 0
+  }
+]

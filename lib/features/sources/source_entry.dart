@@ -3,6 +3,8 @@ import 'dart:convert';
 import 'package:file_selector/file_selector.dart';
 import 'package:flutter/material.dart';
 
+import '../../widgets/moli_spinner.dart';
+
 import '../../core/app_theme.dart';
 import '../../widgets/floating_button.dart';
 import '../../widgets/moli_page_route.dart';
@@ -303,9 +305,7 @@ class _BookSourceImportScreenState extends State<BookSourceImportScreen> {
                                 ? const SizedBox(
                                     width: 18,
                                     height: 18,
-                                    child: CircularProgressIndicator(
-                                      strokeWidth: 2,
-                                    ),
+                                    child: MoliSpinner(strokeWidth: 2),
                                   )
                                 : const Icon(Icons.link_rounded),
                             label: Text(_busy ? '正在导入…' : '从网络导入'),

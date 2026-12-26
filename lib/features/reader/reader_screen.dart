@@ -6,6 +6,9 @@ import 'dart:ui' as ui;
 import 'package:flutter/foundation.dart' show listEquals;
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
+
+import '../../widgets/moli_spinner.dart';
+
 import 'package:flutter/scheduler.dart' show SchedulerBinding, SchedulerPhase;
 import 'package:flutter/semantics.dart' show CustomSemanticsAction;
 import 'package:flutter/rendering.dart' show RenderRepaintBoundary;
@@ -50,6 +53,7 @@ import 'page_turn_intent.dart';
 import 'pagination.dart';
 import 'reader_menu_preferences.dart';
 import 'text_selection.dart';
+import 'tts_engine.dart';
 import 'tts_screen.dart';
 import '../../widgets/moli_page_route.dart';
 export 'reader_menu_preferences.dart';
@@ -866,8 +870,14 @@ class _ReaderScreenState extends State<ReaderScreen>
     final source = _previewBookSource;
     final service = SourceService.instanceFor(widget.repository);
     final bookUrl = widget.previewBookUrl ?? widget.book.sourcePath ?? '';
-    final info = widget.previewInfo ?? await service.bookInfo(source, bookUrl);
-    final toc = await service.chapters(source, info);
+    // The source TOC is cached persistently per (source, book), so reopening
+    // the preview reader reuses the chapter list instead of fetching the
+    // whole table of contents again.
+    final toc = await service.chaptersWithCache(
+      source,
+      bookUrl,
+      info: widget.previewInfo,
+    );
     _previewToc = toc;
     return <ChapterMeta>[
       for (var i = 0; i < toc.length; i++)
@@ -917,6 +927,8 @@ class _ReaderScreenState extends State<ReaderScreen>
       _previewBookSource,
       bookUrl: widget.previewBookUrl ?? widget.book.sourcePath ?? '',
       locator: row.locator!,
+      bookName: widget.book.title,
+      chapterTitle: row.title,
     );
   }
 
@@ -8609,8 +8621,39 @@ class _ReaderScreenState extends State<ReaderScreen>
           repository: widget.repository,
           book: widget.book,
           chapterIndex: _chapterIndex,
+          chapterSource: _buildTtsChapterSource(),
         ),
       ),
+    );
+  }
+
+  /// Reader-local chapter lookup for TTS: online preview books have no
+  /// chapter rows in the local tables, and the chapter already on screen is
+  /// handed over as parsed blocks so playback starts at once instead of
+  /// waiting for a repository read or a source fetch.
+  TtsChapterSource _buildTtsChapterSource() {
+    final chapters = List<ChapterMeta>.unmodifiable(_metas);
+    final currentIndex = _chapterIndex;
+    final currentBlocks = List<ContentBlock>.unmodifiable(_blocks);
+    return TtsChapterSource(
+      chapters: chapters,
+      load: (meta) async {
+        if (meta.index == currentIndex && currentBlocks.isNotEmpty) {
+          return LoadedChapterContent(
+            blocks: currentBlocks,
+            assets: const {},
+            fixedLayout: _fixedLayout,
+          );
+        }
+        final row = await _chapterRowFor(meta.index);
+        if (row == null) {
+          return const LoadedChapterContent(
+            blocks: <ContentBlock>[],
+            assets: {},
+          );
+        }
+        return _loadChapterFor(row);
+      },
     );
   }
 
@@ -9626,7 +9669,7 @@ class _ReaderScreenState extends State<ReaderScreen>
                           final Widget base = !ready
                               ? (_showLoadingSpinner
                                     ? Center(
-                                        child: _ReaderPageRefreshIndicator(
+                                        child: ReaderPageRefreshIndicator(
                                           palette: palette,
                                         ),
                                       )
@@ -10384,7 +10427,7 @@ class _ReaderScreenState extends State<ReaderScreen>
                       child: SizedBox(
                         width: 22,
                         height: 22,
-                        child: CircularProgressIndicator(
+                        child: MoliSpinner(
                           strokeWidth: 1.8,
                           color: palette.secondary,
                         ),
@@ -10396,7 +10439,7 @@ class _ReaderScreenState extends State<ReaderScreen>
                 Positioned.fill(
                   child: IgnorePointer(
                     child: Center(
-                      child: _ReaderPageRefreshIndicator(
+                      child: ReaderPageRefreshIndicator(
                         key: const ValueKey('reader-page-refreshing'),
                         palette: palette,
                       ),
@@ -14386,22 +14429,21 @@ class _SelectionToolbar extends StatelessWidget {
 
 /// Rotating refresh icon shown in the reading page while a refresh or a
 /// slow initial chapter load is in flight.
-class _ReaderPageRefreshIndicator extends StatefulWidget {
-  const _ReaderPageRefreshIndicator({super.key, required this.palette});
+class ReaderPageRefreshIndicator extends StatefulWidget {
+  const ReaderPageRefreshIndicator({super.key, required this.palette});
 
   final ReadingPalette palette;
 
   @override
-  State<_ReaderPageRefreshIndicator> createState() =>
-      _ReaderPageRefreshIndicatorState();
+  State<ReaderPageRefreshIndicator> createState() =>
+      ReaderPageRefreshIndicatorState();
 }
 
-class _ReaderPageRefreshIndicatorState
-    extends State<_ReaderPageRefreshIndicator>
+class ReaderPageRefreshIndicatorState extends State<ReaderPageRefreshIndicator>
     with SingleTickerProviderStateMixin {
   late final AnimationController _controller = AnimationController(
     vsync: this,
-    duration: const Duration(milliseconds: 850),
+    duration: moliSpinnerPeriod,
   )..repeat();
 
   @override
@@ -14431,14 +14473,16 @@ class _ReaderPageRefreshIndicatorState
             width: 52,
             height: 52,
             child: Center(
-              child: RotationTransition(
-                key: const ValueKey('reader-refresh-spinner'),
-                turns: _controller,
-                child: Icon(
-                  Icons.refresh_rounded,
-                  key: const ValueKey('reader-refresh-icon'),
-                  size: 22,
-                  color: palette.accent,
+              child: RepaintBoundary(
+                child: RotationTransition(
+                  key: const ValueKey('reader-refresh-spinner'),
+                  turns: _controller,
+                  child: Icon(
+                    Icons.refresh_rounded,
+                    key: const ValueKey('reader-refresh-icon'),
+                    size: 22,
+                    color: palette.accent,
+                  ),
                 ),
               ),
             ),

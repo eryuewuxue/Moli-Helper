@@ -175,11 +175,40 @@ void main() {
       expect(outerFetches, 2);
     });
 
+    test('volatile signing fields replay by position', () async {
+      final cache = JsAjaxCache();
+      var stamps = 0;
+      Future<String> action() async {
+        stamps++;
+        final request = JsAjaxRequest(
+          url: 'https://example.com/signed',
+          method: 'POST',
+          body: 'ts=100$stamps',
+          headers: <String, String>{'x-sign': 'sign-$stamps'},
+        );
+        return cache.lookup(request).body;
+      }
+
+      final result = await runWithAjaxReplay(
+        action,
+        cache: cache,
+        fetcher: (r) async =>
+            JsAjaxResponse(url: r.url, statusCode: 200, body: 'ok:${r.body}'),
+      );
+      expect(result, 'ok:ts=1001');
+      expect(stamps, 2);
+    });
+
     test('fetch cap throws StateError', () async {
       final cache = JsAjaxCache();
-      var n = 0;
-      Future<String> action() async =>
-          cache.lookup(JsAjaxRequest(url: 'https://example.com/${n++}')).body;
+      Future<String> action() async {
+        // Every pass needs one more request than the previous one; the
+        // transcript keeps growing until the fetch cap stops it.
+        for (var i = 0; ; i++) {
+          cache.lookup(JsAjaxRequest(url: 'https://example.com/$i'));
+        }
+      }
+
       await expectLater(
         runWithAjaxReplay(
           action,

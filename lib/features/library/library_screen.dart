@@ -2,6 +2,9 @@ import 'dart:async';
 import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
+
+import '../../widgets/moli_spinner.dart';
+
 import 'package:flutter/services.dart';
 import 'package:provider/provider.dart';
 
@@ -2045,7 +2048,7 @@ class _EmptyText extends StatelessWidget {
                   ? SizedBox(
                       width: 16,
                       height: 16,
-                      child: CircularProgressIndicator(
+                      child: MoliSpinner(
                         strokeWidth: 1.8,
                         color: scheme.onPrimary,
                       ),
@@ -2223,7 +2226,7 @@ class _LoadingView extends StatelessWidget {
             SizedBox(
               width: 18,
               height: 18,
-              child: CircularProgressIndicator(
+              child: MoliSpinner(
                 strokeWidth: 1.6,
                 color: scheme.onSurface.withValues(alpha: 0.7),
               ),

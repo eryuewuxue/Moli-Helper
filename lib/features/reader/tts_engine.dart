@@ -180,6 +180,19 @@ String ttsErrorText(Object error) {
   return value.isEmpty ? '朗读暂时不可用' : value;
 }
 
+/// Chapter lookup handed to [TtsReadingController.start] by the reader.
+///
+/// Online preview books are not on the shelf, so their chapters live in the
+/// reader's source TOC instead of the local chapter tables; and whichever
+/// book is being read already holds the current chapter's parsed blocks, so
+/// TTS can start speaking without another repository read or source fetch.
+class TtsChapterSource {
+  const TtsChapterSource({required this.chapters, required this.load});
+
+  final List<ChapterMeta> chapters;
+  final Future<LoadedChapterContent> Function(ChapterMeta meta) load;
+}
+
 /// One app-wide playback controller. It lives above routes, so a chapter keeps
 /// reading after the TTS page (or the whole screen) goes away, and advances to
 /// the next chapter while the app is in the background.
@@ -210,6 +223,7 @@ class TtsReadingController extends ChangeNotifier {
   final SystemTtsBridge _bridge;
   LibraryRepository? _repository;
   Book? _book;
+  TtsChapterSource? _chapterSource;
   List<ChapterMeta> _chapters = const [];
   List<String> _chunks = const [];
   int _chapterPosition = 0;
@@ -298,6 +312,7 @@ class TtsReadingController extends ChangeNotifier {
     required LibraryRepository repository,
     required Book book,
     required int chapterIndex,
+    TtsChapterSource? chapterSource,
   }) async {
     if (_disposed) return;
     // Tapping the floating tag again while this book is active only returns to
@@ -312,6 +327,11 @@ class TtsReadingController extends ChangeNotifier {
     _pollingEpoch = null;
     _repository = repository;
     _book = book;
+    // Keep a preview/reader chapter source when the same book is re-opened
+    // without one (mini player), otherwise adopt the caller's source.
+    if (!isSameBook || chapterSource != null) {
+      _chapterSource = chapterSource;
+    }
     _advancing = false;
     _chunks = const [];
     _chunkIndex = 0;
@@ -333,9 +353,18 @@ class TtsReadingController extends ChangeNotifier {
       // The voice picker intentionally exposes only the system default.
       voiceName = '';
       unawaited(repository.setSetting('tts_voice_v1', ''));
-      final metas = await repository.getChapterMetas(book.id);
+      final source = _chapterSource;
+      final metas =
+          source?.chapters ?? await repository.getChapterMetas(book.id);
       if (!_isCurrent(epoch)) return;
       _chapters = metas;
+      if (metas.isEmpty) {
+        loading = false;
+        state = 'error';
+        error = '本书没有可朗读的章节';
+        notifyListeners();
+        return;
+      }
       final requestedPosition = metas.indexWhere(
         (meta) => meta.index == chapterIndex,
       );
@@ -354,6 +383,7 @@ class TtsReadingController extends ChangeNotifier {
     if (_disposed) return;
     final repository = _repository;
     final book = _book;
+    final chapterSource = _chapterSource;
     if (repository == null ||
         book == null ||
         position < 0 ||
@@ -372,14 +402,22 @@ class TtsReadingController extends ChangeNotifier {
       List<String> spoken = const [];
       while (cursor >= 0 && cursor < _chapters.length) {
         final meta = _chapters[cursor];
-        final chapter = await repository.getChapter(book.id, meta.index);
-        if (!_isCurrent(epoch)) return;
-        if (chapter == null) {
-          cursor++;
-          continue;
+        final LoadedChapterContent loaded;
+        if (chapterSource != null) {
+          // Preview source chapters / reader preloaded chapter: no local
+          // chapter row exists, read straight through the supplied source.
+          loaded = await chapterSource.load(meta);
+          if (!_isCurrent(epoch)) return;
+        } else {
+          final chapter = await repository.getChapter(book.id, meta.index);
+          if (!_isCurrent(epoch)) return;
+          if (chapter == null) {
+            cursor++;
+            continue;
+          }
+          loaded = await repository.loadChapterContent(book, chapter);
+          if (!_isCurrent(epoch)) return;
         }
-        final loaded = await repository.loadChapterContent(book, chapter);
-        if (!_isCurrent(epoch)) return;
         final text = loaded.blocks
             .where((block) => block.type != BlockType.divider)
             .map((block) => block.text.trim())

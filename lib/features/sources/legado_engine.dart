@@ -1564,9 +1564,19 @@ class LegadoEngine {
   /// final response URL, not necessarily the original request URL.
   SourceBookInfo _evaluateBookInfo(String body, String bookUrl) {
     dynamic data = body;
+    final bookBinding = <String, dynamic>{
+      'bookUrl': bookUrl,
+      'tocUrl': '',
+      'name': '',
+      'author': '',
+    };
     final initRule = source.rule('bookInfo', 'init');
     if (initRule.trim().isNotEmpty) {
-      final v = evaluate(initRule, result: body);
+      final v = evaluate(
+        initRule,
+        result: body,
+        extra: <String, dynamic>{'book': bookBinding},
+      );
       if (v is String) {
         final t = v.trim();
         if (t.startsWith('{') || t.startsWith('[')) {
@@ -1585,8 +1595,11 @@ class LegadoEngine {
         data = v;
       }
     }
-    String f(String name) =>
-        evalString(source.rule('bookInfo', name), result: data);
+    String f(String name) => evalString(
+      source.rule('bookInfo', name),
+      result: data,
+      extra: <String, dynamic>{'book': bookBinding},
+    );
     final tocRaw = f('tocUrl');
     return SourceBookInfo(
       bookUrl: bookUrl,
@@ -1756,12 +1769,29 @@ class LegadoEngine {
   /// like Legado's BookContent, and illustrations are decoded against their
   /// own response URL before joining. Pagination is bounded and cycles stop
   /// without dropping pages already read.
-  Future<String> chapterContent(String locator) {
+  Future<String> chapterContent(
+    String locator, {
+    String? bookUrl,
+    String? bookName,
+    String? chapterTitle,
+  }) {
     return _withBudget(() async {
       final initialSpec = parseUrlSpec(locator);
       if (initialSpec.url.isEmpty) throw SourceRuleException('章节地址为空');
       final visited = <String>{};
       final pages = <String>[];
+      final ruleExtra = <String, dynamic>{
+        'book': <String, dynamic>{
+          'bookUrl': bookUrl ?? '',
+          'tocUrl': '',
+          'name': bookName ?? '',
+        },
+        'chapter': <String, dynamic>{
+          'url': locator.trim(),
+          'title': chapterTitle ?? '',
+        },
+        if (chapterTitle != null) 'title': chapterTitle,
+      };
 
       Future<_FetchedPage?> readPage(String rawUrl) async {
         final page = await _fetchPageWithHeaders(rawUrl);
@@ -1773,7 +1803,10 @@ class LegadoEngine {
         final imageBase = isHttp
             ? pageUri
             : (Uri.tryParse(source.bookSourceUrl) ?? pageUri);
-        final rawHtml = _extractChapterHtml(page.response.body);
+        final rawHtml = _extractChapterHtml(
+          page.response.body,
+          extra: ruleExtra,
+        );
         final html = inlineChapterImages
             ? await inlineLegadoChapterImages(
                 rawHtml,
@@ -1842,23 +1875,26 @@ class LegadoEngine {
     return _FetchedPage(response, request.headers);
   }
 
-  String _extractChapterHtml(String responseBody) {
+  String _extractChapterHtml(
+    String responseBody, {
+    Map<String, dynamic>? extra,
+  }) {
     final rule = source.rule('content', 'content');
     if (!rule.contains('hexToStr')) {
-      return evalString(rule, result: responseBody);
+      return evalString(rule, result: responseBody, extra: extra);
     }
     // 有的源（如连尚读书）正文接口把「hex 文本」换成了同字节的 base64 文本，
     // 规则里的 hexToStr 仍按旧约定解码，于是整条规则空转。先用原样正文试一次，
     // 空或失败再把响应字节 hex 化后重试，规则本身不用改。
     String html;
     try {
-      html = evalString(rule, result: responseBody);
+      html = evalString(rule, result: responseBody, extra: extra);
     } on LegadoJsException {
       html = '';
     }
     if (html.trim().isEmpty) {
       try {
-        html = evalString(rule, result: _hexOfUtf8(responseBody));
+        html = evalString(rule, result: _hexOfUtf8(responseBody), extra: extra);
       } on LegadoJsException catch (e) {
         if (e.message.contains('RSA ')) {
           throw SourceRuleException('这一章需要登录或购买后才能阅读，暂时无法获取正文');

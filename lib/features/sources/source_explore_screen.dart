@@ -1,6 +1,9 @@
 import 'dart:async';
 
 import 'package:flutter/material.dart';
+
+import '../../widgets/moli_spinner.dart';
+
 import 'package:provider/provider.dart';
 
 import '../../core/app_theme.dart';
@@ -1131,7 +1134,7 @@ class _SourceExploreScreenState extends State<SourceExploreScreen> {
           child: SizedBox(
             width: 18,
             height: 18,
-            child: CircularProgressIndicator(strokeWidth: 2),
+            child: MoliSpinner(strokeWidth: 2),
           ),
         ),
       );

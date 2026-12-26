@@ -4,6 +4,8 @@ import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
 
+import '../../widgets/moli_spinner.dart';
+
 import '../../core/app_theme.dart';
 import '../../data/library_repository.dart';
 import '../../widgets/book_cover.dart';
@@ -297,7 +299,7 @@ class _TtsMiniPlayerState extends State<TtsMiniPlayer> {
                     ? SizedBox(
                         width: 18,
                         height: 18,
-                        child: CircularProgressIndicator(
+                        child: MoliSpinner(
                           strokeWidth: 2.2,
                           color: scheme.onPrimary,
                         ),

@@ -4,6 +4,8 @@ import 'dart:typed_data';
 
 import 'package:crypto/crypto.dart';
 import 'package:drift/drift.dart' show Value;
+import 'package:html/dom.dart' as html_dom;
+import 'package:html/parser.dart' as html_parser;
 
 import '../../core/content_block.dart';
 import '../../data/database.dart';
@@ -87,6 +89,89 @@ class OnlineBookMeta {
 String onlineBookId(String sourceUrl, String bookUrl) {
   final digest = md5.convert(utf8.encode('$sourceUrl|$bookUrl')).toString();
   return 'online_$digest';
+}
+
+/// Legado `<useweb>`/`<usehtml>` intro rules return an HTML template (with
+/// inline `<style>`/markup). The detail page shows plain text, so reduce the
+/// rendered template to its readable text instead of leaking markup and CSS.
+String cleanSourceIntro(String intro) {
+  final text = intro.trim();
+  if (text.isEmpty) return intro;
+  final lower = text.toLowerCase();
+  if (!lower.startsWith('<useweb>') && !lower.startsWith('<usehtml>')) {
+    return intro;
+  }
+  try {
+    final fragment = html_parser.parseFragment(text);
+    for (final el in fragment.querySelectorAll('style,script')) {
+      el.remove();
+    }
+    const blockTags = <String>{
+      'p',
+      'div',
+      'li',
+      'h1',
+      'h2',
+      'h3',
+      'h4',
+      'h5',
+      'h6',
+      'tr',
+      'section',
+      'article',
+      'blockquote',
+    };
+    final out = StringBuffer();
+    var endsWithNewline = true;
+    void newline() {
+      if (!endsWithNewline) {
+        out.write('\n');
+        endsWithNewline = true;
+      }
+    }
+
+    void walk(html_dom.Node node) {
+      if (node is html_dom.Text) {
+        final data = node.data.replaceAll(RegExp(r'[ \t\r\n]+'), ' ');
+        if (data.trim().isEmpty && endsWithNewline) return;
+        out.write(data);
+        if (data.trim().isNotEmpty) endsWithNewline = false;
+        return;
+      }
+      if (node is! html_dom.Element) {
+        for (final child in node.nodes) {
+          walk(child);
+        }
+        return;
+      }
+      final tag = node.localName?.toLowerCase() ?? '';
+      if (tag == 'br') {
+        out.write('\n');
+        endsWithNewline = true;
+        return;
+      }
+      final isBlock = blockTags.contains(tag);
+      if (isBlock) newline();
+      for (final child in node.nodes) {
+        walk(child);
+      }
+      if (isBlock) newline();
+    }
+
+    for (final node in fragment.nodes) {
+      walk(node);
+    }
+    final cleaned = out
+        .toString()
+        .split('\n')
+        .map((line) => line.replaceAll(RegExp(r'[ \t]+'), ' ').trim())
+        .where((line) => line.isNotEmpty)
+        .join('\n')
+        .trim();
+    return cleaned;
+  } catch (_) {
+    return text;
+  }
 }
 
 int parseChineseCount(String text) {
@@ -217,18 +302,141 @@ class SourceService {
     Map<String, String> loginInfo = const <String, String>{},
   }) => engineFor(source).runLoginAction(action, loginInfo: loginInfo);
 
-  Future<SourceBookInfo> bookInfo(BookSource source, String bookUrl) => _join(
-    'bookInfo|${source.key}|$bookUrl',
-    () => engineFor(source).bookInfo(bookUrl),
-  );
+  Future<SourceBookInfo> bookInfo(BookSource source, String bookUrl) async {
+    final info = await _join(
+      'bookInfo|${source.key}|$bookUrl',
+      () => engineFor(source).bookInfo(bookUrl),
+    );
+    final cleaned = cleanSourceIntro(info.intro);
+    if (cleaned == info.intro) return info;
+    return SourceBookInfo(
+      bookUrl: info.bookUrl,
+      tocUrl: info.tocUrl,
+      name: info.name,
+      author: info.author,
+      coverUrl: info.coverUrl,
+      intro: cleaned,
+      kind: info.kind,
+      lastChapter: info.lastChapter,
+      wordCount: info.wordCount,
+    );
+  }
 
   Future<List<SourceChapterItem>> chapters(
     BookSource source,
     SourceBookInfo info,
-  ) => _join(
-    'chapters|${source.key}|${info.bookUrl}|${info.tocUrl}',
-    () => engineFor(source).chapters(info),
-  );
+  ) => _join('chapters|${source.key}|${info.bookUrl}|${info.tocUrl}', () async {
+    final toc = await engineFor(source).chapters(info);
+    if (toc.isNotEmpty) {
+      await _storeCachedChapters(source, info.bookUrl, toc);
+    }
+    return toc;
+  });
+
+  // ------------------------------------------------------------- toc cache
+
+  /// Persistent online TOC cache keyed by source + book URL (app_settings,
+  /// no schema migration). The preview reader and the detail page's 目录 used
+  /// to refetch `bookInfo` + the full chapter list every time the book was
+  /// reopened; with this cache only the first open pays for the network.
+  static String tocCacheKey(String sourceUrl, String bookUrl) =>
+      'source_toc_v1:$sourceUrl\n$bookUrl';
+
+  final Map<String, List<SourceChapterItem>> _tocMemory =
+      <String, List<SourceChapterItem>>{};
+
+  Future<List<SourceChapterItem>?> cachedChapters(
+    BookSource source,
+    String bookUrl,
+  ) async {
+    if (bookUrl.trim().isEmpty) return null;
+    final key = tocCacheKey(source.bookSourceUrl, bookUrl.trim());
+    final memory = _tocMemory[key];
+    if (memory != null) return memory;
+    try {
+      final parsed = _decodeCachedToc(await repository.getSetting(key));
+      if (parsed == null || parsed.isEmpty) return null;
+      _tocMemory[key] = parsed;
+      return parsed;
+    } catch (_) {
+      // A corrupt cache row must behave like a cache miss.
+      return null;
+    }
+  }
+
+  /// Chapter list preferring the cached TOC for [bookUrl], falling back to
+  /// `bookInfo` + `chapters`. Pass [forceRefresh] to bypass the cache.
+  Future<List<SourceChapterItem>> chaptersWithCache(
+    BookSource source,
+    String bookUrl, {
+    SourceBookInfo? info,
+    bool forceRefresh = false,
+  }) async {
+    final requestedUrl = bookUrl.trim();
+    if (!forceRefresh) {
+      final cached = await cachedChapters(source, requestedUrl);
+      if (cached != null && cached.isNotEmpty) return cached;
+    }
+    final resolved = info ?? await bookInfo(source, requestedUrl);
+    final toc = await chapters(source, resolved);
+    if (toc.isNotEmpty &&
+        requestedUrl.isNotEmpty &&
+        requestedUrl != resolved.bookUrl) {
+      await _storeCachedChapters(source, requestedUrl, toc);
+    }
+    return toc;
+  }
+
+  Future<void> _storeCachedChapters(
+    BookSource source,
+    String bookUrl,
+    List<SourceChapterItem> toc,
+  ) async {
+    final url = bookUrl.trim();
+    if (toc.isEmpty || url.isEmpty) return;
+    final key = tocCacheKey(source.bookSourceUrl, url);
+    _tocMemory[key] = toc;
+    try {
+      await repository.setSetting(key, _encodeCachedToc(toc));
+    } catch (_) {
+      // Cache persistence is best-effort; the chapter list is still returned.
+    }
+  }
+
+  static String _encodeCachedToc(List<SourceChapterItem> toc) => jsonEncode([
+    for (final chapter in toc)
+      [
+        chapter.title,
+        chapter.locator,
+        chapter.updateTime,
+        chapter.isVolume ? 1 : 0,
+      ],
+  ]);
+
+  static List<SourceChapterItem>? _decodeCachedToc(String? raw) {
+    if (raw == null || raw.trim().isEmpty) return null;
+    try {
+      final data = jsonDecode(raw);
+      if (data is! List) return null;
+      final items = <SourceChapterItem>[];
+      for (final row in data) {
+        if (row is! List || row.length < 2) continue;
+        items.add(
+          SourceChapterItem(
+            title: row[0]?.toString() ?? '',
+            locator: row[1]?.toString() ?? '',
+            updateTime: row.length > 2 ? (row[2]?.toString() ?? '') : '',
+            isVolume:
+                row.length > 3 &&
+                (row[3] == 1 || row[3] == true || row[3] == '1'),
+          ),
+        );
+      }
+      return items;
+    } catch (_) {
+      return null;
+    }
+  }
 
   // ------------------------------------------------------------- shelf ops
 
@@ -255,6 +463,10 @@ class SourceService {
     if (toc.isEmpty) {
       throw SourceRuleException('这个书源没有返回目录，暂时无法加入书架');
     }
+    await _storeCachedChapters(source, item.bookUrl, toc);
+    if (info.bookUrl != item.bookUrl) {
+      await _storeCachedChapters(source, info.bookUrl, toc);
+    }
     final now = DateTime.now().millisecondsSinceEpoch;
     final title = info.name.trim().isEmpty ? item.title : info.name.trim();
     final author = info.author.trim().isEmpty
@@ -267,7 +479,9 @@ class SourceService {
       sourceName: source.bookSourceName,
       kind: info.kind.trim().isEmpty ? item.kind : info.kind.trim(),
       lastChapter: info.lastChapter,
-      intro: info.intro.trim().isEmpty ? item.intro : info.intro.trim(),
+      intro: cleanSourceIntro(
+        info.intro.trim().isEmpty ? item.intro : info.intro.trim(),
+      ),
       coverUrl: info.coverUrl.trim().isEmpty
           ? item.coverUrl
           : info.coverUrl.trim(),
@@ -418,7 +632,13 @@ class SourceService {
     if (locator == null || locator.isEmpty) {
       throw SourceRuleException('章节地址缺失');
     }
-    return _loadChapterFromSource(source, meta.bookUrl, locator);
+    return _loadChapterFromSource(
+      source,
+      meta.bookUrl,
+      locator,
+      bookName: book.title,
+      chapterTitle: chapter.title,
+    );
   }
 
   /// Loads one online chapter straight from its source for the detail page's
@@ -428,19 +648,34 @@ class SourceService {
     BookSource source, {
     required String bookUrl,
     required String locator,
+    String? bookName,
+    String? chapterTitle,
   }) {
     if (locator.trim().isEmpty) {
       throw SourceRuleException('章节地址缺失');
     }
-    return _loadChapterFromSource(source, bookUrl, locator);
+    return _loadChapterFromSource(
+      source,
+      bookUrl,
+      locator,
+      bookName: bookName,
+      chapterTitle: chapterTitle,
+    );
   }
 
   Future<LoadedChapterContent> _loadChapterFromSource(
     BookSource source,
     String bookUrl,
-    String locator,
-  ) async {
-    final html = await engineFor(source).chapterContent(locator);
+    String locator, {
+    String? bookName,
+    String? chapterTitle,
+  }) async {
+    final html = await engineFor(source).chapterContent(
+      locator,
+      bookUrl: bookUrl,
+      bookName: bookName,
+      chapterTitle: chapterTitle,
+    );
     if (html.trim().isEmpty) {
       throw SourceRuleException('这一章没有取到正文，请稍后点刷新重试');
     }

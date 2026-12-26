@@ -11,6 +11,7 @@ import 'package:drift/native.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:moli_reader/widgets/moli_spinner.dart';
 import 'package:moli_reader/core/app_theme.dart';
 import 'package:moli_reader/core/duration_format.dart';
 import 'package:moli_reader/core/moli_date.dart';
@@ -552,7 +553,7 @@ void main() {
       final handle = tester.ensureSemantics();
       final pending = _PendingStatsRepo(db);
       await pumpStats(tester, repository: pending);
-      expect(find.byType(CircularProgressIndicator), findsNothing);
+      expect(find.byType(MoliSpinner), findsNothing);
       expect(find.text('0分钟'), findsNothing);
       expect(find.bySemanticsLabel('正在读取阅读统计'), findsOneWidget);
       pending.complete();

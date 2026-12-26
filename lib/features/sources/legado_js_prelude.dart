@@ -613,6 +613,27 @@ java.hexEncodeToString = function (text) {
   if (text === undefined || text === null) return null;
   return __moliBytesToHex(__moliUtf8Encode(String(text)));
 };
+// Legado JsExtensions.encodeURI: URLEncoder.encode(str, "UTF-8"),
+// i.e. unreserved set `A-Za-z0-9-._*`, space -> '+', everything else
+// percent-encoded with uppercase UTF-8 bytes.
+java.encodeURI = function (str, enc) {
+  if (str === undefined || str === null) return '';
+  var bytes = __moliUtf8Encode(String(str));
+  var out = '';
+  for (var i = 0; i < bytes.length; i++) {
+    var b = bytes[i] & 0xff;
+    if ((b >= 0x30 && b <= 0x39) || (b >= 0x41 && b <= 0x5a) ||
+        (b >= 0x61 && b <= 0x7a) || b === 0x2d || b === 0x2e ||
+        b === 0x5f || b === 0x2a) {
+      out += String.fromCharCode(b);
+    } else if (b === 0x20) {
+      out += '+';
+    } else {
+      out += '%' + (b < 16 ? '0' : '') + b.toString(16).toUpperCase();
+    }
+  }
+  return out;
+};
 java.md5Encode = function (s) {
   try {
     var hex = __moliBytesToHex(__moliUtf8Encode(String(s === undefined || s === null ? '' : s)));

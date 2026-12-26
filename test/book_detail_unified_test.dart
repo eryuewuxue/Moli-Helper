@@ -4,6 +4,7 @@ import 'package:drift/drift.dart' show Value;
 import 'package:drift/native.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:moli_reader/widgets/moli_spinner.dart';
 import 'package:moli_reader/core/app_theme.dart';
 import 'package:moli_reader/data/database.dart';
 import 'package:moli_reader/data/library_repository.dart';
@@ -64,6 +65,7 @@ void main() {
     Size size = const Size(390, 844),
     double textScale = 1,
     Future<String> Function(BookSource, SourceBookItem)? onAddToShelf,
+    OnlineTocLoader? tocLoader,
   }) async {
     tester.view.physicalSize = size;
     tester.view.devicePixelRatio = 1;
@@ -81,6 +83,7 @@ void main() {
               onlineInfoLoader: loadInfo,
               onlineCoverLoader: (_, _) async => null,
               onlineAddToShelfLoader: onAddToShelf,
+              onlineTocLoader: tocLoader,
             ),
           ),
         ),
@@ -401,4 +404,82 @@ void main() {
       expect(tester.takeException(), isNull);
     },
   );
+
+  testWidgets('online detail loading spinner repaints in its own layer', (
+    tester,
+  ) async {
+    final pending = Completer<SourceBookInfo>();
+    await pumpOnline(tester, loadInfo: (_, _) => pending.future);
+
+    final spinner = find.byType(MoliSpinner);
+    expect(spinner, findsOneWidget);
+    // The ticking spinner must be isolated in a tiny RepaintBoundary; sharing
+    // the scrollable body's layer re-recorded the whole detail page every
+    // frame while the source details loaded (scroll stutter).
+    final nearestBoundary = find
+        .ancestor(of: spinner, matching: find.byType(RepaintBoundary))
+        .first;
+    final size = tester.getSize(nearestBoundary);
+    expect(size.width, lessThanOrEqualTo(48));
+    expect(size.height, lessThanOrEqualTo(48));
+
+    pending.complete(
+      const SourceBookInfo(
+        bookUrl: '/book/1',
+        tocUrl: '/toc/1',
+        name: '完整详情里的书名',
+        author: '完整作者',
+        intro: '这是从书源取回的完整简介。',
+      ),
+    );
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 50));
+    expect(find.byType(MoliSpinner), findsNothing);
+    expect(find.text('这是从书源取回的完整简介。'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('online toc drawer opens at once and shows reader loading dot', (
+    tester,
+  ) async {
+    final toc = Completer<List<SourceChapterItem>>();
+    await pumpOnline(
+      tester,
+      loadInfo: (_, _) async => const SourceBookInfo(
+        bookUrl: '/book/1',
+        tocUrl: '/toc/1',
+        name: '搜索结果里的书名',
+        author: '快照作者',
+        intro: '快照简介已经可以阅读。',
+      ),
+      tocLoader: (_, _) => toc.future,
+    );
+
+    await tester.tap(find.byKey(const ValueKey('detail-toc-button')));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 350));
+
+    // The drawer is on screen before the source TOC has arrived and shows
+    // the same rotating reader refresh indicator as a slow 正文 load.
+    expect(find.byKey(const ValueKey('online-toc-sheet')), findsOneWidget);
+    expect(find.byKey(const ValueKey('online-toc-loading')), findsOneWidget);
+    final loading = find.descendant(
+      of: find.byKey(const ValueKey('online-toc-loading')),
+      matching: find.byKey(const ValueKey('reader-refresh-spinner')),
+    );
+    expect(loading, findsOneWidget);
+    expect(find.text('共 2 章'), findsNothing);
+
+    toc.complete(const [
+      SourceChapterItem(title: '第一章 开始', locator: '/read/1'),
+      SourceChapterItem(title: '第二章 继续', locator: '/read/2'),
+    ]);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 50));
+    expect(find.byKey(const ValueKey('online-toc-loading')), findsNothing);
+    expect(find.text('共 2 章'), findsOneWidget);
+    expect(find.text('第一章 开始'), findsOneWidget);
+    expect(find.text('第二章 继续'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
 }

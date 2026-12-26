@@ -2,6 +2,8 @@ import 'dart:typed_data' show Uint8List;
 
 import 'package:flutter/material.dart';
 
+import '../../widgets/moli_spinner.dart';
+
 import '../../core/app_theme.dart';
 import '../../core/highlight_colors.dart';
 import '../../core/moli_date.dart';
@@ -407,7 +409,7 @@ class _HighlightsScreenState extends State<HighlightsScreen> {
         ? Center(
             child: Semantics(
               label: '正在加载划线与笔记',
-              child: ExcludeSemantics(child: CircularProgressIndicator()),
+              child: ExcludeSemantics(child: MoliSpinner()),
             ),
           )
         : _loadError != null
