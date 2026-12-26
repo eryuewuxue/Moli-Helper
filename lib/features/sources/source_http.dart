@@ -32,6 +32,9 @@ class SourceHttpResult {
     this.bytes,
     this.contentType,
     this.headers = const <String, String>{},
+    this.headerValues = const <String, List<String>>{},
+    this.reasonPhrase = '',
+    this.elapsedMilliseconds = 0,
   });
 
   /// The final URL after following redirects.
@@ -44,6 +47,30 @@ class SourceHttpResult {
   /// Final-hop response headers, lower-cased names, multi-values
   /// joined with `, ` (exposed to source JS as StrResponse.headers).
   final Map<String, String> headers;
+
+  /// Final-hop response headers with every value preserved. Unlike [headers],
+  /// this can represent repeated `set-cookie` / `link` fields faithfully.
+  final Map<String, List<String>> headerValues;
+
+  /// HTTP reason phrase from the final status line (may be empty for HTTP/2).
+  final String reasonPhrase;
+
+  /// Wall time for this complete request, including redirect hops and body read.
+  final int elapsedMilliseconds;
+
+  /// Alias for [bytes], the raw final-hop entity bytes before decoding.
+  Uint8List? get rawBytes => bytes;
+
+  /// Lower-case hexadecimal representation of [bytes], independent of [body].
+  String get hexBody {
+    final data = bytes;
+    if (data == null) return '';
+    final out = StringBuffer();
+    for (final byte in data) {
+      out.write(byte.toRadixString(16).padLeft(2, '0'));
+    }
+    return out.toString();
+  }
 
   bool get isOk => statusCode >= 200 && statusCode < 300;
 }
@@ -131,31 +158,187 @@ class SourceHttp {
     return left;
   }
 
-  static String _decode(List<int> bytes, String? contentType) {
-    var charset = '';
-    if (contentType != null) {
-      final m = RegExp(
-        "charset\\s*=\\s*[\"']?([\\w-]+)",
-        caseSensitive: false,
-      ).firstMatch(contentType);
-      charset = (m?.group(1) ?? '').toLowerCase();
+  static final RegExp _charsetParameter = RegExp(
+    "charset\\s*=\\s*[\"']?\\s*([a-zA-Z0-9._:-]+)",
+    caseSensitive: false,
+  );
+
+  static final RegExp _xmlDeclaredCharset = RegExp(
+    "<\\?xml\\b[^>]*?encoding\\s*=\\s*[\"']\\s*([a-zA-Z0-9._:-]+)",
+    caseSensitive: false,
+    dotAll: true,
+  );
+
+  static final RegExp _metaDeclaredCharset = RegExp(
+    "<meta\\b[^>]*?charset\\s*=\\s*[\"']?\\s*([a-zA-Z0-9._:-]+)",
+    caseSensitive: false,
+    dotAll: true,
+  );
+
+  /// Maps common IANA and legacy labels to the codecs implemented by
+  /// `dart:convert` plus `fast_gbk`. Big5/Shift_JIS etc. deliberately stay
+  /// unresolved instead of being passed to the wrong decoder.
+  static String _canonicalCharset(String? label) {
+    var value = (label ?? '').trim().toLowerCase();
+    if (value.length >= 2 &&
+        ((value.startsWith('"') && value.endsWith('"')) ||
+            (value.startsWith("'") && value.endsWith("'")))) {
+      value = value.substring(1, value.length - 1).trim();
     }
-    if (charset.contains('gbk') ||
-        charset.contains('gb2312') ||
-        charset.contains('gb18030')) {
-      try {
-        return gbk.decode(bytes);
-      } catch (_) {}
+    switch (value) {
+      case 'utf8':
+      case 'utf-8':
+      case 'utf_8':
+        return 'utf-8';
+      case 'gbk':
+      case 'x-gbk':
+      case 'gb2312':
+      case 'gb_2312-80':
+      case 'gb18030':
+      case 'gbk18030':
+      case 'cp936':
+      case 'ms936':
+      case 'windows-936':
+        // fast_gbk covers the GBK repertoire; GB18030-only four-byte
+        // sequences are not representable and will take the fallback path.
+        return 'gbk';
+      case 'latin1':
+      case 'latin-1':
+      case 'iso-8859-1':
+      case 'iso8859-1':
+      case 'iso_8859-1':
+        return 'latin1';
+      case 'ascii':
+      case 'us-ascii':
+      case 'ansi_x3.4-1968':
+        return 'ascii';
+      case 'utf-16':
+      case 'utf16':
+        return 'utf-16';
+      case 'utf-16le':
+      case 'utf16le':
+        return 'utf-16le';
+      case 'utf-16be':
+      case 'utf16be':
+        return 'utf-16be';
+      default:
+        return '';
     }
+  }
+
+  static String? _bomCharset(List<int> bytes) {
+    if (bytes.length >= 3 &&
+        bytes[0] == 0xef &&
+        bytes[1] == 0xbb &&
+        bytes[2] == 0xbf) {
+      return 'utf-8';
+    }
+    if (bytes.length >= 2 && bytes[0] == 0xff && bytes[1] == 0xfe) {
+      return 'utf-16le';
+    }
+    if (bytes.length >= 2 && bytes[0] == 0xfe && bytes[1] == 0xff) {
+      return 'utf-16be';
+    }
+    return null;
+  }
+
+  /// Finds a charset in an XML prolog or HTML meta tag near the start of the
+  /// document. Only ASCII-compatible leading bytes are needed for attribute
+  /// names; character-set names themselves are ASCII, hence latin1 is a safe
+  /// byte-preserving view even for a GBK or UTF-16 (BOM) document.
+  static String _sniffHeaderCharset(List<int> bytes) {
+    final end = bytes.length < 8192 ? bytes.length : 8192;
+    final head = latin1.decode(bytes.sublist(0, end));
+    final xml = _xmlDeclaredCharset.firstMatch(head);
+    final meta = _metaDeclaredCharset.firstMatch(head);
+    if (xml != null && meta != null) {
+      return xml.start <= meta.start ? xml.group(1) ?? '' : meta.group(1) ?? '';
+    }
+    return xml?.group(1) ?? meta?.group(1) ?? '';
+  }
+
+  static String _decodeUtf16(
+    List<int> bytes, {
+    required bool littleEndian,
+    required bool hasBom,
+  }) {
+    var offset = hasBom ? 2 : 0;
+    final units = <int>[];
+    while (offset + 1 < bytes.length) {
+      final a = bytes[offset];
+      final b = bytes[offset + 1];
+      units.add(littleEndian ? a | (b << 8) : (a << 8) | b);
+      offset += 2;
+    }
+    return String.fromCharCodes(units);
+  }
+
+  static String? _tryDecode(List<int> bytes, String charset) {
     try {
-      return utf8.decode(bytes);
-    } catch (_) {
-      try {
-        return gbk.decode(bytes);
-      } catch (_) {
-        return utf8.decode(bytes, allowMalformed: true);
+      switch (charset) {
+        case 'utf-8':
+          var start = 0;
+          if (bytes.length >= 3 &&
+              bytes[0] == 0xef &&
+              bytes[1] == 0xbb &&
+              bytes[2] == 0xbf) {
+            start = 3;
+          }
+          return utf8.decode(bytes.sublist(start));
+        case 'gbk':
+          return gbk.decode(bytes);
+        case 'latin1':
+          return latin1.decode(bytes);
+        case 'ascii':
+          try {
+            return ascii.decode(bytes);
+          } on FormatException {
+            return null;
+          }
+        case 'utf-16le':
+          final bom = bytes.length >= 2 && bytes[0] == 0xff && bytes[1] == 0xfe;
+          return _decodeUtf16(bytes, littleEndian: true, hasBom: bom);
+        case 'utf-16be':
+          final bom = bytes.length >= 2 && bytes[0] == 0xfe && bytes[1] == 0xff;
+          return _decodeUtf16(bytes, littleEndian: false, hasBom: bom);
+        case 'utf-16':
+          if (bytes.length >= 2 && bytes[0] == 0xff && bytes[1] == 0xfe) {
+            return _decodeUtf16(bytes, littleEndian: true, hasBom: true);
+          }
+          if (bytes.length >= 2 && bytes[0] == 0xfe && bytes[1] == 0xff) {
+            return _decodeUtf16(bytes, littleEndian: false, hasBom: true);
+          }
+          return _decodeUtf16(bytes, littleEndian: false, hasBom: false);
       }
+    } catch (_) {
+      return null;
     }
+    return null;
+  }
+
+  /// Decodes a response body. Order: byte-order mark, `Content-Type` charset,
+  /// XML prolog / HTML meta charset, then strict UTF-8 → GBK → lossy UTF-8.
+  static String _decode(List<int> bytes, String? contentType) {
+    final headerLabel = contentType == null
+        ? ''
+        : _charsetParameter.firstMatch(contentType)?.group(1) ?? '';
+    var canonical = _bomCharset(bytes);
+    if (canonical == null && headerLabel.isNotEmpty) {
+      canonical = _canonicalCharset(headerLabel);
+    }
+    if (canonical == null || canonical.isEmpty) {
+      final sniffed = _sniffHeaderCharset(bytes);
+      if (sniffed.isNotEmpty) canonical = _canonicalCharset(sniffed);
+    }
+    if (canonical != null && canonical.isNotEmpty) {
+      final decoded = _tryDecode(bytes, canonical);
+      if (decoded != null) return decoded;
+    }
+    final utf = _tryDecode(bytes, 'utf-8');
+    if (utf != null) return utf;
+    final gb = _tryDecode(bytes, 'gbk');
+    if (gb != null) return gb;
+    return utf8.decode(bytes, allowMalformed: true);
   }
 
   /// Reads a response body against one fixed deadline and a hard byte cap.
@@ -209,12 +392,20 @@ class SourceHttp {
   ///
   /// [timeout] is the total budget for DNS, connect, TLS, redirects and reading
   /// the whole body. [maxBytes] bounds the decoded body of every response hop.
+  ///
+  /// [charset] controls the byte encoding of a textual request body (and is
+  /// used by [encodeUrlQuery]/[encodeForm] for URL/form parameters). It never
+  /// forces the response decoder: response encoding comes from the server
+  /// headers and the BOM/meta sniff in [_decode]. A non-null [responseType]
+  /// (the Legado URL-option `type`) exposes the raw bytes as lowercase hex in
+  /// [SourceHttpResult.body], matching `AnalyzeUrl.getStrResponseAwait`.
   static Future<SourceHttpResult> request(
     String url, {
     String method = 'GET',
     String? body,
     Map<String, String> headers = const <String, String>{},
     String? charset,
+    String? responseType,
     Duration timeout = const Duration(seconds: 25),
     int maxBytes = defaultMaxResponseBytes,
     bool allowErrorStatus = false,
@@ -254,6 +445,12 @@ class SourceHttp {
           }
           h[key] = value;
         });
+        if (encodedBody != null &&
+            !h.keys.any((key) => key.toLowerCase() == 'content-type')) {
+          // OkHttp's postForm default. Structured JSON/XML bodies set their
+          // own content type in the URL option parser.
+          h['Content-Type'] = 'application/x-www-form-urlencoded';
+        }
         final jarCookie = useCookieJar ? cookieJar.headerFor(currentUri) : '';
         final cookieParts = <String>[
           if (explicitCookie != null && explicitCookie!.trim().isNotEmpty)
@@ -333,10 +530,16 @@ class SourceHttp {
           throw SourceHttpException('书源接口返回 $status');
         }
         final contentType = res.headers.value(HttpHeaders.contentTypeHeader);
-        final text = _decode(bytes, contentType);
+        final hex = responseType != null;
+        final text = hex
+            ? SourceHttp.hexEncode(bytes)
+            : _decode(bytes, contentType);
         final responseHeaders = <String, String>{};
+        final responseHeaderValues = <String, List<String>>{};
         res.headers.forEach((name, values) {
+          final lower = name.toLowerCase();
           responseHeaders[name.toLowerCase()] = values.join(', ');
+          responseHeaderValues[lower] = List<String>.unmodifiable(values);
         });
         return SourceHttpResult(
           url: currentUri.toString(),
@@ -345,6 +548,9 @@ class SourceHttp {
           bytes: bytes,
           contentType: contentType,
           headers: responseHeaders,
+          headerValues: responseHeaderValues,
+          reasonPhrase: res.reasonPhrase,
+          elapsedMilliseconds: watch.elapsedMilliseconds,
         );
       }
     } on SourceHttpException {
@@ -364,15 +570,215 @@ class SourceHttp {
     }
   }
 
-  static List<int> _encodeBody(String body, String? charset) {
-    final cs = (charset ?? '').toLowerCase();
-    if (cs.contains('gbk') || cs.contains('gb2312')) {
-      try {
-        return gbk.encode(body);
-      } catch (_) {}
+  /// Lower-case hexadecimal used by Legado's `type` URL option.
+  static String hexEncode(List<int> bytes) {
+    final out = StringBuffer();
+    for (final byte in bytes) {
+      out.write(byte.toRadixString(16).padLeft(2, '0'));
     }
-    return utf8.encode(body);
+    return out.toString();
   }
+
+  static List<int>? _encodedBytes(String value, String? charset) {
+    final canonical = _canonicalCharset(charset);
+    try {
+      switch (canonical) {
+        case 'gbk':
+          return gbk.encode(value);
+        case 'latin1':
+          return latin1.encode(value);
+        case 'ascii':
+          return ascii.encode(value);
+        case 'utf-16le':
+          return _utf16Units(value, littleEndian: true);
+        case 'utf-16be':
+        case 'utf-16':
+          return _utf16Units(value, littleEndian: false);
+        case 'utf-8':
+        default:
+          return null;
+      }
+    } catch (_) {
+      return null;
+    }
+  }
+
+  static List<int> _utf16Units(String value, {required bool littleEndian}) {
+    final out = <int>[];
+    for (final unit in value.codeUnits) {
+      if (littleEndian) {
+        out
+          ..add(unit & 0xff)
+          ..add((unit >> 8) & 0xff);
+      } else {
+        out
+          ..add((unit >> 8) & 0xff)
+          ..add(unit & 0xff);
+      }
+    }
+    return out;
+  }
+
+  static List<int> _encodeBody(String body, String? charset) =>
+      _encodedBytes(body, charset) ?? utf8.encode(body);
+
+  static bool _isUnreservedCodeUnit(int c) {
+    return (c >= 0x41 && c <= 0x5a) ||
+        (c >= 0x61 && c <= 0x7a) ||
+        (c >= 0x30 && c <= 0x39) ||
+        c == 0x2d || // -
+        c == 0x2e || // .
+        c == 0x5f || // _
+        c == 0x2a; // * (java.net.URLEncoder leaves '*' unescaped)
+  }
+
+  /// Percent-encodes one string with the legacy request charset. Unreserved
+  /// bytes are `A-Z a-z 0-9 - . _ *`; spaces become `+` for forms and `%20`
+  /// for URL queries. Unlike [Uri.encodeQueryComponent], non-UTF-8 bytes are
+  /// possible, which is required for GBK/GB2312 CGI parameters.
+  static String _percentEncode(
+    String value,
+    String? charset, {
+    required bool isQuery,
+  }) {
+    final raw = _encodedBytes(value, charset) ?? utf8.encode(value);
+    final out = StringBuffer();
+    for (final byte in raw) {
+      if (_isUnreservedCodeUnit(byte)) {
+        out.writeCharCode(byte);
+      } else if (byte == 0x20 && !isQuery) {
+        out.write('+');
+      } else {
+        out
+          ..write('%')
+          ..write(byte.toRadixString(16).padLeft(2, '0').toUpperCase());
+      }
+    }
+    return out.toString();
+  }
+
+  static bool _looksEncoded(String value) {
+    for (var i = 0; i < value.length; i++) {
+      final c = value.codeUnitAt(i);
+      if (c == 0x25) {
+        if (i + 2 >= value.length) return false;
+        final hex = value.substring(i + 1, i + 3);
+        if (!RegExp(r'^[0-9a-fA-F]{2}$').hasMatch(hex)) return false;
+        i += 2;
+        continue;
+      }
+      if (c > 0x7e || c <= 0x20) return false;
+      if ('#<>"{}|\\^`'.contains(value[i])) return false;
+      if (c == 0x5b || c == 0x5d) return false; // [ ]
+    }
+    return true;
+  }
+
+  static bool _looksEncodedQuery(String query) {
+    if (!_looksEncoded(query)) return false;
+    // '?' and ':' are legal raw query characters; the general test already
+    // permits ASCII printable characters except those canonicalization escapes.
+    return true;
+  }
+
+  static bool _looksEncodedFormField(String value) {
+    if (value.isEmpty) return true;
+    // '+' is an encoded space in a form field; '&' and '=' have already been
+    // split away by [_encodeParams].
+    for (var i = 0; i < value.length; i++) {
+      final c = value.codeUnitAt(i);
+      if (c == 0x25) {
+        if (i + 2 >= value.length) return false;
+        if (!RegExp(r'^[0-9a-fA-F]{2}$')
+            .hasMatch(value.substring(i + 1, i + 3))) {
+          return false;
+        }
+        i += 2;
+        continue;
+      }
+      if (c > 0x7e || c <= 0x20) return false;
+      if ('&=%#<>"{}|\\^`'.contains(value[i])) return false;
+    }
+    return true;
+  }
+
+  static String _encodeParams(
+    String params,
+    String? charset, {
+    required bool isQuery,
+  }) {
+    if (params.isEmpty) return '';
+    final cs = (charset ?? '').trim().toLowerCase();
+    final isEscape = cs == 'escape';
+    final label = cs.isEmpty ? null : cs;
+    final canonical = isEscape
+        ? ''
+        : label == null
+        ? 'utf-8'
+        : _canonicalCharset(label);
+    final selected = canonical.isEmpty ? 'utf-8' : canonical;
+    final checkEncoded = cs.isEmpty;
+    // AnalyzeUrl only takes the whole-query fast path when its charset is
+    // non-null. "escape" deliberately maps to a null charset and encodes each
+    // field separately (leaving key/value separators intact).
+    if (isQuery && !isEscape && _looksEncodedQuery(params)) return params;
+    final out = <String>[];
+    for (final pair in params.split('&')) {
+      final eq = pair.indexOf('=');
+      final key = eq < 0 ? pair : pair.substring(0, eq);
+      final value = eq < 0 ? null : pair.substring(eq + 1);
+      String encodeField(String field) {
+        if (checkEncoded && _looksEncodedFormField(field)) return field;
+        if (isEscape) return _escapeEncode(field);
+        return _percentEncode(field, selected, isQuery: isQuery);
+      }
+
+      final encodedKey = encodeField(key);
+      out.add(value == null ? encodedKey : '$encodedKey=${encodeField(value)}');
+    }
+    return out.join('&');
+  }
+
+  static String _escapeEncode(String value) {
+    final out = StringBuffer();
+    const safe = "@*_+-./";
+    // EncoderUtils.escape is JavaScript escape(): work on UTF-16 code units,
+    // so astral characters become a surrogate pair of %uXXXX escapes.
+    for (final unit in value.codeUnits) {
+      if (unit < 0x80 &&
+          ((unit >= 0x30 && unit <= 0x39) ||
+              (unit >= 0x41 && unit <= 0x5a) ||
+              (unit >= 0x61 && unit <= 0x7a) ||
+              safe.contains(String.fromCharCode(unit)))) {
+        out.writeCharCode(unit);
+      } else if (unit < 0x100) {
+        out.write('%${unit.toRadixString(16).padLeft(2, '0').toUpperCase()}');
+      } else {
+        out.write('%u${unit.toRadixString(16).padLeft(4, '0').toUpperCase()}');
+      }
+    }
+    return out.toString();
+  }
+
+  /// Legado `AnalyzeUrl` charset-aware GET/HEAD query encoding: a URL that is
+  /// already percent-encoded is left untouched; otherwise raw non-ASCII or
+  /// reserved characters in the query are percent-encoded in [charset].
+  static String encodeUrlQuery(String url, String? charset) {
+    final hash = url.indexOf('#');
+    final body = hash < 0 ? url : url.substring(0, hash);
+    final fragment = hash < 0 ? '' : url.substring(hash);
+    final mark = body.indexOf('?');
+    if (mark < 0) return url;
+    final query = body.substring(mark + 1);
+    if (query.isEmpty) return url;
+    final encoded = _encodeParams(query, charset, isQuery: true);
+    return '${body.substring(0, mark)}?$encoded$fragment';
+  }
+
+  /// Encodes a form body (`a=1&b=空格`) using [charset]. Callers should only
+  /// use this for unstructured request bodies; JSON and XML are sent as-is.
+  static String encodeForm(String body, String? charset) =>
+      _encodeParams(body, charset, isQuery: false);
 
   static Future<SourceHttpResult> get(
     String url, {

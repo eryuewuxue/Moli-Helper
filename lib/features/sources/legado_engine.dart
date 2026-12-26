@@ -1,11 +1,16 @@
 import 'dart:convert';
+import 'dart:math' show min;
 
 import 'book_source.dart';
+import 'explore_url_parser.dart';
+import 'legado_chapter_images.dart';
 import 'legado_js.dart';
 import 'legado_js_bridge.dart';
 import 'legado_rule_parser.dart';
+import 'legado_url_spec.dart';
 
 export 'legado_rule_parser.dart' show RuleElement;
+export 'legado_url_spec.dart' show SourceUrlSpec;
 import 'source_http.dart';
 import 'source_verification.dart';
 
@@ -15,27 +20,6 @@ class SourceRuleException implements Exception {
   final String message;
   @override
   String toString() => message;
-}
-
-/// Parsed Legado url,{json} request specification.
-class SourceUrlSpec {
-  SourceUrlSpec({
-    required this.url,
-    this.method = 'GET',
-    this.body,
-    this.headers = const <String, String>{},
-    this.charset,
-    this.optionsJson,
-  });
-
-  final String url;
-  final String method;
-  final String? body;
-  final Map<String, String> headers;
-  final String? charset;
-  final String? optionsJson;
-
-  String encode() => optionsJson == null ? url : '$url,$optionsJson';
 }
 
 class SourceBookItem {
@@ -141,6 +125,7 @@ class LegadoEngine {
     void Function(String value)? writeVariable,
     String? Function()? readLoginInfo,
     void Function(String value)? writeLoginInfo,
+    this.inlineChapterImages = true,
   }) : _readVariable = readVariable ?? (() => null),
        _writeVariable = writeVariable ?? ((_) {}),
        _readLoginInfo = readLoginInfo,
@@ -151,6 +136,11 @@ class LegadoEngine {
   final void Function(String value) _writeVariable;
   final String? Function()? _readLoginInfo;
   final void Function(String value)? _writeLoginInfo;
+
+  /// Decode chapter illustrations into data URIs so the existing offline HTML
+  /// importer stores them as reader assets. Can be turned off by callers that
+  /// only need raw chapter markup.
+  final bool inlineChapterImages;
 
   LegadoJs? _js;
 
@@ -218,71 +208,39 @@ class LegadoEngine {
 
   // --------------------------------------------------------------- URLs
 
-  String resolveUrl(String raw) {
-    final s = raw.trim();
-    if (s.isEmpty) return s;
-    if (s.startsWith('http://') || s.startsWith('https://')) return s;
-    final base = source.bookSourceUrl.trim();
-    if (s.startsWith('//')) {
-      final scheme = Uri.tryParse(base)?.scheme ?? 'https';
-      return '$scheme:$s';
+  String resolveUrl(String raw, {String? baseUrl}) =>
+      resolveLegadoUrl(raw, baseUrl ?? source.bookSourceUrl);
+
+  /// Resolves a rule value relative to an actual fetched page URL.
+  ///
+  /// Source-level URLs intentionally use [resolveLegadoUrl], which treats a
+  /// bare origin pasted as a source URL as a directory. A successfully fetched
+  /// page is different: `/detail/7` is a file, so `../toc/7` must resolve to
+  /// `/toc/7`. Appending a slash before resolving would incorrectly produce
+  /// `/detail/toc/7`.
+  String _resolvePageUrl(String raw, String baseUrl) {
+    final value = raw.trim();
+    if (value.isEmpty) return value;
+    final lower = value.toLowerCase();
+    if (lower.startsWith('http://') || lower.startsWith('https://')) {
+      return value;
     }
-    try {
-      final b = Uri.parse(base.endsWith('/') ? base : '$base/');
-      return b.resolve(s).toString();
-    } catch (_) {
-      return s;
+    final base = Uri.tryParse(baseUrl.trim());
+    if (base != null && base.hasScheme && base.host.isNotEmpty) {
+      try {
+        final resolved = base.resolve(value);
+        if ((resolved.scheme == 'http' || resolved.scheme == 'https') &&
+            resolved.host.isNotEmpty) {
+          return resolved.toString();
+        }
+      } catch (_) {}
     }
+    return resolveLegadoUrl(value, baseUrl);
   }
 
   /// Splits a Legado URL (url,{json options}) into a request spec.
-  SourceUrlSpec parseUrlSpec(String raw) {
-    final text = raw.trim();
-    if (text.isEmpty) return SourceUrlSpec(url: '');
-    var urlPart = text;
-    String? optionsJson;
-    var options = <String, dynamic>{};
-    var idx = text.lastIndexOf(',{');
-    while (idx >= 0) {
-      final candidate = text.substring(idx + 1);
-      try {
-        final decoded = jsonDecode(candidate);
-        if (decoded is Map) {
-          options = Map<String, dynamic>.from(decoded);
-          optionsJson = candidate;
-          urlPart = text.substring(0, idx).trim();
-          break;
-        }
-      } catch (_) {}
-      idx = text.lastIndexOf(',{', idx - 1);
-    }
-    final method = (options['method'] ?? 'GET').toString().toUpperCase();
-    final headers = <String, String>{};
-    final rawHeaders = options['headers'];
-    if (rawHeaders is Map) {
-      for (final e in rawHeaders.entries) {
-        headers[e.key.toString()] = e.value.toString();
-      }
-    }
-    final type = options['type']?.toString();
-    if (type != null &&
-        type.isNotEmpty &&
-        !headers.containsKey('Content-Type')) {
-      if (type == 'text/plain' || type == 'json' || type == 'form') {
-        headers['Content-Type'] = type == 'json'
-            ? 'application/json'
-            : 'text/plain';
-      }
-    }
-    return SourceUrlSpec(
-      url: resolveUrl(urlPart),
-      method: method,
-      body: options['body']?.toString(),
-      headers: headers,
-      charset: options['charset']?.toString(),
-      optionsJson: optionsJson,
-    );
-  }
+  SourceUrlSpec parseUrlSpec(String raw, {String? baseUrl}) =>
+      parseLegadoUrlSpec(raw, baseUrl: baseUrl ?? source.bookSourceUrl);
 
   // ----------------------------------------------------------- rule values
 
@@ -309,13 +267,6 @@ class LegadoEngine {
     return value;
   }
 
-  static bool _isEmptyValue(dynamic v) {
-    if (v == null) return true;
-    if (v is String) return v.trim().isEmpty;
-    if (v is List) return v.isEmpty || v.every(_isEmptyValue);
-    return false;
-  }
-
   /// Evaluates a rule: connectors (`&&`/`||`/`%%`), JS (`@js:`/`<js>`,
   /// also chained after a selector rule), templates, JSONPath,
   /// Default/CSS/XPath/regex selector rules, `##` replace suffix, or a
@@ -333,7 +284,7 @@ class LegadoEngine {
       final bindings = <String, dynamic>{
         'baseUrl': _currentBaseUrl,
         ...?extra,
-        'result': _jsValue(result),
+        'result': _jsValue(result ?? extra?['result']),
       };
       return js.eval(text.substring(4).trim(), bindings: bindings);
     }
@@ -343,7 +294,7 @@ class LegadoEngine {
         final bindings = <String, dynamic>{
           'baseUrl': _currentBaseUrl,
           ...?extra,
-          'result': _jsValue(result),
+          'result': _jsValue(result ?? extra?['result']),
         };
         dynamic value = js.eval(text.substring(4, end), bindings: bindings);
         final suffix = text.substring(end + 5).trim();
@@ -365,7 +316,7 @@ class LegadoEngine {
       final bindings = <String, dynamic>{
         'baseUrl': _currentBaseUrl,
         ...?extra,
-        'result': _jsValue(left),
+        'result': _jsValue(left ?? extra?['result']),
       };
       return js.eval(text.substring(jsAt + 4).trim(), bindings: bindings);
     }
@@ -381,7 +332,7 @@ class LegadoEngine {
         final bindings = <String, dynamic>{
           'baseUrl': _currentBaseUrl,
           ...?extra,
-          'result': _jsValue(left),
+          'result': _jsValue(left ?? extra?['result']),
         };
         dynamic value = js.eval(
           text.substring(tagAt + 4, end),
@@ -395,52 +346,29 @@ class LegadoEngine {
       }
     }
 
-    // Connectors. Pure-regex rules keep their pattern intact.
-    if (!text.startsWith(':')) {
+    // Connectors. Pure-regex rules keep their pattern (including its
+    // `&&`-chained stages) intact.
+    if (_regexSpec(text) == null) {
       final split = LegadoRuleParser.splitConnectors(text);
       if (split != null) {
         final (op, parts) = split;
+        // `||` is a fallback chain: do not evaluate a later branch (which may
+        // be a JS/network rule) when an earlier branch already has a value.
+        if (op == '||') {
+          for (final part in parts) {
+            final value = evaluate(part, result: result, extra: extra);
+            if (!LegadoRuleParser.connectorValueIsEmpty(value)) return value;
+          }
+          return null;
+        }
         final values = [
           for (final part in parts)
             evaluate(part, result: result, extra: extra),
         ];
-        switch (op) {
-          case '||':
-            for (final v in values) {
-              if (!_isEmptyValue(v)) return v;
-            }
-            return null;
-          case '%%':
-            final lists = [
-              for (final v in values)
-                v is List ? v : (v == null ? const <dynamic>[] : [v]),
-            ];
-            final out = <dynamic>[];
-            final maxLen = lists.fold(0, (a, l) => l.length > a ? l.length : a);
-            for (var i = 0; i < maxLen; i++) {
-              for (final l in lists) {
-                if (i < l.length) out.add(l[i]);
-              }
-            }
-            return out;
-          default: // &&
-            // Single-value string parts concatenate as text
-            // (`name&&author`); multi-match parts concatenate lists.
-            if (values.every(
-              (v) => v is List && v.length <= 1 && v.every((e) => e is String),
-            )) {
-              return values
-                  .map((v) => (v as List).isEmpty ? '' : v.first as String)
-                  .join();
-            }
-            if (values.any((v) => v is List)) {
-              return <dynamic>[
-                for (final v in values)
-                  if (v is List) ...v else ?v,
-              ];
-            }
-            return values.map(stringify).join();
-        }
+        // `&&` keeps one value per line and `%%` interleaves by the first
+        // list; both must preserve every match rather than concatenating
+        // adjacent fields into a single unreadable string.
+        return LegadoRuleParser.combineConnectors(op, values);
       }
     }
 
@@ -461,22 +389,105 @@ class LegadoEngine {
     if (text.contains('{{')) {
       return _evaluateTemplate(text, result, extra);
     }
+    final regex = _regexSpec(text);
+    if (regex != null) return _regexValues(regex, result);
     final lower = text.toLowerCase();
-    if (lower.startsWith('@json:')) {
-      final all = jsonPathAll(
-        _maybeDecodeJson(result),
-        text.substring(6).trim(),
-      );
-      return all.isEmpty ? null : all.first;
+    final mode = LegadoRuleParser.detectRuleMode(text, content: result);
+    switch (mode) {
+      case LegadoRuleMode.jsonPath:
+        final path = lower.startsWith('@json:')
+            ? text.substring(6).trim()
+            : text;
+        final all = LegadoRuleParser.jsonPathAll(
+          _maybeDecodeJson(result),
+          path,
+        );
+        if (all.isNotEmpty) return all.first;
+        // With JSON content the helper auto-detects JSONPath even for a
+        // plain rule. Preserve the engine's legacy fallback when that
+        // implicit path selects nothing: JS/HTML selectors still evaluate
+        // normally, and an unrecognised plain string is a literal.
+        // Explicit JSONPath forms keep their null/empty missing semantics.
+        if (lower.startsWith('@json:') ||
+            text.startsWith(r'$') ||
+            text.startsWith('@')) {
+          return null;
+        }
+        if (LegadoRuleParser.isSelectorRule(text)) {
+          return LegadoRuleParser.evaluateAll(text, result);
+        }
+        return text;
+      case LegadoRuleMode.xpath:
+        return LegadoRuleParser.evaluateAll(text, result);
+      case LegadoRuleMode.jsoup:
+        // Default/Jsoup mode is only actionable for a selector or an
+        // explicit `@css:` rule. A plain non-selector string is a literal
+        // (e.g. a plain-text exploreUrl with no response content), as in
+        // the pre-parser engine -- do not turn it into an empty selection.
+        if (lower.startsWith('@css:') ||
+            LegadoRuleParser.isSelectorRule(text)) {
+          return LegadoRuleParser.evaluateAll(text, result);
+        }
+        return text;
+      case LegadoRuleMode.regex:
+        // Only an unprefixed `:pattern` reaches here; the capture-suffix
+        // form was handled by `_regexSpec` above.
+        return _regexValues((
+          pattern: text.substring(1).trim(),
+          index: null,
+        ), result);
     }
-    if (LegadoRuleParser.isSelectorRule(text)) {
-      return LegadoRuleParser.evaluateAll(text, result);
+  }
+
+  static final RegExp _trailingRegexGroup = RegExp(r'\$(\d{1,2})\s*$');
+
+  /// Splits the Legado regex field form into its pattern and optional `$n`
+  /// capture selector. `$0` is the whole match; without a selector a field
+  /// defaults to capture 1 (or the whole match when the pattern has no
+  /// groups). A trailing selector is a rule-level feature rather than part of
+  /// the regular expression itself.
+  ({String pattern, int? index})? _regexSpec(String rawRule) {
+    var text = rawRule.trim();
+    final capture = _trailingRegexGroup.firstMatch(text);
+    int? index;
+    if (capture != null) {
+      index = int.parse(capture.group(1)!);
+      text = text.substring(0, capture.start).trim();
     }
-    if (text.startsWith(r'$') || text.startsWith('@')) {
-      final all = jsonPathAll(_maybeDecodeJson(result), text);
-      return all.isEmpty ? null : all.first;
+    if (text.startsWith(':')) {
+      text = text.substring(1).trim();
+    } else if (index == null) {
+      return null;
     }
-    return text;
+    if (text.isEmpty) return null;
+    return (pattern: text, index: index);
+  }
+
+  String _regexValue(List<String> match, int index) {
+    if (index <= 0) return match.isEmpty ? '' : match[0];
+    if (index < match.length) return match[index];
+    return '';
+  }
+
+  /// `getElements`/list mode keeps all matches. Without an explicit `$n`,
+  /// each list item uses the captured groups (concatenated when a pattern has
+  /// several), preserving the historic Legado regex-list shape expected by
+  /// bookList rules. With `$n`, every match selects that same capture.
+  List<String> _regexValues(
+    ({String pattern, int? index}) spec,
+    dynamic result,
+  ) {
+    final matches = LegadoRuleParser.regexMatches(spec.pattern, result);
+    final index = spec.index;
+    return [
+      for (final match in matches)
+        if (index != null)
+          _regexValue(match, index)
+        else if (match.length <= 1)
+          match.first
+        else
+          match.skip(1).join(),
+    ];
   }
 
   /// Index of a top-level `##` replace suffix, or -1. `##` inside a
@@ -502,6 +513,22 @@ class LegadoEngine {
     dynamic result,
     Map<String, dynamic>? extra,
   }) {
+    final text = rawRule.trim();
+    final hashAt = _hashSuffixAt(text);
+    final regexBase = hashAt > 0 ? text.substring(0, hashAt) : text;
+    final regex = _regexSpec(regexBase);
+    if (regex != null &&
+        !regexBase.contains('{{') &&
+        !regexBase.contains('@js:') &&
+        !regexBase.contains('<js>')) {
+      final matches = LegadoRuleParser.regexMatches(regex.pattern, result);
+      if (matches.isEmpty) return '';
+      final first = matches.first;
+      final index = regex.index ?? (first.length > 1 ? 1 : 0);
+      var out = _regexValue(first, index);
+      if (hashAt > 0) out = _applyRegex(out, text.substring(hashAt));
+      return out.trim();
+    }
     final v = evaluate(rawRule, result: result, extra: extra);
     if (v == null) return '';
     if (v is List) {
@@ -524,16 +551,16 @@ class LegadoEngine {
     final text = rawRule.trim();
     // JSONPath list rules return every match, not just the first.
     final lower = text.toLowerCase();
-    final isJson =
-        lower.startsWith('@json:') ||
-        ((text.startsWith(r'$') || text.startsWith('@')) &&
-            !LegadoRuleParser.isSelectorRule(text));
-    if (isJson &&
+    final mode = LegadoRuleParser.detectRuleMode(text, content: result);
+    if (_regexSpec(text) == null &&
+        mode == LegadoRuleMode.jsonPath &&
         !text.contains('{{') &&
         !text.contains('##') &&
+        !text.contains('@js:') &&
+        !text.contains('<js>') &&
         LegadoRuleParser.splitConnectors(text) == null) {
       final path = lower.startsWith('@json:') ? text.substring(6).trim() : text;
-      return jsonPathAll(_maybeDecodeJson(result), path);
+      return LegadoRuleParser.jsonPathAll(_maybeDecodeJson(result), path);
     }
     var v = evaluate(rawRule, result: result, extra: extra);
     if (v is String) {
@@ -646,7 +673,7 @@ class LegadoEngine {
       final bindings = <String, dynamic>{
         'baseUrl': _currentBaseUrl,
         ...?extra,
-        'result': _jsValue(result),
+        'result': _jsValue(result ?? extra?['result']),
       };
       return stringify(js.eval(expr, bindings: bindings));
     } on NeedJsAjax {
@@ -657,20 +684,11 @@ class LegadoEngine {
   }
 
   String _applyRegex(String text, String rule) {
-    final parts = rule.split('##');
-    var out = text;
-    for (var i = 1; i + 1 < parts.length; i += 2) {
-      final pattern = parts[i];
-      if (pattern.isEmpty) continue;
-      final repl = parts[i + 1];
-      try {
-        out = out.replaceAll(
-          RegExp(pattern, dotAll: true, multiLine: true),
-          repl,
-        );
-      } catch (_) {}
-    }
-    return out;
+    // `##pattern##replacement[###]`: `$0..$n` capture references are expanded
+    // in the replacement, and the trailing `###` form keeps only the first
+    // match. Keeping this in the shared helper also gives malformed patterns
+    // the same literal fallback as Legado.
+    return LegadoRuleParser.applyReplacement(text, rule);
   }
 
   /// Applies ruleContent.replaceRegex (##pattern##replacement).
@@ -795,22 +813,26 @@ class LegadoEngine {
   }) async {
     var response = cacheRaw ? _ajaxCache.lookupOrNull(request) : null;
     if (response == null) {
+      final operationTimeout = _requestTimeout();
       final res = await SourceHttp.request(
         request.url,
         method: request.method,
         body: request.body,
         headers: request.headers,
         charset: request.charset,
-        timeout: _requestTimeout(),
+        responseType: request.responseType,
+        timeout: request.timeoutMs == null
+            ? operationTimeout
+            : Duration(
+                milliseconds: min(
+                  request.timeoutMs!,
+                  operationTimeout.inMilliseconds,
+                ),
+              ),
         allowErrorStatus: allowErrorStatus,
         useCookieJar: source.enabledCookieJar,
       );
-      response = JsAjaxResponse(
-        url: res.url,
-        statusCode: res.statusCode,
-        body: res.body,
-        headers: res.headers,
-      );
+      response = JsAjaxResponse.fromHttpResult(res);
       if (cacheRaw) _ajaxCache.storeFetched(request, response);
     }
     _currentBaseUrl = response.url;
@@ -837,13 +859,7 @@ class LegadoEngine {
       final value = js.eval(
         checkJs,
         bindings: {
-          'result': <String, dynamic>{
-            'body': response.body,
-            'url': response.url,
-            'code': response.statusCode,
-            'statusCode': response.statusCode,
-            'headers': response.headers,
-          },
+          'result': js.bindResponse(response),
           'baseUrl': response.url,
           'src': response.url,
         },
@@ -867,14 +883,31 @@ class LegadoEngine {
   Future<JsAjaxResponse> _fetchAjax(JsAjaxRequest request) =>
       _fetchWithLoginCheck(request, allowErrorStatus: true);
 
-  Future<String> _get(String url) async {
-    if (url.trim().isEmpty) throw SourceRuleException('书源规则缺少网址');
-    final response = await _fetchWithLoginCheck(
-      JsAjaxRequest(url: url, headers: source.header, kind: 'page'),
-      cacheRaw: true,
+  /// Builds one page request from every form of Legado URL using the same
+  /// options parser: search/discover, bookInfo, TOC and chapter addresses.
+  /// Per-request headers override source headers case-insensitively.
+  JsAjaxRequest _pageRequestFor(String rawUrl) {
+    if (rawUrl.trim().isEmpty) {
+      throw SourceRuleException('书源规则缺少网址');
+    }
+    final spec = parseUrlSpec(rawUrl);
+    if (spec.url.trim().isEmpty) {
+      throw SourceRuleException('书源规则缺少网址');
+    }
+    return JsAjaxRequest(
+      url: spec.url,
+      method: spec.method,
+      body: spec.body,
+      headers: _mergeRequestHeaders(source.header, spec.headers),
+      charset: spec.charset,
+      timeoutMs: spec.timeoutMs,
+      responseType: spec.responseType,
+      kind: 'page',
     );
-    return response.body;
   }
+
+  Future<JsAjaxResponse> _fetchPage(String rawUrl) =>
+      _fetchWithLoginCheck(_pageRequestFor(rawUrl), cacheRaw: true);
 
   // ------------------------------------------------------------- operations
 
@@ -933,9 +966,17 @@ class LegadoEngine {
   /// expression execute with jsLib, java.ajax, cookie and
   /// source.getLoginInfoMap available. Returns toast messages
   /// the script reported (java.longToast), newest last.
+  ///
+  /// With [throwOnError] true, a JS exception (including a missing
+  /// `login()` when [action] is empty) is rethrown instead of being
+  /// reported as a successful no-op. [bindings] adds per-action values
+  /// such as `result`, `book`, `chapter` or `isLongClick`; `loginInfo`
+  /// and `baseUrl` are always exposed as JS variables.
   Future<List<String>> runLoginAction(
     String action, {
     Map<String, String> loginInfo = const <String, String>{},
+    bool throwOnError = false,
+    Map<String, dynamic> bindings = const <String, dynamic>{},
   }) {
     return _withBudget(() async {
       _writeLoginInfo?.call(jsonEncode(loginInfo));
@@ -949,13 +990,29 @@ class LegadoEngine {
       if (act.isNotEmpty) {
         body.writeln(act.endsWith(';') ? act : '$act;');
       } else if (source.loginUrlIsScript) {
-        // Confirm-button semantics: run login() when defined.
-        body.writeln("if (typeof login === 'function') login();");
+        // Confirm-button semantics: an action-less login form confirms by
+        // calling login(). A script that does not define it must not look
+        // like a successful login to callers that opt into error reporting.
+        body.writeln(
+          "if (typeof login !== 'function') throw new Error('登录脚本未定义 login() 函数');"
+          ' login();',
+        );
       }
       if (body.toString().trim().isEmpty) {
         throw SourceRuleException('该书源没有可执行的登录脚本');
       }
-      js.eval(body.toString(), bindings: {'baseUrl': source.bookSourceUrl});
+      try {
+        js.eval(
+          body.toString(),
+          bindings: <String, dynamic>{
+            'baseUrl': source.bookSourceUrl,
+            ...bindings,
+            'loginInfo': loginInfo,
+          },
+        );
+      } on LegadoJsException {
+        if (throwOnError) rethrow;
+      }
       return List<String>.of(js.toastMessages);
     });
   }
@@ -970,12 +1027,48 @@ class LegadoEngine {
         extra: {'key': keyword, 'page': page},
       );
       if (rawUrl.isEmpty) throw SourceRuleException('搜索链接生成失败');
-      final body = await _get(resolveUrl(rawUrl));
-      return _parseBookList('search', body);
+      final fetched = await _fetchPage(rawUrl);
+      final finalUrl = fetched.url;
+      if (_searchMatchesBookUrlPattern(finalUrl)) {
+        final info = _evaluateBookInfo(fetched.body, finalUrl);
+        if (info.name.isEmpty) return const <SourceBookItem>[];
+        return <SourceBookItem>[
+          SourceBookItem(
+            sourceUrl: source.bookSourceUrl,
+            title: info.name,
+            author: info.author,
+            coverUrl: info.coverUrl,
+            intro: info.intro,
+            kind: info.kind,
+            lastChapter: info.lastChapter,
+            wordCount: info.wordCount,
+            bookUrl: info.bookUrl,
+          ),
+        ];
+      }
+      return _parseBookList('search', fetched.body, baseUrl: finalUrl);
     });
   }
 
-  List<SourceBookItem> _parseBookList(String group, String body) {
+  bool _searchMatchesBookUrlPattern(String finalUrl) {
+    // BookSource keeps the complete source map so unmodeled Legado fields
+    // survive import/export. bookUrlPattern is top-level in a source JSON.
+    final pattern = (source.raw['bookUrlPattern'] ?? '').toString().trim();
+    if (pattern.isEmpty) return false;
+    try {
+      return RegExp(pattern).hasMatch(finalUrl);
+    } on FormatException {
+      // A pattern unsupported by Dart's RegExp must not prevent the normal
+      // BookList search path from working.
+      return false;
+    }
+  }
+
+  List<SourceBookItem> _parseBookList(
+    String group,
+    String body, {
+    String? baseUrl,
+  }) {
     final listRule = source.rule(group, 'bookList');
     if (listRule.trim().isEmpty) return const <SourceBookItem>[];
     final list = evalList(listRule, result: body);
@@ -988,14 +1081,15 @@ class LegadoEngine {
           evalString(source.rule(group, name), result: item);
       final title = f('name');
       if (title.isEmpty) continue;
-      final bookUrl = resolveUrl(f('bookUrl'));
+      final base = baseUrl ?? source.bookSourceUrl;
+      final bookUrl = _resolvePageUrl(f('bookUrl'), base);
       if (bookUrl.isEmpty) continue;
       out.add(
         SourceBookItem(
           sourceUrl: source.bookSourceUrl,
           title: title,
           author: f('author'),
-          coverUrl: resolveUrl(f('coverUrl')),
+          coverUrl: _resolvePageUrl(f('coverUrl'), base),
           intro: f('intro'),
           kind: f('kind'),
           lastChapter: f('lastChapter'),
@@ -1011,83 +1105,34 @@ class LegadoEngine {
     return _withBudget(() async {
       final rule = source.exploreUrl;
       if (rule.trim().isEmpty) return const <SourceCategory>[];
-      dynamic value = evaluate(rule);
-      if (value is String) {
-        final t = value.trim();
-        if (t.startsWith('[')) {
-          try {
-            value = jsonDecode(t);
-          } catch (_) {}
-        }
+      final value = evaluate(rule);
+      try {
+        final kinds = parseExploreUrlValue(value);
+        final plainText = value is String && !value.trimLeft().startsWith('[');
+        return <SourceCategory>[
+          for (final kind in kinds)
+            // In the plain `title::url` format an entry without a URL is a
+            // malformed line, not a tappable category. JSON categories may
+            // deliberately omit the URL (group headings/selects), and keep
+            // the pre-parser behaviour.
+            if (!plainText || kind.url.trim().isNotEmpty)
+              SourceCategory(
+                title: kind.title,
+                url: kind.url,
+                type: kind.type,
+                chars: kind.chars,
+                defaultValue: kind.defaultValue,
+                action: kind.action,
+                flexGrow: kind.flexGrow,
+                flexBasisPercent: kind.flexBasisPercent,
+                wrapBefore: kind.wrapBefore,
+              ),
+        ];
+      } on FormatException {
+        // A source-authoring mistake in exploreUrl should leave discovery
+        // empty, not take down the whole source screen.
+        return const <SourceCategory>[];
       }
-      if (value is String) {
-        // Plain-text exploreUrl (no JS): one `title::url` kind
-        // per line, the original Legado format. No selects, so
-        // these render as the plain category rail.
-        final out = <SourceCategory>[];
-        for (final line in value.split('\n')) {
-          final t = line.trim();
-          final sep = t.indexOf('::');
-          if (sep <= 0) continue;
-          final title = t.substring(0, sep).trim();
-          final url = t.substring(sep + 2).trim();
-          if (title.isEmpty || url.isEmpty) continue;
-          out.add(SourceCategory(title: title, url: url));
-        }
-        return out;
-      }
-      if (value is! List) return const <SourceCategory>[];
-      final out = <SourceCategory>[];
-      for (final raw in value) {
-        if (raw is! Map) continue;
-        final m = Map<String, dynamic>.from(raw);
-        final title = (m['title'] ?? '').toString().trim();
-        if (title.isEmpty) continue;
-        var chars = <String>[];
-        final rawChars = m['chars'];
-        if (rawChars is List) {
-          chars = rawChars.map((e) => e.toString().trim()).toList();
-        } else if (rawChars is String && rawChars.trim().isNotEmpty) {
-          chars = rawChars
-              .split(RegExp(r'[\n,，]'))
-              .map((e) => e.trim())
-              .toList();
-        }
-        // Source order is the hierarchy; drop blanks/dupes so
-        // pill keys and the selected value stay unambiguous.
-        final seen = <String>{};
-        chars = chars
-            .where((e) => e.isNotEmpty && seen.add(e))
-            .toList(growable: false);
-        // Optional FlexChildStyle weight from the source file;
-        // values may arrive as numbers or numeric strings.
-        double? styleNum(String key) {
-          final style = m['style'];
-          if (style is! Map) return null;
-          final v = style[key];
-          if (v is num) return v.toDouble();
-          return double.tryParse((v ?? '').toString());
-        }
-
-        final style = m['style'];
-        out.add(
-          SourceCategory(
-            title: title,
-            url: (m['url'] ?? '').toString(),
-            type: (m['type'] ?? '').toString(),
-            chars: chars,
-            defaultValue: (m['default'] ?? '').toString(),
-            action: (m['action'] ?? '').toString(),
-            flexGrow: styleNum('layout_flexGrow'),
-            flexBasisPercent: styleNum('layout_flexBasisPercent'),
-            wrapBefore:
-                style is Map &&
-                (style['layout_wrapBefore'] == true ||
-                    style['layout_wrapBefore']?.toString() == 'true'),
-          ),
-        );
-      }
-      return out;
     });
   }
 
@@ -1135,153 +1180,358 @@ class LegadoEngine {
         raw = stringify(evaluate(raw, extra: {'page': page, 'key': key}))
             .trim();
       }
-      final url = resolveUrl(raw);
-      if (url.isEmpty) return const <SourceBookItem>[];
-      final body = await _get(url);
-      return _parseBookList('explore', body);
+      if (raw.isEmpty) return const <SourceBookItem>[];
+      final fetched = await _fetchPage(raw);
+      return _parseBookList('explore', fetched.body, baseUrl: fetched.url);
     });
   }
 
   Future<SourceBookInfo> bookInfo(String bookUrl) {
     return _withBudget(() async {
-      final body = await _get(bookUrl);
-      dynamic data = body;
-      final initRule = source.rule('bookInfo', 'init');
-      if (initRule.trim().isNotEmpty) {
-        final v = evaluate(initRule, result: body);
-        if (v is String) {
-          final t = v.trim();
-          if (t.startsWith('{') || t.startsWith('[')) {
-            try {
-              data = jsonDecode(t);
-            } catch (_) {
-              data = v;
-            }
-          } else if (t.isNotEmpty) {
+      final page = await _fetchPage(bookUrl);
+      return _evaluateBookInfo(page.body, page.url);
+    });
+  }
+
+  /// Evaluates bookInfo rules against an already fetched detail page. Search
+  /// uses this too when the redirect target matches [bookUrlPattern], without
+  /// fetching the same detail response twice. Relative fields belong to that
+  /// final response URL, not necessarily the original request URL.
+  SourceBookInfo _evaluateBookInfo(String body, String bookUrl) {
+    dynamic data = body;
+    final initRule = source.rule('bookInfo', 'init');
+    if (initRule.trim().isNotEmpty) {
+      final v = evaluate(initRule, result: body);
+      if (v is String) {
+        final t = v.trim();
+        if (t.startsWith('{') || t.startsWith('[')) {
+          try {
+            data = jsonDecode(t);
+          } catch (_) {
             data = v;
           }
-        } else if (v is List) {
-          // init selector narrowing the page to one element.
-          if (v.isNotEmpty) data = v.first;
-        } else if (v != null) {
+        } else if (t.isNotEmpty) {
           data = v;
         }
+      } else if (v is List) {
+        // init selector narrowing the page to one element.
+        if (v.isNotEmpty) data = v.first;
+      } else if (v != null) {
+        data = v;
       }
-      String f(String name) =>
-          evalString(source.rule('bookInfo', name), result: data);
-      final tocRaw = f('tocUrl');
-      return SourceBookInfo(
-        bookUrl: bookUrl,
-        tocUrl: resolveUrl(tocRaw.isEmpty ? bookUrl : tocRaw),
-        name: f('name'),
-        author: f('author'),
-        coverUrl: resolveUrl(f('coverUrl')),
-        intro: f('intro'),
-        kind: f('kind'),
-        lastChapter: f('lastChapter'),
-        wordCount: f('wordCount'),
-      );
-    });
+    }
+    String f(String name) =>
+        evalString(source.rule('bookInfo', name), result: data);
+    final tocRaw = f('tocUrl');
+    return SourceBookInfo(
+      bookUrl: bookUrl,
+      tocUrl: _resolvePageUrl(tocRaw.isEmpty ? bookUrl : tocRaw, bookUrl),
+      name: f('name'),
+      author: f('author'),
+      coverUrl: _resolvePageUrl(f('coverUrl'), bookUrl),
+      intro: f('intro'),
+      kind: f('kind'),
+      lastChapter: f('lastChapter'),
+      wordCount: f('wordCount'),
+    );
   }
 
   Future<List<SourceChapterItem>> chapters(SourceBookInfo info) {
     return _withBudget(() async {
-      final body = await _get(info.tocUrl);
-      final list = evalList(
-        source.rule('toc', 'chapterList'),
-        result: body,
-        extra: {
+      final out = <SourceChapterItem>[];
+      final visited = <String>{};
+      var requested = info.tocUrl;
+      for (var pageIndex = 0; pageIndex < _maxTocPages; pageIndex++) {
+        final page = await _fetchPage(requested);
+        final finalUrl = page.url;
+        if (!visited.add(_urlHistoryKey(finalUrl))) break;
+        final body = page.body;
+        final extra = <String, dynamic>{
           'book': <String, dynamic>{
             'tocUrl': info.tocUrl,
             'bookUrl': info.bookUrl,
           },
-        },
-      );
-      final out = <SourceChapterItem>[];
-      for (final raw in list) {
-        final dynamic item = raw is Map ? Map<String, dynamic>.from(raw) : raw;
-        final title = evalString(
-          source.rule('toc', 'chapterName'),
-          result: item,
+        };
+        final list = evalList(
+          source.rule('toc', 'chapterList'),
+          result: body,
+          extra: extra,
         );
-        final rawUrl = evalString(
-          source.rule('toc', 'chapterUrl'),
-          result: item,
-          extra: {
-            'book': <String, dynamic>{
-              'tocUrl': info.tocUrl,
-              'bookUrl': info.bookUrl,
-            },
-          },
-        );
-        if (rawUrl.isEmpty) continue;
-        final spec = parseUrlSpec(rawUrl);
-        if (spec.url.isEmpty) continue;
-        final updateRule = source.rule('toc', 'updateTime');
-        var updateTime = '';
-        if (updateRule.trim().isNotEmpty) {
-          updateTime = evalString(updateRule, result: item);
+        for (final raw in list) {
+          final dynamic item = raw is Map
+              ? Map<String, dynamic>.from(raw)
+              : raw;
+          final title = evalString(
+            source.rule('toc', 'chapterName'),
+            result: item,
+            extra: extra,
+          );
+          final rawUrl = evalString(
+            source.rule('toc', 'chapterUrl'),
+            result: item,
+            extra: extra,
+          );
+          if (rawUrl.isEmpty) continue;
+          final spec = parseUrlSpec(rawUrl, baseUrl: finalUrl);
+          if (spec.url.isEmpty) continue;
+          final updateRule = source.rule('toc', 'updateTime');
+          var updateTime = '';
+          if (updateRule.trim().isNotEmpty) {
+            updateTime = evalString(updateRule, result: item, extra: extra);
+          }
+          out.add(
+            SourceChapterItem(
+              title: title.isEmpty ? '第 ${out.length + 1} 章' : title,
+              locator: spec.encode(),
+              updateTime: updateTime,
+            ),
+          );
         }
-        out.add(
-          SourceChapterItem(
-            title: title.isEmpty ? '第 ${out.length + 1} 章' : title,
-            locator: spec.encode(),
-            updateTime: updateTime,
-          ),
+        if (pageIndex == _maxTocPages - 1) break;
+        final next = _nextPageUrls(
+          source.rule('toc', 'nextTocUrl'),
+          result: body,
+          extra: extra,
+          baseUrl: finalUrl,
         );
+        var advanced = false;
+        for (final candidate in next) {
+          if (candidate.trim().isEmpty) continue;
+          final key = _urlHistoryKey(candidate);
+          if (visited.contains(key)) continue;
+          requested = candidate;
+          advanced = true;
+          break;
+        }
+        if (!advanced) break;
       }
       return out;
     });
   }
 
+  /// Evaluates a next-page rule into resolved HTTP(S) URLs. Legado's list
+  /// rules may return a selector list or a JS/AJAX string containing one URL
+  /// per line. Also supports a single rule string returning multiple listed
+  /// links.
+  List<String> _nextPageUrls(
+    String rule, {
+    required dynamic result,
+    required Map<String, dynamic> extra,
+    required String baseUrl,
+  }) {
+    if (rule.trim().isEmpty) return const <String>[];
+    dynamic value = evaluate(rule, result: result, extra: extra);
+    if (value is String) {
+      final text = value.trim();
+      if (text.startsWith('[')) {
+        try {
+          final decoded = jsonDecode(text);
+          if (decoded is List) value = decoded;
+        } catch (_) {}
+      }
+    }
+    // Most sources expose a scalar string URL in `nextTocUrl` /
+    // `nextContentUrl` (`$.next` or a plain `href` selector). A JS/list rule
+    // can instead return several newline-separated candidates. Accept both
+    // shapes; dropping a scalar string here makes multi-page chapters silently
+    // return only their first page.
+    final entries = <dynamic>[
+      if (value is List) ...value else if (value != null) value,
+    ];
+    return entries
+        .expand<String>((entry) => stringify(entry).split('\n'))
+        .map((entry) => entry.trim())
+        .where((entry) => entry.isNotEmpty)
+        .map((entry) => _resolvePageUrl(entry, baseUrl))
+        .where((entry) {
+          final uri = Uri.tryParse(entry);
+          return uri != null &&
+              (uri.scheme == 'http' || uri.scheme == 'https') &&
+              uri.host.isNotEmpty;
+        })
+        .toList(growable: false);
+  }
+
+  String _urlHistoryKey(String url) {
+    final uri = Uri.tryParse(url);
+    if (uri == null) return url.trim();
+    return uri.removeFragment().toString();
+  }
+
   /// Fetches + decrypts one chapter body (HTML text, before block parsing).
+  ///
+  /// A content rule may split a chapter across pages with `nextContentUrl`.
+  /// Each page's extracted HTML is collected before the final replacement, just
+  /// like Legado's BookContent, and illustrations are decoded against their
+  /// own response URL before joining. Pagination is bounded and cycles stop
+  /// without dropping pages already read.
   Future<String> chapterContent(String locator) {
     return _withBudget(() async {
-      final spec = parseUrlSpec(locator);
-      if (spec.url.isEmpty) throw SourceRuleException('章节地址为空');
-      final headers = <String, String>{...source.header, ...spec.headers};
-      final res = await _fetchWithLoginCheck(
-        JsAjaxRequest(
-          url: spec.url,
-          method: spec.method,
-          body: spec.body,
-          headers: headers,
-          charset: spec.charset,
-          kind: 'page',
-        ),
-        cacheRaw: true,
-      );
-      final rule = source.rule('content', 'content');
-      String html;
-      if (rule.contains('hexToStr')) {
-        // 有的源（如连尚读书）正文接口把「hex 文本」换成了同字节的 base64 文本，
-        // 规则里的 hexToStr 仍按旧约定解码，于是整条规则空转。先用原样正文试一次，
-        // 空或失败再把响应字节 hex 化后重试，规则本身不用改。
-        try {
-          html = evalString(rule, result: res.body);
-        } on LegadoJsException {
-          html = '';
+      final initialSpec = parseUrlSpec(locator);
+      if (initialSpec.url.isEmpty) throw SourceRuleException('章节地址为空');
+      final visited = <String>{};
+      final pages = <String>[];
+
+      Future<_FetchedPage?> readPage(String rawUrl) async {
+        final page = await _fetchPageWithHeaders(rawUrl);
+        final finalUrl = page.response.url;
+        if (!visited.add(_urlHistoryKey(finalUrl))) return null;
+        final pageUri = Uri.tryParse(finalUrl);
+        if (pageUri == null ||
+            (pageUri.scheme != 'http' && pageUri.scheme != 'https')) {
+          return null;
         }
-        if (html.trim().isEmpty) {
-          try {
-            html = evalString(rule, result: _hexOfUtf8(res.body));
-          } on LegadoJsException catch (e) {
-            if (e.message.contains('RSA ')) {
-              throw SourceRuleException('这一章需要登录或购买后才能阅读，暂时无法获取正文');
-            }
-            rethrow;
+        final rawHtml = _extractChapterHtml(page.response.body);
+        final html = inlineChapterImages
+            ? await inlineLegadoChapterImages(
+                rawHtml,
+                pageUrl: pageUri,
+                baseHeaders: page.requestHeaders,
+                fetchImage: _fetchChapterImage,
+              )
+            : rawHtml;
+        pages.add(html);
+        return page;
+      }
+
+      // Legado: a single next link is followed repeatedly; several links on
+      // the first page are alternative page links and are each read once.
+      final first = await readPage(locator);
+      if (first != null &&
+          pages.length < _maxContentPages &&
+          source.rule('content', 'nextContentUrl').trim().isNotEmpty) {
+        final firstNext = _nextPageUrls(
+          source.rule('content', 'nextContentUrl'),
+          result: first.response.body,
+          extra: const <String, dynamic>{},
+          baseUrl: first.response.url,
+        );
+        if (firstNext.length == 1) {
+          var next = firstNext.first;
+          while (next.isNotEmpty && pages.length < _maxContentPages) {
+            if (visited.contains(_urlHistoryKey(next))) break;
+            final page = await readPage(next);
+            if (page == null) break;
+            final following = _nextPageUrls(
+              source.rule('content', 'nextContentUrl'),
+              result: page.response.body,
+              extra: const <String, dynamic>{},
+              baseUrl: page.response.url,
+            );
+            next = following.isEmpty ? '' : following.first;
+          }
+        } else if (firstNext.length > 1) {
+          for (final next in firstNext) {
+            if (pages.length >= _maxContentPages) break;
+            if (visited.contains(_urlHistoryKey(next))) continue;
+            await readPage(next);
           }
         }
-      } else {
-        html = evalString(rule, result: res.body);
       }
-      final text = applyReplaceRegex(html);
+
+      // Reference joins before applying content.replaceRegex, so multiline
+      // replacements can cross page boundaries.
+      final text = applyReplaceRegex(pages.join('\n'));
       if (text.trim().isEmpty) {
         throw SourceRuleException('这个书源没有返回正文，可能需要登录或购买该章节');
       }
       return text;
     });
   }
+
+  Future<_FetchedPage> _fetchPageWithHeaders(String rawUrl) async {
+    final request = _pageRequestFor(rawUrl);
+    final response = await _fetchWithLoginCheck(request, cacheRaw: true);
+    return _FetchedPage(response, request.headers);
+  }
+
+  String _extractChapterHtml(String responseBody) {
+    final rule = source.rule('content', 'content');
+    if (!rule.contains('hexToStr')) {
+      return evalString(rule, result: responseBody);
+    }
+    // 有的源（如连尚读书）正文接口把「hex 文本」换成了同字节的 base64 文本，
+    // 规则里的 hexToStr 仍按旧约定解码，于是整条规则空转。先用原样正文试一次，
+    // 空或失败再把响应字节 hex 化后重试，规则本身不用改。
+    String html;
+    try {
+      html = evalString(rule, result: responseBody);
+    } on LegadoJsException {
+      html = '';
+    }
+    if (html.trim().isEmpty) {
+      try {
+        html = evalString(rule, result: _hexOfUtf8(responseBody));
+      } on LegadoJsException catch (e) {
+        if (e.message.contains('RSA ')) {
+          throw SourceRuleException('这一章需要登录或购买后才能阅读，暂时无法获取正文');
+        }
+        rethrow;
+      }
+    }
+    return html;
+  }
+
+  /// One image is optional content: failures are returned as null so the
+  /// helper leaves the original image untouched. The normal SourceHttp limits,
+  /// URL network guard, timeout and cookie jar still apply.
+  Future<LegadoImagePayload?> _fetchChapterImage(
+    Uri uri,
+    Map<String, String> headers,
+  ) async {
+    try {
+      final result = await SourceHttp.request(
+        uri.toString(),
+        method: 'GET',
+        headers: headers,
+        timeout: _requestTimeout(),
+        useCookieJar: source.enabledCookieJar,
+      );
+      final bytes = result.bytes;
+      if (bytes == null ||
+          bytes.isEmpty ||
+          result.statusCode < 200 ||
+          result.statusCode >= 300) {
+        return null;
+      }
+      final contentType =
+          (result.contentType ?? result.headers['content-type'] ?? '')
+              .split(';')
+              .first
+              .trim()
+              .toLowerCase();
+      if (!contentType.startsWith('image/')) return null;
+      return LegadoImagePayload(bytes, contentType);
+    } catch (_) {
+      return null;
+    }
+  }
+}
+
+class _FetchedPage {
+  const _FetchedPage(this.response, this.requestHeaders);
+
+  final JsAjaxResponse response;
+  final Map<String, String> requestHeaders;
+}
+
+// Defensive ceilings for source-authored pagination. They are far above the
+// usual chapter/TOC lengths but bound a bad or hostile next-page cycle.
+const int _maxTocPages = 50;
+const int _maxContentPages = 30;
+
+/// Header names are case-insensitive; a per-request header in a Legado URL
+/// option replaces the source-level value rather than sending both.
+Map<String, String> _mergeRequestHeaders(
+  Map<String, String> base,
+  Map<String, String> overrides,
+) {
+  final output = <String, String>{...base};
+  overrides.forEach((name, value) {
+    output.removeWhere((key, _) => key.toLowerCase() == name.toLowerCase());
+    output[name] = value;
+  });
+  return output;
 }
 
 String _hexOfUtf8(String body) {

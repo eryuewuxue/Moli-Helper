@@ -27,6 +27,15 @@ class LegadoJsException implements Exception {
   String toString() => 'LegadoJsException: $message';
 }
 
+/// Binds an HTTP response as a Legado `StrResponse` wrapper instead of a
+/// plain JSON map. `loginCheckJs` receives this binding as `result`, so both
+/// legacy property access (`result.body`) and Legado methods
+/// (`result.isSuccessful()`, `result.headers().get(...)`) work.
+class LegadoJsResponseBinding {
+  const LegadoJsResponseBinding(this.response);
+  final JsAjaxResponse response;
+}
+
 /// Small synchronous bridge between a Legado book source's JS and Dart.
 ///
 /// Every call creates its own QuickJS runtime (the jsLib may declare globals
@@ -285,11 +294,14 @@ class LegadoJs {
       buf.write('globalThis[');
       buf.write(_jsJson(name));
       buf.write('] = ');
-      buf.write(
-        bindings != null && bindings.containsKey(name)
-            ? _jsJson(bindings[name])
-            : 'undefined',
-      );
+      final value = bindings != null && bindings.containsKey(name)
+          ? bindings[name]
+          : null;
+      if (bindings != null && bindings.containsKey(name)) {
+        buf.write(_bindingLiteral(value));
+      } else {
+        buf.write('undefined');
+      }
       buf.write(';');
     }
     _boundNames.addAll(names);
@@ -299,6 +311,32 @@ class LegadoJs {
         throw LegadoJsException('绑定变量失败: ${r.stringResult}');
       }
     }
+  }
+
+  /// Wrap an HTTP response for `loginCheckJs` bindings. Pass the returned
+  /// value as `'result': js.bindResponse(response)` to [eval].
+  LegadoJsResponseBinding bindResponse(JsAjaxResponse response) =>
+      LegadoJsResponseBinding(response);
+
+  String _bindingLiteral(dynamic value) {
+    if (value is LegadoJsResponseBinding) {
+      return '__moliStrResponse(${_jsJson(value.response.toJson())})';
+    }
+    if (value is JsAjaxResponse) {
+      return '__moliStrResponse(${_jsJson(value.toJson())})';
+    }
+    if (value is Map) {
+      final map = Map<String, dynamic>.from(value);
+      // Backwards-compatible fallback for callers still binding the old
+      // plain login-check result. Only response-shaped maps are wrapped.
+      if (map['body'] is String &&
+          (map.containsKey('code') || map.containsKey('statusCode')) &&
+          map.containsKey('headers') &&
+          (map.containsKey('url') || map.containsKey('statusCode'))) {
+        return '__moliStrResponse(${_jsJson(map)})';
+      }
+    }
+    return _jsJson(value);
   }
 
   /// Host side of java.ajax/connect/post/head/ajaxAll. Returns the
@@ -319,6 +357,7 @@ class LegadoJs {
         urlArg: args['url'],
         optionsArg: args['options'],
         bodyArg: args['body'],
+        timeoutArg: args['timeout'],
         resolveUrl: resolveAjaxUrl ?? (u) => u,
         baseHeaders: ajaxBaseHeaders,
       );
@@ -363,7 +402,10 @@ class LegadoJs {
     try {
       final response = cache.lookup(request);
       if (kind == 'ajax') return response.body;
-      return jsonEncode(response.toJson());
+      return jsonEncode(<String, dynamic>{
+        ...response.toJson(),
+        'method': request.method,
+      });
     } on NeedJsAjax catch (need) {
       _pendingAjax ??= need;
       if (kind == 'ajax') return jsAjaxPendingMarker;
@@ -372,11 +414,33 @@ class LegadoJs {
         'body': '',
         'url': request.url,
         'code': 0,
+        'statusCode': 0,
         'headers': <String, String>{},
+        'headerValues': <String, List<String>>{},
+        'message': '',
+        'callTime': 0,
+        'method': request.method,
       });
     } on JsAjaxFetchException catch (e) {
-      if (kind == 'ajax') return '$jsAjaxErrorMarker${e.message}';
-      return jsonEncode({'__moliError': e.message});
+      if (const <String>{'ajax', 'get', 'post', 'head'}.contains(kind)) {
+        return '$jsAjaxErrorMarker${e.message}';
+      }
+      // Legado's java.connect catches request exceptions and returns
+      // `StrResponse(analyzeUrl.url, stackTrace)`: a body carrying the error
+      // with synthesized code 200/message OK. getStrResponse currently goes
+      // through this branch too and therefore also yields that response.
+      return jsonEncode(<String, dynamic>{
+        'url': request.url,
+        'code': 200,
+        'statusCode': 200,
+        'body': e.message,
+        'headers': <String, String>{},
+        'headerValues': <String, List<String>>{},
+        'message': 'OK',
+        'reasonPhrase': 'OK',
+        'callTime': 0,
+        'elapsedMilliseconds': 0,
+      });
     }
   }
 

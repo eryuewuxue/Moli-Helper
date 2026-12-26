@@ -1,6 +1,8 @@
 import 'dart:async';
 import 'dart:convert';
 
+import 'source_http.dart';
+
 /// Synchronous-bridge plumbing for `java.ajax` & friends.
 ///
 /// QuickJS evaluates source rules synchronously on the main isolate,
@@ -34,6 +36,8 @@ class JsAjaxRequest {
     this.headers = const <String, String>{},
     this.charset,
     this.kind = 'ajax',
+    this.timeoutMs,
+    this.responseType,
   });
 
   final String url;
@@ -41,6 +45,18 @@ class JsAjaxRequest {
   final String? body;
   final Map<String, String> headers;
   final String? charset;
+
+  /// Per-call timeout requested by JS (`java.ajax(url, 5000)` or an options
+  /// object/JSON `timeout`). Null keeps the engine's normal operation budget.
+  /// `java.get/post/head` default to the Jsoup 30 s value when this is null.
+  final int? timeoutMs;
+
+  /// Legado URL-option `type`. A non-null value asks SourceHttp to expose the
+  /// final entity bytes as lower-case hex (legacy `json`/`form` values still
+  /// also imply their old Content-Type convenience in the parser).
+  final String? responseType;
+
+  bool get returnsHex => responseType != null;
 
   /// `ajax`/`connect`/`post`/`head`/`refetch` — part of the cache
   /// identity so a loginCheckJs re-request never collides with the
@@ -55,6 +71,8 @@ class JsAjaxRequest {
       url,
       body ?? '',
       charset ?? '',
+      responseType ?? '\u0001none',
+      timeoutMs ?? 0,
       for (final k in headerKeys) <String>[k.toLowerCase(), headers[k]!],
     ]);
   }
@@ -66,6 +84,8 @@ class JsAjaxRequest {
     headers: headers,
     charset: charset,
     kind: kind ?? this.kind,
+    timeoutMs: timeoutMs,
+    responseType: responseType,
   );
 
   @override
@@ -78,18 +98,44 @@ class JsAjaxResponse {
     required this.statusCode,
     required this.body,
     this.headers = const <String, String>{},
+    this.headerValues = const <String, List<String>>{},
+    this.reasonPhrase = '',
+    this.elapsedMilliseconds = 0,
   });
+
+  /// Builds the bridge response from a guarded HTTP result. [body] overrides
+  /// the default, which is the already decoded/hex-encoded `result.body`.
+  factory JsAjaxResponse.fromHttpResult(
+    SourceHttpResult result, {
+    String? body,
+  }) => JsAjaxResponse(
+    url: result.url,
+    statusCode: result.statusCode,
+    body: body ?? result.body,
+    headers: result.headers,
+    headerValues: result.headerValues,
+    reasonPhrase: result.reasonPhrase,
+    elapsedMilliseconds: result.elapsedMilliseconds,
+  );
 
   final String url;
   final int statusCode;
   final String body;
   final Map<String, String> headers;
 
+  /// Repeated final-hop headers (e.g. all `Set-Cookie` values).
+  final Map<String, List<String>> headerValues;
+  final String reasonPhrase;
+  final int elapsedMilliseconds;
+
   Map<String, dynamic> toJson() => <String, dynamic>{
     'url': url,
     'code': statusCode,
     'body': body,
     'headers': headers,
+    'message': reasonPhrase,
+    'headerValues': headerValues,
+    'callTime': elapsedMilliseconds,
   };
 }
 
@@ -174,9 +220,9 @@ class JsAjaxCache {
       store(request, response);
 }
 
-/// A cached ajax fetch failure, replayed into JS as a thrown error
-/// (Legado's java.ajax throws on transport failure; sources may
-/// catch it).
+/// A cached ajax fetch failure. The JS prelude decides its exposure: Legado's
+/// `java.ajax`/`connect` return an error string/StrResponse instead of
+/// throwing, while its Jsoup-style `get`/`post`/`head` throw.
 class JsAjaxFetchException implements Exception {
   JsAjaxFetchException(this.message);
   final String message;
@@ -382,36 +428,148 @@ String _fetchErrorMessage(Object e) {
   return s.isEmpty ? '网络请求失败' : s;
 }
 
+/// Option keys of Legado's `UrlOption` plus Moli's `timeout` extension. A map
+/// with none of these keys is the header-map overload used by `connect`, `get`,
+/// `head`, and `post`.
+const Set<String> _jsOptionKeys = <String>{
+  'method',
+  'body',
+  'headers',
+  'charset',
+  'type',
+  'timeout',
+  'retry',
+  'webview',
+  'webjs',
+  'bodyjs',
+  'dnsip',
+  'js',
+  'serverid',
+  'webviewdelaytime',
+  'proxy',
+};
+
+Map<String, dynamic> _optionMapOf(dynamic value) {
+  if (value is Map) return Map<String, dynamic>.from(value);
+  if (value is String && value.trimLeft().startsWith('{')) {
+    try {
+      final decoded = jsonDecode(value);
+      if (decoded is Map) return Map<String, dynamic>.from(decoded);
+    } catch (_) {}
+  }
+  return <String, dynamic>{};
+}
+
+Map<String, dynamic> _normalizedOptionMap(Map<dynamic, dynamic> raw) {
+  return <String, dynamic>{
+    for (final entry in raw.entries)
+      entry.key.toString().toLowerCase(): entry.value,
+  };
+}
+
+String? _bodyTextOf(dynamic value) {
+  if (value == null) return null;
+  if (value is String) return value;
+  if (value is Map || value is List) {
+    try {
+      return jsonEncode(value);
+    } catch (_) {
+      return value.toString();
+    }
+  }
+  return value.toString();
+}
+
+int? _positiveTimeoutMs(dynamic value) {
+  if (value == null) return null;
+  num? parsed = value is num ? value : num.tryParse(value.toString().trim());
+  if (parsed == null || !parsed.isFinite || parsed <= 0) return null;
+  final rounded = parsed.round();
+  return rounded > 0 ? rounded : 1;
+}
+
+bool _isStructuredBody(String text) {
+  final trimmed = text.trim();
+  if (trimmed.isEmpty) return false;
+  try {
+    jsonDecode(trimmed);
+    return true;
+  } catch (_) {}
+  return trimmed.startsWith('<') && !trimmed.startsWith('<<');
+}
+
+bool _isXmlBody(String text) {
+  final trimmed = text.trimLeft();
+  return trimmed.startsWith('<') && !trimmed.startsWith('<<');
+}
+
 /// Parses the arguments of a JS ajax-family call into a request.
 ///
-/// Supported shapes (Legado protocol):
-/// * `ajax(url)` / `ajax('url,{method,body,headers,charset}')`
-/// * `ajax(url, {method, body, headers, charset})` (object options)
-/// * `connect(url)` / `connect(url, headersMap)` /
-///   `connect(url, {method, body, headers})`
-/// * `post(url, body)` / `post(url, body, headersMap)`
-/// * `head(url)`
+/// Supported shapes:
+/// * `ajax(url)`, `ajax('url,{"method":"POST",...}')`, `ajax(url, options)`,
+///   `ajax(url, timeoutMs)`, and options as a JSON string or object;
+/// * `connect(url[, headersOrOptions[, timeoutMs]])`;
+/// * `get(url[, headersOrOptions[, timeoutMs]])`;
+/// * `head(url[, headersOrOptions[, timeoutMs]])`;
+/// * `post(url, body[, headersOrOptions[, timeoutMs]])`.
 ///
-/// [resolveUrl] absolutizes relative URLs; [baseHeaders] (the
-/// source's `header`) are merged under per-call headers.
+/// Bare maps and header-map JSON strings are merged over [baseHeaders]
+/// case-insensitively. [resolveUrl] absolutizes relative URLs. Query/form
+/// parameter encoding follows `AnalyzeUrl`: it uses [charset] (or UTF-8) for
+/// raw non-ASCII/reserved fields, while already-encoded query strings and
+/// structured JSON/XML bodies stay untouched.
 JsAjaxRequest parseJsAjaxRequest({
   required String kind,
   required dynamic urlArg,
   dynamic optionsArg,
   dynamic bodyArg,
+  dynamic timeoutArg,
   required String Function(String url) resolveUrl,
   Map<String, String> baseHeaders = const <String, String>{},
 }) {
   var url = (urlArg ?? '').toString().trim();
   var options = <String, dynamic>{};
 
-  // url,{json options} suffix (same grammar as rule URLs).
+  void absorbOptions(dynamic raw) {
+    if (raw == null) return;
+    final Map<String, dynamic> decoded;
+    if (raw is Map) {
+      decoded = Map<String, dynamic>.from(raw);
+    } else if (raw is String && raw.trimLeft().startsWith('{')) {
+      try {
+        final value = jsonDecode(raw);
+        if (value is! Map) return;
+        decoded = Map<String, dynamic>.from(value);
+      } catch (_) {
+        return;
+      }
+    } else {
+      return;
+    }
+    if (decoded.isEmpty) return;
+    final isOptions = decoded.keys.any(
+      (key) => _jsOptionKeys.contains(key.toString().toLowerCase()),
+    );
+    if (isOptions) {
+      options = <String, dynamic>{...options, ..._normalizedOptionMap(decoded)};
+      return;
+    }
+    // Legado connect(url, headerJson) and the bare header-map overloads.
+    final mergedHeaders = <String, dynamic>{
+      ..._optionMapOf(options['headers']),
+      ...decoded,
+    };
+    options = <String, dynamic>{...options, 'headers': mergedHeaders};
+  }
+
+  // url,{json options/headers} suffix (same grammar as rule URLs).
   var idx = url.lastIndexOf(',{');
   while (idx >= 0) {
     try {
       final decoded = jsonDecode(url.substring(idx + 1));
       if (decoded is Map) {
-        options = Map<String, dynamic>.from(decoded);
+        options = <String, dynamic>{};
+        absorbOptions(decoded);
         url = url.substring(0, idx).trim();
         break;
       }
@@ -419,52 +577,34 @@ JsAjaxRequest parseJsAjaxRequest({
     idx = url.lastIndexOf(',{', idx - 1);
   }
 
-  if (optionsArg is Map) {
-    final map = Map<String, dynamic>.from(optionsArg);
-    const optionKeys = {'method', 'body', 'headers', 'charset', 'type'};
-    if (map.keys.any(optionKeys.contains)) {
-      options = <String, dynamic>{...options, ...map};
-    } else if (map.isNotEmpty) {
-      // Bare header map, e.g. connect(url, {'Referer': ...}).
-      options = <String, dynamic>{
-        ...options,
-        'headers': <String, dynamic>{
-          if (options['headers'] is Map)
-            ...Map<String, dynamic>.from(options['headers'] as Map),
-          ...map,
-        },
-      };
-    }
-  } else if (optionsArg is String && optionsArg.trim().startsWith('{')) {
-    try {
-      final decoded = jsonDecode(optionsArg);
-      if (decoded is Map) {
-        options = <String, dynamic>{
-          ...options,
-          ...Map<String, dynamic>.from(decoded),
-        };
-      }
-    } catch (_) {}
+  absorbOptions(optionsArg);
+  if (optionsArg is num ||
+      (optionsArg is String && num.tryParse(optionsArg.trim()) != null)) {
+    final timeout = _positiveTimeoutMs(optionsArg);
+    if (timeout != null) options['timeout'] = timeout;
   }
 
-  final headers = <String, String>{...baseHeaders};
-  final rawHeaders = options['headers'];
-  if (rawHeaders is Map) {
-    for (final e in rawHeaders.entries) {
-      headers[e.key.toString()] = e.value.toString();
+  final headers = <String, String>{};
+  void putHeader(String name, dynamic value) {
+    final lower = name.toLowerCase();
+    final replaced = headers.keys
+        .where((key) => key.toLowerCase() == lower)
+        .toList();
+    for (final key in replaced) {
+      headers.remove(key);
     }
-  }
-  final type = options['type']?.toString();
-  if (type != null &&
-      type.isNotEmpty &&
-      !headers.keys.any((k) => k.toLowerCase() == 'content-type')) {
-    if (type == 'json') headers['Content-Type'] = 'application/json';
-    if (type == 'form') {
-      headers['Content-Type'] = 'application/x-www-form-urlencoded';
-    }
+    headers[name] = value?.toString() ?? '';
   }
 
-  var method = (options['method'] ?? '').toString().toUpperCase();
+  baseHeaders.forEach(putHeader);
+  _optionMapOf(options['headers']).forEach(putHeader);
+  bool hasHeader(String lowerName) =>
+      headers.keys.any((key) => key.toLowerCase() == lowerName);
+
+  final responseType = options['type']?.toString();
+  final rawCharset = options['charset']?.toString().trim();
+  final charset = rawCharset == null || rawCharset.isEmpty ? null : rawCharset;
+  var method = (options['method'] ?? '').toString().trim().toUpperCase();
   if (method.isEmpty) {
     method = switch (kind) {
       'post' => 'POST',
@@ -472,28 +612,61 @@ JsAjaxRequest parseJsAjaxRequest({
       _ => 'GET',
     };
   }
-  final body = bodyArg?.toString() ?? options['body']?.toString();
-  if (kind == 'post' &&
-      body != null &&
-      !headers.keys.any((k) => k.toLowerCase() == 'content-type')) {
-    headers['Content-Type'] = 'application/x-www-form-urlencoded';
+  var body = _bodyTextOf(bodyArg) ?? _bodyTextOf(options['body']);
+  if (method == 'POST' && !hasHeader('content-type')) {
+    final content = body ?? '';
+    if (_isStructuredBody(content)) {
+      headers['Content-Type'] = _isXmlBody(content)
+          ? 'application/xml'
+          : 'application/json';
+    } else {
+      body = SourceHttp.encodeForm(content, charset);
+      headers['Content-Type'] = 'application/x-www-form-urlencoded';
+    }
+  }
+  // Preserve Moli's old convenience: type=json/form implied a request content
+  // type. Legado's actual response-type meaning (raw bytes as hex) is still
+  // applied by SourceHttp whenever responseType is non-null.
+  if (responseType != null &&
+      responseType.isNotEmpty &&
+      !hasHeader('content-type')) {
+    if (responseType == 'json') headers['Content-Type'] = 'application/json';
+    if (responseType == 'form') {
+      headers['Content-Type'] = 'application/x-www-form-urlencoded';
+    }
   }
 
+  var timeoutMs = _positiveTimeoutMs(timeoutArg);
+  timeoutMs ??= _positiveTimeoutMs(options['timeout']);
+  if (timeoutMs == null &&
+      const <String>{'get', 'post', 'head'}.contains(kind)) {
+    timeoutMs = 30000;
+  }
+
+  // Encode before resolveUrl: Dart's Uri.resolve percent-encodes non-ASCII as
+  // UTF-8, which would prevent honoring a GBK/GB2312 request charset.
+  final queryReady = method == 'POST'
+      ? url
+      : SourceHttp.encodeUrlQuery(url, charset);
   return JsAjaxRequest(
-    url: resolveUrl(url),
+    url: resolveUrl(queryReady),
     method: method,
     body: body,
     headers: headers,
-    charset: options['charset']?.toString(),
+    charset: charset,
     kind: kind,
+    timeoutMs: timeoutMs,
+    responseType: responseType,
   );
 }
 
 /// Sentinel prefixes returned to JS for pending/failed ajax calls.
 /// The pending case is always discarded by the replay loop; the
 /// error case is turned into a JS throw by the prelude.
-const String jsAjaxPendingMarker = '\u0000MOLI_AJAX_PENDING\u0000';
-const String jsAjaxErrorMarker = '\u0000MOLI_AJAX_ERROR\u0000';
+// QuickJS FFI stops a returned C string at NUL, so the in-band markers must not
+// start with U+0000: use the STX/ETX control-character framing instead.
+const String jsAjaxPendingMarker = '\u0001MOLI_AJAX_PENDING\u0001';
+const String jsAjaxErrorMarker = '\u0001MOLI_AJAX_ERROR\u0001';
 
 /// Maps a loginCheckJs return value to a replacement response, or
 /// null to keep the original. Legado expects a StrResponse-like
@@ -509,6 +682,9 @@ JsAjaxResponse? loginCheckReplacement(dynamic value, JsAjaxResponse original) {
       statusCode: original.statusCode,
       body: value,
       headers: original.headers,
+      headerValues: original.headerValues,
+      reasonPhrase: original.reasonPhrase,
+      elapsedMilliseconds: original.elapsedMilliseconds,
     );
   }
   if (value is Map) {
@@ -531,6 +707,9 @@ JsAjaxResponse? loginCheckReplacement(dynamic value, JsAjaxResponse original) {
       statusCode: code is num ? code.toInt() : original.statusCode,
       body: body,
       headers: headers,
+      headerValues: original.headerValues,
+      reasonPhrase: original.reasonPhrase,
+      elapsedMilliseconds: original.elapsedMilliseconds,
     );
   }
   return null;

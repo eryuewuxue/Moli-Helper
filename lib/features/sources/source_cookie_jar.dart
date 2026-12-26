@@ -264,7 +264,12 @@ class SourceCookieJar {
   /// whose name is a known attribute belong to the preceding
   /// cookie; other `name=value` pairs start a new cookie. Domain
   /// scoping follows [store]: cookies are bound to [uri]'s host
-  /// unless a valid `Domain` attribute says otherwise.
+  /// unless a valid `Domain` attribute says otherwise. Legado's
+  /// `cookie.setCookie(url, value)` has no implicit request path, so a
+  /// cookie without a `Path` attribute belongs to the whole origin
+  /// (`/`), rather than inheriting the URL's directory as an HTTP
+  /// `Set-Cookie` would. HTTP response cookies still use the RFC
+  /// directory default in [store].
   void storeFromJs(Uri uri, String cookieString) {
     final s = cookieString.trim();
     if (s.isEmpty) return;
@@ -289,7 +294,14 @@ class SourceCookieJar {
         headers.add(part);
       }
     }
-    store(uri, headers);
+    final jsHeaders = [
+      for (final header in headers)
+        if (RegExp(r'(^|;\s*)path\s*=', caseSensitive: false).hasMatch(header))
+          header
+        else
+          '$header; Path=/',
+    ];
+    store(uri, jsHeaders);
   }
 
   /// Cookie string for source JS (`cookie.getCookie(url)`): the

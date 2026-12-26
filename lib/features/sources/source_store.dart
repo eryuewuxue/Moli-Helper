@@ -70,15 +70,16 @@ class BookSourceStore extends ChangeNotifier {
         final decoded = jsonDecode(raw);
         if (decoded is List) {
           for (final item in decoded) {
-            if (item is Map)
+            if (item is Map) {
               list.add(BookSource(Map<String, dynamic>.from(item)));
+            }
           }
         }
       } catch (_) {
         // Corrupt settings must never brick the settings screen; treat as empty.
       }
     }
-    _sources = list;
+    _sources = _ordered(list);
     final varsRaw = await repo.getSetting(variablesKey);
     final vars = <String, String>{};
     if (varsRaw != null && varsRaw.trim().isNotEmpty) {
@@ -114,6 +115,27 @@ class BookSourceStore extends ChangeNotifier {
       jsonEncode([for (final s in _sources) s.raw]),
     );
     notifyListeners();
+  }
+
+  /// `customOrder` is ascending in Legado; equal/missing values keep the
+  /// existing relative order (Dart's [List.sort] is not stable alone).
+  List<BookSource> _ordered(List<BookSource> sources) {
+    final indexed = <({int index, BookSource source})>[
+      for (var i = 0; i < sources.length; i++) (index: i, source: sources[i]),
+    ];
+    indexed.sort((a, b) {
+      final byOrder = a.source.customOrder.compareTo(b.source.customOrder);
+      return byOrder != 0 ? byOrder : a.index.compareTo(b.index);
+    });
+    return <BookSource>[for (final entry in indexed) entry.source];
+  }
+
+  /// After an explicit move, normalize all persisted positions to the
+  /// current order so duplicates or old legacy indices cannot tie/reorder.
+  void _writeCustomOrder() {
+    for (var i = 0; i < _sources.length; i++) {
+      _sources[i] = _sources[i].copyWith({'customOrder': i});
+    }
   }
 
   Future<Map<String, String>> _readStringMap(
@@ -167,7 +189,10 @@ class BookSourceStore extends ChangeNotifier {
         updated++;
       }
     }
-    if (added + updated > 0) await _persist();
+    if (added + updated > 0) {
+      _sources = _ordered(_sources);
+      await _persist();
+    }
     return BookSourceImportOutcome(added: added, updated: updated);
   }
 
@@ -178,6 +203,7 @@ class BookSourceStore extends ChangeNotifier {
     } else {
       _sources.add(source);
     }
+    _sources = _ordered(_sources);
     await _persist();
   }
 
@@ -204,27 +230,36 @@ class BookSourceStore extends ChangeNotifier {
     await _persist();
   }
 
-  /// Moves a source to the first position in the persisted source list.
-  Future<bool> moveTop(BookSource source) async {
+  Future<bool> _moveTo(BookSource source, int target) async {
     final idx = _sources.indexWhere((s) => s.key == source.key);
     if (idx < 0) return false;
-    if (idx == 0) return true;
+    final next = target.clamp(0, _sources.length - 1);
+    if (idx == next) return true;
     final item = _sources.removeAt(idx);
-    _sources.insert(0, item);
+    _sources.insert(next, item);
+    _writeCustomOrder();
     await _persist();
     return true;
   }
 
-  /// Moves a source to the last position in the persisted source list.
-  Future<bool> moveBottom(BookSource source) async {
+  /// Moves a source one slot up without wrapping at the top.
+  Future<bool> moveUp(BookSource source) async {
     final idx = _sources.indexWhere((s) => s.key == source.key);
-    if (idx < 0) return false;
-    if (idx == _sources.length - 1) return true;
-    final item = _sources.removeAt(idx);
-    _sources.add(item);
-    await _persist();
-    return true;
+    return idx < 0 ? false : _moveTo(source, idx - 1);
   }
+
+  /// Moves a source one slot down without wrapping at the bottom.
+  Future<bool> moveDown(BookSource source) async {
+    final idx = _sources.indexWhere((s) => s.key == source.key);
+    return idx < 0 ? false : _moveTo(source, idx + 1);
+  }
+
+  /// Moves a source to the first position and persists its customOrder.
+  Future<bool> moveTop(BookSource source) => _moveTo(source, 0);
+
+  /// Moves a source to the last position and persists its customOrder.
+  Future<bool> moveBottom(BookSource source) =>
+      _moveTo(source, _sources.length - 1);
 
   String exportJson({Iterable<BookSource>? only}) {
     final list = only == null ? _sources : only.toList();

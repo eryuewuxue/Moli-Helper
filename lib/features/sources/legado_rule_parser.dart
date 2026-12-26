@@ -1,5 +1,9 @@
+import 'dart:convert';
+
 import 'package:html/dom.dart' as dom;
 import 'package:html/parser.dart' as html_parser;
+
+import 'rule_json_path.dart';
 
 /// Original implementation of the Legado *rule protocol* for HTML pages:
 /// Default (Jsoup-style) rules, `@css:`, `@xpath:` (subset), pure-regex
@@ -23,6 +27,12 @@ class RuleElement {
   @override
   String toString() => outerHtml;
 }
+
+/// The four selector/text modes of a Legado `SourceRule`.
+///
+/// `jsoup` also covers explicit `@css:` rules (which are Jsoup CSS), and
+/// `jsonPath` is selected automatically when the current content is JSON.
+enum LegadoRuleMode { jsoup, xpath, jsonPath, regex }
 
 class LegadoRuleParser {
   LegadoRuleParser._();
@@ -64,36 +74,90 @@ class LegadoRuleParser {
     }
     // Bare value (`href`, `text`, ...) applied to the current element.
     if (_valueKeywords.contains(lower)) return true;
-    // Bare tag selector chain (`a@text`, `div.book@html`, `span[0]@text`).
-    if (r.contains('@') &&
-        RegExp(r'^[A-Za-z][\w-]*([.#][\w-]+)*(\[[^\]]*\])?$').hasMatch(first)) {
-      return true;
+    // Bare selector with an explicit value tail: `a@text`, `div.book@html`,
+    // `div.wrap > a@href`, `ul li@href`.  The broadened CSS case is kept
+    // behind the presence of `@` because `isSelectorRule` is also used to
+    // distinguish `{{JS expression}}` from a rule.
+    if (r.contains('@')) {
+      if (RegExp(r'^[A-Za-z][\w-]*([.#][\w-]+)*(\[[^\]]*\])?$')
+          .hasMatch(first)) {
+        return true;
+      }
+      if (_looksLikeDefaultCss(first)) return true;
     }
     return false;
+  }
+
+  /// Classifies a selector fragment using legado-E's precedence.
+  ///
+  /// `@css:` is Jsoup/CSS, `/` (including `/html/...` and `//...`) is XPath,
+  /// and JSONPath is selected automatically when the current content is JSON.
+  /// This is the API the engine should call before choosing a rule handler.
+  static LegadoRuleMode detectRuleMode(String rawRule, {dynamic content}) {
+    final r = rawRule.trim();
+    if (r.isEmpty) return LegadoRuleMode.jsoup;
+    final lower = r.toLowerCase();
+    if (lower.startsWith('@css:')) return LegadoRuleMode.jsoup;
+    if (lower.startsWith('@xpath:') ||
+        r.startsWith('/') ||
+        r.startsWith('(//') ||
+        r.startsWith('(/')) {
+      return LegadoRuleMode.xpath;
+    }
+    if (lower.startsWith('@json:') ||
+        r.startsWith(r'$.') ||
+        r.startsWith(r'$[') ||
+        r == r'$' ||
+        (isJsonContent(content) && !r.startsWith(':'))) {
+      return LegadoRuleMode.jsonPath;
+    }
+    if (r.startsWith(':')) return LegadoRuleMode.regex;
+    return LegadoRuleMode.jsoup;
+  }
+
+  static bool _looksLikeDefaultCss(String selector) {
+    final s = selector.trim();
+    if (s.isEmpty || !RegExp(r'^[A-Za-z.#*\[]').hasMatch(s)) return false;
+    return RegExp(r'''^[A-Za-z0-9_.#*:()\[\]=~^$|"'@!,+>\- \t\r\n]+$''')
+        .hasMatch(s);
+  }
+
+  /// True for a decoded JSON object/array or a string containing JSON.
+  static bool isJsonContent(dynamic content) {
+    if (content is Map || content is List) return true;
+    if (content is! String) return false;
+    final t = content.trim();
+    if (!(t.startsWith('{') || t.startsWith('['))) return false;
+    try {
+      final decoded = jsonDecode(t);
+      return decoded is Map || decoded is List;
+    } catch (_) {
+      return false;
+    }
   }
 
   /// Splits [rule] on a top-level connector (`&&`, `||`, `%%`).
   /// Connectors inside `{{...}}`, quotes or `[...]` are not split.
   /// Returns null when there is no top-level connector.
   static (String, List<String>)? splitConnectors(String rule) {
-    for (final op in const ['&&', '||', '%%']) {
-      final parts = _splitTopLevel(rule, op);
-      if (parts.length > 1) return (op, parts);
-    }
-    return null;
+    final (op, parts) = _earliestConnector(rule);
+    return op == null ? null : (op, parts);
   }
 
-  static List<String> _splitTopLevel(String s, String op) {
-    final parts = <String>[];
+  /// RuleAnalyzer.splitRule("&&", "||", "%%"): split at the first top-level
+  /// connector regardless of its kind, then classify each remaining part.
+  /// This matters for mixed rules such as `a||b&&c` (the reference outer
+  /// operator is `||`, not `&&`).
+  static (String?, List<String>) _earliestConnector(String rule) {
     var depth = 0;
     var braceDepth = 0;
     String? quote;
     var start = 0;
     var i = 0;
-    while (i < s.length) {
-      final ch = s[i];
+    while (i < rule.length) {
+      final ch = rule[i];
       if (quote != null) {
-        if (ch == quote && (i == 0 || s[i - 1] != r'\')) quote = null;
+        if (ch == quote && (i == 0 || rule[i - 1] != r'\')) quote = null;
         i++;
         continue;
       }
@@ -103,24 +167,85 @@ class LegadoRuleParser {
         depth++;
       } else if (ch == ']' || ch == ')') {
         if (depth > 0) depth--;
-      } else if (s.startsWith('{{', i)) {
+      } else if (rule.startsWith('{{', i)) {
         braceDepth++;
         i += 2;
         continue;
-      } else if (s.startsWith('}}', i)) {
+      } else if (rule.startsWith('}}', i)) {
         if (braceDepth > 0) braceDepth--;
         i += 2;
         continue;
-      } else if (depth == 0 && braceDepth == 0 && s.startsWith(op, i)) {
-        parts.add(s.substring(start, i).trim());
-        i += op.length;
-        start = i;
-        continue;
+      } else if (depth == 0 && braceDepth == 0) {
+        for (final op in const ['&&', '||', '%%']) {
+          if (!rule.startsWith(op, i)) continue;
+          final out = <String>[rule.substring(start, i).trim()];
+          final rest = splitConnectors(rule.substring(i + op.length));
+          if (rest == null) {
+            out.add(rule.substring(i + op.length).trim());
+          } else {
+            out.addAll(rest.$2);
+          }
+          return (op, out.where((part) => part.isNotEmpty).toList());
+        }
       }
       i++;
     }
-    parts.add(s.substring(start).trim());
-    return parts.where((p) => p.isNotEmpty).toList();
+    return (null, <String>[rule]);
+  }
+
+  /// Whether a connector part produced no value.  Blank String items inside
+  /// a non-empty List are real values; only an empty top-level result is
+  /// skipped by `||`.
+  static bool connectorValueIsEmpty(dynamic value) {
+    if (value == null) return true;
+    if (value is String) return value.isEmpty;
+    if (value is List) return value.isEmpty;
+    return false;
+  }
+
+  /// Folds evaluated connector parts like AnalyzeByJSoup.
+  ///
+  /// The engine should evaluate `||` lazily and pass the results here.  `&&`
+  /// concatenates all non-empty lists preserving order; `%%` interleaves by
+  /// the first list's length (then newline-joins in getString).  This replaces
+  /// the old directly-joined `&&` and uses `\n` for text results.
+  static dynamic combineConnectors(String operator, List<dynamic> values) {
+    if (operator == '||') {
+      for (final value in values) {
+        if (!connectorValueIsEmpty(value)) return value;
+      }
+      return null;
+    }
+    final lists = <List<dynamic>>[];
+    for (final value in values) {
+      if (connectorValueIsEmpty(value)) continue;
+      lists.add(value is List ? List<dynamic>.of(value) : <dynamic>[value]);
+    }
+    if (lists.isEmpty) return <dynamic>[];
+    if (operator == '%%') {
+      final out = <dynamic>[];
+      for (var i = 0; i < lists.first.length; i++) {
+        for (final list in lists) {
+          if (i < list.length) out.add(list[i]);
+        }
+      }
+      return out;
+    }
+    return <dynamic>[for (final list in lists) ...list];
+  }
+
+  /// Jayway-style JSONPath evaluator re-exported for engine wiring.
+  static List<dynamic> jsonPathAll(
+    dynamic root,
+    String path, {
+    dynamic current,
+  }) {
+    return LegadoJsonPath.query(root, path, current: current);
+  }
+
+  /// JSONPath scalar form: a top-level result list is newline-joined.
+  static String jsonPathString(dynamic root, String path, {dynamic current}) {
+    return LegadoJsonPath.queryString(root, path, current: current);
   }
 
   /// Evaluates a selector/regex rule against [content] (HTML string,
@@ -168,6 +293,124 @@ class LegadoRuleParser {
 
   // ------------------------------------------------------------- regex
 
+  /// Implements legado's pure-regex mode (`:pattern`, optionally chained
+  /// with `&&`).  Every returned item is `[fullMatch, group1, group2, ...]`
+  /// so that a following `$1`/`$2` value can select a capture.  For multiple
+  /// stages the earlier stages contribute their full matches to the text on
+  /// which the final stage runs (AnalyzeByRegex.getElement/getElements).
+  static List<List<String>> regexMatches(String rule, dynamic content) {
+    var r = rule.trim();
+    if (r.startsWith(':')) r = r.substring(1);
+    if (r.isEmpty) return const <List<String>>[];
+    final stages = r
+        .split('&&')
+        .map((s) => s.trim())
+        .where((s) => s.isNotEmpty)
+        .toList();
+    if (stages.isEmpty) return const <List<String>>[];
+    var text = _contentString(content);
+    try {
+      for (var stage = 0; stage < stages.length; stage++) {
+        // Match the selector/regex engine's flags. Legado source rules
+        // routinely use a non-greedy `.*?` field across newline-separated
+        // HTML, so a plain RegExp here silently loses every item.
+        final re = RegExp(stages[stage], dotAll: true, multiLine: true);
+        final matches = re.allMatches(text).toList();
+        if (matches.isEmpty) return const <List<String>>[];
+        if (stage < stages.length - 1) {
+          final buf = StringBuffer();
+          for (final match in matches) {
+            buf.write(match.group(0) ?? '');
+          }
+          text = buf.toString();
+          continue;
+        }
+        return [
+          for (final match in matches)
+            <String>[
+              match.group(0) ?? '',
+              for (var g = 1; g <= match.groupCount; g++) match.group(g) ?? '',
+            ],
+        ];
+      }
+    } catch (_) {
+      return const <List<String>>[];
+    }
+    return const <List<String>>[];
+  }
+
+  /// `$0` is the full match and `$1..$n` are captures from [match].
+  static String expandRegexReplacement(Match match, String replacement) {
+    final buf = StringBuffer();
+    for (var i = 0; i < replacement.length; i++) {
+      final ch = replacement[i];
+      if (ch == r'\' && i + 1 < replacement.length) {
+        buf.write(replacement[++i]);
+        continue;
+      }
+      if (ch == r'$' && i + 1 < replacement.length) {
+        final next = replacement[i + 1];
+        if (next == r'$') {
+          buf.write(r'$');
+          i++;
+          continue;
+        }
+        final digit = next.codeUnitAt(0) - 48;
+        if (digit >= 0 && digit <= 9) {
+          var number = digit;
+          i++;
+          // Kotlin prefers the longest group number that still fits.
+          while (i + 1 < replacement.length) {
+            final d = replacement.codeUnitAt(i + 1) - 48;
+            if (d < 0 || d > 9) break;
+            final candidate = number * 10 + d;
+            if (candidate > match.groupCount) break;
+            number = candidate;
+            i++;
+          }
+          buf.write(
+            number == 0 ? match.group(0) ?? '' : match.group(number) ?? '',
+          );
+          continue;
+        }
+      }
+      buf.write(ch);
+    }
+    return buf.toString();
+  }
+
+  /// Implements AnalyzeRule's `##regex##replacement[###]` replacement.
+  ///
+  /// The trailing `###` form returns only the first matched replacement.
+  /// `$0..$n` in the replacement are expanded (Dart's replaceAll would write
+  /// them literally).  An invalid regex retains Kotlin's literal fallback.
+  static String applyReplacement(String input, String rule) {
+    if (!rule.startsWith('##')) return input;
+    final parts = rule.split('##');
+    if (parts.length < 3) return input;
+    final pattern = parts[1];
+    if (pattern.isEmpty) return input;
+    final replacement = parts[2];
+    final firstOnly = parts.length > 3;
+    final RegExp re;
+    try {
+      re = RegExp(pattern);
+    } catch (_) {
+      return firstOnly ? replacement : input.replaceAll(pattern, replacement);
+    }
+    if (firstOnly) {
+      final match = re.firstMatch(input);
+      if (match == null) return '';
+      return expandRegexReplacement(match, replacement);
+    }
+    return input.replaceAllMapped(
+      re,
+      (match) => expandRegexReplacement(match, replacement),
+    );
+  }
+
+  /// Legacy result shape kept for `evaluateAll` compatibility.  New callers
+  /// should use [regexMatches] (it retains `$0` and capture indices).
   static List<dynamic> _regexRule(String pattern, dynamic content) {
     if (pattern.isEmpty) return const <dynamic>[];
     final text = _contentString(content);
@@ -203,64 +446,129 @@ class LegadoRuleParser {
     return RegExp(r'^[A-Za-z][\w-]*$').hasMatch(s);
   }
 
-  static String _takeValue(dom.Element el, String value) {
-    switch (value.toLowerCase()) {
+  /// Rule-protocol value extraction, kept separate from element text getters.
+  ///
+  /// `@html` is Jsoup's outerHtml after removing script/style descendants;
+  /// `@all` is the combined outerHtml of all selected elements. Attributes
+  /// skip blank values and duplicates in document order. Text-like values
+  /// skip empty strings. A following evalString joins multiple items by `\n`.
+  static List<dynamic> _takeValues(List<dom.Element> elements, String value) {
+    final lower = value.toLowerCase();
+    final out = <dynamic>[];
+    switch (lower) {
       case 'text':
-        return elementText(el);
+        for (final el in elements) {
+          final text = elementText(el);
+          if (text.isNotEmpty) out.add(text);
+        }
       case 'owntext':
-        return _collapse(
-          el.nodes.whereType<dom.Text>().map((t) => t.text).join(' '),
-        );
+        for (final el in elements) {
+          final text = ownText(el);
+          if (text.isNotEmpty) out.add(text);
+        }
       case 'textnodes':
-        return el.nodes
-            .whereType<dom.Text>()
-            .map((t) => _collapse(t.text))
-            .where((t) => t.isNotEmpty)
-            .join('\n');
+        for (final el in elements) {
+          for (final node in el.nodes.whereType<dom.Text>()) {
+            final text = _trimAsciiControl(node.text);
+            if (text.isNotEmpty) out.add(text);
+          }
+        }
       case 'html':
-        return el.innerHtml.trim();
+        final buf = StringBuffer();
+        for (final el in elements) {
+          buf.write(_outerHtmlWithoutScripts(el));
+        }
+        final html = buf.toString();
+        if (html.isNotEmpty) out.add(html);
       case 'all':
-        return el.outerHtml.trim();
+        final all = elements.map((el) => el.outerHtml).join();
+        if (all.isNotEmpty) out.add(all);
       default:
-        return el.attributes[value] ?? el.attributes[value.toLowerCase()] ?? '';
+        final key = value.toLowerCase();
+        final seen = <String>{};
+        for (final el in elements) {
+          final attr = el.attributes[key] ?? el.attributes[value] ?? '';
+          if (attr.trim().isEmpty) continue;
+          if (seen.add(attr)) out.add(attr);
+        }
     }
+    return out;
   }
 
   static String _collapse(String s) =>
-      s.replaceAll(RegExp(r'[ \t\u00a0]+'), ' ').trim();
+      s.replaceAll(RegExp(r'[\s\u00a0]+'), ' ').trim();
 
-  /// Jsoup-like text: block boundaries and `<br>` become newlines,
-  /// runs of spaces collapse, blank lines drop.
+  static String _trimAsciiControl(String s) =>
+      s.replaceAll(RegExp(r'^[\x00-\x20]+|[\x00-\x20]+$'), '');
+
+  /// Jsoup `Element.ownText()`: only direct text nodes, whitespace-normalised.
+  static String ownText(dom.Element el) {
+    final buf = StringBuffer();
+    for (final node in el.nodes.whereType<dom.Text>()) {
+      buf.write(node.text);
+    }
+    return _collapse(buf.toString());
+  }
+
+  static String _outerHtmlWithoutScripts(dom.Element el) {
+    final dom.Element clone = el.clone(true);
+    for (final removed in clone.querySelectorAll('script, style').toList()) {
+      removed.remove();
+    }
+    return clone.outerHtml;
+  }
+
+  /// Jsoup `Element.text()` shape: collapse all whitespace to single spaces;
+  /// a block boundary or `<br>` inserts one separating space (not a newline)
+  /// between adjacent non-whitespace text nodes. Script/style data is absent.
   static String elementText(dom.Element el) {
     final buf = StringBuffer();
+    bool endsWithWhitespace() {
+      if (buf.isEmpty) return true;
+      final text = buf.toString();
+      return _isHtmlWhitespace(text[text.length - 1]);
+    }
+
     void walk(dom.Node node) {
       if (node is dom.Text) {
-        buf.write(node.text.replaceAll('\u00a0', ' '));
+        buf.write(node.text);
         return;
       }
       if (node is dom.Element) {
-        final tag = node.localName ?? '';
+        final tag = (node.localName ?? '').toLowerCase();
         if (tag == 'script' || tag == 'style') return;
-        if (tag == 'br') {
-          buf.write('\n');
-          return;
+        if ((_blockTags.contains(tag) || tag == 'br') &&
+            !endsWithWhitespace()) {
+          buf.write(' ');
         }
-        final block = _blockTags.contains(tag);
-        if (block) buf.write('\n');
+        if (tag == 'br') return;
         for (final child in node.nodes) {
           walk(child);
         }
-        if (block) buf.write('\n');
       }
     }
 
     walk(el);
-    final lines = buf
-        .toString()
-        .split('\n')
-        .map((l) => l.replaceAll(RegExp(r'[ \t]+'), ' ').trim())
-        .where((l) => l.isNotEmpty);
-    return lines.join('\n');
+    return _collapse(buf.toString());
+  }
+
+  static bool _isHtmlWhitespace(String ch) {
+    final code = ch.codeUnitAt(0);
+    return code == 0x20 ||
+        code == 0x09 ||
+        code == 0x0a ||
+        code == 0x0d ||
+        code == 0x0c ||
+        code == 0x0b ||
+        code == 0xa0 ||
+        code == 0x1680 ||
+        (code >= 0x2000 && code <= 0x200a) ||
+        code == 0x2028 ||
+        code == 0x2029 ||
+        code == 0x202f ||
+        code == 0x205f ||
+        code == 0x3000 ||
+        code == 0xfeff;
   }
 
   static const _blockTags = <String>{
@@ -298,40 +606,118 @@ class LegadoRuleParser {
   /// Applies a Legado index spec: `0`, `-1`, `0:3`, `1:`, `:2`, `!0`,
   /// `0,2,-1`. Returns [items] unchanged for an empty/invalid spec.
   static List<dom.Element> _applyIndex(List<dom.Element> items, String? spec) {
-    if (spec == null || spec.trim().isEmpty) return items;
-    final s = spec.trim();
-    int norm(int i) => i < 0 ? items.length + i : i;
-    if (s.startsWith('!')) {
-      final drop = <int>{};
-      for (final part in s.substring(1).split(',')) {
-        final i = int.tryParse(part.trim());
-        if (i != null) drop.add(norm(i));
+    if (spec == null) return items;
+    final parsed = _parseIndexSpec(spec);
+    if (parsed == null) return items;
+    final length = items.length;
+    if (length == 0) return const <dom.Element>[];
+    final indexes = <int>{};
+    for (final item in parsed.items) {
+      if (item is int) {
+        final i = item < 0 ? length + item : item;
+        if (i >= 0 && i < length) indexes.add(i);
+        continue;
       }
+      final slice = item as _LegadoIndexSlice;
+      var start = slice.start ?? 0;
+      var end = slice.end ?? length - 1;
+      if (start < 0) start += length;
+      if (end < 0) end += length;
+      final stepX = slice.step;
+      // Port of AnalyzeByJSoup.findIndexSet: ranges are closed, both ends
+      // included, and out-of-range ends collapse to the nearest valid item.
+      if ((start < 0 && end < 0) || (start >= length && end >= length)) {
+        continue;
+      }
+      if (start >= length) {
+        start = length - 1;
+      } else if (start < 0) {
+        start = 0;
+      }
+      if (end >= length) {
+        end = length - 1;
+      } else if (end < 0) {
+        end = 0;
+      }
+      if (start == end || stepX >= length) {
+        indexes.add(start);
+        continue;
+      }
+      final step = stepX > 0 ? stepX : (-stepX < length ? stepX + length : 1);
+      if (step <= 0) {
+        indexes.add(start);
+      } else if (end > start) {
+        for (var i = start; i <= end; i += step) {
+          indexes.add(i);
+        }
+      } else {
+        for (var i = start; i >= end; i -= step) {
+          indexes.add(i);
+        }
+      }
+    }
+    if (parsed.exclude) {
       return [
-        for (var i = 0; i < items.length; i++)
-          if (!drop.contains(i)) items[i],
+        for (var i = 0; i < length; i++)
+          if (!indexes.contains(i)) items[i],
       ];
     }
-    if (s.contains(':')) {
-      final bits = s.split(':');
-      final from = bits[0].trim().isEmpty
-          ? 0
-          : norm(int.tryParse(bits[0].trim()) ?? 0);
-      final to = bits.length < 2 || bits[1].trim().isEmpty
-          ? items.length
-          : norm(int.tryParse(bits[1].trim()) ?? items.length);
-      final a = from.clamp(0, items.length);
-      final b = to.clamp(a, items.length);
-      return items.sublist(a, b);
+    return [for (final i in indexes) items[i]];
+  }
+
+  static _LegadoIndexSpec? _parseIndexSpec(String spec) {
+    var s = spec.trim();
+    var exclude = false;
+    if (s.startsWith('!')) {
+      exclude = true;
+      s = s.substring(1).trim();
     }
-    final out = <dom.Element>[];
-    for (final part in s.split(',')) {
-      final i = int.tryParse(part.trim());
-      if (i == null) continue;
-      final n = norm(i);
-      if (n >= 0 && n < items.length) out.add(items[n]);
+    if (s.isEmpty) return null;
+    final items = <Object>[];
+    for (final rawPart in s.split(',')) {
+      final part = rawPart.trim();
+      if (part.isEmpty) return null;
+      if (part.contains(':')) {
+        final bits = part.split(':');
+        if (bits.length < 2 || bits.length > 3) return null;
+        int? number(String value) {
+          final t = value.trim();
+          return t.isEmpty ? null : int.tryParse(t);
+        }
+
+        if (bits[0].trim().isNotEmpty && number(bits[0]) == null) return null;
+        if (bits[1].trim().isNotEmpty && number(bits[1]) == null) return null;
+        if (bits.length == 3 &&
+            bits[2].trim().isNotEmpty &&
+            number(bits[2]) == null) {
+          return null;
+        }
+        items.add(
+          _LegadoIndexSlice(
+            number(bits[0]),
+            number(bits[1]),
+            bits.length == 3 ? number(bits[2]) ?? 1 : 1,
+          ),
+        );
+      } else {
+        final i = int.tryParse(part);
+        if (i == null) return null;
+        items.add(i);
+      }
     }
-    return out;
+    return items.isEmpty ? null : _LegadoIndexSpec(exclude, items);
+  }
+
+  /// Splits the dot/`!` legacy index off a selector body.  Examples:
+  /// `div.-1:10:2`, `div!0:3`, `div.0,2`, `children.-1`.
+  static (String, String?) _splitLegacyIndex(String body) {
+    final m = RegExp(r'([.!])(!?-?\d[\d\s,:\-]*)$').firstMatch(body);
+    if (m == null) return (body, null);
+    final spec = m.group(2)!;
+    if (_parseIndexSpec(spec) == null) return (body, null);
+    final prefix = body.substring(0, m.start);
+    if (prefix.isEmpty) return (body, null);
+    return (prefix, m.group(1) == '!' ? '!$spec' : spec);
   }
 
   /// Splits a trailing `[index]` off a selector segment.
@@ -341,10 +727,7 @@ class LegadoRuleParser {
     final open = s.lastIndexOf('[');
     if (open < 0) return (s, null);
     final inside = s.substring(open + 1, s.length - 1).trim();
-    if (!RegExp(r'^[!]?-?\d+([:,]-?\d*)?$').hasMatch(inside) &&
-        !RegExp(r'^:\d+$').hasMatch(inside)) {
-      return (s, null);
-    }
+    if (_parseIndexSpec(inside) == null || open == 0) return (s, null);
     return (s.substring(0, open).trim(), inside);
   }
 
@@ -375,7 +758,7 @@ class LegadoRuleParser {
     if (value == null) {
       return current.map(RuleElement.new).toList();
     }
-    return current.map((el) => _takeValue(el, value!)).toList();
+    return _takeValues(current, value);
   }
 
   static List<dom.Element> _dedupe(List<dom.Element> items) {
@@ -399,52 +782,35 @@ class LegadoRuleParser {
   /// One Default selector segment against one context element.
   static List<dom.Element> _defaultSelect(dom.Element ctx, String segment) {
     var (body, index) = _splitBracketIndex(segment);
+    if (index == null) {
+      final (withoutLegacy, legacyIndex) = _splitLegacyIndex(body);
+      if (legacyIndex != null) {
+        body = withoutLegacy;
+        index = legacyIndex;
+      }
+    }
     final lower = body.toLowerCase();
     List<dom.Element> found;
-    if (lower == 'children' || lower.startsWith('children.')) {
+    if (lower == 'children') {
       found = List.of(ctx.children);
-      if (index == null && body.contains('.')) {
-        index = body.substring(body.indexOf('.') + 1);
-      }
     } else if (lower.startsWith('class.')) {
-      var rest = body.substring(6).trim();
-      // Dot index: class.name.0 / class.name.-1 / class.name.0:3
-      final dotIdx = RegExp(r'\.(!?-?\d+(?::\d*)?)$').firstMatch(rest);
-      if (index == null && dotIdx != null) {
-        index = dotIdx.group(1);
-        rest = rest.substring(0, dotIdx.start);
-      }
+      final rest = body.substring(6).trim();
       final names = rest.split(RegExp(r'\s+')).where((n) => n.isNotEmpty);
       found = _descendants(ctx)
           .where((el) => names.every(el.classes.contains))
           .toList();
     } else if (lower.startsWith('id.')) {
-      var rest = body.substring(3).trim();
-      final dotIdx = RegExp(r'\.(!?-?\d+(?::\d*)?)$').firstMatch(rest);
-      if (index == null && dotIdx != null) {
-        index = dotIdx.group(1);
-        rest = rest.substring(0, dotIdx.start);
-      }
+      final rest = body.substring(3).trim();
       found = _descendants(ctx).where((el) => el.id == rest).toList();
       if (ctx.id == rest) found = [ctx, ...found];
     } else if (lower.startsWith('tag.')) {
-      var rest = body.substring(4).trim();
-      final dotIdx = RegExp(r'\.(!?-?\d+(?::\d*)?)$').firstMatch(rest);
-      if (index == null && dotIdx != null) {
-        index = dotIdx.group(1);
-        rest = rest.substring(0, dotIdx.start);
-      }
+      final rest = body.substring(4).trim();
       final tag = rest.toLowerCase();
       found = _descendants(ctx)
           .where((el) => tag == '*' || el.localName == tag)
           .toList();
     } else if (lower.startsWith('text.')) {
       var keyword = body.substring(5).trim();
-      final dotIdx = RegExp(r'\.(!?-?\d+)$').firstMatch(keyword);
-      if (index == null && dotIdx != null) {
-        index = dotIdx.group(1);
-        keyword = keyword.substring(0, dotIdx.start);
-      }
       // Deepest elements whose own text contains the keyword.
       found = _descendants(ctx).where((el) {
         final own = el.nodes.whereType<dom.Text>().map((t) => t.text).join();
@@ -491,7 +857,7 @@ class LegadoRuleParser {
     }
     final elements = _cssSelect(root, selector);
     if (value == null) return elements.map(RuleElement.new).toList();
-    return elements.map((el) => _takeValue(el, value!)).toList();
+    return _takeValues(elements, value);
   }
 
   /// CSS selection with the Jsoup pseudo-classes book sources use
@@ -501,8 +867,9 @@ class LegadoRuleParser {
   static List<dom.Element> _cssSelect(dom.Element root, String selector) {
     final sel = selector.trim();
     if (sel.isEmpty) return const <dom.Element>[];
-    if (!RegExp(r':(eq|lt|gt|first|last|containsOwn|contains|has)\b')
-        .hasMatch(sel)) {
+    if (!RegExp(
+      r':(eq|lt|gt|first|last|containsOwn|contains|has|matchesOwn|matches)\b',
+    ).hasMatch(sel)) {
       return _cssSelectPlain(root, sel);
     }
     // Pseudo-classes bind to their own compound segment, so evaluate
@@ -630,50 +997,195 @@ class LegadoRuleParser {
   static (String, List<List<dom.Element> Function(List<dom.Element>)>)
   _stripPseudos(String segment) {
     final filters = <List<dom.Element> Function(List<dom.Element>)>[];
-    final pseudo = RegExp(
-      r':(eq|lt|gt|first|last|containsOwn|contains|has)\(([^()]*)\)|:((?:first|last))(?![\w-])',
-    );
-    final plain = segment.replaceAllMapped(pseudo, (m) {
-      final name = m.group(1) ?? m.group(3) ?? '';
-      final arg = (m.group(2) ?? '').trim();
-      switch (name) {
-        case 'eq':
-          final n = int.tryParse(arg) ?? 0;
-          filters.add((els) => _applyIndex(els, '$n'));
-        case 'lt':
-          final n = int.tryParse(arg) ?? 0;
-          filters.add((els) => els.take(n).toList());
-        case 'gt':
-          final n = int.tryParse(arg) ?? 0;
-          filters.add((els) => els.skip(n + 1).toList());
-        case 'first':
-          filters.add((els) => els.take(1).toList());
-        case 'last':
-          filters.add((els) => els.isEmpty ? els : [els.last]);
-        case 'contains':
-          final kw = _unquote(arg);
-          filters.add(
-            (els) => els.where((el) => elementText(el).contains(kw)).toList(),
-          );
-        case 'containsOwn':
-          final kw = _unquote(arg);
-          filters.add(
-            (els) => els.where((el) {
-              final own = el.nodes
-                  .whereType<dom.Text>()
-                  .map((t) => t.text)
-                  .join();
-              return own.contains(kw);
-            }).toList(),
-          );
-        case 'has':
-          filters.add(
-            (els) => els.where((el) => _cssSelect(el, arg).isNotEmpty).toList(),
-          );
+    final plain = StringBuffer();
+    final argPseudos = <String>{
+      'eq',
+      'lt',
+      'gt',
+      'contains',
+      'containsOwn',
+      'has',
+      'matches',
+      'matchesOwn',
+    };
+    var i = 0;
+    while (i < segment.length) {
+      final ch = segment[i];
+      if (ch == "'" || ch == '"') {
+        final quote = ch;
+        plain.write(ch);
+        i++;
+        while (i < segment.length) {
+          final c = segment[i++];
+          plain.write(c);
+          if (c == r'\' && i < segment.length) {
+            plain.write(segment[i++]);
+          } else if (c == quote) {
+            break;
+          }
+        }
+        continue;
       }
-      return '';
-    }).trim();
-    return (plain, filters);
+      if (ch == '[') {
+        // Attribute values can contain colons; copy them verbatim.
+        final close = _findBalanced(segment, i, '[', ']');
+        if (close < 0) {
+          plain.write(segment.substring(i));
+          break;
+        }
+        plain.write(segment.substring(i, close + 1));
+        i = close + 1;
+        continue;
+      }
+      if (ch != ':') {
+        plain.write(ch);
+        i++;
+        continue;
+      }
+      var j = i + 1;
+      while (j < segment.length && RegExp(r'[\w-]').hasMatch(segment[j])) {
+        j++;
+      }
+      final name = segment.substring(i + 1, j);
+      final takesArg = argPseudos.contains(name);
+      final bare = name == 'first' || name == 'last';
+      if (!takesArg && !bare) {
+        // Keep standard Jsoup/CSS pseudo classes such as :nth-child(...)
+        // intact for package:html; copy a parenthesised argument whole.
+        plain.write(segment.substring(i, j));
+        if (j < segment.length && segment[j] == '(') {
+          final close = _findBalanced(segment, j, '(', ')');
+          if (close < 0) {
+            plain.write(segment.substring(j));
+            break;
+          }
+          plain.write(segment.substring(j, close + 1));
+          i = close + 1;
+        } else {
+          i = j;
+        }
+        continue;
+      }
+      if (takesArg && j < segment.length && segment[j] == '(') {
+        final close = _findBalanced(segment, j, '(', ')');
+        if (close < 0) {
+          plain.write(segment.substring(i));
+          break;
+        }
+        final arg = segment.substring(j + 1, close).trim();
+        filters.add(_pseudoFilter(name, arg));
+        i = close + 1;
+        continue;
+      }
+      if (bare && (j >= segment.length || segment[j] != '(')) {
+        filters.add(
+          name == 'first'
+              ? (els) => els.where((el) => _siblingIndex(el) == 0).toList()
+              : (els) => els
+                    .where((el) => _siblingIndex(el) == _siblingCount(el) - 1)
+                    .toList(),
+        );
+        i = j;
+        continue;
+      }
+      plain.write(segment.substring(i, j));
+      i = j;
+    }
+    return (plain.toString().trim(), filters);
+  }
+
+  static List<dom.Element> Function(List<dom.Element>) _pseudoFilter(
+    String name,
+    String arg,
+  ) {
+    switch (name) {
+      case 'eq':
+        final n = int.tryParse(arg);
+        return (els) => els.where((el) {
+          if (n == null) return false;
+          final index = _siblingIndex(el);
+          final wanted = n < 0 ? _siblingCount(el) + n : n;
+          return index == wanted;
+        }).toList();
+      case 'lt':
+        final n = int.tryParse(arg);
+        return (els) =>
+            els.where((el) => n != null && _siblingIndex(el) < n).toList();
+      case 'gt':
+        final n = int.tryParse(arg);
+        return (els) =>
+            els.where((el) => n != null && _siblingIndex(el) > n).toList();
+      case 'contains':
+        final needle = _collapse(_unquote(arg)).toLowerCase();
+        return (els) => els
+            .where((el) => elementText(el).toLowerCase().contains(needle))
+            .toList();
+      case 'containsOwn':
+        final needle = _collapse(_unquote(arg)).toLowerCase();
+        return (els) => els
+            .where((el) => ownText(el).toLowerCase().contains(needle))
+            .toList();
+      case 'has':
+        return (els) =>
+            els.where((el) => _cssSelect(el, arg).isNotEmpty).toList();
+      case 'matches':
+      case 'matchesOwn':
+        RegExp? re;
+        try {
+          re = RegExp(_unquote(arg));
+        } catch (_) {
+          re = null;
+        }
+        return (els) => els.where((el) {
+          if (re == null) return false;
+          final text = name == 'matches' ? elementText(el) : ownText(el);
+          return re.hasMatch(text);
+        }).toList();
+      default:
+        return (els) => els;
+    }
+  }
+
+  static int _siblingIndex(dom.Element el) {
+    final parent = el.parent;
+    if (parent == null) return 0;
+    return parent.children.indexOf(el);
+  }
+
+  static int _siblingCount(dom.Element el) {
+    final parent = el.parent;
+    if (parent == null || parent.children.isEmpty) return 1;
+    return parent.children.length;
+  }
+
+  static int _findBalanced(
+    String source,
+    int open,
+    String opening,
+    String closing,
+  ) {
+    var depth = 0;
+    String? quote;
+    for (var i = open; i < source.length; i++) {
+      final ch = source[i];
+      if (quote != null) {
+        if (ch == r'\') {
+          i++;
+        } else if (ch == quote) {
+          quote = null;
+        }
+        continue;
+      }
+      if (ch == "'" || ch == '"') {
+        quote = ch;
+      } else if (ch == opening) {
+        depth++;
+      } else if (ch == closing) {
+        depth--;
+        if (depth == 0) return i;
+      }
+    }
+    return -1;
   }
 
   static bool _matchesSelf(dom.Element el, String selector) {
@@ -1088,4 +1600,17 @@ class LegadoRuleParser {
     parts.add(s.substring(start));
     return parts;
   }
+}
+
+class _LegadoIndexSpec {
+  const _LegadoIndexSpec(this.exclude, this.items);
+  final bool exclude;
+  final List<Object> items;
+}
+
+class _LegadoIndexSlice {
+  const _LegadoIndexSlice(this.start, this.end, this.step);
+  final int? start;
+  final int? end;
+  final int step;
 }

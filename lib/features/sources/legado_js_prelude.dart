@@ -461,60 +461,358 @@ java.refreshExplore = function () { globalThis.__moliRefreshExplore = true; };
 java.getVariable = function (k) { return __hostGetVariable(); };
 
 // --- JS HTTP (java.ajax family) via the Dart replay bridge.
-// A pending request returns an empty sentinel here; Dart discards
-// this evaluation, fetches, and replays the operation, so rule
-// code never observes the sentinel in a completed run. A failed
-// fetch throws, as in Legado.
-var __moliAjaxPending = '\u0000MOLI_AJAX_PENDING\u0000';
-var __moliAjaxError = '\u0000MOLI_AJAX_ERROR\u0000';
-function __moliStrResponse(r) {
-  var resp = {
-    body: r.body === undefined || r.body === null ? '' : String(r.body),
-    url: r.url || '',
-    code: r.code || 0,
-    statusCode: r.code || 0,
-    headers: r.headers || {}
-  };
-  resp.header = function (name) {
-    var want = String(name).toLowerCase();
-    for (var k in resp.headers) {
-      if (k.toLowerCase() === want) return resp.headers[k];
-    }
-    return null;
-  };
-  resp.toString = function () { return resp.body; };
-  return resp;
+// A pending request returns a sentinel here; Dart discards this evaluation,
+// fetches, and replays the operation, so completed rule code never observes
+// it. Legado compatibility:
+// * java.ajax returns the body, or an error string (never throws on a failed
+//   fetch), and accepts a numeric call timeout as its second argument.
+// * java.connect returns a StrResponse; a failed fetch is carried in its body
+//   with a synthesized 200/OK raw response, as Legado's StrResponse(url, err).
+// * java.get/post/head return a Jsoup Connection.Response-like object and
+//   throw on transport errors.
+var __moliAjaxPending = '\u0001MOLI_AJAX_PENDING\u0001';
+var __moliAjaxError = '\u0001MOLI_AJAX_ERROR\u0001';
+function __moliHide(obj, name, value) {
+  Object.defineProperty(obj, name, {
+    value: value, enumerable: false, configurable: true, writable: true
+  });
 }
-function __moliAjaxCall(kind, url, options, body) {
+// QuickJS cannot make a primitive both callable and strictly equal to its
+// primitive. Conflict-prone fields are therefore callable values that coerce
+// (==, String(x), +x) like the Java bean property/getter value. Legacy boolean
+// contexts see a function as truthy; use plain fields in result.toJSON().
+function __moliStringValue(value) {
+  var s = value === undefined || value === null ? '' : String(value);
+  var fn = function () { return s; };
+  if (typeof Proxy !== 'undefined') {
+    return new Proxy(fn, {
+      get: function (target, prop) {
+        if (prop === 'toJSON' || prop === 'valueOf' || prop === 'toString') {
+          return function () { return s; };
+        }
+        if (typeof Symbol !== 'undefined' && prop === Symbol.toPrimitive) {
+          return function () { return s; };
+        }
+        if (prop === 'length') return s.length;
+        if (prop === 'then') return undefined;
+        if (Object.prototype.hasOwnProperty.call(target, prop)) return target[prop];
+        var member = s[prop];
+        if (typeof member === 'function') return member.bind(s);
+        return member;
+      },
+      apply: function () { return s; }
+    });
+  }
+  fn.toJSON = function () { return s; };
+  fn.valueOf = function () { return s; };
+  fn.toString = function () { return s; };
+  return fn;
+}
+function __moliNumberValue(value) {
+  var n = Number(value);
+  if (!isFinite(n)) n = 0;
+  var fn = function () { return n; };
+  fn.toJSON = function () { return n; };
+  fn.valueOf = function () { return n; };
+  fn.toString = function () { return String(n); };
+  return fn;
+}
+function __moliHeaders(raw, rawValues) {
+  var original = raw || {};
+  var headerValues = rawValues || {};
+  var lower = {}, values = {}, order = [];
+  function remember(name) {
+    var key = String(name).toLowerCase();
+    if (order.indexOf(key) < 0) order.push(key);
+    return key;
+  }
+  for (var k in original) {
+    if (!Object.prototype.hasOwnProperty.call(original, k)) continue;
+    var lk = remember(k);
+    lower[lk] = original[k];
+  }
+  for (var name in headerValues) {
+    if (!Object.prototype.hasOwnProperty.call(headerValues, name)) continue;
+    var vk = remember(name);
+    var v = headerValues[name];
+    values[vk] = Array.isArray(v) ? v.slice() : [v];
+    if (!Object.prototype.hasOwnProperty.call(lower, vk) && values[vk].length) {
+      lower[vk] = values[vk][values[vk].length - 1];
+    }
+  }
+  for (var hk in lower) {
+    if (!Object.prototype.hasOwnProperty.call(values, hk)) values[hk] = [lower[hk]];
+  }
+  var plain = {};
+  for (var pk in original) {
+    if (Object.prototype.hasOwnProperty.call(original, pk)) plain[pk] = original[pk];
+  }
+  var facade = {};
+  facade.get = function (name) {
+    var a = values[String(name).toLowerCase()];
+    return a && a.length ? a[a.length - 1] : null;
+  };
+  facade.values = function (name) {
+    var a = values[String(name).toLowerCase()];
+    return a ? a.slice() : [];
+  };
+  facade.names = function () { return order.slice(); };
+  facade.toMultimap = function () {
+    var out = {};
+    for (var i = 0; i < order.length; i++) out[order[i]] = (values[order[i]] || []).slice();
+    return out;
+  };
+  facade.toString = function () {
+    var lines = [];
+    for (var i = 0; i < order.length; i++) {
+      var a = values[order[i]] || [];
+      for (var j = 0; j < a.length; j++) lines.push(order[i] + ': ' + a[j]);
+    }
+    return lines.join('\n');
+  };
+  var fn = function () { return facade; };
+  if (typeof Proxy !== 'undefined') {
+    return new Proxy(fn, {
+      get: function (target, prop) {
+        if (prop === 'toJSON') return function () { return plain; };
+        if (prop === 'then') return undefined;
+        if (typeof prop === 'string' && Object.prototype.hasOwnProperty.call(facade, prop)) return facade[prop];
+        if (typeof prop === 'string') {
+          var key = prop.toLowerCase();
+          if (Object.prototype.hasOwnProperty.call(lower, key)) return lower[key];
+        }
+        return target[prop];
+      },
+      apply: function () { return facade; }
+    });
+  }
+  for (var fk in facade) fn[fk] = facade[fk];
+  fn.toJSON = function () { return plain; };
+  for (var rk in original) {
+    if (Object.prototype.hasOwnProperty.call(original, rk)) fn[rk] = original[rk];
+  }
+  return fn;
+}
+function __moliResponseBody(text) {
+  var value = text === undefined || text === null ? '' : String(text);
+  return {
+    string: function () { return value; },
+    bytes: function () { return __moliUtf8Encode(value); },
+    contentLength: function () { return value.length; },
+    toString: function () { return value; }
+  };
+}
+function __moliStrResponse(r) {
+  r = r || {};
+  var code = Number(r.code !== undefined ? r.code :
+    (r.statusCode !== undefined ? r.statusCode : 0));
+  if (!isFinite(code)) code = 0;
+  var urlText = r.url === undefined || r.url === null ? '' : String(r.url);
+  var bodyText = r.body === undefined || r.body === null ? '' : String(r.body);
+  var messageText = r.message !== undefined && r.message !== null
+    ? String(r.message)
+    : (r.reasonPhrase !== undefined && r.reasonPhrase !== null
+      ? String(r.reasonPhrase) : (code >= 200 && code < 300 ? 'OK' : ''));
+  var callTime = Number(r.callTime !== undefined ? r.callTime :
+    (r.elapsedMilliseconds !== undefined ? r.elapsedMilliseconds : 0));
+  if (!isFinite(callTime)) callTime = 0;
+  var success = code >= 200 && code < 300;
+  var rawHeaders = r.headers && typeof r.headers === 'object' ? r.headers : {};
+  var headerValues = r.headerValues && typeof r.headerValues === 'object' ? r.headerValues : {};
+  var headersValue = __moliHeaders(rawHeaders, headerValues);
+  var bodyValue = __moliStringValue(bodyText);
+  var urlValue = __moliStringValue(urlText);
+  var codeValue = __moliNumberValue(code);
+  var messageValue = __moliStringValue(messageText);
+  var methodText = r.method ? String(r.method).toUpperCase() : 'GET';
+  var rawResponse = {
+    code: code,
+    message: messageText,
+    protocol: 'http/1.1',
+    successful: success,
+    headers: headersValue,
+    request: { url: urlText, method: methodText, headers: headersValue },
+    isSuccessful: function () { return success; },
+    toString: function () {
+      return 'Response{protocol=http/1.1, code=' + code +
+        ', message=' + messageText + ', url=' + urlText + '}';
+    }
+  };
+  rawResponse.body = function () { return __moliResponseBody(bodyText); };
+  rawResponse.networkResponse = rawResponse;
+  var rawValue = function () { return rawResponse; };
+  for (var rawKey in rawResponse) rawValue[rawKey] = rawResponse[rawKey];
+  var response = {
+    body: bodyValue,
+    url: urlValue,
+    code: codeValue,
+    statusCode: code,
+    headers: headersValue,
+    message: messageValue,
+    callTime: __moliNumberValue(callTime)
+  };
+  __moliHide(response, 'isSuccessful', function () { return success; });
+  __moliHide(response, 'raw', rawValue);
+  __moliHide(response, 'errorBody', function () {
+    return success ? null : __moliResponseBody(bodyText);
+  });
+  // Old Moli string coercion yielded the body. Legado's Kotlin toString()
+  // describes raw OkHttp Response instead; scripts almost never rely on it.
+  __moliHide(response, 'toString', function () { return bodyText; });
+  __moliHide(response, 'toJSON', function () {
+    return {
+      body: bodyText,
+      url: urlText,
+      code: code,
+      statusCode: code,
+      headers: rawHeaders,
+      headerValues: headerValues,
+      message: messageText,
+      callTime: callTime
+    };
+  });
+  return response;
+}
+function __moliCookiesFrom(r) {
+  var out = {};
+  var lowerValues = {};
+  var hv = r && r.headerValues && typeof r.headerValues === 'object' ? r.headerValues : {};
+  for (var key in hv) {
+    if (Object.prototype.hasOwnProperty.call(hv, key)) {
+      lowerValues[String(key).toLowerCase()] = hv[key];
+    }
+  }
+  var lines = lowerValues['set-cookie'];
+  if (!Array.isArray(lines)) {
+    var rh = r && r.headers && typeof r.headers === 'object' ? r.headers : {};
+    for (var name in rh) {
+      if (Object.prototype.hasOwnProperty.call(rh, name) &&
+          String(name).toLowerCase() === 'set-cookie') {
+        lines = [rh[name]];
+      }
+    }
+  }
+  if (!Array.isArray(lines)) return out;
+  for (var i = 0; i < lines.length; i++) {
+    var pieces = String(lines[i]).split(/,(?=\s*[^;=,\s]+=)/);
+    for (var j = 0; j < pieces.length; j++) {
+      var first = pieces[j].split(';')[0];
+      var at = first.indexOf('=');
+      if (at > 0) out[first.substring(0, at).trim()] = first.substring(at + 1).trim();
+    }
+  }
+  return out;
+}
+function __moliJsoupResponse(r) {
+  var base = __moliStrResponse(r);
+  var status = Number(base.code);
+  var value = String(base.body);
+  var rawHeaders = r.headers && typeof r.headers === 'object' ? r.headers : {};
+  var cookieMap = __moliCookiesFrom(r);
+  var contentType = base.headers().get('content-type');
+  var charset = 'UTF-8';
+  if (contentType) {
+    var m = /charset\s*=\s*["']?([^;"'\s]+)/i.exec(String(contentType));
+    if (m) charset = m[1];
+  }
+  var response = {};
+  response.statusCode = function () { return status; };
+  response.statusMessage = function () { return String(base.message); };
+  response.body = function () { return value; };
+  response.bodyAsBytes = function () { return __moliUtf8Encode(value); };
+  response.header = function (name) { return base.headers().get(name); };
+  // org.jsoup.Connection.Response.headers() is a Java Map: scripts use both
+  // .get('Content-Type') and property lookup. The base header facade supports
+  // both (and still JSON-serializes to the plain map).
+  response.headers = function () { return base.headers; };
+  response.hasHeader = function (name) { return base.headers().get(name) !== null; };
+  response.cookie = function (name) {
+    return Object.prototype.hasOwnProperty.call(cookieMap, name) ? cookieMap[name] : null;
+  };
+  response.cookies = function () {
+    var out = {};
+    for (var k in cookieMap) if (Object.prototype.hasOwnProperty.call(cookieMap, k)) out[k] = cookieMap[k];
+    __moliHide(out, 'get', function (name) {
+      return Object.prototype.hasOwnProperty.call(cookieMap, name) ? cookieMap[name] : null;
+    });
+    return out;
+  };
+  response.charset = function () { return charset; };
+  response.contentType = function () { return contentType === null ? null : String(contentType); };
+  response.url = function () { return String(base.url); };
+  response.method = function () { return r.method ? String(r.method).toUpperCase() : 'GET'; };
+  response.toString = function () { return value; };
+  return response;
+}
+function __moliErrorText(raw) {
+  return String(raw).substring(__moliAjaxError.length);
+}
+function __moliSyntheticErrorResponse(url, message) {
+  return __moliStrResponse({
+    url: url === undefined || url === null ? '' : String(url),
+    code: 200, statusCode: 200, body: message, message: 'OK',
+    headers: {}, headerValues: {}, callTime: 0
+  });
+}
+function __moliAjaxCall(kind, url, options, body, timeout) {
+  if (timeout === undefined && options !== null && options !== undefined &&
+      (typeof options === 'number' ||
+       (typeof options === 'string' && /^\s*\d+\s*$/.test(options)))) {
+    timeout = options;
+    options = null;
+  }
   var raw = __hostAjax(JSON.stringify({
     kind: kind,
     url: url === undefined || url === null ? '' : String(url),
     options: options === undefined ? null : options,
-    body: body === undefined || body === null ? null : String(body)
+    body: body === undefined || body === null ? null : String(body),
+    timeout: timeout === undefined ? null : timeout
   }));
+  var isJsoup = kind === 'get' || kind === 'post' || kind === 'head';
   if (kind === 'ajax') {
     if (raw === __moliAjaxPending) return '';
-    if (raw.indexOf(__moliAjaxError) === 0) {
-      throw new Error(raw.substring(__moliAjaxError.length));
+    if (typeof raw === 'string' && raw.indexOf(__moliAjaxError) === 0) {
+      return __moliErrorText(raw);
     }
     return raw;
   }
+  if (typeof raw === 'string' && raw.indexOf(__moliAjaxError) === 0) {
+    var message = __moliErrorText(raw);
+    if (kind === 'connect') return __moliSyntheticErrorResponse(url, message);
+    throw new Error(message);
+  }
   var r = JSON.parse(raw);
-  if (r.__moliPending) return __moliStrResponse(r);
-  if (r.__moliError) throw new Error(r.__moliError);
-  return __moliStrResponse(r);
+  if (r.__moliPending) {
+    return isJsoup ? __moliJsoupResponse(r) : __moliStrResponse(r);
+  }
+  if (r.__moliError) {
+    if (kind === 'connect') return __moliSyntheticErrorResponse(url, String(r.__moliError));
+    throw new Error(String(r.__moliError));
+  }
+  return isJsoup ? __moliJsoupResponse(r) : __moliStrResponse(r);
 }
-java.ajax = function (url, options) { return __moliAjaxCall('ajax', url, options); };
-java.connect = function (url, options) { return __moliAjaxCall('connect', url, options); };
-java.post = function (url, body, options) { return __moliAjaxCall('post', url, options, body); };
-java.head = function (url, options) { return __moliAjaxCall('head', url, options); };
+java.ajax = function (url, options, timeout) {
+  return __moliAjaxCall('ajax', url, options, undefined, timeout);
+};
+java.connect = function (url, options, timeout) {
+  return __moliAjaxCall('connect', url, options, undefined, timeout);
+};
+java.get = function (url, options, timeout) {
+  return __moliAjaxCall('get', url, options, undefined, timeout);
+};
+java.post = function (url, body, options, timeout) {
+  return __moliAjaxCall('post', url, options, body, timeout);
+};
+java.head = function (url, options, timeout) {
+  return __moliAjaxCall('head', url, options, undefined, timeout);
+};
 java.ajaxAll = function (urls) {
   var out = [];
   var list = urls || [];
   for (var i = 0; i < list.length; i++) {
     var item = list[i];
     if (item !== null && typeof item === 'object' && item.url !== undefined) {
-      out.push(__moliAjaxCall('connect', item.url, item.options));
+      out.push(__moliAjaxCall('connect', item.url, item.options, undefined, item.timeout));
     } else {
       out.push(__moliAjaxCall('connect', item));
     }
@@ -543,7 +841,7 @@ java.longToast = java.toast;
 java.getVerificationCode = function (imageUrl) {
   var r = __hostVerificationCode(
     imageUrl === undefined || imageUrl === null ? '' : String(imageUrl));
-  if (typeof r === 'string' && r.indexOf('\u0000MOLI_AJAX_ERROR\u0000') === 0) {
+  if (typeof r === 'string' && r.indexOf('\u0001MOLI_AJAX_ERROR\u0001') === 0) {
     throw new Error(r.substring(__moliAjaxError.length));
   }
   return r;

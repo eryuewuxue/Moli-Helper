@@ -4,6 +4,7 @@ import 'dart:io';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:moli_reader/features/sources/book_source.dart';
 import 'package:moli_reader/features/sources/legado_engine.dart';
+import 'package:moli_reader/features/sources/legado_rule_parser.dart';
 import 'package:moli_reader/features/sources/source_http.dart';
 
 /// HTML (web-page) Legado sources: Default / @css: / @xpath: / regex
@@ -72,7 +73,10 @@ void main() {
 
     test('indexes: bracket, negative, range, exclude', () {
       expect(s('class.book[-1]@class.title@text'), '雪中悍刀行');
-      expect(s('class.book[0:1]@class.title@text'), '剑来');
+      expect(
+        engine.evalList('class.book[0:1]@class.title@text', result: searchHtml),
+        ['剑来', '雪中悍刀行'],
+      );
       expect(
         engine.evalList('class.book[0:2]@class.title@text', result: searchHtml),
         ['剑来', '雪中悍刀行'],
@@ -85,10 +89,10 @@ void main() {
     test('value kinds: html/all/ownText/textNodes/attribute', () {
       expect(s('id.content@html', chapterHtml), contains('<p>少年提剑。</p>'));
       expect(s('id.content@all', chapterHtml), contains('id="content"'));
-      expect(s('id.content@text', chapterHtml), '少年提剑。\n走出泥瓶巷。\n广告勿扰');
+      expect(s('id.content@text', chapterHtml), '少年提剑。 走出泥瓶巷。 广告勿扰');
       expect(s('class.book.0@class.title@data-x'), '');
       const own = '<div class="x">直接文字<span>子文字</span>尾巴</div>';
-      expect(s('class.x@ownText', own), '直接文字 尾巴');
+      expect(s('class.x@ownText', own), '直接文字尾巴');
       expect(s('class.x@textNodes', own), '直接文字\n尾巴');
     });
 
@@ -160,7 +164,7 @@ void main() {
     String s(String rule, [dynamic result = searchHtml]) =>
         engine.evalString(rule, result: result);
 
-    test('pure regex rule joins capture groups per match', () {
+    test('evaluateAll legacy regex shape (engine uses regexMatches)', () {
       expect(
         engine.evalList(
           r':href="(/book/\d+)"[^>]*>([^<]+)</a>',
@@ -171,10 +175,10 @@ void main() {
       expect(s(r':<h1>([^<]+)</h1>', bookHtml), '剑来');
     });
 
-    test('&& concatenates, || falls back, %% interleaves', () {
+    test('&& keeps items/newline text, || falls back, %% interleaves', () {
       expect(
         s('class.book.0@class.title@text&&class.book.0@class.author@text'),
-        '剑来烽火戏诸侯',
+        '剑来\n烽火戏诸侯',
       );
       expect(s('class.nope@text||class.book.0@class.title@text'), '剑来');
       expect(
@@ -296,7 +300,7 @@ void main() {
       expect(info.name, '剑来');
       expect(info.author, '烽火戏诸侯');
       expect(info.coverUrl, 'http://$fixtureHost:$port/big1.jpg');
-      expect(info.intro, '第一段简介。\n第二段简介。');
+      expect(info.intro, '第一段简介。 第二段简介。');
       expect(info.tocUrl, 'http://$fixtureHost:$port/toc/1');
 
       final chapters = await engine.chapters(info);
@@ -327,6 +331,279 @@ void main() {
       expect(books.map((b) => b.title), ['剑来', '雪中悍刀行']);
       expect(books.last.bookUrl, 'http://$fixtureHost:$port/book/2');
       engine.dispose();
+    });
+  });
+
+  group('rule protocol compatibility', () {
+    const listHtml =
+        '<ul><li>A</li><li>B</li><li>C</li><li>D</li><li>E</li></ul>';
+
+    test('mode detection follows Legado precedence and defaults to Jsoup', () {
+      expect(
+        LegadoRuleParser.detectRuleMode('/html/body/h1/text()'),
+        LegadoRuleMode.xpath,
+      );
+      expect(
+        LegadoRuleParser.detectRuleMode('//h1/text()'),
+        LegadoRuleMode.xpath,
+      );
+      expect(
+        LegadoRuleParser.detectRuleMode('@xpath://h1'),
+        LegadoRuleMode.xpath,
+      );
+      expect(
+        LegadoRuleParser.detectRuleMode('@css:.book > a@href'),
+        LegadoRuleMode.jsoup,
+      );
+      expect(
+        LegadoRuleParser.detectRuleMode('div.book > a@href'),
+        LegadoRuleMode.jsoup,
+      );
+      expect(LegadoRuleParser.detectRuleMode('h1'), LegadoRuleMode.jsoup);
+      expect(LegadoRuleParser.detectRuleMode(r':(\d+)'), LegadoRuleMode.regex);
+      expect(
+        LegadoRuleParser.detectRuleMode(r'$.store.book[*].title'),
+        LegadoRuleMode.jsonPath,
+      );
+      expect(
+        LegadoRuleParser.detectRuleMode(
+          'store.book[0]',
+          content: '{"store":{}}',
+        ),
+        LegadoRuleMode.jsonPath,
+      );
+    });
+
+    test('closed ranges, lists, steps, negative steps and exclusion', () {
+      expect(LegadoRuleParser.evaluateAll('li[0:2]@text', listHtml), [
+        'A',
+        'B',
+        'C',
+      ]);
+      expect(LegadoRuleParser.evaluateAll('li[1,4]@text', listHtml), [
+        'B',
+        'E',
+      ]);
+      expect(LegadoRuleParser.evaluateAll('li[0:4:2]@text', listHtml), [
+        'A',
+        'C',
+        'E',
+      ]);
+      expect(LegadoRuleParser.evaluateAll('li[!0:1]@text', listHtml), [
+        'C',
+        'D',
+        'E',
+      ]);
+      expect(LegadoRuleParser.evaluateAll('li[-1:0]@text', listHtml), [
+        'E',
+        'D',
+        'C',
+        'B',
+        'A',
+      ]);
+      // Kotlin's negative interval step is stepX + len, not Python's step.
+      expect(LegadoRuleParser.evaluateAll('li[-1:0:-1]@text', listHtml), [
+        'E',
+        'A',
+      ]);
+      expect(
+        LegadoRuleParser.evaluateAll(
+          'class.book[0:1]@class.title@text',
+          searchHtml,
+        ),
+        ['剑来', '雪中悍刀行'],
+      );
+    });
+
+    test('Jsoup-compatible text, outer HTML and attribute values', () {
+      const article =
+          '<div id="article"><p>Hello <b>world</b>!</p><script>bad()</script><style>.x{}</style></div>';
+      expect(LegadoRuleParser.evaluateAll('id.article@text', article), [
+        'Hello world!',
+      ]);
+      expect(LegadoRuleParser.evaluateAll('id.article@html', article), [
+        '<div id="article"><p>Hello <b>world</b>!</p></div>',
+      ]);
+
+      const own =
+          '<div id="x"><div class="x">直接文字<span>子文字</span>尾巴</div></div>';
+      expect(LegadoRuleParser.evaluateAll('class.x@ownText', own), ['直接文字尾巴']);
+      expect(LegadoRuleParser.evaluateAll('class.x@text', own), ['直接文字子文字尾巴']);
+      expect(LegadoRuleParser.evaluateAll('class.x@textNodes', own), [
+        '直接文字',
+        '尾巴',
+      ]);
+      expect(LegadoRuleParser.evaluateAll('class.x@html', own), [
+        '<div class="x">直接文字<span>子文字</span>尾巴</div>',
+      ]);
+
+      const links =
+          '<div id="links"><a href="/a">A</a><a href="">blank</a><a href="/a">dup</a><a>none</a><a href="/b">B</a></div>';
+      expect(LegadoRuleParser.evaluateAll('#links a@href', links), [
+        '/a',
+        '/b',
+      ]);
+      expect(LegadoRuleParser.evaluateAll('a@href', links), ['/a', '/b']);
+    });
+
+    test('Jsoup index pseudos and case-insensitive contains', () {
+      const markup =
+          '<div id="x"><p>Hello <b>world</b>!</p><p class="a">a<span> b </span> c</p>'
+          '<div class="p"><p>p1</p><p>p2</p><p>p3</p></div>'
+          '<div class="c">Alpha</div><div class="c">beta alpha</div></div>';
+      expect(
+        LegadoRuleParser.evaluateAll('@css:p:contains(b c)@text', markup),
+        ['a b c'],
+      );
+      expect(
+        LegadoRuleParser.evaluateAll('@css:div.p > p:eq(1)@text', markup),
+        ['p2'],
+      );
+      expect(
+        LegadoRuleParser.evaluateAll('@css:div.p > p:lt(2)@text', markup),
+        ['p1', 'p2'],
+      );
+      expect(
+        LegadoRuleParser.evaluateAll('@css:div.p > p:gt(0)@text', markup),
+        ['p2', 'p3'],
+      );
+      expect(
+        LegadoRuleParser.evaluateAll('@css:div.c:contains(alpha)@text', markup),
+        ['Alpha', 'beta alpha'],
+      );
+      expect(
+        LegadoRuleParser.evaluateAll('@css:div.c:matches(^Alpha)@text', markup),
+        ['Alpha'],
+      );
+    });
+
+    test('regex matches keep the full match and every capture group', () {
+      expect(
+        LegadoRuleParser.regexMatches(
+          r':<h1>([^<]+)</h1>',
+          '<h1>剑来</h1><h1>雪中</h1>',
+        ),
+        [
+          ['<h1>剑来</h1>', '剑来'],
+          ['<h1>雪中</h1>', '雪中'],
+        ],
+      );
+      expect(LegadoRuleParser.regexMatches(r':(\w+)=(\d+)', 'abc=12 xyz=34'), [
+        ['abc=12', 'abc', '12'],
+        ['xyz=34', 'xyz', '34'],
+      ]);
+      // Earlier stages concatenate the FULL matches; only the final stage
+      // exposes capture groups.
+      expect(
+        LegadoRuleParser.regexMatches(r':a=(\d+);&&(\d+)', 'a=12; a=34;'),
+        [
+          ['12', '12'],
+          ['34', '34'],
+        ],
+      );
+    });
+
+    test(r'replacement expands $n and ### applies only the first match', () {
+      expect(
+        LegadoRuleParser.applyReplacement('abc123', r'##([a-z]+)(\d+)##$2-$1'),
+        '123-abc',
+      );
+      expect(
+        LegadoRuleParser.applyReplacement('a1 b2', r'##([a-z])(\d)##$2$1###'),
+        '1a',
+      );
+      expect(
+        LegadoRuleParser.applyReplacement('no match', r'##\d+##X'),
+        'no match',
+      );
+      expect(LegadoRuleParser.applyReplacement('a[b', r'##[##X'), 'aXb');
+    });
+
+    test('JSONPath wildcard, slices, recursive descent and filters', () {
+      final data = jsonDecode(
+        '{"store":{"book":['
+        '{"title":"A","price":5,"author":"甲"},'
+        '{"title":"B","price":9,"author":"乙"},'
+        '{"title":"C","price":15,"author":"丙"}]}}',
+      );
+      expect(LegadoRuleParser.jsonPathAll(data, r'$.store.book[*].title'), [
+        'A',
+        'B',
+        'C',
+      ]);
+      expect(
+        LegadoRuleParser.jsonPathString(data, r'$.store.book[*].title'),
+        'A\nB\nC',
+      );
+      expect(LegadoRuleParser.jsonPathAll(data, r'$.store.book[-1].title'), [
+        'C',
+      ]);
+      expect(LegadoRuleParser.jsonPathAll(data, r'$.store.book[1:3].title'), [
+        'B',
+        'C',
+      ]);
+      expect(LegadoRuleParser.jsonPathAll(data, r'$.store.book[-2:].title'), [
+        'B',
+        'C',
+      ]);
+      expect(LegadoRuleParser.jsonPathAll(data, r'$..title'), ['A', 'B', 'C']);
+      expect(
+        LegadoRuleParser.jsonPathAll(
+          data,
+          r'$.store.book[?(@.price < 10)].title',
+        ),
+        ['A', 'B'],
+      );
+      expect(
+        LegadoRuleParser.jsonPathAll(
+          data,
+          r'$.store.book[?(@.price > 5 && @.price < 15)].title',
+        ),
+        ['B'],
+      );
+      expect(
+        LegadoRuleParser.jsonPathAll(
+          data,
+          r'$.store.book[?(@.title =~ /^[AB]$/)].title',
+        ),
+        ['A', 'B'],
+      );
+    });
+
+    test('connector splitting and folding preserve list semantics', () {
+      final first = LegadoRuleParser.splitConnectors('a && b || c')!;
+      final second = LegadoRuleParser.splitConnectors('a||b&&c')!;
+      expect(first.$1, '&&');
+      expect(first.$2, ['a', 'b', 'c']);
+      expect(second.$1, '||');
+      expect(second.$2, ['a', 'b', 'c']);
+      expect(LegadoRuleParser.splitConnectors('a[?(@.x == "&&")]'), isNull);
+      expect(
+        LegadoRuleParser.combineConnectors('||', [null, '', [], ' ']),
+        ' ',
+      );
+      expect(
+        LegadoRuleParser.combineConnectors('&&', [
+          ['剑来', '雪中'],
+          '烽火戏诸侯',
+        ]),
+        ['剑来', '雪中', '烽火戏诸侯'],
+      );
+      expect(
+        LegadoRuleParser.combineConnectors('%%', [
+          ['剑来', '雪中'],
+          ['玄幻', '武侠'],
+          ['甲'],
+        ]),
+        ['剑来', '玄幻', '甲', '雪中', '武侠'],
+      );
+      expect(
+        LegadoRuleParser.combineConnectors('%%', [
+          [],
+          ['甲'],
+        ]),
+        ['甲'],
+      );
     });
   });
 

@@ -28,8 +28,22 @@ class BookSource {
       raw['bookSourceType'] is num ? (raw['bookSourceType'] as num).toInt() : 0;
   bool get isTextSource => bookSourceType == 0;
   bool get enabled => raw['enabled'] != false;
+
+  /// Legado's `enabledExplore` defaults to `true`: older exports often
+  /// omit the field and rely on [exploreUrl] alone to opt in. An explicit
+  /// `false` still disables discovery, and a source without a rule is
+  /// never discoverable.
   bool get enabledExplore =>
-      raw['enabledExplore'] == true && exploreUrl.isNotEmpty;
+      raw['enabledExplore'] != false && exploreUrl.isNotEmpty;
+
+  /// Persisted position used by Legado's source management. Missing or
+  /// malformed values use its int default, zero; lower numbers come first.
+  int get customOrder {
+    final value = raw['customOrder'];
+    if (value is num) return value.toInt();
+    return int.tryParse((value ?? '').toString().trim()) ?? 0;
+  }
+
   bool get hasSearch => searchUrl.isNotEmpty;
 
   String get searchUrl => _s('searchUrl');
@@ -130,7 +144,20 @@ class BookSource {
 
   Map<String, dynamic>? _group(String group) {
     final g = raw[group] ?? raw[_ruleGroups[group] ?? ''];
-    return g is Map ? Map<String, dynamic>.from(g) : null;
+    if (g is Map) return Map<String, dynamic>.from(g);
+    // Legado accepts a JSON object encoded as a string for the rule
+    // groups (common in hand-written and old exported sources).
+    if (g is String) {
+      final text = g.trim();
+      if (!text.startsWith('{')) return null;
+      try {
+        final decoded = jsonDecode(text);
+        if (decoded is Map) return Map<String, dynamic>.from(decoded);
+      } on FormatException {
+        // A malformed rule group behaves like a missing one, as before.
+      }
+    }
+    return null;
   }
 
   String rule(String group, String field) {

@@ -10,161 +10,16 @@ import '../../widgets/moli_snackbar.dart';
 import '../browser/moli_browser_screen.dart';
 import '../library/library_controller.dart';
 import 'book_source.dart';
-import 'source_http.dart';
+import 'source_login_model.dart';
 import 'source_service.dart';
 import 'source_store.dart';
 
-/// One row of a source's Legado `loginUi`: a text/password input
-/// or a button whose [action] is a JS call into the functions
-/// the source defines in `loginUrl` (script form) / jsLib.
-/// [basisPercent] mirrors the source `style` weight
-/// (`layout_flexBasisPercent`): inputs default full width,
-/// buttons default half width (two per row), as in Sigma.
-class SourceLoginRow {
-  const SourceLoginRow({
-    required this.id,
-    required this.label,
-    required this.isButton,
-    this.initialValue = '',
-    this.hint = '',
-    this.obscure = false,
-    this.action = '',
-    this.basisPercent,
-  });
-
-  final String id;
-  final String label;
-  final bool isButton;
-  final String initialValue;
-  final String hint;
-  final bool obscure;
-  final String action;
-  final double? basisPercent;
-
-  double get widthFraction {
-    final basis = basisPercent;
-    if (basis != null && basis > 0) return basis.clamp(0.1, 1.0);
-    return isButton ? 0.5 : 1.0;
-  }
-}
-
-/// Back-compat view of one input row.
-typedef SourceLoginField = SourceLoginRow;
-
-class SourceLoginPanel {
-  const SourceLoginPanel({required this.rows, required this.submitLabel});
-
-  final List<SourceLoginRow> rows;
-  final String submitLabel;
-
-  List<SourceLoginRow> get fields =>
-      rows.where((r) => !r.isButton).toList(growable: false);
-  List<SourceLoginRow> get buttons =>
-      rows.where((r) => r.isButton).toList(growable: false);
-}
-
-/// Parses Legado `loginUi` (and the older `loginUiConfig`
-/// wrapper): an array of {name, type, action?, style?} rows.
-/// A JS-string loginUi (dynamic dialog) is not guessed at.
-SourceLoginPanel parseSourceLoginPanel(BookSource source) {
-  final rows = <SourceLoginRow>[];
-  final seen = <String>{};
-  var submitLabel = '登录';
-
-  double? basisOf(Map<dynamic, dynamic> raw) {
-    final style = raw['style'];
-    if (style is! Map) return null;
-    final v = style['layout_flexBasisPercent'];
-    if (v is num) return v.toDouble();
-    return double.tryParse((v ?? '').toString());
-  }
-
-  void addRow(Map<dynamic, dynamic> raw) {
-    final type = (raw['type'] ?? '').toString().trim().toLowerCase();
-    final name = (raw['name'] ?? raw['label'] ?? raw['title'] ?? '')
-        .toString()
-        .trim();
-    final id = (raw['id'] ?? raw['key'] ?? name).toString().trim();
-    if (type == 'button' || type == 'submit') {
-      if (name.isEmpty) return;
-      final action = (raw['action'] ?? '').toString().trim();
-      rows.add(
-        SourceLoginRow(
-          id: 'button:$name',
-          label: name,
-          isButton: true,
-          action: action,
-          basisPercent: basisOf(raw),
-        ),
-      );
-      if (action.isEmpty) submitLabel = name;
-      return;
-    }
-    const inputTypes = {
-      'text',
-      'password',
-      'email',
-      'number',
-      'tel',
-      'url',
-      'search',
-    };
-    if (!inputTypes.contains(type) || id.isEmpty || seen.contains(id)) return;
-    seen.add(id);
-    rows.add(
-      SourceLoginRow(
-        id: id,
-        label: name.isEmpty ? id : name,
-        isButton: false,
-        initialValue: (raw['default'] ?? raw['value'] ?? '').toString(),
-        hint: (raw['hint'] ?? raw['placeholder'] ?? '').toString(),
-        obscure: type == 'password',
-        basisPercent: basisOf(raw),
-      ),
-    );
-  }
-
-  void collect(Object? node) {
-    if (node is List) {
-      for (final item in node) {
-        if (item is Map) addRow(item);
-      }
-      return;
-    }
-    if (node is! Map) return;
-    if (node.containsKey('type') &&
-        node.containsKey('name') &&
-        !node.containsKey('fields')) {
-      addRow(node);
-    }
-    for (final key in const ['fields', 'body', 'items', 'elements', 'ui']) {
-      collect(node[key]);
-    }
-    final buttons = node['buttons'];
-    if (buttons is List) {
-      for (final button in buttons) {
-        if (button is Map) addRow(button);
-      }
-    }
-  }
-
-  void tryDecode(String text) {
-    if (text.trim().isEmpty) return;
-    try {
-      collect(jsonDecode(text));
-    } catch (_) {
-      // A JavaScript/dynamic loginUi is not static JSON.
-    }
-  }
-
-  tryDecode(source.loginUiConfig);
-  tryDecode(source.loginUi);
-  return SourceLoginPanel(rows: rows, submitLabel: submitLabel);
-}
+export 'source_login_model.dart';
 
 /// Opens the source's login panel in the standard bottom drawer.
-/// Returns true when a login action/submit completed, so the
-/// caller (discover) can refresh with the new session.
+/// Returns true only after an explicit confirmed login or a normal
+/// return from the source's login()/button action. Opening and dismissing
+/// a WebView is never a success by itself.
 Future<bool> showSourceLoginSheet(
   BuildContext context,
   BookSource source,
@@ -179,49 +34,64 @@ Future<bool> showSourceLoginSheet(
   return submitted == true;
 }
 
-/// Login drawer aligned with Legado/Sigma behaviour:
-/// * loginUi rows render in source order with style weights;
-///   saved loginInfo prefills the inputs.
-/// * A button with an `action` saves the form as loginInfo and
-///   runs the action JS (loginUrl script + jsLib) through the
-///   engine — java.ajax / cookie / source.getLoginInfoMap and
-///   java.longToast feedback all work there.
-/// * The plain confirm button saves loginInfo and runs the
-///   script's `login()` when loginUrl is a script, or posts the
-///   form to a web loginUrl.
-/// * A web loginUrl with no panel opens the built-in browser
-///   and harvests cookies into the source jar (WebView login).
+/// M3 login drawer that follows Legado's dynamic login dialog contract:
+/// inputs/selects/code fields, buttons with actions, RowUi groups and
+/// dynamic `loginUi` expressions. Values are keyed by `RowUi.name` and are
+/// saved before such actions, without trimming user input silently.
 class SourceLoginSheet extends StatefulWidget {
-  const SourceLoginSheet({super.key, required this.source, this.actionRunner});
+  const SourceLoginSheet({
+    super.key,
+    required this.source,
+    this.actionRunner,
+    this.dynamicUiLoader,
+    this.externalUrlOpener,
+  });
 
   final BookSource source;
 
-  /// Test seam: runs a login action, returns toast messages.
+  /// Back-compatible test seam: runs an action and returns toast messages.
   final Future<List<String>> Function(
     String action,
     Map<String, String> loginInfo,
   )?
   actionRunner;
 
+  /// Optional engine seam for hosts that expose dynamic `loginUi` plus
+  /// `java.upLoginData/reLoginView`. The default evaluator uses
+  /// `LegadoEngine.evaluate('@js: ...')`.
+  final Future<Object?> Function(
+    String expression,
+    Map<String, String> loginInfo,
+  )?
+  dynamicUiLoader;
+
+  /// Optional system-browser seam. When absent an absolute URL is opened in
+  /// the built-in browser instead of being evaluated as JavaScript.
+  final Future<void> Function(BuildContext context, Uri uri)? externalUrlOpener;
+
   @override
   State<SourceLoginSheet> createState() => _SourceLoginSheetState();
 }
 
 class _SourceLoginSheetState extends State<SourceLoginSheet> {
-  late final SourceLoginPanel _panel;
+  late SourceLoginPanel _panel;
   final Map<String, TextEditingController> _controllers = {};
+  final Map<String, String> _selected = {};
+  final Map<String, bool> _obscured = {};
   bool _busy = false;
+  bool _loadingPanel = false;
+  bool _dynamicFailed = false;
   String? _status;
+  bool _statusIsError = false;
 
   @override
   void initState() {
     super.initState();
     _panel = parseSourceLoginPanel(widget.source);
-    final saved = _savedInfo();
-    for (final field in _panel.fields) {
-      _controllers[field.id] = TextEditingController(
-        text: saved[field.id] ?? field.initialValue,
-      );
+    _loadingPanel = _panel.isDynamic;
+    _syncRows();
+    if (_panel.isDynamic) {
+      WidgetsBinding.instance.addPostFrameCallback((_) => _loadDynamicPanel());
     }
   }
 
@@ -232,11 +102,49 @@ class _SourceLoginSheetState extends State<SourceLoginSheet> {
       final decoded = jsonDecode(raw);
       if (decoded is Map) {
         return {
-          for (final e in decoded.entries) e.key.toString(): e.value.toString(),
+          for (final entry in decoded.entries)
+            entry.key.toString(): entry.value.toString(),
         };
       }
     } catch (_) {}
     return const {};
+  }
+
+  /// Create/reconcile controllers without clearing text that the user has
+  /// already entered (important when a dynamic panel reloads its rows).
+  void _syncRows() {
+    final inputs = _panel.inputs;
+    final wanted = {for (final row in inputs) row.id};
+    final removed = _controllers.keys
+        .where((id) => !wanted.contains(id))
+        .toList();
+    for (final id in removed) {
+      _controllers.remove(id)?.dispose();
+    }
+    final saved = _savedInfo();
+    for (final row in inputs) {
+      _controllers.putIfAbsent(
+        row.id,
+        () => TextEditingController(text: saved[row.name] ?? row.initialValue),
+      );
+      _obscured.putIfAbsent(row.id, () => row.obscure);
+    }
+    for (final row in _panel.fields.where((r) => r.isSelect || r.isToggle)) {
+      final values = row.isSelect
+          ? row.options.map((o) => o.value).toList(growable: false)
+          : row.charValues;
+      if (values.isEmpty) {
+        _selected.putIfAbsent(row.id, () => saved[row.name] ?? '');
+      } else if (!_selected.containsKey(row.id)) {
+        // Saved loginInfo always wins. For a fresh form the row default wins,
+        // then the first entry of Legado's chars list.
+        _selected[row.id] = resolveSourceLoginValue(
+          values: values,
+          saved: saved[row.name],
+          defaultValue: row.initialValue,
+        );
+      }
+    }
   }
 
   @override
@@ -248,12 +156,71 @@ class _SourceLoginSheetState extends State<SourceLoginSheet> {
   }
 
   Map<String, String> _formValues() => <String, String>{
-    for (final field in _panel.fields)
-      field.id: (_controllers[field.id]?.text ?? '').trim(),
+    for (final row in _panel.fields)
+      row.name: row.isInput
+          ? (_controllers[row.id]?.text ?? '')
+          : (_selected[row.id] ?? row.initialValue),
   };
 
   Future<void> _saveInfo(Map<String, String> values) => BookSourceStore.instance
       .setLoginInfo(widget.source.bookSourceUrl, jsonEncode(values));
+
+  Future<Object?> _evaluateDynamic(
+    String expression,
+    Map<String, String> saved,
+  ) {
+    final loader = widget.dynamicUiLoader;
+    if (loader != null) return loader(expression, saved);
+    final service = SourceService.instanceFor(
+      context.read<LibraryController>().repository,
+    );
+    var script = expression.trim();
+    if (script.startsWith('@js:')) {
+      script = script.substring(4).trim();
+    } else if (script.startsWith('<js>') && script.endsWith('</js>')) {
+      script = script.substring(4, script.length - 5).trim();
+    }
+    return Future<Object?>.sync(
+      () => service
+          .engineFor(widget.source)
+          .evaluate(
+            '@js: ($script)',
+            extra: {
+              'loginInfo': saved,
+              'book': null,
+              'chapter': null,
+              'isLongClick': false,
+            },
+          ),
+    );
+  }
+
+  Future<void> _loadDynamicPanel() async {
+    if (!mounted) return;
+    final saved = _savedInfo();
+    try {
+      final value = await _evaluateDynamic(_panel.dynamicExpression, saved);
+      if (!mounted) return;
+      final next = parseSourceLoginPanelValue(value);
+      if (next.rows.isEmpty) {
+        throw const FormatException('动态 loginUi 没有返回任何可渲染字段');
+      }
+      setState(() {
+        _panel = next;
+        _syncRows();
+        _loadingPanel = false;
+        _dynamicFailed = false;
+      });
+    } catch (error) {
+      if (!mounted) return;
+      setState(() {
+        _loadingPanel = false;
+        _dynamicFailed = true;
+        _status = '动态登录面板加载失败：$error';
+        _statusIsError = true;
+      });
+    }
+  }
 
   Future<List<String>> _runAction(
     String action,
@@ -264,34 +231,100 @@ class _SourceLoginSheetState extends State<SourceLoginSheet> {
     final service = SourceService.instanceFor(
       context.read<LibraryController>().repository,
     );
-    return service.runLoginAction(widget.source, action, loginInfo: values);
+    // Binding through the engine keeps the action values scoped to this
+    // evaluation. `throwOnError` distinguishes a thrown JS error (or an
+    // undefined login()) from a successful call that merely printed a toast.
+    return service
+        .engineFor(widget.source)
+        .runLoginAction(
+          action,
+          loginInfo: values,
+          throwOnError: true,
+          bindings: <String, dynamic>{
+            'result': values,
+            'book': null,
+            'chapter': null,
+            'isLongClick': false,
+          },
+        );
+  }
+
+  bool _isAbsoluteHttpUrl(String value) {
+    final uri = Uri.tryParse(value.trim());
+    return uri != null &&
+        (uri.scheme == 'http' || uri.scheme == 'https') &&
+        uri.hasAuthority;
+  }
+
+  Future<void> _openAbsoluteAction(SourceLoginRow button) async {
+    final uri = Uri.tryParse(button.action.trim());
+    if (uri == null) return;
+    final opener = widget.externalUrlOpener;
+    if (opener != null) {
+      await opener(context, uri);
+      return;
+    }
+    await openMoliBrowser(
+      context,
+      url: uri.toString(),
+      title: button.label.isEmpty ? '书源登录' : button.label,
+    );
   }
 
   Future<void> _pressButton(SourceLoginRow button) async {
-    if (_busy) return;
-    if (button.action.isEmpty) {
-      await _confirm();
-      return;
-    }
+    if (_busy || button.action.trim().isEmpty) return;
     FocusScope.of(context).unfocus();
     setState(() {
       _busy = true;
       _status = null;
+      _statusIsError = false;
     });
     try {
       final values = _formValues();
       await _saveInfo(values);
+      if (_isAbsoluteHttpUrl(button.action)) {
+        await _openAbsoluteAction(button);
+        if (!mounted) return;
+        setState(() {
+          _busy = false;
+          _status = '已打开登录页面';
+        });
+        return;
+      }
       final toasts = await _runAction(button.action, values);
       if (!mounted) return;
       setState(() {
         _busy = false;
         _status = toasts.isEmpty ? '已执行「${button.label}」' : toasts.last;
+        _statusIsError = false;
       });
     } catch (error) {
       if (!mounted) return;
       setState(() {
         _busy = false;
         _status = '执行失败：$error';
+        _statusIsError = true;
+      });
+    }
+  }
+
+  Future<void> _openWebLogin() async {
+    final source = widget.source;
+    final confirmed = await openMoliBrowser(
+      context,
+      url: source.loginUrl,
+      title: '${source.bookSourceName} · 登录',
+      harvestCookies: source.enabledCookieJar,
+      loginMode: true,
+      initialHeaders: source.header,
+    );
+    if (!mounted) return;
+    if (confirmed) {
+      Navigator.of(context).pop(true);
+    } else {
+      setState(() {
+        _status = '尚未确认登录，可重新打开网页登录';
+        _statusIsError = false;
       });
     }
   }
@@ -299,53 +332,40 @@ class _SourceLoginSheetState extends State<SourceLoginSheet> {
   Future<void> _confirm() async {
     if (_busy) return;
     final source = widget.source;
+    final webLogin = source.loginUrlIsWebPage;
+    // A loginUrl page is always handled by the login WebView. Legado does
+    // not guess a form POST endpoint or treat an HTTP success as login.
+    if (webLogin) {
+      await _openWebLogin();
+      return;
+    }
     FocusScope.of(context).unfocus();
     setState(() {
       _busy = true;
       _status = null;
+      _statusIsError = false;
     });
     try {
       final values = _formValues();
       await _saveInfo(values);
       if (source.loginUrlIsScript) {
-        final toasts = await _runAction('', values);
+        // Unlike the old engine fallback, an absent login() is an explicit
+        // failure. A thrown JS error also reaches this catch and never pops.
+        final toasts = await _runAction(
+          "if (typeof login !== 'function') throw new Error('书源未定义 login()');\n"
+          'login();',
+          values,
+        );
         if (!mounted) return;
         if (toasts.isNotEmpty) {
-          setState(() {
-            _busy = false;
-            _status = toasts.last;
-          });
-          return;
+          // Toasts are informational messages, not a failure/success switch.
+          // The script returned normally, so login completed.
         }
         Navigator.of(context).pop(true);
         return;
       }
-      if (source.loginUrlIsWebPage && _panel.fields.isNotEmpty) {
-        final result = await SourceHttp.request(
-          source.loginUrl,
-          method: 'POST',
-          body: Uri(queryParameters: values).query,
-          headers: {
-            ...source.header,
-            'content-type': 'application/x-www-form-urlencoded',
-            if (source.bookSourceUrl.isNotEmpty)
-              'referer': source.bookSourceUrl,
-          },
-          useCookieJar: source.enabledCookieJar,
-        );
-        if (!mounted) return;
-        if (result.isOk) {
-          Navigator.of(context).pop(true);
-          return;
-        }
-        setState(() {
-          _busy = false;
-          _status = '登录提交失败（HTTP ${result.statusCode}），请检查账号信息。';
-        });
-        return;
-      }
-      // Saved only (panel without a runnable login): Sigma's
-      // confirm just persists loginInfo in that case.
+      // No runnable login script: saving the form values is the whole
+      // action, matching Legado's manual-login data sources.
       if (!mounted) return;
       Navigator.of(context).pop(true);
     } catch (error) {
@@ -353,20 +373,165 @@ class _SourceLoginSheetState extends State<SourceLoginSheet> {
       setState(() {
         _busy = false;
         _status = '登录失败：$error';
+        _statusIsError = true;
       });
     }
   }
 
-  Future<void> _openWebLogin() async {
-    final source = widget.source;
-    await openMoliBrowser(
-      context,
-      url: source.loginUrl,
-      title: '${source.bookSourceName} · 登录',
-      harvestCookies: source.enabledCookieJar,
+  Widget _buildInput(SourceLoginRow row, ColorScheme scheme) {
+    final isCode = row.isCode;
+    final isNumber =
+        row.inputType == 'number' ||
+        row.inputType == 'tel' ||
+        row.inputType == 'phone';
+    return TextField(
+      key: ValueKey('source-login-field-${row.id}'),
+      controller: _controllers[row.id],
+      obscureText: _obscured[row.id] ?? row.obscure,
+      enableSuggestions: !(_obscured[row.id] ?? row.obscure),
+      autocorrect: false,
+      keyboardType: isNumber
+          ? TextInputType.phone
+          : row.inputType == 'email'
+          ? TextInputType.emailAddress
+          : row.inputType == 'url'
+          ? TextInputType.url
+          : isCode
+          ? TextInputType.number
+          : TextInputType.text,
+      textInputAction: TextInputAction.next,
+      onChanged: (_) {
+        if (_status != null) setState(() => _status = null);
+      },
+      decoration: InputDecoration(
+        labelText: row.label,
+        hintText: row.hint.isEmpty ? null : row.hint,
+        prefixIcon: isCode
+            ? const Icon(Icons.verified_user_outlined, size: 19)
+            : null,
+        suffixIcon: row.obscure
+            ? IconButton(
+                tooltip: (_obscured[row.id] ?? true) ? '显示' : '隐藏',
+                icon: Icon(
+                  (_obscured[row.id] ?? true)
+                      ? Icons.visibility_off_rounded
+                      : Icons.visibility_rounded,
+                  size: 19,
+                ),
+                onPressed: () {
+                  setState(() {
+                    _obscured[row.id] = !(_obscured[row.id] ?? true);
+                  });
+                },
+              )
+            : null,
+        border: OutlineInputBorder(
+          borderRadius: BorderRadius.circular(16),
+          borderSide: BorderSide(color: scheme.outlineVariant),
+        ),
+        filled: true,
+        fillColor: scheme.surfaceContainerLow,
+      ),
     );
-    if (!mounted) return;
-    Navigator.of(context).pop(true);
+  }
+
+  Widget _buildSelect(SourceLoginRow row, ColorScheme scheme) {
+    final options = row.options;
+    final current = _selected[row.id] ?? row.initialValue;
+    final valid = options.any((o) => o.value == current) ? current : null;
+    return DropdownButtonFormField<String>(
+      key: ValueKey('source-login-field-${row.id}'),
+      initialValue: valid,
+      isExpanded: true,
+      items: [
+        for (final option in options)
+          DropdownMenuItem<String>(
+            value: option.value,
+            child: Text(option.label, overflow: TextOverflow.ellipsis),
+          ),
+      ],
+      onChanged: _busy || options.isEmpty
+          ? null
+          : (value) {
+              if (value == null) return;
+              setState(() => _selected[row.id] = value);
+            },
+      decoration: InputDecoration(
+        labelText: row.label,
+        border: OutlineInputBorder(
+          borderRadius: BorderRadius.circular(16),
+          borderSide: BorderSide(color: scheme.outlineVariant),
+        ),
+        filled: true,
+        fillColor: scheme.surfaceContainerLow,
+      ),
+    );
+  }
+
+  Widget _buildToggle(SourceLoginRow row, ColorScheme scheme) {
+    final values = row.charValues;
+    final current = _selected[row.id] ?? row.initialValue;
+    return Padding(
+      padding: const EdgeInsets.only(top: 4),
+      child: Material(
+        color: scheme.surfaceContainerLow,
+        borderRadius: BorderRadius.circular(16),
+        child: InkWell(
+          key: ValueKey('source-login-toggle-${row.id}'),
+          borderRadius: BorderRadius.circular(16),
+          onTap: _busy || values.isEmpty
+              ? null
+              : () => setState(() {
+                  _selected[row.id] = nextSourceLoginValue(
+                    values: values,
+                    current: current,
+                  );
+                }),
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 11),
+            child: Row(
+              children: [
+                Expanded(
+                  child: Text(
+                    row.label,
+                    style: MoliType.sans(
+                      fontSize: 14,
+                      fontWeight: FontWeight.w600,
+                      color: scheme.onSurface,
+                    ),
+                  ),
+                ),
+                if (current.isNotEmpty) ...[
+                  const SizedBox(width: 10),
+                  Text(
+                    current,
+                    key: ValueKey('source-login-toggle-value-${row.id}'),
+                    style: MoliType.sans(
+                      fontSize: 13,
+                      fontWeight: FontWeight.w700,
+                      color: scheme.primary,
+                    ),
+                  ),
+                ],
+                const SizedBox(width: 8),
+                Container(
+                  padding: const EdgeInsets.all(6),
+                  decoration: BoxDecoration(
+                    color: scheme.primaryContainer,
+                    borderRadius: BorderRadius.circular(10),
+                  ),
+                  child: Icon(
+                    Icons.swap_horiz_rounded,
+                    size: 17,
+                    color: scheme.onPrimaryContainer,
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
   }
 
   @override
@@ -376,8 +541,10 @@ class _SourceLoginSheetState extends State<SourceLoginSheet> {
     final name = source.bookSourceName.isEmpty
         ? '书源登录'
         : '${source.bookSourceName} · 登录';
-    final hasPanel = _panel.rows.isNotEmpty;
     final webLogin = source.loginUrlIsWebPage;
+    final canConfirm =
+        _panel.rows.isNotEmpty &&
+        (_panel.fields.isNotEmpty || source.loginUrlIsScript || !webLogin);
     return SafeArea(
       top: false,
       child: SingleChildScrollView(
@@ -405,7 +572,7 @@ class _SourceLoginSheetState extends State<SourceLoginSheet> {
             ),
             const SizedBox(height: 10),
             Text(
-              '登录面板来自该书源的定义，填写内容会保存，下次自动填好。',
+              webLogin ? '登录信息仅保存在本机；网页登录完成后请回到这里确认。' : '登录信息仅保存在本机，下次自动填好。',
               textAlign: TextAlign.center,
               style: MoliType.sans(
                 fontSize: 13,
@@ -414,12 +581,35 @@ class _SourceLoginSheetState extends State<SourceLoginSheet> {
               ),
             ),
             const SizedBox(height: 18),
-            if (!hasPanel && !webLogin)
+            if (_loadingPanel)
+              Center(
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(vertical: 18),
+                  child: Column(
+                    children: [
+                      const SizedBox(
+                        width: 22,
+                        height: 22,
+                        child: CircularProgressIndicator(strokeWidth: 2),
+                      ),
+                      const SizedBox(height: 10),
+                      Text(
+                        '正在准备登录面板…',
+                        style: MoliType.sans(
+                          fontSize: 13,
+                          color: scheme.onSurfaceVariant,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              )
+            else if (_panel.rows.isEmpty && !webLogin && !_dynamicFailed)
               Container(
                 padding: const EdgeInsets.all(14),
                 decoration: BoxDecoration(
                   color: scheme.surfaceContainerLow,
-                  borderRadius: BorderRadius.circular(14),
+                  borderRadius: BorderRadius.circular(16),
                   border: Border.all(color: scheme.outlineVariant),
                 ),
                 child: Text(
@@ -433,7 +623,7 @@ class _SourceLoginSheetState extends State<SourceLoginSheet> {
                   ),
                 ),
               )
-            else if (hasPanel)
+            else if (_panel.rows.isNotEmpty)
               LayoutBuilder(
                 builder: (context, constraints) {
                   const gap = 10.0;
@@ -443,41 +633,61 @@ class _SourceLoginSheetState extends State<SourceLoginSheet> {
                     children: [
                       for (final row in _panel.rows)
                         SizedBox(
-                          width:
-                              (constraints.maxWidth - gap) * row.widthFraction -
-                              (row.widthFraction < 1 ? gap / 2 : 0),
-                          child: row.isButton
-                              ? OutlinedButton(
+                          width: row.widthFraction >= 1
+                              ? constraints.maxWidth
+                              : (constraints.maxWidth - gap) *
+                                        row.widthFraction -
+                                    gap / 2,
+                          child: row.isToggle
+                              ? _buildToggle(row, scheme)
+                              : row.isButton
+                              ? FilledButton.tonal(
                                   key: ValueKey(
                                     'source-login-button-${row.label}',
                                   ),
-                                  onPressed: _busy
+                                  onPressed: _busy || row.action.trim().isEmpty
                                       ? null
                                       : () => _pressButton(row),
-                                  child: Text(row.label),
-                                )
-                              : TextField(
-                                  key: ValueKey('source-login-field-${row.id}'),
-                                  controller: _controllers[row.id],
-                                  obscureText: row.obscure,
-                                  enableSuggestions: !row.obscure,
-                                  autocorrect: false,
-                                  decoration: InputDecoration(
-                                    labelText: row.label,
-                                    hintText: row.hint.isEmpty
-                                        ? null
-                                        : row.hint,
-                                    border: const OutlineInputBorder(),
+                                  child: Text(
+                                    row.label,
+                                    maxLines: 2,
+                                    textAlign: TextAlign.center,
+                                    overflow: TextOverflow.ellipsis,
                                   ),
-                                  textInputAction: TextInputAction.next,
-                                ),
+                                )
+                              : row.isSelect
+                              ? _buildSelect(row, scheme)
+                              : _buildInput(row, scheme),
                         ),
                     ],
                   );
                 },
               ),
+            if (_dynamicFailed) ...[
+              const SizedBox(height: 12),
+              Center(
+                child: MoliFloatingCapsule(
+                  hugWidth: true,
+                  child: TextButton.icon(
+                    key: const ValueKey('source-login-retry'),
+                    onPressed: _busy
+                        ? null
+                        : () {
+                            setState(() {
+                              _loadingPanel = true;
+                              _dynamicFailed = false;
+                              _status = null;
+                            });
+                            _loadDynamicPanel();
+                          },
+                    icon: const Icon(Icons.refresh_rounded, size: 18),
+                    label: const Text('重试加载登录面板'),
+                  ),
+                ),
+              ),
+            ],
             const SizedBox(height: 16),
-            if (hasPanel)
+            if (canConfirm && !_loadingPanel)
               FilledButton(
                 key: const ValueKey('source-login-submit'),
                 onPressed: _busy ? null : _confirm,
@@ -490,10 +700,15 @@ class _SourceLoginSheetState extends State<SourceLoginSheet> {
                     : Text(_panel.submitLabel),
               ),
             if (webLogin) ...[
-              const SizedBox(height: 10),
+              if (canConfirm && !_loadingPanel) const SizedBox(height: 10),
               OutlinedButton.icon(
                 key: const ValueKey('source-login-web'),
-                onPressed: _busy ? null : _openWebLogin,
+                onPressed: _busy
+                    ? null
+                    : () {
+                        FocusScope.of(context).unfocus();
+                        _openWebLogin();
+                      },
                 icon: const Icon(Icons.public_rounded, size: 18),
                 label: const Text('网页登录'),
               ),
@@ -507,7 +722,9 @@ class _SourceLoginSheetState extends State<SourceLoginSheet> {
                 style: MoliType.sans(
                   fontSize: 13,
                   height: 1.5,
-                  color: scheme.onSurfaceVariant,
+                  color: _statusIsError
+                      ? scheme.error
+                      : scheme.onSurfaceVariant,
                 ),
               ),
             ],

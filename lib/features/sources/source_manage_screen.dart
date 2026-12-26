@@ -129,6 +129,16 @@ class BookSourceManageScreen extends StatelessWidget {
         if (context.mounted) {
           showMoliSnackBar(context, '已置顶「${source.bookSourceName}」');
         }
+      case 'up':
+        await store.moveUp(source);
+        if (context.mounted) {
+          showMoliSnackBar(context, '已上移「${source.bookSourceName}」');
+        }
+      case 'down':
+        await store.moveDown(source);
+        if (context.mounted) {
+          showMoliSnackBar(context, '已下移「${source.bookSourceName}」');
+        }
       case 'bottom':
         await store.moveBottom(source);
         if (context.mounted) {
@@ -337,6 +347,28 @@ class BookSourceManageScreen extends StatelessWidget {
                                           child: _menuRow(
                                             Icons.vertical_align_top_rounded,
                                             '置顶',
+                                          ),
+                                        ),
+                                        PopupMenuItem<String>(
+                                          key: ValueKey(
+                                            'source-action-up-${s.key}',
+                                          ),
+                                          value: 'up',
+                                          enabled: index > 0,
+                                          child: _menuRow(
+                                            Icons.arrow_upward_rounded,
+                                            '上移',
+                                          ),
+                                        ),
+                                        PopupMenuItem<String>(
+                                          key: ValueKey(
+                                            'source-action-down-${s.key}',
+                                          ),
+                                          value: 'down',
+                                          enabled: index < sources.length - 1,
+                                          child: _menuRow(
+                                            Icons.arrow_downward_rounded,
+                                            '下移',
                                           ),
                                         ),
                                         PopupMenuItem<String>(

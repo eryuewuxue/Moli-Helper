@@ -9,21 +9,26 @@ import 'webview_cookies.dart';
 
 /// Opens [url] in the built-in browser. Only http(s) links are
 /// accepted; anything else is ignored by the caller-facing helper.
-Future<void> openMoliBrowser(
+Future<bool> openMoliBrowser(
   BuildContext context, {
   String? url,
   String? title,
   bool harvestCookies = false,
-}) {
-  return Navigator.of(context).push<void>(
-    MoliPageRoute<void>(
+  bool loginMode = false,
+  Map<String, String> initialHeaders = const {},
+}) async {
+  final result = await Navigator.of(context).push<bool>(
+    MoliPageRoute<bool>(
       builder: (_) => MoliBrowserScreen(
         initialUrl: url,
         title: title,
         harvestCookies: harvestCookies,
+        loginMode: loginMode,
+        initialHeaders: initialHeaders,
       ),
     ),
   );
+  return result ?? false;
 }
 
 /// Normalises address-bar input into a loadable URL: bare domains get
@@ -58,6 +63,8 @@ class MoliBrowserScreen extends StatefulWidget {
     this.title,
     this.bodyOverride,
     this.harvestCookies = false,
+    this.loginMode = false,
+    this.initialHeaders = const {},
   });
 
   final String? initialUrl;
@@ -70,6 +77,15 @@ class MoliBrowserScreen extends StatefulWidget {
   /// HttpOnly cookies); document.cookie is only a fallback
   /// where the channel is unavailable.
   final bool harvestCookies;
+
+  /// Source-login mode: no address/search bar, and closing the page returns
+  /// `false`. Only the explicit login-confirm action returns `true`.
+  final bool loginMode;
+
+  /// Headers sent on the first login-page request (normally source.header).
+  /// A User-Agent header is also mirrored through WebView.setUserAgent so
+  /// ordinary in-page/subsequent requests keep the same identity.
+  final Map<String, String> initialHeaders;
 
   /// Test seam: replaces the platform WebView (unavailable in
   /// widget tests / golden screenshots).
@@ -87,6 +103,28 @@ class _MoliBrowserScreenState extends State<MoliBrowserScreen> {
   int _progress = 0;
   bool _canBack = false;
   bool _canForward = false;
+  bool _closing = false;
+  final Set<String> _visitedUrls = <String>{};
+
+  Map<String, String> get _requestHeaders {
+    final headers = <String, String>{};
+    for (final entry in widget.initialHeaders.entries) {
+      final key = entry.key.trim();
+      if (key.isEmpty || entry.value.isEmpty) continue;
+      headers[key] = entry.value;
+    }
+    return headers;
+  }
+
+  String? get _headerUserAgent {
+    for (final entry in widget.initialHeaders.entries) {
+      if (entry.key.toLowerCase() == 'user-agent' &&
+          entry.value.trim().isNotEmpty) {
+        return entry.value.trim();
+      }
+    }
+    return null;
+  }
 
   @override
   void initState() {
@@ -101,11 +139,13 @@ class _MoliBrowserScreenState extends State<MoliBrowserScreen> {
               final uri = Uri.tryParse(request.url);
               if (uri != null &&
                   (uri.scheme == 'http' || uri.scheme == 'https')) {
+                _visitedUrls.add(request.url);
                 return NavigationDecision.navigate;
               }
               return NavigationDecision.prevent;
             },
             onPageStarted: (url) {
+              _visitedUrls.add(url);
               if (!mounted) return;
               setState(() {
                 _loading = true;
@@ -117,6 +157,7 @@ class _MoliBrowserScreenState extends State<MoliBrowserScreen> {
               if (mounted) setState(() => _progress = progress);
             },
             onPageFinished: (url) async {
+              _visitedUrls.add(url);
               if (widget.harvestCookies) {
                 await _harvestCookies(url);
               }
@@ -140,10 +181,14 @@ class _MoliBrowserScreenState extends State<MoliBrowserScreen> {
             },
           ),
         );
+      final userAgent = _headerUserAgent;
+      if (userAgent != null) {
+        _controller!.setUserAgent(userAgent);
+      }
       final initial = normalizeBrowserInput(widget.initialUrl ?? '');
       if (initial != null) {
         _address.text = initial.toString();
-        _controller!.loadRequest(initial);
+        _controller!.loadRequest(initial, headers: _requestHeaders);
       }
     } else if ((widget.initialUrl ?? '').isNotEmpty) {
       _address.text = widget.initialUrl!;
@@ -176,21 +221,35 @@ class _MoliBrowserScreenState extends State<MoliBrowserScreen> {
     } catch (_) {}
   }
 
-  Future<void> _close() async {
+  Future<void> _harvestVisitedCookies() async {
+    if (!widget.harvestCookies) return;
+    final urls = <String>{..._visitedUrls};
+    final current = await _controller?.currentUrl();
+    if (current != null && current.isNotEmpty) urls.add(current);
+    for (final url in urls) {
+      await _harvestCookies(url);
+    }
+  }
+
+  Future<void> _close({bool confirmed = false}) async {
+    if (_closing) return;
+    _closing = true;
     // Final harvest before leaving: login may have completed
     // without another page-finished event (SPA form submit).
-    if (widget.harvestCookies) {
-      final url = await _controller?.currentUrl();
-      if (url != null && url.isNotEmpty) await _harvestCookies(url);
-    }
-    if (mounted) Navigator.of(context).pop();
+    await _harvestVisitedCookies();
+    if (!mounted) return;
+    Navigator.of(context).pop(confirmed);
+  }
+
+  Future<void> _requestClose() async {
+    await _close();
   }
 
   void _submitAddress() {
     final uri = normalizeBrowserInput(_address.text);
     if (uri == null) return;
     FocusScope.of(context).unfocus();
-    _controller?.loadRequest(uri);
+    _controller?.loadRequest(uri, headers: _requestHeaders);
   }
 
   @override
@@ -232,9 +291,10 @@ class _MoliBrowserScreenState extends State<MoliBrowserScreen> {
                     Row(
                       children: [
                         MoliFloatingButton(
+                          key: const ValueKey('browser-close'),
                           icon: Icons.arrow_back_rounded,
-                          tooltip: '返回',
-                          onPressed: _close,
+                          tooltip: widget.loginMode ? '退出登录页' : '返回',
+                          onPressed: _requestClose,
                         ),
                         const Spacer(),
                         MoliFloatingButton(
@@ -248,56 +308,79 @@ class _MoliBrowserScreenState extends State<MoliBrowserScreen> {
                 ),
               ),
             ),
-            Padding(
-              padding: const EdgeInsets.fromLTRB(16, 10, 16, 10),
-              child: Row(
-                children: [
-                  MoliFloatingButton(
-                    key: const ValueKey('browser-back'),
-                    icon: Icons.chevron_left_rounded,
-                    tooltip: '后退',
-                    onPressed: _canBack ? () => _controller?.goBack() : null,
-                  ),
-                  const SizedBox(width: 8),
-                  MoliFloatingButton(
-                    key: const ValueKey('browser-forward'),
-                    icon: Icons.chevron_right_rounded,
-                    tooltip: '前进',
-                    onPressed: _canForward
-                        ? () => _controller?.goForward()
-                        : null,
-                  ),
-                  const SizedBox(width: 10),
-                  Expanded(
-                    child: MoliFloatingCapsule(
-                      padding: const EdgeInsets.symmetric(horizontal: 16),
-                      child: TextField(
-                        key: const ValueKey('browser-address'),
-                        controller: _address,
-                        keyboardType: TextInputType.url,
-                        textInputAction: TextInputAction.go,
-                        autocorrect: false,
-                        enableSuggestions: false,
-                        onSubmitted: (_) => _submitAddress(),
-                        decoration: const InputDecoration(
-                          hintText: '输入网址或搜索',
-                          filled: false,
-                          border: InputBorder.none,
-                          enabledBorder: InputBorder.none,
-                          focusedBorder: InputBorder.none,
-                          isDense: true,
-                          contentPadding: EdgeInsets.zero,
-                        ),
-                        style: MoliType.sans(
-                          fontSize: 14,
-                          color: scheme.onSurface,
+            if (widget.loginMode)
+              Padding(
+                padding: const EdgeInsets.fromLTRB(16, 10, 16, 6),
+                child: Row(
+                  children: [
+                    Expanded(
+                      child: MoliFloatingCapsule(
+                        child: Text(
+                          '登录页专用 · 完成后点击下方“完成登录”',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          textAlign: TextAlign.center,
+                          style: MoliType.sans(
+                            fontSize: 12.5,
+                            color: scheme.onSurfaceVariant,
+                          ),
                         ),
                       ),
                     ),
-                  ),
-                ],
+                  ],
+                ),
+              )
+            else
+              Padding(
+                padding: const EdgeInsets.fromLTRB(16, 10, 16, 10),
+                child: Row(
+                  children: [
+                    MoliFloatingButton(
+                      key: const ValueKey('browser-back'),
+                      icon: Icons.chevron_left_rounded,
+                      tooltip: '后退',
+                      onPressed: _canBack ? () => _controller?.goBack() : null,
+                    ),
+                    const SizedBox(width: 8),
+                    MoliFloatingButton(
+                      key: const ValueKey('browser-forward'),
+                      icon: Icons.chevron_right_rounded,
+                      tooltip: '前进',
+                      onPressed: _canForward
+                          ? () => _controller?.goForward()
+                          : null,
+                    ),
+                    const SizedBox(width: 10),
+                    Expanded(
+                      child: MoliFloatingCapsule(
+                        padding: const EdgeInsets.symmetric(horizontal: 16),
+                        child: TextField(
+                          key: const ValueKey('browser-address'),
+                          controller: _address,
+                          keyboardType: TextInputType.url,
+                          textInputAction: TextInputAction.go,
+                          autocorrect: false,
+                          enableSuggestions: false,
+                          onSubmitted: (_) => _submitAddress(),
+                          decoration: const InputDecoration(
+                            hintText: '输入网址或搜索',
+                            filled: false,
+                            border: InputBorder.none,
+                            enabledBorder: InputBorder.none,
+                            focusedBorder: InputBorder.none,
+                            isDense: true,
+                            contentPadding: EdgeInsets.zero,
+                          ),
+                          style: MoliType.sans(
+                            fontSize: 14,
+                            color: scheme.onSurface,
+                          ),
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
               ),
-            ),
             if (_loading)
               LinearProgressIndicator(
                 value: _progress == 0 ? null : _progress / 100,
@@ -310,6 +393,25 @@ class _MoliBrowserScreenState extends State<MoliBrowserScreen> {
                   widget.bodyOverride ??
                   WebViewWidget(controller: _controller!),
             ),
+            if (widget.loginMode)
+              Padding(
+                padding: const EdgeInsets.fromLTRB(16, 8, 16, 12),
+                child: SafeArea(
+                  top: false,
+                  child: Row(
+                    children: [
+                      Expanded(
+                        child: FilledButton.icon(
+                          key: const ValueKey('browser-login-confirm'),
+                          onPressed: () => _close(confirmed: true),
+                          icon: const Icon(Icons.verified_rounded, size: 19),
+                          label: const Text('完成登录'),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
           ],
         ),
       ),

@@ -100,7 +100,7 @@ class SourceExploreScreen extends StatefulWidget {
 }
 
 class _SourceExploreScreenState extends State<SourceExploreScreen> {
-  late final SourceExploreDataSource _data;
+  late SourceExploreDataSource _data;
   final ScrollController _scroll = ScrollController();
   final Map<String, String> _selectedValues = <String, String>{};
 
@@ -118,6 +118,7 @@ class _SourceExploreScreenState extends State<SourceExploreScreen> {
   bool _loadingBooks = false;
   bool _loadingMore = false;
   bool _hasMore = false;
+  bool _moreFailed = false;
   int _page = 1;
   String? _categoriesError;
   String? _booksError;
@@ -157,26 +158,65 @@ class _SourceExploreScreenState extends State<SourceExploreScreen> {
   @override
   void didUpdateWidget(SourceExploreScreen oldWidget) {
     super.didUpdateWidget(oldWidget);
-    // Source changed without recreating this state (drawer
-    // pick in a same-key harness): jump the name pager to the
-    // nearest virtual page for the new source, silently.
     if (oldWidget.source.key != widget.source.key) {
-      final controller = _switcherPage;
-      if (controller != null && controller.hasClients) {
-        final sources = _switcherSources();
-        final index = sources.indexWhere((s) => s.key == widget.source.key);
-        if (index >= 0 && sources.length > 1) {
-          final current = controller.page?.round() ?? 0;
-          var delta = (index - current % sources.length) % sources.length;
-          if (delta > sources.length / 2) delta -= sources.length;
-          if (delta != 0) {
-            _suppressSwitcherCallback = true;
-            controller.jumpToPage(current + delta);
-            _suppressSwitcherCallback = false;
-          }
-        }
+      // Source changed without recreating this state (for example a caller
+      // that does not key the screen): rebuild the data adapter and discard
+      // every selection/keyword from the previous source before loading.
+      if (widget.dataSource != null) {
+        _data = widget.dataSource!;
+      } else {
+        final service =
+            widget.service ??
+            SourceService.instanceFor(
+              context.read<LibraryController>().repository,
+            );
+        _data = _ServiceExploreDataSource(service, widget.source);
       }
+      _resetForNewSource();
+      _init();
     }
+    // A persisted reorder can keep the current source while moving other
+    // names around it, or move the current name to another index.
+    _scheduleSwitcherPagerSync();
+  }
+
+  void _resetForNewSource() {
+    _generation++;
+    _exploreKey = '';
+    _keyController.clear();
+    _selectedValues.clear();
+    _lastDefaults.clear();
+    _categories = const <SourceCategory>[];
+    _active = null;
+    _books = const <SourceBookItem>[];
+    _loadingCategories = true;
+    _loadingBooks = false;
+    _loadingMore = false;
+    _hasMore = false;
+    _moreFailed = false;
+    _page = 1;
+    _categoriesError = null;
+    _booksError = null;
+  }
+
+  void _scheduleSwitcherPagerSync() {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      final sources = _switcherSources();
+      final controller = _switcherPage;
+      if (controller == null || !controller.hasClients || sources.length < 2) {
+        return;
+      }
+      final index = sources.indexWhere((s) => s.key == widget.source.key);
+      if (index < 0) return;
+      final page = controller.page?.round() ?? controller.initialPage;
+      var delta = (index - page % sources.length) % sources.length;
+      if (delta > sources.length / 2) delta -= sources.length;
+      if (delta == 0) return;
+      _suppressSwitcherCallback = true;
+      controller.jumpToPage(page + delta);
+      _suppressSwitcherCallback = false;
+    });
   }
 
   @override
@@ -255,6 +295,8 @@ class _SourceExploreScreenState extends State<SourceExploreScreen> {
     final generation = ++_generation;
     setState(() {
       _loadingCategories = true;
+      _loadingMore = false;
+      _moreFailed = false;
       _categoriesError = null;
       _booksError = null;
     });
@@ -271,7 +313,9 @@ class _SourceExploreScreenState extends State<SourceExploreScreen> {
       if (next == null) {
         setState(() {
           _books = const <SourceBookItem>[];
+          _page = 1;
           _loadingBooks = false;
+          _loadingMore = false;
           _hasMore = false;
         });
         return;
@@ -288,14 +332,20 @@ class _SourceExploreScreenState extends State<SourceExploreScreen> {
 
   Future<void> _selectChannel(SourceCategory channel, String value) async {
     if (_selectedValues[channel.title] == value) return;
+    final previousSelected = Map<String, String>.of(_selectedValues);
+    final previousDefaults = Map<String, String>.of(_lastDefaults);
+    final previousCategories = _categories;
+    final previousActive = _active;
+    final previousBooks = _books;
+    final previousPage = _page;
+    final previousHasMore = _hasMore;
     final generation = ++_generation;
     setState(() {
       _selectedValues[channel.title] = value;
       _loadingBooks = true;
+      _loadingMore = false;
+      _moreFailed = false;
       _booksError = null;
-      _books = const <SourceBookItem>[];
-      _page = 1;
-      _hasMore = false;
     });
     try {
       final categories = await _data.selectChannel(
@@ -314,14 +364,49 @@ class _SourceExploreScreenState extends State<SourceExploreScreen> {
         _active = next;
       });
       if (next == null) {
-        setState(() => _loadingBooks = false);
+        setState(() {
+          _books = const <SourceBookItem>[];
+          _page = 1;
+          _hasMore = false;
+          _loadingBooks = false;
+        });
         return;
       }
-      await _loadBooks(reset: true);
+      final loaded = await _loadBooks(reset: true);
+      if (loaded == false && mounted) {
+        // The new channel's list failed: put the previous channel, its
+        // selection and its already loaded books back together, leaving the
+        // error visible above the retained list.
+        setState(() {
+          _categories = previousCategories;
+          _active = previousActive;
+          _selectedValues
+            ..clear()
+            ..addAll(previousSelected);
+          _lastDefaults
+            ..clear()
+            ..addAll(previousDefaults);
+          _books = previousBooks;
+          _page = previousPage;
+          _hasMore = previousHasMore;
+        });
+      }
     } catch (error) {
       if (!mounted || generation != _generation) return;
       setState(() {
+        _categories = previousCategories;
+        _active = previousActive;
+        _selectedValues
+          ..clear()
+          ..addAll(previousSelected);
+        _lastDefaults
+          ..clear()
+          ..addAll(previousDefaults);
+        _books = previousBooks;
+        _page = previousPage;
+        _hasMore = previousHasMore;
         _loadingBooks = false;
+        _loadingMore = false;
         _booksError = _friendly(error);
       });
     }
@@ -329,28 +414,33 @@ class _SourceExploreScreenState extends State<SourceExploreScreen> {
 
   Future<void> _selectCategory(SourceCategory category) async {
     if (_active?.title == category.title) return;
+    final previous = _active;
     setState(() => _active = category);
     if (_scroll.hasClients) _scroll.jumpTo(0);
-    await _loadBooks(reset: true);
+    final loaded = await _loadBooks(reset: true);
+    if (loaded == false && mounted && _active?.title == category.title) {
+      // Keep the old books paired with their old category on failure.
+      setState(() => _active = previous);
+    }
   }
 
-  Future<void> _loadBooks({bool reset = false}) async {
+  /// Returns true on success, false on a current-generation failure, and
+  /// null when a newer request superseded this one.
+  Future<bool?> _loadBooks({bool reset = false}) async {
     final category = _active;
-    if (category == null) return;
+    if (category == null) return null;
     final generation = ++_generation;
     if (reset) {
       setState(() {
         _loadingBooks = true;
         _loadingMore = false;
+        _moreFailed = false;
         _booksError = null;
-        _books = const <SourceBookItem>[];
-        _page = 1;
-        _hasMore = false;
       });
     }
     try {
       final list = await _data.loadBooks(category, 1, key: _exploreKey);
-      if (!mounted || generation != _generation) return;
+      if (!mounted || generation != _generation) return null;
       setState(() {
         _books = list;
         _page = 1;
@@ -361,14 +451,18 @@ class _SourceExploreScreenState extends State<SourceExploreScreen> {
         _hasMore = list.isNotEmpty;
         _loadingBooks = false;
         _loadingMore = false;
+        _moreFailed = false;
+        _booksError = null;
       });
+      return true;
     } catch (error) {
-      if (!mounted || generation != _generation) return;
+      if (!mounted || generation != _generation) return null;
       setState(() {
         _loadingBooks = false;
         _loadingMore = false;
         _booksError = _friendly(error);
       });
+      return false;
     }
   }
 
@@ -390,6 +484,7 @@ class _SourceExploreScreenState extends State<SourceExploreScreen> {
     final nextPage = _page + 1;
     setState(() {
       _loadingMore = true;
+      _moreFailed = false;
       _booksError = null;
     });
     try {
@@ -402,11 +497,14 @@ class _SourceExploreScreenState extends State<SourceExploreScreen> {
         _page = nextPage;
         _hasMore = fresh.isNotEmpty;
         _loadingMore = false;
+        _moreFailed = false;
+        _booksError = null;
       });
     } catch (error) {
       if (!mounted || generation != _generation) return;
       setState(() {
         _loadingMore = false;
+        _moreFailed = true;
         _booksError = _friendly(error);
       });
     }
@@ -438,9 +536,11 @@ class _SourceExploreScreenState extends State<SourceExploreScreen> {
             _header(),
             if (_loadingCategories)
               Expanded(child: _skeleton())
-            else if (_categoriesError != null)
+            else if (_categoriesError != null && _categories.isEmpty)
               Expanded(child: _errorView(_categoriesError!, _init))
             else ...[
+              if (_categoriesError != null)
+                _categoryErrorBanner(_categoriesError!),
               _categorySummaryBar(),
               if (_active != null && _active!.url.contains('{{key}}'))
                 _keySearchBar(),
@@ -578,17 +678,7 @@ class _SourceExploreScreenState extends State<SourceExploreScreen> {
         _switcherCount = sources.length;
       } else if (_switcherCount != sources.length) {
         _switcherCount = sources.length;
-        WidgetsBinding.instance.addPostFrameCallback((_) {
-          if (!mounted || !controller!.hasClients) return;
-          final page = controller.page?.round() ?? 0;
-          var delta = (current - page % sources.length) % sources.length;
-          if (delta > sources.length / 2) delta -= sources.length;
-          if (delta != 0) {
-            _suppressSwitcherCallback = true;
-            controller.jumpToPage(page + delta);
-            _suppressSwitcherCallback = false;
-          }
-        });
+        _scheduleSwitcherPagerSync();
       }
       nameArea = PageView.builder(
         controller: controller,
@@ -986,6 +1076,48 @@ class _SourceExploreScreenState extends State<SourceExploreScreen> {
     );
   }
 
+  /// A pull-to-refresh may fail after the page already has content. Keep
+  /// that content usable and surface the error above it instead of replacing
+  /// the whole discovery page with an empty-state error.
+  Widget _categoryErrorBanner(String message) {
+    final scheme = Theme.of(context).colorScheme;
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(18, 8, 18, 2),
+      child: Material(
+        color: scheme.errorContainer.withValues(alpha: 0.55),
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(14),
+          side: BorderSide(color: scheme.error.withValues(alpha: 0.22)),
+        ),
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(12, 6, 4, 6),
+          child: Row(
+            children: [
+              Icon(Icons.error_outline_rounded, size: 18, color: scheme.error),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Text(
+                  message,
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
+                  style: MoliType.sans(
+                    fontSize: 12.5,
+                    color: scheme.onErrorContainer,
+                  ),
+                ),
+              ),
+              TextButton(
+                key: const ValueKey('source-explore-retry'),
+                onPressed: _init,
+                child: const Text('重试'),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
   Widget _footer() {
     final scheme = Theme.of(context).colorScheme;
     if (_loadingMore) {
@@ -1012,7 +1144,7 @@ class _SourceExploreScreenState extends State<SourceExploreScreen> {
             ),
             TextButton(
               key: const ValueKey('source-explore-more-retry'),
-              onPressed: () => _loadMore(force: true),
+              onPressed: _moreFailed ? () => _loadMore(force: true) : _init,
               child: const Text('重试'),
             ),
           ],
