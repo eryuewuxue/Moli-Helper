@@ -147,7 +147,7 @@ class _ContentsSheetState extends State<ContentsSheet> {
               onPageChanged: (index) => setState(() => _tab = index),
               children: [
                 RepaintBoundary(
-                  child: _ChaptersSheet(
+                  child: TocChaptersView(
                     metas: widget.metas,
                     currentIndex: widget.currentIndex,
                     descending: _tocDescending,
@@ -201,11 +201,18 @@ class _ContentsSheetState extends State<ContentsSheet> {
   }
 }
 
-/// with the sheet) and uses a fixed item extent so the initial offset lands
+/// The 目录 page of [ContentsSheet] and the online detail page's 目录
+/// drawer: heading (共 N 章 · 共 M 卷), 正序/倒序 toggle, volume rows
+/// badged 卷, current-chapter highlight, fast drag bar and 回到当前章.
+/// One widget so the detail preview's 目录 and the reader's 目录 always
+/// list the same rows, order and counts.
+///
+/// Scrolling uses a fixed item extent so the initial offset lands
 /// exactly on the current chapter and scrolling stays predictable under the
 /// finger — no estimate-and-correct jumps while the sheet opens.
-class _ChaptersSheet extends StatefulWidget {
-  const _ChaptersSheet({
+class TocChaptersView extends StatefulWidget {
+  const TocChaptersView({
+    super.key,
     required this.metas,
     required this.currentIndex,
     required this.fallbackTitle,
@@ -226,10 +233,10 @@ class _ChaptersSheet extends StatefulWidget {
   static const double itemExtent = 75;
 
   @override
-  State<_ChaptersSheet> createState() => _ChaptersSheetState();
+  State<TocChaptersView> createState() => _TocChaptersViewState();
 }
 
-class _ChaptersSheetState extends State<_ChaptersSheet> {
+class _TocChaptersViewState extends State<TocChaptersView> {
   late final ScrollController _controller;
 
   /// Precomputed once (1.0.6 ②): the old itemBuilder ran
@@ -260,7 +267,7 @@ class _ChaptersSheetState extends State<_ChaptersSheet> {
 
   double _offsetForCurrent() => math.max(
     0.0,
-    _rowOf(widget.currentIndex) * _ChaptersSheet.itemExtent - 150,
+    _rowOf(widget.currentIndex) * TocChaptersView.itemExtent - 150,
   );
 
   void _updateCurrentVisibility() {
@@ -268,8 +275,8 @@ class _ChaptersSheetState extends State<_ChaptersSheet> {
     final position = _controller.position;
     // List padding top is 12; rows are fixed-extent.
     final itemTop =
-        12 + _rowOf(widget.currentIndex) * _ChaptersSheet.itemExtent;
-    final itemBottom = itemTop + _ChaptersSheet.itemExtent;
+        12 + _rowOf(widget.currentIndex) * TocChaptersView.itemExtent;
+    final itemBottom = itemTop + TocChaptersView.itemExtent;
     final viewTop = position.pixels;
     final viewBottom = viewTop + position.viewportDimension;
     final offScreen = itemBottom <= viewTop || itemTop >= viewBottom;
@@ -296,7 +303,7 @@ class _ChaptersSheetState extends State<_ChaptersSheet> {
   }
 
   @override
-  void didUpdateWidget(covariant _ChaptersSheet oldWidget) {
+  void didUpdateWidget(covariant TocChaptersView oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.descending != widget.descending && widget.currentIndex >= 0) {
       // Keep the current chapter in view across the flip.
@@ -352,7 +359,7 @@ class _ChaptersSheetState extends State<_ChaptersSheet> {
                     key: const ValueKey('toc-list'),
                     controller: _controller,
                     primary: false,
-                    itemExtent: _ChaptersSheet.itemExtent,
+                    itemExtent: TocChaptersView.itemExtent,
                     // Generous cache so scrub frames build from cache
                     // instead of laying out cold items (1.0.6 ②).
                     scrollCacheExtent: const ScrollCacheExtent.pixels(1500),

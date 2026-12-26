@@ -1454,16 +1454,30 @@ class SourceExplorePickerScreen extends StatelessWidget {
 
 /// The root Discover tab: source capsules switch one lazily loaded body.
 
-/// Dropdown bar in the reference style: layer name in accent
-/// at the left, current value centred, arrow at the right,
-/// on a soft rounded block.
+/// Neutral grey pill surface shared by the category-switch summary bar,
+/// selector rows and option grid, matching the reference app.
+Color _switcherFill(BuildContext context) =>
+    Theme.of(context).brightness == Brightness.dark
+    ? const Color(0xFF2A3446)
+    : const Color(0xFFE8EAEE);
+
+/// Reference grid columns: three when the option count divides evenly by
+/// three (e.g. 女频's 9 categories), two otherwise (男频's 10 categories).
+int _switcherColumns(int count) {
+  if (count <= 1) return 1;
+  return count % 3 == 0 ? 3 : 2;
+}
+
+/// Dropdown bar in the reference style: grey pill, accent label on the
+/// left, the current value centred over a thin accent rule, and the
+/// dropdown arrow on the right.
 class _DropdownBar extends StatelessWidget {
   const _DropdownBar({
     required this.barKey,
     required this.label,
     required this.value,
     required this.onTap,
-    this.valuePadding = 52,
+    this.valuePadding = 66,
   });
 
   final Key barKey;
@@ -1478,31 +1492,32 @@ class _DropdownBar extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
-    final semantic = MoliSemanticColors.of(context);
     return Material(
-      color: semantic.accentSoft.withValues(alpha: 0.55),
-      shape: RoundedRectangleBorder(
-        borderRadius: BorderRadius.circular(14),
-        side: BorderSide(color: semantic.hairline, width: 0.8),
-      ),
+      color: _switcherFill(context),
+      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
       clipBehavior: Clip.antiAlias,
       child: InkWell(
         key: barKey,
         onTap: onTap,
         child: SizedBox(
-          height: 46,
+          height: 48,
           child: Stack(
             alignment: Alignment.center,
             children: [
               Positioned(
-                left: 12,
-                child: Text(
-                  label,
-                  maxLines: 1,
-                  style: MoliType.sans(
-                    fontSize: 13,
-                    fontWeight: FontWeight.w700,
-                    color: scheme.primary,
+                left: 14,
+                top: 0,
+                bottom: 0,
+                child: Center(
+                  child: Text(
+                    label,
+                    maxLines: 1,
+                    softWrap: false,
+                    style: MoliType.sans(
+                      fontSize: 14,
+                      fontWeight: FontWeight.w700,
+                      color: scheme.primary,
+                    ),
                   ),
                 ),
               ),
@@ -1513,10 +1528,11 @@ class _DropdownBar extends StatelessWidget {
                     child: Text(
                       value,
                       maxLines: 1,
+                      softWrap: false,
                       overflow: TextOverflow.ellipsis,
                       textAlign: TextAlign.center,
                       style: MoliType.sans(
-                        fontSize: 14.5,
+                        fontSize: 15,
                         fontWeight: FontWeight.w600,
                         color: scheme.onSurface,
                       ),
@@ -1525,11 +1541,23 @@ class _DropdownBar extends StatelessWidget {
                 ),
               ),
               Positioned(
-                right: 8,
+                left: valuePadding - 8,
+                right: 40,
+                bottom: 8,
+                child: Container(
+                  height: 1.5,
+                  decoration: BoxDecoration(
+                    color: scheme.primary.withValues(alpha: 0.55),
+                    borderRadius: BorderRadius.circular(1),
+                  ),
+                ),
+              ),
+              Positioned(
+                right: 10,
                 child: Icon(
                   Icons.arrow_drop_down_rounded,
-                  size: 22,
-                  color: scheme.onSurfaceVariant,
+                  size: 24,
+                  color: scheme.onSurface,
                 ),
               ),
             ],
@@ -1540,8 +1568,8 @@ class _DropdownBar extends StatelessWidget {
   }
 }
 
-/// Tappable cell for a source explore `type: button` entry: runs the
-/// entry's `action` script (e.g. 立即刷新发现 / group caption toasts).
+/// Tappable grey pill for a source explore `type: button` entry (runs the
+/// entry's `action` script, e.g. 发现设置) or an option-less select.
 class _ExploreActionBar extends StatelessWidget {
   const _ExploreActionBar({required this.category, required this.onTap});
 
@@ -1551,31 +1579,28 @@ class _ExploreActionBar extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
-    final semantic = MoliSemanticColors.of(context);
     return Material(
-      color: semantic.accentSoft.withValues(alpha: 0.55),
-      shape: RoundedRectangleBorder(
-        borderRadius: BorderRadius.circular(14),
-        side: BorderSide(color: semantic.hairline, width: 0.8),
-      ),
+      color: _switcherFill(context),
+      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
       clipBehavior: Clip.antiAlias,
       child: InkWell(
         key: ValueKey('source-explore-action-${category.title}'),
         onTap: onTap,
-        child: ConstrainedBox(
-          constraints: const BoxConstraints(minHeight: 46),
-          child: Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 11),
-            child: Center(
+        child: SizedBox(
+          height: 46,
+          child: Center(
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 12),
               child: Text(
                 category.title,
                 maxLines: 1,
+                softWrap: false,
                 overflow: TextOverflow.ellipsis,
                 textAlign: TextAlign.center,
                 style: MoliType.sans(
-                  fontSize: 14,
+                  fontSize: 14.5,
                   fontWeight: FontWeight.w600,
-                  color: scheme.primary,
+                  color: scheme.onSurface,
                 ),
               ),
             ),
@@ -1586,53 +1611,80 @@ class _ExploreActionBar extends StatelessWidget {
   }
 }
 
-/// One selector entry inside the category drawer: a select
-/// level, or the normal categories collapsed into one 分类
-/// entry. [basis] is the row share (source
-/// `layout_flexBasisPercent` when given, else the default
-/// half row = two per row); [flex] is the in-row weight
-/// (source `layout_flexGrow` when given, else proportional
-/// to [basis]).
-typedef _SelectorEntry = ({
-  String id,
-  double basis,
-  int flex,
-  bool wrapBefore,
-  Widget bar,
-  Widget grid,
-});
+/// Vertical up/down pager beside a selector row: steps to the previous or
+/// next option (wrapping) like the reference category switcher.
+class _DrawerPager extends StatelessWidget {
+  const _DrawerPager({
+    required this.prevKey,
+    required this.nextKey,
+    required this.enabled,
+    required this.onPrevious,
+    required this.onNext,
+  });
 
-_SelectorEntry _selectorEntry({
-  required String id,
-  required SourceCategory? styleSource,
-  required Widget bar,
-  required Widget grid,
-}) {
-  final rawBasis = styleSource?.flexBasisPercent;
-  final basis = (rawBasis != null && rawBasis > 0)
-      ? rawBasis.clamp(0.1, 1.0)
-      : 0.5;
-  final rawGrow = styleSource?.flexGrow;
-  final flex = (rawGrow != null && rawGrow > 0)
-      ? (rawGrow * 100).round().clamp(1, 10000)
-      : (basis * 100).round();
-  return (
-    id: id,
-    basis: basis,
-    flex: flex,
-    wrapBefore: styleSource?.wrapBefore ?? false,
-    bar: bar,
-    grid: grid,
-  );
+  final Key prevKey;
+  final Key nextKey;
+  final bool enabled;
+  final VoidCallback onPrevious;
+  final VoidCallback onNext;
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    final semantic = MoliSemanticColors.of(context);
+    final color = enabled
+        ? scheme.primary
+        : scheme.onSurface.withValues(alpha: 0.3);
+    return Container(
+      width: 32,
+      height: 68,
+      decoration: BoxDecoration(
+        color: semantic.accentSoft.withValues(alpha: 0.45),
+        borderRadius: BorderRadius.circular(16),
+        border: Border.all(color: scheme.primary.withValues(alpha: 0.35)),
+      ),
+      child: Column(
+        mainAxisAlignment: MainAxisAlignment.spaceEvenly,
+        children: [
+          InkWell(
+            key: prevKey,
+            borderRadius: BorderRadius.circular(12),
+            onTap: enabled ? onPrevious : null,
+            child: SizedBox(
+              width: 28,
+              height: 26,
+              child: Icon(
+                Icons.keyboard_arrow_up_rounded,
+                size: 20,
+                color: color,
+              ),
+            ),
+          ),
+          InkWell(
+            key: nextKey,
+            borderRadius: BorderRadius.circular(12),
+            onTap: enabled ? onNext : null,
+            child: SizedBox(
+              width: 28,
+              height: 26,
+              child: Icon(
+                Icons.keyboard_arrow_down_rounded,
+                size: 20,
+                color: color,
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
 }
 
-/// Category-switch drawer: every select level (in source
-/// hierarchy order) plus the normal categories as dropdown
-/// bars packed by source style weight, default two per row.
-/// Tapping a bar expands its tag grid inside the drawer;
-/// picking a tag applies it (dependent levels refresh from
-/// the source) and collapses, staying in the drawer so the
-/// whole path can be chosen in one visit.
+/// Category-switch drawer aligned with the reference app: the title, then
+/// every select level as a full-width grey dropdown bar with a vertical
+/// up/down pager (tapping the bar expands its option grid), the normal
+/// categories as a uniform grey grid, action rows and a full-width 完成
+/// button. Picking an option applies immediately; 完成 closes the drawer.
 class _CategorySwitchDrawer extends StatefulWidget {
   const _CategorySwitchDrawer({
     required this.categories,
@@ -1655,230 +1707,166 @@ class _CategorySwitchDrawer extends StatefulWidget {
 
 class _CategorySwitchDrawerState extends State<_CategorySwitchDrawer> {
   String? _expandedId;
+  bool _busy = false;
 
-  void _toggle(String id) =>
-      setState(() => _expandedId = _expandedId == id ? null : id);
+  Future<void> _apply(
+    Future<void> Function() apply, {
+    bool collapse = true,
+  }) async {
+    if (_busy) return;
+    setState(() => _busy = true);
+    try {
+      await apply();
+    } finally {
+      if (mounted) {
+        setState(() {
+          _busy = false;
+          if (collapse) _expandedId = null;
+        });
+      }
+    }
+  }
 
-  Future<void> _pick(Future<void> Function() apply) async {
-    await apply();
-    if (mounted) setState(() => _expandedId = null);
+  void _toggle(String id) {
+    if (_busy) return;
+    setState(() => _expandedId = _expandedId == id ? null : id);
   }
 
   @override
   Widget build(BuildContext context) {
     final categories = widget.categories();
     final selectedValues = widget.selectedValues();
+    final selects = categories
+        .where((c) => c.isSelect && c.chars.isNotEmpty)
+        .toList();
     final normals = categories
         .where((c) => !c.isSelect && !c.isButton)
         .toList();
     final actions = categories
         .where((c) => c.isButton || (c.isSelect && c.chars.isEmpty))
         .toList();
-    // No select levels in the source file: nothing to filter,
-    // so the drawer is just the flat category tag grid —
-    // tap a tag, drawer closes, list refreshes. Action buttons
-    // (`type: button`) run their source script and refresh.
-    if (!categories.any((c) => c.isSelect && c.chars.isNotEmpty)) {
-      return _DrawerShell(
-        title: '切换分类',
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            if (normals.isNotEmpty)
-              _TagWrap(
-                options: normals.map((c) => c.title).toList(),
-                selected: widget.activeTitle(),
-                optionKey: (title) => ValueKey(
-                  'source-explore-cat-${normals.indexWhere((c) => c.title == title)}',
+    final children = <Widget>[];
+    for (final select in selects) {
+      final options = select.chars;
+      final current =
+          selectedValues[select.title] ??
+          (options.contains(select.defaultValue)
+              ? select.defaultValue
+              : options.first);
+      final idx = options.indexOf(current);
+      final id = 'select:${select.title}';
+      children.add(
+        Padding(
+          padding: const EdgeInsets.only(bottom: 12),
+          child: Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Expanded(
+                child: _DropdownBar(
+                  barKey: ValueKey('source-explore-select-${select.title}'),
+                  label: select.title,
+                  value: current,
+                  onTap: () => _toggle(id),
                 ),
-                onPick: (title) async {
-                  await widget.onSelectCategory(
-                    normals.firstWhere((c) => c.title == title),
-                  );
-                  if (context.mounted) Navigator.of(context).pop();
-                },
               ),
-            if (normals.isNotEmpty && actions.isNotEmpty)
-              const SizedBox(height: 12),
-            if (actions.isNotEmpty)
-              Wrap(
-                alignment: WrapAlignment.center,
-                spacing: 10,
-                runSpacing: 10,
-                children: [
-                  for (final action in actions)
-                    _ExploreActionBar(
-                      category: action,
-                      onTap: () async {
-                        await widget.onSelectChannel(action, '');
-                        if (mounted) setState(() {});
-                      },
+              if (options.length > 1) ...[
+                const SizedBox(width: 8),
+                _DrawerPager(
+                  prevKey: ValueKey(
+                    'source-explore-select-prev-${select.title}',
+                  ),
+                  nextKey: ValueKey(
+                    'source-explore-select-next-${select.title}',
+                  ),
+                  enabled: !_busy,
+                  onPrevious: () => _apply(
+                    () => widget.onSelectChannel(
+                      select,
+                      options[(idx - 1 + options.length) % options.length],
                     ),
-                ],
+                  ),
+                  onNext: () => _apply(
+                    () => widget.onSelectChannel(
+                      select,
+                      options[(idx + 1) % options.length],
+                    ),
+                  ),
+                ),
+              ],
+            ],
+          ),
+        ),
+      );
+      if (_expandedId == id) {
+        children.add(
+          Padding(
+            padding: const EdgeInsets.only(bottom: 14),
+            child: _TagGrid(
+              options: options,
+              selected: current,
+              optionKey: (value) =>
+                  ValueKey('source-explore-option-${select.title}-$value'),
+              onPick: (value) =>
+                  _apply(() => widget.onSelectChannel(select, value)),
+            ),
+          ),
+        );
+      }
+    }
+    if (normals.isNotEmpty) {
+      children.add(
+        Padding(
+          padding: const EdgeInsets.only(top: 2, bottom: 12),
+          child: _TagGrid(
+            options: normals.map((c) => c.title).toList(),
+            selected: widget.activeTitle(),
+            optionKey: (title) => ValueKey(
+              'source-explore-cat-${normals.indexWhere((c) => c.title == title)}',
+            ),
+            onPick: (title) => _apply(
+              () => widget.onSelectCategory(
+                normals.firstWhere((c) => c.title == title),
               ),
-          ],
+              collapse: false,
+            ),
+          ),
         ),
       );
     }
-    final entries = <_SelectorEntry>[];
-    var categoryEntryAdded = false;
-    for (final category in categories) {
-      if (category.isButton || (category.isSelect && category.chars.isEmpty)) {
-        final id = 'action:${category.title}';
-        entries.add(
-          _selectorEntry(
-            id: id,
-            styleSource: category,
-            bar: _ExploreActionBar(
-              category: category,
-              onTap: () async {
-                await widget.onSelectChannel(category, '');
-                if (mounted) setState(() => _expandedId = null);
-              },
-            ),
-            grid: const SizedBox.shrink(),
-          ),
-        );
-        continue;
-      }
-      if (category.isSelect) {
-        if (category.chars.isEmpty) continue;
-        final id = 'select:${category.title}';
-        entries.add(
-          _selectorEntry(
-            id: id,
-            styleSource: category,
-            bar: _DropdownBar(
-              barKey: ValueKey('source-explore-select-${category.title}'),
-              label: category.title,
-              value: selectedValues[category.title] ?? category.chars.first,
-              onTap: () => _toggle(id),
-            ),
-            grid: _TagWrap(
-              options: category.chars,
-              selected: selectedValues[category.title],
-              optionKey: (value) =>
-                  ValueKey('source-explore-option-${category.title}-$value'),
-              onPick: (value) =>
-                  _pick(() => widget.onSelectChannel(category, value)),
-            ),
-          ),
-        );
-      } else if (!categoryEntryAdded) {
-        categoryEntryAdded = true;
-        const id = 'category';
-        entries.add(
-          _selectorEntry(
-            id: id,
-            styleSource: category,
-            bar: _DropdownBar(
-              barKey: const ValueKey('source-explore-cat-bar'),
-              label: '分类',
-              value: widget.activeTitle() ?? '',
-              onTap: () => _toggle(id),
-            ),
-            grid: _TagWrap(
-              options: normals.map((c) => c.title).toList(),
-              selected: widget.activeTitle(),
-              optionKey: (title) => ValueKey(
-                'source-explore-cat-${normals.indexWhere((c) => c.title == title)}',
-              ),
-              onPick: (title) => _pick(
-                () => widget.onSelectCategory(
-                  normals.firstWhere((c) => c.title == title),
-                ),
+    for (final action in actions) {
+      children.add(
+        Padding(
+          padding: const EdgeInsets.only(bottom: 10),
+          child: SizedBox(
+            width: double.infinity,
+            child: _ExploreActionBar(
+              category: action,
+              onTap: () => _apply(
+                () => widget.onSelectChannel(action, ''),
+                collapse: false,
               ),
             ),
           ),
-        );
-      }
+        ),
+      );
     }
-    // Pack rows by basis share; a lone entry takes the full row.
-    final rows = <List<_SelectorEntry>>[<_SelectorEntry>[]];
-    var rowBasis = 0.0;
-    for (final entry in entries) {
-      if (rows.last.isNotEmpty &&
-          (entry.wrapBefore || rowBasis + entry.basis > 1.001)) {
-        rows.add(<_SelectorEntry>[]);
-        rowBasis = 0;
-      }
-      rows.last.add(entry);
-      rowBasis += entry.basis;
-    }
+    children.add(const SizedBox(height: 10));
+    children.add(
+      SizedBox(
+        width: double.infinity,
+        child: FilledButton(
+          key: const ValueKey('source-explore-category-done'),
+          onPressed: () => Navigator.of(context).pop(),
+          child: const Text('完成'),
+        ),
+      ),
+    );
     return _DrawerShell(
       title: '切换分类',
       child: Column(
         mainAxisSize: MainAxisSize.min,
-        children: [
-          for (var r = 0; r < rows.length; r++) ...[
-            if (r > 0) const SizedBox(height: 8),
-            // Bars sit centred with side margins instead of
-            // stretching edge to edge; in-row widths still
-            // follow the source style weights (flex/basis).
-            Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 18),
-              child: Row(
-                children: [
-                  // A part-filled row (e.g. the odd third bar
-                  // at half width) splits its leftover share
-                  // to both sides so the bar stays centred,
-                  // unless it is the only entry.
-                  if (entries.length > 1 &&
-                      rows[r].fold<double>(0, (sum, e) => sum + e.basis) <
-                          0.999)
-                    Expanded(
-                      flex:
-                          (((1 -
-                                          rows[r].fold<double>(
-                                            0,
-                                            (sum, e) => sum + e.basis,
-                                          )) /
-                                      2) *
-                                  100)
-                              .round()
-                              .clamp(1, 10000),
-                      child: const SizedBox.shrink(),
-                    ),
-                  for (var i = 0; i < rows[r].length; i++) ...[
-                    if (i > 0) const SizedBox(width: 8),
-                    Expanded(flex: rows[r][i].flex, child: rows[r][i].bar),
-                  ],
-                  if (entries.length > 1 &&
-                      rows[r].fold<double>(0, (sum, e) => sum + e.basis) <
-                          0.999)
-                    Expanded(
-                      flex:
-                          (((1 -
-                                          rows[r].fold<double>(
-                                            0,
-                                            (sum, e) => sum + e.basis,
-                                          )) /
-                                      2) *
-                                  100)
-                              .round()
-                              .clamp(1, 10000),
-                      child: const SizedBox.shrink(),
-                    ),
-                ],
-              ),
-            ),
-            // Expanded tag grid sits right under its bar's row.
-            for (final entry in rows[r])
-              if (entry.id == _expandedId) ...[
-                const SizedBox(height: 12),
-                entry.grid,
-              ],
-          ],
-          const SizedBox(height: 20),
-          SizedBox(
-            width: double.infinity,
-            child: FilledButton(
-              key: const ValueKey('source-explore-category-done'),
-              onPressed: () => Navigator.of(context).pop(),
-              child: const Text('完成'),
-            ),
-          ),
-        ],
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: children,
       ),
     );
   }
@@ -1917,12 +1905,11 @@ class _DrawerShell extends StatelessWidget {
   }
 }
 
-/// Flow-laid tag chips: each tag sizes to its text and
-/// every run is centred (no fixed-column grid). Rounded
-/// soft blocks, the selected one accent-filled. Tapping a
-/// tag picks it (the caller closes/refreshes as needed).
-class _TagWrap extends StatelessWidget {
-  const _TagWrap({
+/// Uniform rounded option grid used by the category switch drawer for both
+/// select level options and the normal categories. Equal-width columns,
+/// centred single-line labels, selected pill accent-filled.
+class _TagGrid extends StatelessWidget {
+  const _TagGrid({
     required this.options,
     required this.selected,
     required this.optionKey,
@@ -1936,63 +1923,79 @@ class _TagWrap extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    if (options.isEmpty) return const SizedBox.shrink();
+    final columns = _switcherColumns(options.length);
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        const gap = 12.0;
+        final width = constraints.maxWidth;
+        final itemWidth = columns <= 1
+            ? width
+            : (width - gap * (columns - 1)) / columns;
+        return Wrap(
+          spacing: gap,
+          runSpacing: 12,
+          children: [
+            for (final value in options)
+              SizedBox(
+                width: itemWidth,
+                child: _TagGridButton(
+                  optionKey: optionKey(value),
+                  label: value,
+                  selected: value == selected,
+                  onTap: () => onPick(value),
+                ),
+              ),
+          ],
+        );
+      },
+    );
+  }
+}
+
+class _TagGridButton extends StatelessWidget {
+  const _TagGridButton({
+    required this.optionKey,
+    required this.label,
+    required this.selected,
+    required this.onTap,
+  });
+
+  final Key optionKey;
+  final String label;
+  final bool selected;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
-    final semantic = MoliSemanticColors.of(context);
-    return SizedBox(
-      width: double.infinity,
-      child: Wrap(
-        alignment: WrapAlignment.center,
-        spacing: 10,
-        runSpacing: 10,
-        children: [
-          for (final value in options)
-            Builder(
-              builder: (context) {
-                final isSelected = value == selected;
-                return Material(
-                  color: isSelected
-                      ? scheme.primary
-                      : semantic.accentSoft.withValues(alpha: 0.55),
-                  shape: RoundedRectangleBorder(
-                    borderRadius: BorderRadius.circular(14),
-                    side: BorderSide(
-                      color: isSelected ? scheme.primary : semantic.hairline,
-                      width: 0.8,
-                    ),
-                  ),
-                  clipBehavior: Clip.antiAlias,
-                  child: InkWell(
-                    key: optionKey(value),
-                    onTap: () => onPick(value),
-                    child: ConstrainedBox(
-                      constraints: const BoxConstraints(minHeight: 44),
-                      child: Padding(
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 18,
-                          vertical: 11,
-                        ),
-                        child: Text(
-                          value,
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          textAlign: TextAlign.center,
-                          style: MoliType.sans(
-                            fontSize: 14,
-                            fontWeight: isSelected
-                                ? FontWeight.w700
-                                : FontWeight.w600,
-                            color: isSelected
-                                ? scheme.onPrimary
-                                : scheme.onSurface,
-                          ),
-                        ),
-                      ),
-                    ),
-                  ),
-                );
-              },
+    return Material(
+      color: selected ? scheme.primary : _switcherFill(context),
+      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
+      clipBehavior: Clip.antiAlias,
+      child: InkWell(
+        key: optionKey,
+        onTap: onTap,
+        child: SizedBox(
+          height: 46,
+          child: Center(
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 8),
+              child: Text(
+                label,
+                maxLines: 1,
+                softWrap: false,
+                overflow: TextOverflow.ellipsis,
+                textAlign: TextAlign.center,
+                style: MoliType.sans(
+                  fontSize: 14.5,
+                  fontWeight: selected ? FontWeight.w700 : FontWeight.w500,
+                  color: selected ? scheme.onPrimary : scheme.onSurface,
+                ),
+              ),
             ),
-        ],
+          ),
+        ),
       ),
     );
   }

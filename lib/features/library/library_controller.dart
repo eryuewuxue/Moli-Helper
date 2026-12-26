@@ -14,6 +14,8 @@ import '../../data/storage_migration.dart';
 import '../../core/image_format_support.dart';
 import '../../import/import_service.dart';
 import '../../import/parsed_book.dart';
+import '../reader/reader_screen.dart';
+import '../sources/source_service.dart';
 import 'book_file_picker.dart';
 import 'user_error.dart';
 
@@ -1071,10 +1073,46 @@ class LibraryController extends ChangeNotifier {
         .where((item) => item.book.id == bookId)
         .map((item) => item.book.addedAt)
         .firstOrNull;
+    final book = _items
+        .where((item) => item.book.id == bookId)
+        .map((item) => item.book)
+        .firstOrNull;
+    // Capture the online identity before the rows go so the source
+    // service can drop its in-memory TOC cache too.
+    final service = SourceService.instanceFor(repository);
+    OnlineBookMeta? onlineMeta;
+    try {
+      onlineMeta = await service.metaFor(bookId);
+    } catch (_) {
+      // Missing metadata must never block removing the shelf entry.
+    }
     await importService.deleteBookSafely(
       bookId,
       expectedAddedAt: expectedAddedAt,
     );
+    // deleteBookSafely re-writes the broken marker; removing a book leaves
+    // no trace of it behind.
+    try {
+      await repository.deleteSetting('book_broken:$bookId');
+    } catch (_) {
+      // Marker cleanup is best-effort; the shelf row is already gone.
+    }
+    final tocUrls = <String>{
+      if ((book?.sourcePath ?? '').trim().isNotEmpty) book!.sourcePath!.trim(),
+      if ((onlineMeta?.bookUrl ?? '').trim().isNotEmpty)
+        onlineMeta!.bookUrl.trim(),
+      if ((onlineMeta?.resolvedBookUrl ?? '').trim().isNotEmpty)
+        onlineMeta!.resolvedBookUrl.trim(),
+    };
+    final tocSourceUrl = onlineMeta?.sourceUrl.trim();
+    for (final url in tocUrls) {
+      service.forgetBookToc(url, sourceUrl: tocSourceUrl);
+    }
+    ReaderScreen.clearBookCaches(bookId);
+    if (_bookGroups.containsKey(bookId)) {
+      _bookGroups = {..._bookGroups}..remove(bookId);
+      _persistSetting(_bookGroupsSettingKey, jsonEncode(_bookGroups));
+    }
     if (_pinnedIds.remove(bookId)) {
       _persistSetting(_pinnedSettingKey, jsonEncode(_pinnedIds.toList()));
     }

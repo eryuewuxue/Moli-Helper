@@ -38,6 +38,13 @@ Future<bool> showSourceLoginSheet(
   return submitted == true;
 }
 
+/// Neutral grey pill fill shared by every row in the login panel, matching
+/// the reference app's light (#E4E4E4) and dark grey controls.
+Color _neutralPillFill(BuildContext context) =>
+    Theme.of(context).brightness == Brightness.dark
+    ? const Color(0xFF2A3446)
+    : const Color(0xFFE7E9ED);
+
 /// M3 login drawer that follows Legado's dynamic login dialog contract:
 /// inputs/selects/code fields, buttons with actions, RowUi groups and
 /// dynamic `loginUi` expressions. Values are keyed by `RowUi.name` and are
@@ -526,12 +533,23 @@ class _SourceLoginSheetState extends State<SourceLoginSheet> {
                 },
               )
             : null,
-        border: OutlineInputBorder(
-          borderRadius: BorderRadius.circular(16),
-          borderSide: BorderSide(color: scheme.outlineVariant),
+        floatingLabelBehavior: FloatingLabelBehavior.always,
+        labelStyle: MoliType.sans(
+          fontSize: 12.5,
+          fontWeight: FontWeight.w600,
+          color: scheme.primary,
         ),
-        filled: true,
-        fillColor: scheme.surfaceContainerLow,
+        border: InputBorder.none,
+        enabledBorder: InputBorder.none,
+        focusedBorder: InputBorder.none,
+        filled: false,
+        isDense: true,
+        contentPadding: const EdgeInsets.fromLTRB(0, 6, 0, 8),
+      ),
+      style: MoliType.sans(
+        fontSize: 18,
+        fontWeight: FontWeight.w500,
+        color: scheme.onSurface,
       ),
     );
   }
@@ -561,79 +579,139 @@ class _SourceLoginSheetState extends State<SourceLoginSheet> {
             },
       decoration: InputDecoration(
         labelText: row.label,
+        floatingLabelBehavior: FloatingLabelBehavior.always,
+        labelStyle: MoliType.sans(
+          fontSize: 12.5,
+          fontWeight: FontWeight.w600,
+          color: scheme.primary,
+        ),
         border: OutlineInputBorder(
-          borderRadius: BorderRadius.circular(16),
-          borderSide: BorderSide(color: scheme.outlineVariant),
+          borderRadius: BorderRadius.circular(24),
+          borderSide: BorderSide.none,
+        ),
+        enabledBorder: OutlineInputBorder(
+          borderRadius: BorderRadius.circular(24),
+          borderSide: BorderSide.none,
+        ),
+        focusedBorder: OutlineInputBorder(
+          borderRadius: BorderRadius.circular(24),
+          borderSide: BorderSide(color: scheme.primary, width: 1.2),
         ),
         filled: true,
-        fillColor: scheme.surfaceContainerLow,
+        fillColor: _neutralPillFill(context),
+        isDense: true,
+        contentPadding: const EdgeInsets.fromLTRB(16, 8, 12, 8),
+      ),
+      style: MoliType.sans(
+        fontSize: 15,
+        fontWeight: FontWeight.w500,
+        color: scheme.onSurface,
       ),
     );
   }
 
+  /// Neutral grey pills matching the reference login panel (never the
+  /// accent-filled tonal buttons that turned every row blue and clipped
+  /// labels to one character).
   Widget _buildToggle(SourceLoginRow row, ColorScheme scheme) {
     final values = row.charValues;
     final current = _selected[row.id] ?? row.initialValue;
-    return Padding(
-      padding: const EdgeInsets.only(top: 4),
-      child: Material(
-        color: scheme.surfaceContainerLow,
-        borderRadius: BorderRadius.circular(16),
-        child: InkWell(
-          key: ValueKey('source-login-toggle-${row.id}'),
-          borderRadius: BorderRadius.circular(16),
-          onTap: _busy || values.isEmpty
-              ? null
-              : () {
-                  setState(() {
-                    _selected[row.id] = nextSourceLoginValue(
-                      values: values,
-                      current: current,
-                    );
-                  });
-                  // Legado toggles the value and then runs the row action.
-                  if (row.action.trim().isNotEmpty) _runRowAction(row);
-                },
+    final enabled = !_busy && values.isNotEmpty;
+    final foreground = scheme.onSurface;
+    return Material(
+      color: _neutralPillFill(context),
+      shape: const StadiumBorder(),
+      clipBehavior: Clip.antiAlias,
+      child: InkWell(
+        key: ValueKey('source-login-toggle-${row.id}'),
+        onTap: enabled
+            ? () {
+                setState(() {
+                  _selected[row.id] = nextSourceLoginValue(
+                    values: values,
+                    current: current,
+                  );
+                });
+                // Legado toggles the value and then runs the row action.
+                if (row.action.trim().isNotEmpty) _runRowAction(row);
+              }
+            : null,
+        child: SizedBox(
+          height: 48,
           child: Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 11),
+            padding: const EdgeInsets.symmetric(horizontal: 10),
             child: Row(
+              mainAxisAlignment: MainAxisAlignment.center,
               children: [
-                Expanded(
+                Flexible(
                   child: Text(
-                    row.label,
+                    current.isEmpty ? row.label : '${row.label}：',
+                    maxLines: 1,
+                    softWrap: false,
+                    overflow: TextOverflow.ellipsis,
+                    textAlign: TextAlign.center,
                     style: MoliType.sans(
-                      fontSize: 14,
-                      fontWeight: FontWeight.w600,
-                      color: scheme.onSurface,
+                      fontSize: 15,
+                      fontWeight: FontWeight.w500,
+                      color: foreground,
+                      height: 1.2,
                     ),
                   ),
                 ),
-                if (current.isNotEmpty) ...[
-                  const SizedBox(width: 10),
+                if (current.isNotEmpty)
                   Text(
                     current,
                     key: ValueKey('source-login-toggle-value-${row.id}'),
+                    maxLines: 1,
+                    softWrap: false,
                     style: MoliType.sans(
-                      fontSize: 13,
-                      fontWeight: FontWeight.w700,
-                      color: scheme.primary,
+                      fontSize: 15,
+                      fontWeight: FontWeight.w600,
+                      color: foreground,
+                      height: 1.2,
                     ),
                   ),
-                ],
-                const SizedBox(width: 8),
-                Container(
-                  padding: const EdgeInsets.all(6),
-                  decoration: BoxDecoration(
-                    color: scheme.primaryContainer,
-                    borderRadius: BorderRadius.circular(10),
-                  ),
-                  child: Icon(
-                    Icons.swap_horiz_rounded,
-                    size: 17,
-                    color: scheme.onPrimaryContainer,
-                  ),
+                const SizedBox(width: 6),
+                Icon(
+                  Icons.swap_horiz_rounded,
+                  size: 16,
+                  color: scheme.onSurfaceVariant,
                 ),
               ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildButton(SourceLoginRow row, ColorScheme scheme) {
+    final enabled = !_busy && row.action.trim().isNotEmpty;
+    return Material(
+      color: _neutralPillFill(context),
+      shape: const StadiumBorder(),
+      clipBehavior: Clip.antiAlias,
+      child: InkWell(
+        key: ValueKey('source-login-button-${row.label}'),
+        onTap: enabled ? () => _pressButton(row) : null,
+        child: SizedBox(
+          height: 48,
+          child: Center(
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 8),
+              child: Text(
+                row.label,
+                maxLines: 1,
+                softWrap: false,
+                overflow: TextOverflow.ellipsis,
+                textAlign: TextAlign.center,
+                style: MoliType.sans(
+                  fontSize: 15,
+                  fontWeight: FontWeight.w500,
+                  color: scheme.onSurface,
+                  height: 1.2,
+                ),
+              ),
             ),
           ),
         ),
@@ -733,7 +811,8 @@ class _SourceLoginSheetState extends State<SourceLoginSheet> {
             else if (_panel.rows.isNotEmpty)
               LayoutBuilder(
                 builder: (context, constraints) {
-                  const gap = 10.0;
+                  const gap = 12.0;
+                  final width = constraints.maxWidth;
                   return Wrap(
                     spacing: gap,
                     runSpacing: 12,
@@ -741,27 +820,12 @@ class _SourceLoginSheetState extends State<SourceLoginSheet> {
                       for (final row in _panel.rows)
                         SizedBox(
                           width: row.widthFraction >= 1
-                              ? constraints.maxWidth
-                              : (constraints.maxWidth - gap) *
-                                        row.widthFraction -
-                                    gap / 2,
+                              ? width
+                              : (width - gap) * row.widthFraction - gap / 2,
                           child: row.isToggle
                               ? _buildToggle(row, scheme)
                               : row.isButton
-                              ? FilledButton.tonal(
-                                  key: ValueKey(
-                                    'source-login-button-${row.label}',
-                                  ),
-                                  onPressed: _busy || row.action.trim().isEmpty
-                                      ? null
-                                      : () => _pressButton(row),
-                                  child: Text(
-                                    row.label,
-                                    maxLines: 2,
-                                    textAlign: TextAlign.center,
-                                    overflow: TextOverflow.ellipsis,
-                                  ),
-                                )
+                              ? _buildButton(row, scheme)
                               : row.isSelect
                               ? _buildSelect(row, scheme)
                               : _buildInput(row, scheme),

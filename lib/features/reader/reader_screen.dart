@@ -732,6 +732,20 @@ class ReaderScreen extends StatefulWidget {
   final SourceBookInfo? previewInfo;
   final String? previewBookUrl;
 
+  /// Drops the reader-side caches belonging to one book when it leaves the
+  /// shelf: font registration state and in-memory pagination pages. The
+  /// persisted pagination entries are pruned by the repository delete.
+  static void clearBookCaches(String bookId) {
+    _ReaderScreenState._fontFamiliesByBook.remove(bookId);
+    _ReaderScreenState._attemptedFontsByBook.remove(bookId);
+    _ReaderScreenState._paginationCache.removeWhere(
+      (signature, _) => signature.split('|').contains(bookId),
+    );
+    _ReaderScreenState._unverifiedPaginationSignatures.removeWhere(
+      (signature) => signature.split('|').contains(bookId),
+    );
+  }
+
   @override
   State<ReaderScreen> createState() => _ReaderScreenState();
 }
@@ -879,18 +893,7 @@ class _ReaderScreenState extends State<ReaderScreen>
       info: widget.previewInfo,
     );
     _previewToc = toc;
-    return <ChapterMeta>[
-      for (var i = 0; i < toc.length; i++)
-        ChapterMeta(
-          index: i,
-          title: toc[i].title,
-          wordCount: 0,
-          locator: toc[i].isVolume && toc[i].locator.isEmpty
-              ? null
-              : toc[i].locator,
-          kind: toc[i].isVolume ? 'volume' : 'chapter',
-        ),
-    ];
+    return SourceService.chapterMetasFromToc(toc);
   }
 
   Future<Chapter?> _chapterRowFor(int index) async {

@@ -23,6 +23,7 @@ class OnlineBookMeta {
     required this.sourceUrl,
     required this.bookUrl,
     required this.tocUrl,
+    this.resolvedBookUrl = '',
     this.sourceName = '',
     this.kind = '',
     this.lastChapter = '',
@@ -34,6 +35,10 @@ class OnlineBookMeta {
 
   final String sourceUrl;
   final String bookUrl;
+
+  /// Canonical URL returned by `bookInfo` when it differs from the
+  /// click-through [bookUrl]; cached TOCs may live under either.
+  final String resolvedBookUrl;
   final String tocUrl;
   final String sourceName;
   final String kind;
@@ -48,6 +53,7 @@ class OnlineBookMeta {
   Map<String, dynamic> toJson() => <String, dynamic>{
     'sourceUrl': sourceUrl,
     'bookUrl': bookUrl,
+    'resolvedBookUrl': resolvedBookUrl,
     'tocUrl': tocUrl,
     'sourceName': sourceName,
     'kind': kind,
@@ -69,6 +75,7 @@ class OnlineBookMeta {
       return OnlineBookMeta(
         sourceUrl: sourceUrl,
         bookUrl: bookUrl,
+        resolvedBookUrl: (m['resolvedBookUrl'] ?? '').toString(),
         tocUrl: (m['tocUrl'] ?? '').toString(),
         sourceName: (m['sourceName'] ?? '').toString(),
         kind: (m['kind'] ?? '').toString(),
@@ -333,6 +340,24 @@ class SourceService {
     return toc;
   });
 
+  /// Converts a source TOC into the [ChapterMeta] rows the reader's
+  /// 目录 lists: index = position in the TOC, volume rows carry `kind:
+  /// 'volume'` and a null locator when the source gave none. Shared by
+  /// the preview reader and the online detail page's 目录 drawer so both
+  /// always show identical rows and indices.
+  static List<ChapterMeta> chapterMetasFromToc(List<SourceChapterItem> toc) => [
+    for (var i = 0; i < toc.length; i++)
+      ChapterMeta(
+        index: i,
+        title: toc[i].title,
+        wordCount: 0,
+        locator: toc[i].isVolume && toc[i].locator.isEmpty
+            ? null
+            : toc[i].locator,
+        kind: toc[i].isVolume ? 'volume' : 'chapter',
+      ),
+  ];
+
   // ------------------------------------------------------------- toc cache
 
   /// Persistent online TOC cache keyed by source + book URL (app_settings,
@@ -450,54 +475,64 @@ class SourceService {
     return repository.getBook(id);
   }
 
-  /// Adds one search/explore result to the shelf (fetching its detail +
-  /// full table of contents first). Returns the local book id.
-  Future<String> addToShelf(BookSource source, SourceBookItem item) async {
-    final id = onlineBookId(source.bookSourceUrl, item.bookUrl);
-    final existing = await repository.getBook(id);
-    if (existing != null) return id;
+  /// Drops the in-memory TOC cache for one book (called when the book is
+  /// removed from the shelf; the persisted copy is deleted with its row).
+  void forgetBookToc(String bookUrl, {String? sourceUrl}) {
+    final url = bookUrl.trim();
+    if (url.isEmpty) return;
+    final source = sourceUrl?.trim() ?? '';
+    if (source.isNotEmpty) _tocMemory.remove(tocCacheKey(source, url));
+    _tocMemory.removeWhere((key, _) => key.endsWith('\n$url'));
+  }
 
-    final engine = engineFor(source);
-    final info = await engine.bookInfo(item.bookUrl);
-    final toc = await engine.chapters(info);
-    if (toc.isEmpty) {
-      throw SourceRuleException('这个书源没有返回目录，暂时无法加入书架');
-    }
-    await _storeCachedChapters(source, item.bookUrl, toc);
-    if (info.bookUrl != item.bookUrl) {
-      await _storeCachedChapters(source, info.bookUrl, toc);
-    }
-    final now = DateTime.now().millisecondsSinceEpoch;
-    final title = info.name.trim().isEmpty ? item.title : info.name.trim();
-    final author = info.author.trim().isEmpty
-        ? item.author.trim()
-        : info.author.trim();
-    final meta = OnlineBookMeta(
+  String _pick(String? preferred, String fallback, String empty) {
+    final value = (preferred ?? '').trim();
+    if (value.isNotEmpty) return value;
+    final other = fallback.trim();
+    return other.isEmpty ? empty : other;
+  }
+
+  OnlineBookMeta _metaFor(
+    BookSource source,
+    SourceBookItem item,
+    SourceBookInfo? info, {
+    required int chapterCount,
+  }) {
+    return OnlineBookMeta(
       sourceUrl: source.bookSourceUrl,
       bookUrl: item.bookUrl,
-      tocUrl: info.tocUrl,
+      resolvedBookUrl: (info?.bookUrl ?? '').trim(),
+      tocUrl: info?.tocUrl ?? '',
       sourceName: source.bookSourceName,
-      kind: info.kind.trim().isEmpty ? item.kind : info.kind.trim(),
-      lastChapter: info.lastChapter,
-      intro: cleanSourceIntro(
-        info.intro.trim().isEmpty ? item.intro : info.intro.trim(),
-      ),
-      coverUrl: info.coverUrl.trim().isEmpty
-          ? item.coverUrl
-          : info.coverUrl.trim(),
-      wordCountText: info.wordCount.trim().isEmpty
-          ? item.wordCount
-          : info.wordCount.trim(),
-      chapterCount: toc.length,
+      kind: _pick(info?.kind, item.kind, ''),
+      lastChapter: _pick(info?.lastChapter, item.lastChapter, ''),
+      intro: cleanSourceIntro(_pick(info?.intro, item.intro, '')),
+      coverUrl: _pick(info?.coverUrl, item.coverUrl, ''),
+      wordCountText: _pick(info?.wordCount, item.wordCount, ''),
+      chapterCount: chapterCount,
     );
+  }
+
+  Future<void> _insertOnlineBook({
+    required String id,
+    required BookSource source,
+    required SourceBookItem item,
+    required SourceBookInfo? info,
+    required OnlineBookMeta meta,
+    required List<SourceChapterItem> toc,
+    required int now,
+    bool replaceChapters = false,
+  }) async {
+    final title = _pick(info?.name, item.title, '未命名');
+    final author = _pick(info?.author, item.author, '佚名');
     await repository.db.transaction(() async {
       await repository.db
           .into(repository.db.books)
-          .insert(
+          .insertOnConflictUpdate(
             BooksCompanion.insert(
               id: id,
-              title: title.isEmpty ? '未命名' : title,
-              author: Value(author.isEmpty ? '佚名' : author),
+              title: title,
+              author: Value(author),
               format: 'online',
               fileName: source.bookSourceName,
               totalWords: Value(parseChineseCount(meta.wordCountText)),
@@ -506,27 +541,36 @@ class SourceService {
               sourceBytes: const Value(0),
             ),
           );
-      final rows = <ChaptersCompanion>[];
-      for (var i = 0; i < toc.length; i++) {
-        rows.add(
-          ChaptersCompanion.insert(
-            bookId: id,
-            idx: i,
-            title: toc[i].title,
-            blocksJson: '',
-            locator: Value(
-              toc[i].isVolume && toc[i].locator.isEmpty ? null : toc[i].locator,
-            ),
-            kind: Value(toc[i].isVolume ? 'volume' : 'chapter'),
-          ),
-        );
+      if (replaceChapters) {
+        await (repository.db.delete(
+          repository.db.chapters,
+        )..where((t) => t.bookId.equals(id))).go();
       }
-      for (var start = 0; start < rows.length; start += 200) {
-        final end = (start + 200).clamp(0, rows.length);
-        final chunk = rows.sublist(start, end);
-        await repository.db.batch(
-          (batch) => batch.insertAll(repository.db.chapters, chunk),
-        );
+      if (toc.isNotEmpty) {
+        final rows = <ChaptersCompanion>[];
+        for (var i = 0; i < toc.length; i++) {
+          rows.add(
+            ChaptersCompanion.insert(
+              bookId: id,
+              idx: i,
+              title: toc[i].title,
+              blocksJson: '',
+              locator: Value(
+                toc[i].isVolume && toc[i].locator.isEmpty
+                    ? null
+                    : toc[i].locator,
+              ),
+              kind: Value(toc[i].isVolume ? 'volume' : 'chapter'),
+            ),
+          );
+        }
+        for (var start = 0; start < rows.length; start += 200) {
+          final end = (start + 200).clamp(0, rows.length);
+          final chunk = rows.sublist(start, end);
+          await repository.db.batch(
+            (batch) => batch.insertAll(repository.db.chapters, chunk),
+          );
+        }
       }
       await repository.db
           .into(repository.db.appSettings)
@@ -537,8 +581,128 @@ class SourceService {
             ),
           );
     });
+  }
+
+  /// Adds one search/explore result to the shelf. Reuses the detail page's
+  /// already-loaded [info] and any cached TOC before touching the network.
+  Future<String> addToShelf(
+    BookSource source,
+    SourceBookItem item, {
+    SourceBookInfo? info,
+  }) async {
+    final id = onlineBookId(source.bookSourceUrl, item.bookUrl);
+    final existing = await repository.getBook(id);
+    if (existing != null) return id;
+
+    final resolved = info ?? await bookInfo(source, item.bookUrl);
+    var toc = await cachedChapters(source, item.bookUrl);
+    if (toc == null || toc.isEmpty) {
+      toc = await chapters(source, resolved);
+    }
+    if (toc.isEmpty) {
+      throw SourceRuleException('这个书源没有返回目录，暂时无法加入书架');
+    }
+    await _storeCachedChapters(source, item.bookUrl, toc);
+    if (resolved.bookUrl.trim().isNotEmpty &&
+        resolved.bookUrl.trim() != item.bookUrl.trim()) {
+      await _storeCachedChapters(source, resolved.bookUrl.trim(), toc);
+    }
+    final meta = _metaFor(source, item, resolved, chapterCount: toc.length);
+    await _insertOnlineBook(
+      id: id,
+      source: source,
+      item: item,
+      info: resolved,
+      meta: meta,
+      toc: toc,
+      now: DateTime.now().millisecondsSinceEpoch,
+    );
     await _tryCacheCover(id, source, meta.coverUrl);
     return id;
+  }
+
+  /// Optimistic shelf add: writes the shelf row at once from [item] plus
+  /// whatever [info]/cached TOC is on hand, then completes missing detail
+  /// and chapters in the background. The caller can reload the shelf
+  /// immediately instead of showing a waiting state; if the background
+  /// pass finds no TOC at all the provisional row is rolled back.
+  Future<({String id, Future<void> completion})> addToShelfInstant(
+    BookSource source,
+    SourceBookItem item, {
+    SourceBookInfo? info,
+  }) async {
+    final id = onlineBookId(source.bookSourceUrl, item.bookUrl);
+    final existing = await repository.getBook(id);
+    if (existing != null) {
+      return (id: id, completion: Future<void>.value());
+    }
+    final cached = await cachedChapters(source, item.bookUrl);
+    final initialToc = cached ?? const <SourceChapterItem>[];
+    final now = DateTime.now().millisecondsSinceEpoch;
+    final meta = _metaFor(source, item, info, chapterCount: initialToc.length);
+    await _insertOnlineBook(
+      id: id,
+      source: source,
+      item: item,
+      info: info,
+      meta: meta,
+      toc: initialToc,
+      now: now,
+    );
+    final needsHydration =
+        info == null || initialToc.isEmpty || meta.tocUrl.trim().isEmpty;
+    final completion = () async {
+      await _tryCacheCover(id, source, meta.coverUrl);
+      if (!needsHydration) return;
+      try {
+        var resolved = info;
+        resolved ??= await bookInfo(source, item.bookUrl);
+        var toc = initialToc;
+        if (toc.isEmpty) {
+          toc = await chapters(source, resolved);
+          if (toc.isEmpty) {
+            throw SourceRuleException('这个书源没有返回目录，暂时无法加入书架');
+          }
+          await _storeCachedChapters(source, item.bookUrl, toc);
+          if (resolved.bookUrl.trim().isNotEmpty &&
+              resolved.bookUrl.trim() != item.bookUrl.trim()) {
+            await _storeCachedChapters(source, resolved.bookUrl.trim(), toc);
+          }
+        }
+        if (await repository.getBook(id) == null) return;
+        final updatedMeta = _metaFor(
+          source,
+          item,
+          resolved,
+          chapterCount: toc.length,
+        );
+        await _insertOnlineBook(
+          id: id,
+          source: source,
+          item: item,
+          info: resolved,
+          meta: updatedMeta,
+          toc: toc,
+          now: now,
+          replaceChapters: initialToc.isEmpty && toc.isNotEmpty,
+        );
+      } catch (error) {
+        var hasChapters = false;
+        try {
+          hasChapters = (await repository.getChapterMetas(id)).isNotEmpty;
+          if (!hasChapters && await repository.getBook(id) != null) {
+            await repository.deleteBook(id);
+          }
+        } catch (_) {
+          // Rollback is best-effort; the original error is more useful.
+        }
+        // A cached TOC already makes the shelf entry usable; a failed
+        // background metadata refresh must not fail the add.
+        if (hasChapters) return;
+        rethrow;
+      }
+    }();
+    return (id: id, completion: completion);
   }
 
   /// Fetches a remote cover with the source's headers and the same guarded

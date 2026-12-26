@@ -538,7 +538,79 @@ class LibraryRepository {
 
   Future<void> _deleteBook(String id) async {
     final existing = await getBook(id);
+    // Every cache row keyed by this book must leave with it: online
+    // metadata (online_meta:<id>), source TOC caches for its URL,
+    // reading time (stats_book_seconds_<id>), a prior broken marker and
+    // reader pagination entries keyed by the book id. Read what we need
+    // before the rows disappear.
+    final bookUrls = <String>{
+      if ((existing?.sourcePath ?? '').trim().isNotEmpty)
+        existing!.sourcePath!.trim(),
+    };
+    String? sourceUrl;
+    try {
+      final metaRaw = await getSetting('online_meta:$id');
+      if (metaRaw != null && metaRaw.trim().isNotEmpty) {
+        final meta = jsonDecode(metaRaw);
+        if (meta is Map) {
+          final source = (meta['sourceUrl'] ?? '').toString().trim();
+          final url = (meta['bookUrl'] ?? '').toString().trim();
+          final resolved = (meta['resolvedBookUrl'] ?? '').toString().trim();
+          if (source.isNotEmpty) sourceUrl = source;
+          if (url.isNotEmpty) bookUrls.add(url);
+          if (resolved.isNotEmpty) bookUrls.add(resolved);
+        }
+      }
+    } catch (_) {
+      // A malformed meta row is still deleted with the book below.
+    }
+    String? paginationJson;
+    try {
+      final raw = await getSetting('pagination_cache_v11');
+      if (raw != null && raw.trim().isNotEmpty) {
+        final decoded = jsonDecode(raw);
+        if (decoded is Map) {
+          final kept = <String, Object?>{};
+          var removed = false;
+          for (final entry in decoded.entries) {
+            final signature = entry.key.toString();
+            if (signature.split('|').contains(id)) {
+              removed = true;
+            } else {
+              kept[signature] = entry.value;
+            }
+          }
+          if (removed) paginationJson = jsonEncode(kept);
+        }
+      }
+    } catch (_) {
+      // A corrupt pagination cache is a cache miss, never a delete error.
+    }
     await db.transaction(() async {
+      final settingKeys = <String>{
+        bookFontsSettingKey(id),
+        bookFixedLayoutSettingKey(id),
+        'online_meta:$id',
+        'book_broken:$id',
+        statsBookSecondsKey(id),
+      };
+      if (bookUrls.isNotEmpty) {
+        final tocRows = await (db.select(
+          db.appSettings,
+        )..where((t) => t.key.like('source_toc_v1:%'))).get();
+        for (final row in tocRows) {
+          final key = row.key;
+          if (!key.startsWith('source_toc_v1:')) continue;
+          final sep = key.indexOf('\n');
+          if (sep < 0) continue;
+          final rowSource = key.substring('source_toc_v1:'.length, sep).trim();
+          final rowBookUrl = key.substring(sep + 1).trim();
+          if ((sourceUrl == null || rowSource == sourceUrl) &&
+              bookUrls.contains(rowBookUrl)) {
+            settingKeys.add(key);
+          }
+        }
+      }
       await (db.delete(db.bookmarks)..where((t) => t.bookId.equals(id))).go();
       await (db.delete(db.highlights)..where((t) => t.bookId.equals(id))).go();
       await (db.delete(
@@ -546,13 +618,19 @@ class LibraryRepository {
       )..where((t) => t.bookId.equals(id))).go();
       await (db.delete(db.chapters)..where((t) => t.bookId.equals(id))).go();
       await (db.delete(db.bookAssets)..where((t) => t.bookId.equals(id))).go();
-      await (db.delete(db.appSettings)..where(
-            (t) => t.key.isIn([
-              bookFontsSettingKey(id),
-              bookFixedLayoutSettingKey(id),
-            ]),
-          ))
-          .go();
+      await (db.delete(
+        db.appSettings,
+      )..where((t) => t.key.isIn(settingKeys))).go();
+      if (paginationJson != null) {
+        await db
+            .into(db.appSettings)
+            .insertOnConflictUpdate(
+              AppSettingsCompanion(
+                key: const Value('pagination_cache_v11'),
+                value: Value(paginationJson),
+              ),
+            );
+      }
       await (db.delete(db.books)..where((t) => t.id.equals(id))).go();
     });
     final sourcePath = existing?.sourcePath;
@@ -628,6 +706,10 @@ class LibraryRepository {
         .insertOnConflictUpdate(
           AppSettingsCompanion(key: Value(key), value: Value(value)),
         );
+  }
+
+  Future<void> deleteSetting(String key) async {
+    await (db.delete(db.appSettings)..where((t) => t.key.equals(key))).go();
   }
 
   /// Atomically adds [deltas] to integer settings in ONE drift

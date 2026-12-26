@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
 
@@ -175,6 +176,7 @@ class _BookDetailScreenState extends State<BookDetailScreen> {
   BookDetailStats? _stats;
   bool _busy = false;
   bool _adding = false;
+  bool _shelving = false;
 
   SourceBookInfo? _onlineInfo;
   OnlineBookMeta? _onlineMeta;
@@ -456,35 +458,86 @@ class _BookDetailScreenState extends State<BookDetailScreen> {
   Future<void> _ensureOnShelf() async {
     final source = _previewSource ?? _onlineSource ?? widget.source;
     final seed = _previewSeed ?? widget.item;
-    if (_adding || source == null || seed == null) return;
+    if (_adding || _shelving || source == null || seed == null) return;
     final controller = context.read<LibraryController>();
-    setState(() {
-      _adding = true;
-      _onlineError = null;
-    });
-    try {
-      final addShelf = widget.onlineAddToShelfLoader;
-      if (addShelf != null) {
+    final addShelf = widget.onlineAddToShelfLoader;
+    if (addShelf != null) {
+      setState(() {
+        _adding = true;
+        _onlineError = null;
+      });
+      try {
         await addShelf(source, seed);
-      } else {
-        await SourceService.instanceFor(controller.repository)
-            .addToShelf(source, seed);
+        await controller.reload();
+        if (!mounted) return;
+        final added = _itemOf(controller);
+        setState(() => _adding = false);
+        final title =
+            added?.book.title ??
+            _firstNonEmpty([_onlineInfo?.name, seed.title], '未命名');
+        showMoliSnackBar(context, '已加入书架《$title》');
+      } catch (error) {
+        if (!mounted) return;
+        final message = sourceDetailErrorMessage(error);
+        setState(() {
+          _adding = false;
+          _onlineError = message;
+        });
+        showMoliSnackBar(context, message, isError: true);
       }
+      return;
+    }
+    // Production path: write the shelf row at once from the loaded snapshot
+    // and cached TOC, reload the shelf synchronously, then let the source
+    // finish any missing metadata/chapters in the background. The capsule
+    // flips to 移除书架 without a waiting state.
+    _shelving = true;
+    try {
+      final service = SourceService.instanceFor(controller.repository);
+      final result = await service.addToShelfInstant(
+        source,
+        seed,
+        info: _onlineInfo,
+      );
       await controller.reload();
       if (!mounted) return;
+      _shelving = false;
       final added = _itemOf(controller);
-      setState(() => _adding = false);
+      setState(() {
+        _onlineError = null;
+        _stats = null;
+      });
       final title =
           added?.book.title ??
           _firstNonEmpty([_onlineInfo?.name, seed.title], '未命名');
       showMoliSnackBar(context, '已加入书架《$title》');
+      unawaited(
+        result.completion
+            .then((_) async {
+              if (!mounted) return;
+              final current = _itemOf(context.read<LibraryController>());
+              if (current == null || current.book.id != result.id) return;
+              final meta = await service.metaFor(result.id);
+              if (!mounted) return;
+              await context.read<LibraryController>().reload();
+              if (!mounted) return;
+              if (meta != null) setState(() => _onlineMeta = meta);
+              await _loadStats();
+            })
+            .catchError((Object error) async {
+              if (!mounted) return;
+              await controller.reload();
+              if (!mounted) return;
+              final message = sourceDetailErrorMessage(error);
+              setState(() => _onlineError = message);
+              showMoliSnackBar(context, message, isError: true);
+            }),
+      );
     } catch (error) {
+      _shelving = false;
       if (!mounted) return;
       final message = sourceDetailErrorMessage(error);
-      setState(() {
-        _adding = false;
-        _onlineError = message;
-      });
+      setState(() => _onlineError = message);
       showMoliSnackBar(context, message, isError: true);
     }
   }
@@ -530,10 +583,19 @@ class _BookDetailScreenState extends State<BookDetailScreen> {
     }
 
     _openingToc = true;
+    final fallbackTitle = _firstNonEmpty([
+      _onlineInfo?.name,
+      seed.title,
+      widget.item?.title,
+    ], '未命名');
     try {
       final picked = await showMoliSheet<int>(
         context: context,
-        builder: (_) => _OnlineTocSheet(load: loadChapters),
+        builder: (_) => _OnlineTocSheet(
+          load: loadChapters,
+          repository: controller.repository,
+          fallbackTitle: fallbackTitle,
+        ),
       );
       if (!mounted || picked == null) return;
       await _openReaderPreview(chapterIndex: picked);
@@ -579,7 +641,7 @@ class _BookDetailScreenState extends State<BookDetailScreen> {
   /// page they just added from. Removing from the shelf likewise keeps the
   /// current preview open, so the same capsule can add the book back.
   Future<void> _toggleShelf(BookShelfItem? item) async {
-    if (_busy || _adding) return;
+    if (_busy || _adding || _shelving) return;
     if (item == null) {
       await _ensureOnShelf();
       return;
@@ -946,10 +1008,12 @@ class _BookDetailScreenState extends State<BookDetailScreen> {
                       ),
                       if (_onlineLoading || _onlineError != null) ...[
                         const SizedBox(height: 20),
-                        _OnlineSyncNotice(
-                          loading: _onlineLoading,
-                          error: _onlineError,
-                          onRetry: _retryOnline,
+                        RepaintBoundary(
+                          child: _OnlineSyncNotice(
+                            loading: _onlineLoading,
+                            error: _onlineError,
+                            onRetry: _retryOnline,
+                          ),
                         ),
                       ],
                       const SizedBox(height: 26),
@@ -959,46 +1023,66 @@ class _BookDetailScreenState extends State<BookDetailScreen> {
                         color: semantic.hairline,
                       ),
                       const SizedBox(height: 18),
-                      if (item != null) ...[
-                        _ReadingProgress(
-                          item: item,
-                          status: status,
-                          chapterTitle: stats?.currentChapterTitle,
-                        ),
-                        const SizedBox(height: 22),
-                        _StatsStrip(
-                          tiles: [
-                            ('字数', displayWordCount),
-                            (
-                              '章节',
-                              stats == null ? '…' : '${stats.chapterCount} 章',
+                      RepaintBoundary(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.stretch,
+                          children: [
+                            _ReadingProgress(
+                              item: item,
+                              status: item == null ? '在线预览' : status,
+                              chapterTitle: item == null
+                                  ? null
+                                  : stats?.currentChapterTitle,
                             ),
-                            ('进度', item.isUnread ? '未读' : '$percent%'),
-                            (
-                              '划线',
-                              stats == null ? '…' : '${stats.highlightCount} 条',
-                            ),
-                            (
-                              '笔记',
-                              stats == null ? '…' : '${stats.noteCount} 条',
-                            ),
-                            (
-                              '书签',
-                              stats == null ? '…' : '${stats.bookmarkCount} 个',
+                            const SizedBox(height: 22),
+                            _StatsStrip(
+                              tiles: [
+                                ('字数', displayWordCount),
+                                (
+                                  '章节',
+                                  stats != null
+                                      ? '${stats.chapterCount} 章'
+                                      : item == null
+                                      ? (meta != null && meta.chapterCount > 0
+                                            ? '${meta.chapterCount} 章'
+                                            : '—')
+                                      : '…',
+                                ),
+                                (
+                                  '进度',
+                                  item == null
+                                      ? '未加入'
+                                      : (item.isUnread ? '未读' : '$percent%'),
+                                ),
+                                (
+                                  '划线',
+                                  item == null
+                                      ? '—'
+                                      : (stats == null
+                                            ? '…'
+                                            : '${stats.highlightCount} 条'),
+                                ),
+                                (
+                                  '笔记',
+                                  item == null
+                                      ? '—'
+                                      : (stats == null
+                                            ? '…'
+                                            : '${stats.noteCount} 条'),
+                                ),
+                                (
+                                  '书签',
+                                  item == null
+                                      ? '—'
+                                      : (stats == null
+                                            ? '…'
+                                            : '${stats.bookmarkCount} 个'),
+                                ),
+                              ],
                             ),
                           ],
                         ),
-                      ] else ...[
-                        _OnlinePreviewStatus(sourceName: sourceName),
-                        const SizedBox(height: 20),
-                        _StatsStrip(
-                          tiles: [
-                            ('字数', displayWordCount),
-                            ('书源', sourceName),
-                            ('状态', '未加入'),
-                          ],
-                        ),
-                      ],
+                      ),
                       if (widget.source != null || format == 'online') ...[
                         const SizedBox(height: 24),
                         // Blurb + source facts are static once loaded; keep
@@ -1191,7 +1275,7 @@ class _BookDetailScreenState extends State<BookDetailScreen> {
           ? (item == null ? '正在加入…' : '正在移除…')
           : (item == null ? '加入书架' : '移除书架'),
       compact: true,
-      onPressed: _busy || _adding || (item == null && !hasSource)
+      onPressed: _busy || _adding || _shelving || (item == null && !hasSource)
           ? null
           : () => _toggleShelf(item),
     );
@@ -1459,16 +1543,23 @@ class _ReadingProgress extends StatelessWidget {
     required this.chapterTitle,
   });
 
-  final BookShelfItem item;
+  final BookShelfItem? item;
   final String status;
   final String? chapterTitle;
 
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
-    final caption = item.isFinished
+    final current = item;
+    final finished = current?.isFinished ?? false;
+    final unread = current?.isUnread ?? true;
+    final reading = current?.isReading ?? false;
+    final fraction = current?.fraction ?? 0;
+    final caption = current == null
+        ? '尚未加入书架。可先预览章节，加入书架后同步进度、书签、划线与笔记。'
+        : finished
         ? '已读至最后一页，随时可以重温。'
-        : item.isUnread
+        : unread
         ? '尚未翻开。从第一页开始，慢慢读。'
         : chapterTitle == null
         ? '从上次停下的地方继续。'
@@ -1500,9 +1591,7 @@ class _ReadingProgress extends StatelessWidget {
               style: MoliType.sans(
                 fontSize: 14,
                 fontWeight: FontWeight.w600,
-                color: item.isReading
-                    ? scheme.primary
-                    : scheme.onSurfaceVariant,
+                color: reading ? scheme.primary : scheme.onSurfaceVariant,
               ),
             ),
           ],
@@ -1511,7 +1600,7 @@ class _ReadingProgress extends StatelessWidget {
         ClipRRect(
           borderRadius: BorderRadius.circular(4),
           child: LinearProgressIndicator(
-            value: item.isUnread ? 0 : item.fraction,
+            value: unread ? 0 : fraction,
             minHeight: 4,
             backgroundColor: scheme.outlineVariant.withValues(alpha: 0.55),
             valueColor: AlwaysStoppedAnimation(scheme.primary),
@@ -1552,12 +1641,18 @@ class _StatsStrip extends StatelessWidget {
       final end = i + columns < tiles.length ? i + columns : tiles.length;
       rows.add(tiles.sublist(i, end));
     }
+    // Fixed row height instead of IntrinsicHeight: intrinsic passes
+    // re-layout every cell while the page scrolls or the sync notice
+    // rebuilds. 74dp covers the 14/14 padding plus two text lines at
+    // scale 1.0 and grows with the text scale.
+    final rowHeight = 30.0 + 44.0 * scale;
     return Column(
       children: [
         for (var r = 0; r < rows.length; r++) ...[
           if (r > 0)
             Divider(height: 1, thickness: 0.8, color: semantic.hairline),
-          IntrinsicHeight(
+          SizedBox(
+            height: rowHeight,
             child: Row(
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
@@ -1699,64 +1794,6 @@ class _DetailTextLink extends StatelessWidget {
           ),
         ),
       ),
-    );
-  }
-}
-
-/// Status of an online search/explore result that is not on the shelf yet.
-/// It shares the shelf page's reading-progress slot without pretending that a
-/// reading position exists before the book is added.
-class _OnlinePreviewStatus extends StatelessWidget {
-  const _OnlinePreviewStatus({required this.sourceName});
-
-  final String sourceName;
-
-  @override
-  Widget build(BuildContext context) {
-    final scheme = Theme.of(context).colorScheme;
-    final semantic = MoliSemanticColors.of(context);
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: [
-        Row(
-          crossAxisAlignment: CrossAxisAlignment.baseline,
-          textBaseline: TextBaseline.alphabetic,
-          children: [
-            Expanded(
-              child: Text(
-                '书架状态',
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: MoliType.sans(
-                  fontSize: 11.5,
-                  fontWeight: FontWeight.w600,
-                  letterSpacing: 1.6,
-                  height: 1.3,
-                  color: scheme.onSurfaceVariant,
-                ),
-              ),
-            ),
-            const SizedBox(width: 12),
-            Text(
-              '在线预览',
-              style: MoliType.sans(
-                fontSize: 14,
-                fontWeight: FontWeight.w600,
-                color: semantic.accent,
-              ),
-            ),
-          ],
-        ),
-        const SizedBox(height: 10),
-        Text(
-          '来自 $sourceName · 加入书架后可同步进度、书签、划线与笔记。',
-          style: MoliType.serif(
-            fontSize: 13.5,
-            height: 1.6,
-            color: scheme.onSurfaceVariant,
-          ),
-        ),
-      ],
     );
   }
 }
@@ -1910,7 +1947,7 @@ class _OnlineOverview extends StatelessWidget {
         ),
         const SizedBox(height: 10),
         if (blurb.isNotEmpty)
-          SelectableText(
+          Text(
             blurb,
             style: MoliType.serif(
               fontSize: 15,
@@ -1952,30 +1989,67 @@ class _OnlineOverview extends StatelessWidget {
   }
 }
 
-/// Toc drawer for a network book not on the shelf yet: same drawer
-/// language as the reader contents sheet （共 N 章 header, chapter
-/// rows), picking returns the chapter index to the detail page.
-/// The drawer opens at once with the reader's rotating refresh
-/// indicator while the source TOC loads (or comes from the
-/// persistent TOC cache); failures offer an in-place retry.
+/// Toc drawer for a network book not on the shelf yet: identical rows,
+/// 卷 badges, 正序/倒序 toggle (persisted in the same reader settings as
+/// the reader's own 目录) and counts to the reader's ContentsSheet, so
+/// the detail page and 正文 never present different chapter lists.
+/// Opens at once with the reader's rotating refresh indicator while the
+/// source TOC loads (or comes from the persistent TOC cache); failures
+/// offer an in-place retry.
 class _OnlineTocSheet extends StatefulWidget {
-  const _OnlineTocSheet({required this.load});
+  const _OnlineTocSheet({
+    required this.load,
+    required this.repository,
+    required this.fallbackTitle,
+  });
 
   final Future<List<SourceChapterItem>> Function() load;
+  final LibraryRepository repository;
+  final String fallbackTitle;
 
   @override
   State<_OnlineTocSheet> createState() => _OnlineTocSheetState();
 }
 
 class _OnlineTocSheetState extends State<_OnlineTocSheet> {
-  List<SourceChapterItem>? _chapters;
+  List<ChapterMeta>? _metas;
   Object? _error;
   int _loadToken = 0;
+  bool _descending = false;
 
   @override
   void initState() {
     super.initState();
     _load();
+    _loadOrder();
+  }
+
+  Future<void> _loadOrder() async {
+    try {
+      final settings = ReaderSettings.decode(
+        await widget.repository.getSetting('reader_settings'),
+      );
+      if (mounted) setState(() => _descending = settings.tocDescending);
+    } catch (_) {
+      // Reader settings are optional here; 正序 stays the default.
+    }
+  }
+
+  void _setDescending(bool descending) {
+    setState(() => _descending = descending);
+    unawaited(() async {
+      try {
+        final current = ReaderSettings.decode(
+          await widget.repository.getSetting('reader_settings'),
+        );
+        await widget.repository.setSetting(
+          'reader_settings',
+          current.copyWith(tocDescending: descending).encode(),
+        );
+      } catch (_) {
+        // Persisting the order toggle is best-effort.
+      }
+    }());
   }
 
   void _load() {
@@ -1983,7 +2057,7 @@ class _OnlineTocSheetState extends State<_OnlineTocSheet> {
     widget.load().then(
       (chapters) {
         if (!mounted || token != _loadToken) return;
-        setState(() => _chapters = chapters);
+        setState(() => _metas = SourceService.chapterMetasFromToc(chapters));
       },
       onError: (Object error) {
         if (!mounted || token != _loadToken) return;
@@ -1994,7 +2068,7 @@ class _OnlineTocSheetState extends State<_OnlineTocSheet> {
 
   void _retry() {
     setState(() {
-      _chapters = null;
+      _metas = null;
       _error = null;
     });
     _load();
@@ -2004,9 +2078,26 @@ class _OnlineTocSheetState extends State<_OnlineTocSheet> {
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
     final semantic = MoliSemanticColors.of(context);
-    final chapters = _chapters;
+    final metas = _metas;
     final error = _error;
-    final loading = chapters == null && error == null;
+    final loading = metas == null && error == null;
+    if (!loading && error == null && metas!.isNotEmpty) {
+      return SizedBox(
+        key: const ValueKey('online-toc-sheet'),
+        height: math.min(
+          680,
+          MediaQuery.sizeOf(context).height * MoliDrawerSpec.maxHeightFactor,
+        ),
+        child: TocChaptersView(
+          metas: metas,
+          currentIndex: -1,
+          descending: _descending,
+          onToggleOrder: () => _setDescending(!_descending),
+          fallbackTitle: widget.fallbackTitle,
+          onSelect: (index) => Navigator.of(context).pop(index),
+        ),
+      );
+    }
     return SafeArea(
       top: false,
       child: ConstrainedBox(
@@ -2031,9 +2122,9 @@ class _OnlineTocSheetState extends State<_OnlineTocSheet> {
                     ),
                   ),
                   const SizedBox(width: 10),
-                  if (chapters != null)
+                  if (metas != null)
                     Text(
-                      '共 ${chapters.length} 章',
+                      '共 ${metas.length} 章',
                       style: MoliType.sans(
                         fontSize: 13,
                         color: scheme.onSurfaceVariant,
@@ -2081,7 +2172,7 @@ class _OnlineTocSheetState extends State<_OnlineTocSheet> {
                   ],
                 ),
               )
-            else if (chapters!.isEmpty)
+            else
               Padding(
                 padding: const EdgeInsets.fromLTRB(20, 16, 20, 28),
                 child: Text(
@@ -2090,30 +2181,6 @@ class _OnlineTocSheetState extends State<_OnlineTocSheet> {
                   style: MoliType.sans(
                     fontSize: 13.5,
                     color: scheme.onSurfaceVariant,
-                  ),
-                ),
-              )
-            else
-              Flexible(
-                child: ListView.separated(
-                  shrinkWrap: true,
-                  padding: const EdgeInsets.fromLTRB(12, 0, 12, 16),
-                  itemCount: chapters.length,
-                  separatorBuilder: (_, _) =>
-                      Divider(height: 1, color: semantic.hairline),
-                  itemBuilder: (context, index) => ListTile(
-                    key: ValueKey('online-toc-chapter-$index'),
-                    dense: true,
-                    title: Text(
-                      chapters[index].title,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: MoliType.sans(
-                        fontSize: 14.5,
-                        color: scheme.onSurface,
-                      ),
-                    ),
-                    onTap: () => Navigator.of(context).pop(index),
                   ),
                 ),
               ),
@@ -2179,7 +2246,7 @@ class _OnlineFact extends StatelessWidget {
               ),
           ],
         ),
-        SelectableText(
+        Text(
           value,
           style: MoliType.sans(
             fontSize: 13,

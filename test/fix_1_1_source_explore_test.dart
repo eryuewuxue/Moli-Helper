@@ -297,8 +297,6 @@ Future<void> _pickSelect(
 
 Future<void> _pickCategory(WidgetTester tester, int index) async {
   await _openCategoryDrawer(tester);
-  await tester.tap(find.byKey(const ValueKey('source-explore-cat-bar')));
-  await tester.pumpAndSettle();
   await tester.tap(find.byKey(ValueKey('source-explore-cat-$index')));
   await tester.pumpAndSettle();
   await _closeCategoryDrawer(tester);
@@ -673,20 +671,29 @@ void main() {
 
     Finder bar(String title) =>
         find.byKey(ValueKey('source-explore-select-$title'));
-    final catBar = find.byKey(const ValueKey('source-explore-cat-bar'));
     // Page: only the summary floating bar, no selector rows.
     expect(find.text('男频 · 榜单 · 热门 · 小说榜单'), findsOneWidget);
     expect(bar('频道'), findsNothing);
     expect(fake.bookUrls.last, '/list?channel=男频&board=榜单&sort=热门');
-    // Drawer: default two bars per row, in source order:
-    // 频道+板块 on the first row, 排序+分类 on the second.
+    // Drawer: each select level is its own full-width bar in source
+    // order, then the normal category grid and the 完成 button.
     await _openCategoryDrawer(tester);
-    expect(tester.getCenter(bar('频道')).dy, tester.getCenter(bar('板块')).dy);
+    expect(
+      tester.getCenter(bar('板块')).dy,
+      greaterThan(tester.getCenter(bar('频道')).dy),
+    );
     expect(
       tester.getCenter(bar('排序')).dy,
       greaterThan(tester.getCenter(bar('板块')).dy),
     );
-    expect(tester.getCenter(catBar).dy, tester.getCenter(bar('排序')).dy);
+    expect(
+      tester.getCenter(find.byKey(const ValueKey('source-explore-cat-0'))).dy,
+      greaterThan(tester.getCenter(bar('排序')).dy),
+    );
+    expect(
+      find.byKey(const ValueKey('source-explore-category-done')),
+      findsOneWidget,
+    );
     await _closeCategoryDrawer(tester);
 
     // Parent change via drawer: action receives every level.
@@ -725,7 +732,9 @@ void main() {
     expect(fake.bookUrls.last, '/list?channel=男频&board=分类&sort=完结');
   });
 
-  testWidgets('selector bars follow source style weight', (tester) async {
+  testWidgets('category drawer follows reference switcher layout', (
+    tester,
+  ) async {
     tester.view.physicalSize = const Size(412, 915);
     tester.view.devicePixelRatio = 1.0;
     addTearDown(tester.view.resetPhysicalSize);
@@ -739,33 +748,41 @@ void main() {
     Finder bar(String title) =>
         find.byKey(ValueKey('source-explore-select-$title'));
     await _openCategoryDrawer(tester);
-    // 频道 basis 1.0 takes its own row; 板块+排序 share the
-    // next; 分类 wraps before onto its own half-width row.
+    // Every select level is one full-width grey bar on its own row in
+    // source order, with a vertical up/down pager on the right.
     expect(
       tester.getCenter(bar('板块')).dy,
       greaterThan(tester.getCenter(bar('频道')).dy),
     );
-    expect(tester.getCenter(bar('排序')).dy, tester.getCenter(bar('板块')).dy);
-    final catBar = find.byKey(const ValueKey('source-explore-cat-bar'));
     expect(
-      tester.getCenter(catBar).dy,
+      tester.getCenter(bar('排序')).dy,
+      greaterThan(tester.getCenter(bar('板块')).dy),
+    );
+    final barWidth = tester.getSize(bar('频道')).width;
+    expect(barWidth, greaterThan(300));
+    expect(tester.getSize(bar('板块')).width, closeTo(barWidth, 0.5));
+    expect(tester.getSize(bar('排序')).width, closeTo(barWidth, 0.5));
+    expect(
+      find.byKey(const ValueKey('source-explore-select-next-频道')),
+      findsOneWidget,
+    );
+    expect(find.byKey(const ValueKey('source-explore-cat-bar')), findsNothing);
+    final normal = find.byKey(const ValueKey('source-explore-cat-0'));
+    expect(
+      tester.getCenter(normal).dy,
       greaterThan(tester.getCenter(bar('排序')).dy),
     );
+    // Side margins on the drawer content; 完成 closes it.
+    expect(tester.getTopLeft(bar('频道')).dx, greaterThan(10));
+    expect(412 - tester.getBottomRight(bar('频道')).dx, greaterThan(10));
+    final done = find.byKey(const ValueKey('source-explore-category-done'));
+    expect(done, findsOneWidget);
+    await tester.tap(done);
+    await tester.pumpAndSettle();
     expect(
-      tester.getSize(bar('频道')).width,
-      greaterThan(tester.getSize(bar('板块')).width * 1.8),
+      find.byKey(const ValueKey('source-explore-category-done')),
+      findsNothing,
     );
-    expect(
-      tester.getSize(catBar).width,
-      closeTo(tester.getSize(bar('板块')).width, 6),
-    );
-    // Rows are centred with side margins, not edge to edge:
-    // the lone half-width 分类 bar centres on screen, and the
-    // full-width 频道 bar still leaves margin on both sides.
-    expect(tester.getCenter(catBar).dx, closeTo(412 / 2, 2));
-    expect(tester.getTopLeft(bar('频道')).dx, greaterThan(30));
-    expect(412 - tester.getBottomRight(bar('频道')).dx, greaterThan(30));
-    expect(tester.getTopLeft(bar('板块')).dx, greaterThan(30));
   });
 
   testWidgets('no-select source drawer is flat tag grid', (tester) async {
@@ -777,20 +794,21 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('玄幻'), findsOneWidget);
     await _openCategoryDrawer(tester);
-    // Flat grid directly: no filter bars, no done button.
+    // Flat grid directly: no filter bars; 完成 closes the drawer.
     expect(find.byKey(const ValueKey('source-explore-cat-bar')), findsNothing);
     expect(
       find.byKey(const ValueKey('source-explore-category-done')),
-      findsNothing,
+      findsOneWidget,
     );
     for (var i = 0; i < 4; i++) {
       expect(find.byKey(ValueKey('source-explore-cat-$i')), findsOneWidget);
     }
-    // Tap a tag: drawer closes and the list refreshes.
+    // Tap a tag: the list refreshes; 完成 closes the drawer.
     await tester.tap(find.byKey(const ValueKey('source-explore-cat-1')));
     await tester.pumpAndSettle();
+    expect(find.text('都市书1'), findsOneWidget);
+    await _closeCategoryDrawer(tester);
     expect(find.byKey(const ValueKey('source-explore-cat-1')), findsNothing);
     expect(find.text('都市书1'), findsOneWidget);
-    expect(find.text('都市'), findsOneWidget);
   });
 }
