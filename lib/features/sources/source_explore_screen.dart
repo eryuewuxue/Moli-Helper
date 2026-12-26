@@ -891,6 +891,9 @@ class _SourceExploreScreenState extends State<SourceExploreScreen> {
         activeTitle: () => _active?.title,
         onSelectChannel: _selectChannel,
         onSelectCategory: _selectCategory,
+        onInputChanged: (title, value) {
+          setState(() => _selectedValues[title] = value);
+        },
       ),
     );
   }
@@ -1477,6 +1480,7 @@ class _DropdownBar extends StatelessWidget {
     required this.value,
     required this.onTap,
     this.valuePadding = 76,
+    this.compact = false,
   });
 
   final Key barKey;
@@ -1484,6 +1488,7 @@ class _DropdownBar extends StatelessWidget {
   final String value;
   final VoidCallback onTap;
   final double valuePadding;
+  final bool compact;
 
   @override
   Widget build(BuildContext context) {
@@ -1505,11 +1510,13 @@ class _DropdownBar extends StatelessWidget {
             alignment: Alignment.center,
             children: [
               Positioned(
-                left: MoliSpace.md + 2,
+                left: compact ? MoliSpace.sm : MoliSpace.md + 2,
                 top: 0,
                 bottom: 0,
                 child: ConstrainedBox(
-                  constraints: BoxConstraints(maxWidth: valuePadding - 24),
+                  constraints: BoxConstraints(
+                    maxWidth: valuePadding - (compact ? 12 : 24),
+                  ),
                   child: Center(
                     child: Text(
                       label,
@@ -1517,9 +1524,9 @@ class _DropdownBar extends StatelessWidget {
                       softWrap: false,
                       overflow: TextOverflow.ellipsis,
                       style: MoliType.sans(
-                        fontSize: 11.5,
+                        fontSize: compact ? 11 : 11.5,
                         fontWeight: FontWeight.w600,
-                        letterSpacing: 0.8,
+                        letterSpacing: compact ? 0 : 0.8,
                         color: scheme.onSurfaceVariant,
                       ),
                     ),
@@ -1658,11 +1665,32 @@ class _DrawerPager extends StatelessWidget {
   }
 }
 
-/// Category-switch drawer keeping the source's layout logic and events:
-/// every select level is a full-width bar with a vertical pager (tapping
-/// the bar expands its option grid), normal categories are a uniform grid,
-/// buttons run their action and 完成 closes the drawer. All visuals use
-/// Moli's own card/hairline/accent tokens.
+enum _DrawerKind { text, select, action, category }
+
+_DrawerKind _drawerKind(SourceCategory c) {
+  if (c.type == 'text') return _DrawerKind.text;
+  if (c.type == 'select' && c.chars.isNotEmpty) return _DrawerKind.select;
+  if (c.isButton || c.isSelect) return _DrawerKind.action;
+  return _DrawerKind.category;
+}
+
+class _FlexEntry {
+  const _FlexEntry({
+    required this.category,
+    required this.width,
+    required this.index,
+  });
+
+  final SourceCategory category;
+  final double width;
+  final int index;
+}
+
+/// Category-switch drawer keeping the source's layout logic and events.
+/// Sources with `style` weights (layout_flexBasisPercent / layout_flexGrow /
+/// layout_wrapBefore) are packed in source order with the same flex-wrap
+/// rules as Legado's FlexboxLayoutManager; unstyled sources keep the grouped
+/// selector/grid/action layout. Visuals always use Moli's own tokens.
 class _CategorySwitchDrawer extends StatefulWidget {
   const _CategorySwitchDrawer({
     required this.categories,
@@ -1670,6 +1698,7 @@ class _CategorySwitchDrawer extends StatefulWidget {
     required this.activeTitle,
     required this.onSelectChannel,
     required this.onSelectCategory,
+    required this.onInputChanged,
   });
 
   final List<SourceCategory> Function() categories;
@@ -1678,10 +1707,13 @@ class _CategorySwitchDrawer extends StatefulWidget {
   final Future<void> Function(SourceCategory channel, String value)
   onSelectChannel;
   final Future<void> Function(SourceCategory category) onSelectCategory;
+  final ValueChanged2<String, String> onInputChanged;
 
   @override
   State<_CategorySwitchDrawer> createState() => _CategorySwitchDrawerState();
 }
+
+typedef ValueChanged2<A, B> = void Function(A first, B second);
 
 class _CategorySwitchDrawerState extends State<_CategorySwitchDrawer> {
   String? _expandedId;
@@ -1710,10 +1742,159 @@ class _CategorySwitchDrawerState extends State<_CategorySwitchDrawer> {
     setState(() => _expandedId = _expandedId == id ? null : id);
   }
 
-  @override
-  Widget build(BuildContext context) {
-    final categories = widget.categories();
-    final selectedValues = widget.selectedValues();
+  static double _basisFraction(SourceCategory c) {
+    final basis = c.flexBasisPercent;
+    if (basis != null && basis > 0) return basis.clamp(0.1, 1.0);
+    switch (_drawerKind(c)) {
+      case _DrawerKind.text:
+        return 0.6;
+      case _DrawerKind.select:
+        return 0.4;
+      case _DrawerKind.action:
+        return (0.14 + c.title.length * 0.02).clamp(0.18, 0.32);
+      case _DrawerKind.category:
+        return 0.25;
+    }
+  }
+
+  static List<_FlexEntry> _growRow(List<_FlexEntry> row, double width) {
+    const gap = MoliSpace.md;
+    final growSum = row.fold<double>(
+      0,
+      (sum, e) => sum + (e.category.flexGrow ?? 0),
+    );
+    final basisSum = row.fold<double>(0, (sum, e) => sum + e.width);
+    final remaining = width - gap * (row.length - 1) - basisSum;
+    if (growSum <= 0 || remaining <= 0) return row;
+    return [
+      for (final e in row)
+        _FlexEntry(
+          category: e.category,
+          width: e.width + remaining * ((e.category.flexGrow ?? 0) / growSum),
+          index: e.index,
+        ),
+    ];
+  }
+
+  static List<List<_FlexEntry>> _packRows(
+    List<SourceCategory> categories,
+    double width,
+  ) {
+    const gap = MoliSpace.md;
+    var items = <_FlexEntry>[];
+    var categoryIndex = 0;
+    for (final c in categories) {
+      final index = _drawerKind(c) == _DrawerKind.category
+          ? categoryIndex++
+          : 0;
+      items.add(_FlexEntry(category: c, width: 0, index: index));
+    }
+    final rows = <List<_FlexEntry>>[];
+    var row = <_FlexEntry>[];
+    var used = 0.0;
+    for (final item in items) {
+      final basis = _basisFraction(item.category) * width;
+      final need = basis + (row.isEmpty ? 0 : gap);
+      final wrapBefore = item.category.wrapBefore && row.isNotEmpty;
+      if (wrapBefore || (row.isNotEmpty && used + need > width + 1)) {
+        rows.add(_growRow(row, width));
+        row = <_FlexEntry>[];
+        used = 0;
+      }
+      row.add(
+        _FlexEntry(category: item.category, width: basis, index: item.index),
+      );
+      used += basis + (row.length > 1 ? gap : 0);
+    }
+    if (row.isNotEmpty) rows.add(_growRow(row, width));
+    return rows;
+  }
+
+  Widget _buildFlexItem(
+    BuildContext context,
+    _FlexEntry entry,
+    Map<String, String> selectedValues,
+  ) {
+    final category = entry.category;
+    switch (_drawerKind(category)) {
+      case _DrawerKind.text:
+        return _DrawerTextField(
+          fieldKey: ValueKey('source-explore-text-${category.title}'),
+          label: category.title,
+          value: selectedValues[category.title] ?? '',
+          onChanged: (value) => widget.onInputChanged(category.title, value),
+        );
+      case _DrawerKind.select:
+        final options = category.chars;
+        final current =
+            selectedValues[category.title] ??
+            (options.contains(category.defaultValue)
+                ? category.defaultValue
+                : options.first);
+        final idx = options.indexOf(current);
+        final id = 'select:${category.title}';
+        return Row(
+          children: [
+            Expanded(
+              child: _DropdownBar(
+                barKey: ValueKey('source-explore-select-${category.title}'),
+                label: category.title,
+                value: current,
+                valuePadding: 56,
+                compact: true,
+                onTap: () => _toggle(id),
+              ),
+            ),
+            if (options.length > 1 && entry.width >= 150) ...[
+              const SizedBox(width: MoliSpace.xs),
+              _DrawerPager(
+                prevKey: ValueKey(
+                  'source-explore-select-prev-${category.title}',
+                ),
+                nextKey: ValueKey(
+                  'source-explore-select-next-${category.title}',
+                ),
+                enabled: !_busy,
+                onPrevious: () => _apply(
+                  () => widget.onSelectChannel(
+                    category,
+                    options[(idx - 1 + options.length) % options.length],
+                  ),
+                ),
+                onNext: () => _apply(
+                  () => widget.onSelectChannel(
+                    category,
+                    options[(idx + 1) % options.length],
+                  ),
+                ),
+              ),
+            ],
+          ],
+        );
+      case _DrawerKind.action:
+        return _ExploreActionBar(
+          category: category,
+          onTap: () => _apply(
+            () => widget.onSelectChannel(category, ''),
+            collapse: false,
+          ),
+        );
+      case _DrawerKind.category:
+        return _TagGridButton(
+          optionKey: ValueKey('source-explore-cat-${entry.index}'),
+          label: category.title,
+          selected: widget.activeTitle() == category.title,
+          onTap: () =>
+              _apply(() => widget.onSelectCategory(category), collapse: false),
+        );
+    }
+  }
+
+  List<Widget> _groupedChildren(
+    BuildContext context,
+    List<SourceCategory> categories,
+    Map<String, String> selectedValues,
+  ) {
     final selects = categories
         .where((c) => c.isSelect && c.chars.isNotEmpty)
         .toList();
@@ -1828,23 +2009,181 @@ class _CategorySwitchDrawerState extends State<_CategorySwitchDrawer> {
         ),
       );
     }
-    children.add(const SizedBox(height: MoliSpace.sm + 2));
-    children.add(
-      SizedBox(
-        width: double.infinity,
-        child: FilledButton(
-          key: const ValueKey('source-explore-category-done'),
-          onPressed: () => Navigator.of(context).pop(),
-          child: const Text('完成'),
+    return children;
+  }
+
+  List<Widget> _flexChildren(
+    BuildContext context,
+    List<SourceCategory> categories,
+    Map<String, String> selectedValues,
+    double maxWidth,
+  ) {
+    final rows = _packRows(categories, maxWidth);
+    final children = <Widget>[];
+    for (final row in rows) {
+      children.add(
+        Padding(
+          padding: const EdgeInsets.only(bottom: MoliSpace.md),
+          child: Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              for (var i = 0; i < row.length; i++) ...[
+                if (i > 0) const SizedBox(width: MoliSpace.md),
+                SizedBox(
+                  width: row[i].width,
+                  child: _buildFlexItem(context, row[i], selectedValues),
+                ),
+              ],
+            ],
+          ),
         ),
-      ),
+      );
+      // Expanded select option grids appear directly under the owning row.
+      for (final entry in row) {
+        final select = entry.category;
+        if (_drawerKind(select) != _DrawerKind.select) continue;
+        final id = 'select:${select.title}';
+        if (_expandedId != id) continue;
+        final options = select.chars;
+        final current =
+            selectedValues[select.title] ??
+            (options.contains(select.defaultValue)
+                ? select.defaultValue
+                : options.first);
+        children.add(
+          Padding(
+            padding: const EdgeInsets.only(bottom: MoliSpace.md + 2),
+            child: _TagGrid(
+              options: options,
+              selected: current,
+              optionKey: (value) =>
+                  ValueKey('source-explore-option-${select.title}-$value'),
+              onPick: (value) =>
+                  _apply(() => widget.onSelectChannel(select, value)),
+            ),
+          ),
+        );
+      }
+    }
+    return children;
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final categories = widget.categories();
+    final selectedValues = widget.selectedValues();
+    final styled = categories.any(
+      (c) => c.flexGrow != null || c.flexBasisPercent != null || c.wrapBefore,
     );
     return _DrawerShell(
       title: '切换分类',
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: children,
+      child: LayoutBuilder(
+        builder: (context, constraints) {
+          final children = styled
+              ? _flexChildren(
+                  context,
+                  categories,
+                  selectedValues,
+                  constraints.maxWidth,
+                )
+              : _groupedChildren(context, categories, selectedValues);
+          children.add(const SizedBox(height: MoliSpace.sm + 2));
+          children.add(
+            SizedBox(
+              width: double.infinity,
+              child: FilledButton(
+                key: const ValueKey('source-explore-category-done'),
+                onPressed: () => Navigator.of(context).pop(),
+                child: const Text('完成'),
+              ),
+            ),
+          );
+          return Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: children,
+          );
+        },
+      ),
+    );
+  }
+}
+
+/// Text input cell for Legado `type: text` explore entries; writes its value
+/// to the drawer's infoMap so action buttons can read it.
+class _DrawerTextField extends StatefulWidget {
+  const _DrawerTextField({
+    required this.fieldKey,
+    required this.label,
+    required this.value,
+    required this.onChanged,
+  });
+
+  final Key fieldKey;
+  final String label;
+  final String value;
+  final ValueChanged<String> onChanged;
+
+  @override
+  State<_DrawerTextField> createState() => _DrawerTextFieldState();
+}
+
+class _DrawerTextFieldState extends State<_DrawerTextField> {
+  late final TextEditingController _controller = TextEditingController(
+    text: widget.value,
+  );
+
+  @override
+  void didUpdateWidget(covariant _DrawerTextField oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.value != _controller.text) {
+      _controller.value = TextEditingValue(text: widget.value);
+    }
+  }
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final semantic = MoliSemanticColors.of(context);
+    return Material(
+      color: _switcherFill(context),
+      shape: RoundedRectangleBorder(
+        borderRadius: MoliRadius.mediumBorder,
+        side: BorderSide(color: semantic.hairline),
+      ),
+      clipBehavior: Clip.antiAlias,
+      child: SizedBox(
+        height: MoliSpace.touchTarget,
+        child: TextField(
+          key: widget.fieldKey,
+          controller: _controller,
+          maxLines: 1,
+          onChanged: widget.onChanged,
+          style: MoliType.sans(
+            fontSize: 14,
+            color: Theme.of(context).colorScheme.onSurface,
+          ),
+          decoration: InputDecoration(
+            filled: false,
+            border: InputBorder.none,
+            enabledBorder: InputBorder.none,
+            focusedBorder: InputBorder.none,
+            isDense: true,
+            contentPadding: const EdgeInsets.symmetric(
+              horizontal: MoliSpace.md,
+            ),
+            hintText: widget.label,
+            hintStyle: MoliType.sans(
+              fontSize: 13,
+              color: Theme.of(context).colorScheme.onSurfaceVariant,
+            ),
+          ),
+        ),
       ),
     );
   }

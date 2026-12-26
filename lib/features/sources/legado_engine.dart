@@ -1051,7 +1051,7 @@ class LegadoEngine {
   // ---------------------------------------------------------------- network
 
   Duration _requestTimeout() {
-    const cap = Duration(seconds: 25);
+    const cap = Duration(seconds: 60);
     final deadline = _operationDeadline;
     if (deadline == null) return cap;
     final left = deadline.difference(DateTime.now());

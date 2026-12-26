@@ -5,6 +5,7 @@ import 'package:crypto/crypto.dart' as crypto;
 
 import '../../third_party/quickjs/js_eval_result.dart';
 import '../../third_party/quickjs/quickjs_runtime2.dart';
+import 'legado_crypto.dart';
 import 'legado_js_bridge.dart';
 import 'legado_js_prelude.dart';
 
@@ -274,6 +275,40 @@ class LegadoJs {
       '__hostRsaDecrypt',
       (dynamic spkiB64, dynamic chunkB64) =>
           _rsaDecrypt(spkiB64 as String, chunkB64 as String),
+    ]);
+    setter.invoke([
+      '__hostHmacHex',
+      (dynamic algorithm, dynamic dataHex, dynamic keyHex) =>
+          LegadoCrypto.hmacHex(
+            '${algorithm ?? ''}',
+            '${dataHex ?? ''}',
+            '${keyHex ?? ''}',
+          ),
+    ]);
+    setter.invoke([
+      '__hostSymmetricCrypto',
+      (
+        dynamic transformation,
+        dynamic key,
+        dynamic encrypt,
+        dynamic outputFormat,
+        dynamic inputHex,
+      ) => LegadoCrypto.symmetric(
+        '${transformation ?? ''}',
+        '${key ?? ''}',
+        encrypt == true,
+        '${outputFormat ?? 'hex'}',
+        '${inputHex ?? ''}',
+      ),
+    ]);
+    setter.invoke([
+      '__hostRsaSign',
+      (dynamic pkcs8B64, dynamic message, dynamic algorithm) =>
+          LegadoCrypto.rsaSignBase64(
+            '${pkcs8B64 ?? ''}',
+            '${message ?? ''}',
+            '${algorithm ?? 'SHA1WithRSA'}',
+          ),
     ]);
     setter.invoke(['__hostGetVariable', () => readVariable() ?? '']);
     setter.invoke([

@@ -253,6 +253,113 @@ class _WeightedFake implements SourceExploreDataSource {
   }) async => <SourceBookItem>[_item('权重书')];
 }
 
+/// Mirrors the style weights of a real 塔读-style `exploreUrl` so the drawer's
+/// generic flex packing can be verified without any domain-specific branch.
+class _TaduFlexFake implements SourceExploreDataSource {
+  final selectedValues = <String, String>{};
+
+  static const _flex = <SourceCategory>[
+    SourceCategory(
+      title: '关键词',
+      type: 'text',
+      flexGrow: 1,
+      flexBasisPercent: 0.6,
+    ),
+    SourceCategory(
+      title: '搜索',
+      type: 'button',
+      action: 'java.searchBook(infoMap["关键词"])',
+      flexGrow: 1,
+      flexBasisPercent: -1,
+    ),
+    SourceCategory(
+      title: '登录',
+      type: 'button',
+      flexGrow: 1,
+      flexBasisPercent: 0.4,
+    ),
+    SourceCategory(
+      title: '刷新',
+      type: 'button',
+      flexGrow: 1,
+      flexBasisPercent: 0.4,
+    ),
+    SourceCategory(
+      title: '重置',
+      type: 'button',
+      flexGrow: 1,
+      flexBasisPercent: 1,
+    ),
+    SourceCategory(
+      title: '性别',
+      type: 'select',
+      chars: ['男频', '女频'],
+      defaultValue: '男频',
+      flexGrow: 1,
+      flexBasisPercent: 0.4,
+    ),
+    SourceCategory(
+      title: '分组',
+      type: 'select',
+      chars: ['风格', '分类'],
+      defaultValue: '风格',
+      flexGrow: 1,
+      flexBasisPercent: 0.4,
+    ),
+    SourceCategory(
+      title: '职场官场',
+      url: '/c1',
+      flexGrow: 1,
+      flexBasisPercent: 0.25,
+    ),
+    SourceCategory(
+      title: '现实奋斗',
+      url: '/c2',
+      flexGrow: 1,
+      flexBasisPercent: 0.25,
+    ),
+    SourceCategory(
+      title: '都市重生',
+      url: '/c3',
+      flexGrow: 1,
+      flexBasisPercent: 0.25,
+    ),
+    SourceCategory(
+      title: '抗战',
+      url: '/c4',
+      flexGrow: 1,
+      flexBasisPercent: 0.25,
+    ),
+    SourceCategory(
+      title: '另起一行',
+      url: '/c5',
+      flexGrow: 1,
+      flexBasisPercent: 0.25,
+      wrapBefore: true,
+    ),
+  ];
+
+  @override
+  Future<List<SourceCategory>> loadCategories() async => _flex;
+
+  @override
+  Future<List<SourceCategory>> selectChannel(
+    SourceCategory channel,
+    String value, {
+    Map<String, String> selectedValues = const <String, String>{},
+  }) async {
+    this.selectedValues.addAll(selectedValues);
+    return _flex;
+  }
+
+  @override
+  Future<List<SourceBookItem>> loadBooks(
+    SourceCategory category,
+    int page, {
+    String key = '',
+  }) async => <SourceBookItem>[_item('塔读书')];
+}
+
 final BookSource _source = BookSource(<String, dynamic>{
   'bookSourceName': '测试书源',
   'bookSourceUrl': 'https://example.com/source',
@@ -749,20 +856,23 @@ void main() {
     Finder bar(String title) =>
         find.byKey(ValueKey('source-explore-select-$title'));
     await _openCategoryDrawer(tester);
-    // Every select level is one full-width grey bar on its own row in
-    // source order, with a vertical up/down pager on the right.
+    // Source-driven flex layout: 频道 (basis 1.0) takes a full row;
+    // 板块 and 排序 (default 0.4) share the next row with a pager.
     expect(
       tester.getCenter(bar('板块')).dy,
       greaterThan(tester.getCenter(bar('频道')).dy),
     );
     expect(
       tester.getCenter(bar('排序')).dy,
-      greaterThan(tester.getCenter(bar('板块')).dy),
+      closeTo(tester.getCenter(bar('板块')).dy, 0.5),
     );
     final barWidth = tester.getSize(bar('频道')).width;
     expect(barWidth, greaterThan(300));
-    expect(tester.getSize(bar('板块')).width, closeTo(barWidth, 0.5));
-    expect(tester.getSize(bar('排序')).width, closeTo(barWidth, 0.5));
+    expect(tester.getSize(bar('板块')).width, greaterThan(100));
+    expect(
+      tester.getSize(bar('排序')).width,
+      closeTo(tester.getSize(bar('板块')).width, 0.5),
+    );
     expect(
       find.byKey(const ValueKey('source-explore-select-next-频道')),
       findsOneWidget,
@@ -819,5 +929,61 @@ void main() {
     await _closeCategoryDrawer(tester);
     expect(find.byKey(const ValueKey('source-explore-cat-1')), findsNothing);
     expect(find.text('都市书1'), findsOneWidget);
+  });
+
+  testWidgets('styled explore drawer packs flex rows and text input', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(412, 915);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    final fake = _TaduFlexFake();
+    await tester.pumpWidget(
+      MaterialApp(
+        home: SourceExploreScreen(source: _source, dataSource: fake),
+      ),
+    );
+    await tester.pumpAndSettle();
+    await _openCategoryDrawer(tester);
+
+    Finder findTitle(String title) =>
+        find.byKey(ValueKey('source-explore-action-$title'));
+    Finder findCat(int index) =>
+        find.byKey(ValueKey('source-explore-cat-$index'));
+    Finder findSelect(String title) =>
+        find.byKey(ValueKey('source-explore-select-$title'));
+    double centerY(Finder finder) => tester.getCenter(finder).dy;
+
+    // 0.6 text + auto-width search button share row 1.
+    expect(
+      centerY(find.byKey(const ValueKey('source-explore-text-关键词'))),
+      closeTo(centerY(findTitle('搜索')), 1),
+    );
+    // Two 0.4 buttons share row 2; full-width 重置 sits on row 3.
+    expect(centerY(findTitle('登录')), closeTo(centerY(findTitle('刷新')), 1));
+    expect(centerY(findTitle('重置')), greaterThan(centerY(findTitle('登录'))));
+    // Two 0.4 selects share a row.
+    expect(centerY(findSelect('性别')), closeTo(centerY(findSelect('分组')), 1));
+    // 0.25 categories pack 3 per row (gap pushes the 4th to the next row).
+    expect(centerY(findCat(0)), closeTo(centerY(findCat(2)), 1));
+    expect(centerY(findCat(3)), greaterThan(centerY(findCat(2))));
+    // wrapBefore forces a fresh row even though there is room.
+    expect(centerY(findCat(4)), greaterThan(centerY(findCat(3))));
+    // Moli visual tokens, not Legado grey.
+    final tag = find
+        .ancestor(of: findCat(0), matching: find.byType(Material))
+        .first;
+    expect(tester.widget<Material>(tag).color, MoliColors.card);
+
+    // Typed text feeds the infoMap passed to the source's actions.
+    await tester.enterText(
+      find.byKey(const ValueKey('source-explore-text-关键词')),
+      '斗破',
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(findTitle('搜索'));
+    await tester.pumpAndSettle();
+    expect(fake.selectedValues['关键词'], '斗破');
   });
 }

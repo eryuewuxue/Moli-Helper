@@ -53,7 +53,60 @@ class SourceNetworkGuard {
   /// Replace the resolver (used by tests that need a loopback test server).
   set resolver(SourceHostResolver value) => _resolver = value;
 
-  static const Duration _resolveTimeout = Duration(seconds: 8);
+  static const Duration _resolveTimeout = Duration(seconds: 15);
+
+  /// Validates the destination of a proxied request. With an HTTP proxy the
+  /// socket is opened to the proxy (see [connectProxy]), so literal private
+  /// destination URLs must still be rejected instead of being forwarded.
+  void validateProxyTarget(Uri uri) {
+    final scheme = uri.scheme.toLowerCase();
+    if (scheme != 'http' && scheme != 'https') {
+      throw SourceNetworkBlocked('不支持的网址协议');
+    }
+    final host = uri.host;
+    if (host.isEmpty) {
+      throw SourceNetworkBlocked('网址缺少服务器地址');
+    }
+    final literal = InternetAddress.tryParse(host);
+    if (literal != null && !isPublicAddress(literal)) {
+      throw SourceNetworkBlocked('出于安全考虑，不能访问本机、内网或保留地址');
+    }
+  }
+
+  /// Opens a socket to the system-configured HTTP proxy. The proxy endpoint
+  /// is trusted because it comes from Android's system proxy settings, not
+  /// from a book-source URL; the destination itself is still checked by
+  /// [validateProxyTarget] before this is called.
+  ///
+  /// Dart's HttpClient sends absolute-form requests for http:// and performs
+  /// CONNECT + TLS upgrade for https:// on the returned socket.
+  Future<ConnectionTask<Socket>> connectProxy(
+    String proxyHost,
+    int proxyPort,
+  ) async {
+    if (proxyHost.trim().isEmpty || proxyPort <= 0 || proxyPort > 65535) {
+      throw SourceNetworkBlocked('系统代理地址不正确');
+    }
+    final literal = InternetAddress.tryParse(proxyHost.trim());
+    InternetAddress address;
+    if (literal != null) {
+      address = literal;
+    } else {
+      try {
+        final answers = await _resolver(proxyHost.trim())
+            .timeout(_resolveTimeout);
+        if (answers.isEmpty) {
+          throw SourceNetworkBlocked('无法解析系统代理地址');
+        }
+        address = answers.first;
+      } on TimeoutException {
+        throw SourceNetworkBlocked('解析系统代理地址超时');
+      } catch (_) {
+        throw SourceNetworkBlocked('无法解析系统代理地址');
+      }
+    }
+    return _connector(address, proxyPort);
+  }
 
   /// Opens a connection to a validated, pinned address and upgrades HTTPS on
   /// that same socket. TLS uses the original hostname for SNI/certificate

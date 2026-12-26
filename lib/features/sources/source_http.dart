@@ -95,19 +95,47 @@ class SourceHttp {
 
   static final SourceCookieJar cookieJar = SourceCookieJar();
 
-  static String _directProxy(Uri uri) => 'DIRECT';
+  /// System HTTP proxy discovered from Android (see SourceSystemProxy).
+  /// WebView honours the system proxy automatically; book sources must be
+  /// told explicitly, otherwise a proxy-only site works in the built-in
+  /// browser while every source request goes direct and fails.
+  static ({String host, int port})? proxyOverride;
+
+  /// Android's `http.nonProxyHosts` patterns, separated by `|`.
+  static String proxyNonProxyHosts = '';
+
+  static String _findProxy(Uri uri) {
+    final proxy = proxyOverride;
+    if (proxy == null) return 'DIRECT';
+    final host = uri.host.toLowerCase();
+    for (final raw in proxyNonProxyHosts.split('|')) {
+      final pattern = raw.trim().toLowerCase();
+      if (pattern.isEmpty) continue;
+      if (pattern == host) return 'DIRECT';
+      if (pattern.startsWith('*.') && host.endsWith(pattern.substring(1))) {
+        return 'DIRECT';
+      }
+    }
+    return 'PROXY ${proxy.host}:${proxy.port}';
+  }
 
   static Future<ConnectionTask<Socket>> _openConnection(
     Uri uri,
     String? proxyHost,
     int? proxyPort,
-  ) => networkGuard.connect(uri);
+  ) {
+    if (proxyHost != null && proxyPort != null) {
+      networkGuard.validateProxyTarget(uri);
+      return networkGuard.connectProxy(proxyHost, proxyPort);
+    }
+    return networkGuard.connect(uri);
+  }
 
   static final HttpClient _client = HttpClient()
-    ..connectionTimeout = const Duration(seconds: 15)
-    ..idleTimeout = const Duration(seconds: 10)
+    ..connectionTimeout = const Duration(seconds: 30)
+    ..idleTimeout = const Duration(seconds: 20)
     ..autoUncompress = true
-    ..findProxy = _directProxy
+    ..findProxy = _findProxy
     ..connectionFactory = _openConnection;
 
   static const Map<String, String> _defaultHeaders = <String, String>{
@@ -149,6 +177,28 @@ class SourceHttp {
 
   static String _origin(Uri uri) =>
       '${uri.scheme.toLowerCase()}://${uri.host.toLowerCase()}:${uri.port}';
+
+  static const Set<String> _browserOnlyHeaders = <String>{
+    'user-agent',
+    'sec-fetch-mode',
+    'sec-fetch-dest',
+    'sec-fetch-site',
+    'sec-fetch-user',
+    'sec-ch-ua',
+    'sec-ch-ua-mobile',
+    'sec-ch-ua-platform',
+    'upgrade-insecure-requests',
+  };
+
+  static bool _isBrowserUa(String? value) {
+    if (value == null) return false;
+    final ua = value.toLowerCase();
+    return ua.contains('mozilla/') &&
+        (ua.contains('chrome/') ||
+            ua.contains('safari/') ||
+            ua.contains('firefox/') ||
+            ua.contains('edg/'));
+  }
 
   static Duration _remaining(Stopwatch watch, Duration total) {
     final left = total - watch.elapsed;
@@ -406,7 +456,7 @@ class SourceHttp {
     Map<String, String> headers = const <String, String>{},
     String? charset,
     String? responseType,
-    Duration timeout = const Duration(seconds: 25),
+    Duration timeout = const Duration(seconds: 60),
     int maxBytes = defaultMaxResponseBytes,
     bool allowErrorStatus = false,
     bool useCookieJar = true,
@@ -429,10 +479,9 @@ class SourceHttp {
     String? currentBody = body;
     var carriedHeaders = Map<String, String>.from(headers);
     var redirects = 0;
-    // Origins whose stale cookies were already dropped during this request;
-    // one recovery attempt per origin so a genuinely forbidden page never
-    // loops.
-    final cookieClearedOrigins = <String>{};
+    // Origins that already had one 403 recovery attempt during this request;
+    // one attempt per origin so a genuinely forbidden page never loops.
+    final forbiddenRecoveryOrigins = <String>{};
     try {
       while (true) {
         final encodedBody = currentBody == null
@@ -530,17 +579,29 @@ class SourceHttp {
           continue;
         }
 
-        // Challenge sites (e.g. 愛下's `__cn_v` WAF) answer 403 when the
-        // persisted cookie is stale instead of issuing a fresh challenge.
-        // Clear that host's cookies and retry once without them so the site
-        // sends the challenge again and loginCheckJs can solve it — no
-        // manual cookie clearing required.
+        // Challenge sites (e.g. 愛下's `__cn_v` WAF) answer 403 for either a
+        // stale cookie or a browser User-Agent coming from a non-browser TLS
+        // stack (the site's Tengine WAF blocks Chrome UA + Dart TLS, while the
+        // built-in WebView passes because its TLS/JS stack is real Chromium).
+        // Drop that host's cookies and retry once with a lightweight HTTP
+        // client UA so the site serves its JS challenge again and
+        // loginCheckJs can solve it — no manual cookie clearing required.
         if (status == 403 &&
-            useCookieJar &&
-            jarCookie.isNotEmpty &&
-            cookieClearedOrigins.add(_origin(currentUri))) {
-          cookieJar.removeFor(currentUri);
-          continue;
+            forbiddenRecoveryOrigins.add(_origin(currentUri))) {
+          final hadCookie = useCookieJar && jarCookie.isNotEmpty;
+          final browserUa = _isBrowserUa(h['user-agent']);
+          if (hadCookie || browserUa) {
+            if (hadCookie) cookieJar.removeFor(currentUri);
+            if (browserUa) {
+              carriedHeaders = <String, String>{
+                for (final entry in carriedHeaders.entries)
+                  if (!_browserOnlyHeaders.contains(entry.key.toLowerCase()))
+                    entry.key: entry.value,
+                'User-Agent': 'okhttp/4.12.0',
+              };
+            }
+            continue;
+          }
         }
 
         if ((status < 200 || status >= 300) && !allowErrorStatus) {

@@ -591,6 +591,19 @@ class MainActivity : FlutterActivity() {
                 else -> result.notImplemented()
             }
         }
+        // System HTTP proxy for book sources: WebView uses Android's proxy
+        // automatically, but Dart's HttpClient does not. Read the same JVM
+        // properties and default ProxySelector so source requests follow the
+        // user's VPN / Wi-Fi proxy instead of always going direct.
+        MethodChannel(
+            flutterEngine.dartExecutor.binaryMessenger,
+            "com.moli.reader/system_proxy"
+        ).setMethodCallHandler { call, result ->
+            when (call.method) {
+                "getProxy" -> result.success(systemProxyInfo())
+                else -> result.notImplemented()
+            }
+        }
         // Reader: setVolumeKeyTurn({'enabled': bool}) /
         // setKeepScreenOn({'enabled': bool}) from Dart; volume
         // presses go back as invokeMethod("volumeKey", "next" |
@@ -848,6 +861,37 @@ class MainActivity : FlutterActivity() {
                     else -> result.notImplemented()
                 }
             }
+    }
+
+    /** System proxy host/port/nonProxyHosts as seen by Android WebView. */
+    private fun systemProxyInfo(): Map<String, Any?> {
+        fun prop(key: String): String =
+            try { System.getProperty(key)?.trim().orEmpty() } catch (_: Exception) { "" }
+        val propHost = prop("http.proxyHost").ifBlank { prop("https.proxyHost") }
+        val propPort = prop("http.proxyPort")
+            .ifBlank { prop("https.proxyPort") }
+            .toIntOrNull() ?: 8080
+        var selectorHost = ""
+        var selectorPort = 0
+        try {
+            val proxy = java.net.ProxySelector.getDefault()
+                ?.select(java.net.URI("https://example.com"))
+                ?.firstOrNull()
+            val address = (proxy as? java.net.Proxy)?.address() as? java.net.InetSocketAddress
+            if (address != null && !address.hostName.isNullOrBlank() && address.port > 0) {
+                selectorHost = address.hostName
+                selectorPort = address.port
+            }
+        } catch (_: Exception) {
+            // ProxySelector unavailable: JVM properties remain authoritative.
+        }
+        val host = propHost.ifBlank { selectorHost }
+        val port = if (propHost.isNotBlank()) propPort else selectorPort
+        return mapOf(
+            "host" to host.ifBlank { null },
+            "port" to port,
+            "nonProxyHosts" to prop("http.nonProxyHosts")
+        )
     }
 
     /**

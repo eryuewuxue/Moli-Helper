@@ -305,10 +305,64 @@ var __moliMessageDigest = {
   }
 };
 
-function __moliX509EncodedKeySpec(bytes) { this.bytes = bytes; }
+// Rhino lets Java constructors be called without `new`; Legado jsLib relies on it.
+function __moliX509EncodedKeySpec(bytes) {
+  if (!(this instanceof __moliX509EncodedKeySpec)) return new __moliX509EncodedKeySpec(bytes);
+  this.bytes = bytes;
+}
+function __moliPkcs8EncodedKeySpec(bytes) {
+  if (!(this instanceof __moliPkcs8EncodedKeySpec)) return new __moliPkcs8EncodedKeySpec(bytes);
+  this.bytes = bytes;
+}
 var __moliKeyFactory = {
   getInstance: function (alg) {
-    return { generatePublic: function (ks) { return { __spki: ks.bytes }; } };
+    return {
+      generatePublic: function (ks) { return { __spki: ks.bytes }; },
+      generatePrivate: function (ks) { return { __pkcs8: ks.bytes }; }
+    };
+  }
+};
+// JCA Signature facade for Legado jsLib RSA signing (SHA1WithRSA etc.).
+// sign() returns Java-style byte[]; callers usually feed it to Base64.
+function __moliSignature(alg) {
+  this._alg = String(alg || 'SHA1WithRSA');
+  this._buf = [];
+  this._key = null;
+}
+__moliSignature.prototype.initSign = function (key) { this._key = key; };
+__moliSignature.prototype.update = function (bytes) {
+  if (typeof bytes === 'string') bytes = __moliUtf8Encode(bytes);
+  if (!bytes) return;
+  for (var i = 0; i < bytes.length; i++) this._buf.push(bytes[i] & 255);
+};
+__moliSignature.prototype.sign = function () {
+  var b64 = String(__hostRsaSign(
+    __moliB64Encode(this._key && this._key.__pkcs8 ? this._key.__pkcs8 : []),
+    __moliDecodeBytes(this._buf, 'UTF-8'),
+    this._alg
+  ));
+  return __moliB64Decode(b64);
+};
+var __moliSignatureFactory = {
+  getInstance: function (alg) { return new __moliSignature(alg); }
+};
+var __moliBase64 = {
+  getEncoder: function () {
+    return { encodeToString: function (bytes) { return __moliB64Encode(bytes || []); } };
+  },
+  getDecoder: function () {
+    return { decode: function (s) { return __moliB64Decode(String(s === undefined || s === null ? '' : s)); } };
+  },
+  getUrlEncoder: function () {
+    return {
+      withoutPadding: function () {
+        return { encodeToString: function (bytes) { return __moliB64Encode(bytes || []).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, ''); } };
+      },
+      encodeToString: function (bytes) { return __moliB64Encode(bytes || []).replace(/\+/g, '-').replace(/\//g, '_'); }
+    };
+  },
+  getUrlDecoder: function () {
+    return { decode: function (s) { return __moliB64Decode(String(s === undefined || s === null ? '' : s)); } };
   }
 };
 var __moliCipher = {
@@ -420,19 +474,37 @@ function __moliJsonPath(data, path) {
 var Packages = { java: {}, javax: {}, android: { util: {} } };
 Packages.java.lang = { String: __moliJString, StringBuilder: __moliStringBuilder, Integer: __moliInteger };
 Packages.java.lang.__classes = { String: __moliJString, StringBuilder: __moliStringBuilder, Integer: __moliInteger };
-Packages.java.security = { MessageDigest: __moliMessageDigest, KeyFactory: __moliKeyFactory };
-Packages.java.security.__classes = { MessageDigest: __moliMessageDigest, KeyFactory: __moliKeyFactory };
+Packages.java.security = {
+  MessageDigest: __moliMessageDigest,
+  KeyFactory: __moliKeyFactory,
+  Signature: __moliSignatureFactory
+};
+Packages.java.security.__classes = {
+  MessageDigest: __moliMessageDigest,
+  KeyFactory: __moliKeyFactory,
+  Signature: __moliSignatureFactory
+};
 Packages.java.math = { BigInteger: __moliBigInteger };
 Packages.java.math.__classes = { BigInteger: __moliBigInteger };
-Packages.java.security.spec = { X509EncodedKeySpec: __moliX509EncodedKeySpec };
-Packages.java.security.spec.__classes = { X509EncodedKeySpec: __moliX509EncodedKeySpec };
+Packages.java.security.spec = {
+  X509EncodedKeySpec: __moliX509EncodedKeySpec,
+  PKCS8EncodedKeySpec: __moliPkcs8EncodedKeySpec
+};
+Packages.java.security.spec.__classes = {
+  X509EncodedKeySpec: __moliX509EncodedKeySpec,
+  PKCS8EncodedKeySpec: __moliPkcs8EncodedKeySpec
+};
 Packages.javax.crypto = { Cipher: __moliCipher };
 Packages.javax.crypto.__classes = { Cipher: __moliCipher };
 Packages.java.io = { ByteArrayOutputStream: __moliByteArrayOutputStream };
 Packages.java.io.__classes = { ByteArrayOutputStream: __moliByteArrayOutputStream };
 function __moliHashMap(init) { return __moliMap(init); }
-Packages.java.util = { Arrays: __moliArrays, HashMap: __moliHashMap };
-Packages.java.util.__classes = { Arrays: __moliArrays, HashMap: __moliHashMap };
+Packages.java.util = { Arrays: __moliArrays, HashMap: __moliHashMap, Base64: __moliBase64 };
+Packages.java.util.__classes = {
+  Arrays: __moliArrays,
+  HashMap: __moliHashMap,
+  Base64: __moliBase64
+};
 Packages.android.util = Packages.android.util;
 Packages.android.util.Base64 = {
   decode: function (s) { return __moliB64Decode(s); },
@@ -459,10 +531,13 @@ java.lang.StringBuilder = __moliStringBuilder;
 java.lang.Integer = __moliInteger;
 java.security.MessageDigest = __moliMessageDigest;
 java.security.KeyFactory = __moliKeyFactory;
+java.security.Signature = __moliSignatureFactory;
 java.math.BigInteger = __moliBigInteger;
 java.security.spec.X509EncodedKeySpec = __moliX509EncodedKeySpec;
+java.security.spec.PKCS8EncodedKeySpec = __moliPkcs8EncodedKeySpec;
 java.io.ByteArrayOutputStream = __moliByteArrayOutputStream;
 java.util.Arrays = __moliArrays;
+java.util.Base64 = __moliBase64;
 java.log = function () { try { console.log.apply(console, arguments); } catch (e) {} };
 java.getString = function (path) { return __moliJsonPath(globalThis.result, String(path)); };
 java.refreshExplore = function () {
@@ -643,6 +718,47 @@ java.md5Encode = function (s) {
 java.md5Encode16 = function (s) {
   var h = java.md5Encode(s);
   return h.length >= 24 ? h.substring(8, 24) : h;
+};
+// Legado JsExtensions crypto APIs used by full book-source jsLib scripts.
+// java.HMacHex(data, algorithm, key) -> hex digest.
+java.HMacHex = function (data, algorithm, key) {
+  try {
+    var d = __moliBytesToHex(__moliUtf8Encode(String(data === undefined || data === null ? '' : data)));
+    var k = __moliBytesToHex(__moliUtf8Encode(String(key === undefined || key === null ? '' : key)));
+    return String(__hostHmacHex(String(algorithm || 'HmacSHA256'), d, k));
+  } catch (e) { return ''; }
+};
+java.hmacHex = java.HMacHex;
+java.createSymmetricCrypto = function (transformation, key) {
+  var t = String(transformation || 'AES/ECB/PKCS5Padding');
+  var k = key === undefined || key === null ? '' : String(key);
+  var iv = '';
+  function utf8Hex(s) {
+    return __moliBytesToHex(__moliUtf8Encode(String(s === undefined || s === null ? '' : s)));
+  }
+  function call(encrypt, format, inputHex) {
+    try {
+      return String(__hostSymmetricCrypto(t, k, encrypt, format, inputHex));
+    } catch (e) { return ''; }
+  }
+  return {
+    setIv: function (v) { iv = String(v === undefined || v === null ? '' : v); },
+    getIv: function () { return iv; },
+    encryptHex: function (s) { return call(true, 'hex', utf8Hex(s)); },
+    decryptHex: function (s) {
+      return __moliDecodeBytes(__moliHexToBytes(call(false, 'hex', String(s === undefined || s === null ? '' : s))), 'UTF-8');
+    },
+    encryptBase64: function (s) { return call(true, 'base64', utf8Hex(s)); },
+    decryptBase64: function (s) {
+      var rawHex = __moliBytesToHex(__moliB64Decode(String(s === undefined || s === null ? '' : s)));
+      return __moliDecodeBytes(__moliHexToBytes(call(false, 'hex', rawHex)), 'UTF-8');
+    }
+  };
+};
+java.signRSA = function (pkcs8Base64, message, algorithm) {
+  try {
+    return String(__hostRsaSha1Sign(String(pkcs8Base64 || ''), String(message || '')));
+  } catch (e) { return ''; }
 };
 
 // --- JS HTTP (java.ajax family) via the Dart replay bridge.
@@ -1036,7 +1152,29 @@ var cookie = {
 
 java.toast = function (msg) { __hostToast(String(msg === undefined || msg === null ? '' : msg)); };
 java.longToast = java.toast;
-java.open = function () {};
+// Legado java.open(type, url, ...) / java.searchBook(key, source):
+// source buttons commonly call these to open login or jump to search.
+java.open = function (type, url) {
+  if (String(type || '').toLowerCase() === 'login') {
+    globalThis.__moliReLoginView = true;
+  } else if (url) {
+    globalThis.__moliOpenUrl = String(url);
+  }
+};
+java.searchBook = function (key, sourceName) {
+  globalThis.__moliSearchKey = String(key === undefined || key === null ? '' : key);
+  globalThis.__moliSearchSource = String(sourceName === undefined || sourceName === null ? '' : sourceName);
+};
+
+// Legado's cache object: memory cache backed by source.get/put keys.
+var cache = {
+  getFromMemory: function (k) { return source.get(k); },
+  putMemory: function (k, v) { return source.put(k, v); },
+  removeFromMemory: function (k) { return source.put(k, ''); },
+  get: function (k) { return source.get(k); },
+  put: function (k, v) { return source.put(k, v); },
+  remove: function (k) { return source.put(k, ''); }
+};
 java.reLoginView = function (deltaUp) {
   globalThis.__moliReLoginView = true;
   globalThis.__moliReLoginDelta = !!deltaUp;
