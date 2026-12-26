@@ -5,6 +5,7 @@ import 'package:moli_reader/features/sources/legado_engine.dart';
 import 'package:moli_reader/features/sources/source_explore_screen.dart';
 import 'package:moli_reader/features/sources/source_http.dart';
 import 'package:moli_reader/features/sources/source_store.dart';
+import 'package:moli_reader/widgets/edge_blur_band.dart';
 
 SourceBookItem _item(String title) => SourceBookItem(
   sourceUrl: 'https://example.com/source',
@@ -182,6 +183,29 @@ class _ThreeLevelFake implements SourceExploreDataSource {
     bookUrls.add(category.url);
     return <SourceBookItem>[_item('三层书')];
   }
+}
+
+class _FlatFake implements SourceExploreDataSource {
+  @override
+  Future<List<SourceCategory>> loadCategories() async => const <SourceCategory>[
+    SourceCategory(title: '玄幻', url: '/c1'),
+    SourceCategory(title: '都市', url: '/c2'),
+    SourceCategory(title: '历史', url: '/c3'),
+    SourceCategory(title: '科幻', url: '/c4'),
+  ];
+
+  @override
+  Future<List<SourceCategory>> selectChannel(
+    SourceCategory channel,
+    String value, {
+    Map<String, String> selectedValues = const <String, String>{},
+  }) => loadCategories();
+
+  @override
+  Future<List<SourceBookItem>> loadBooks(
+    SourceCategory category,
+    int page,
+  ) async => <SourceBookItem>[_item('${category.title}书1')];
 }
 
 class _WeightedFake implements SourceExploreDataSource {
@@ -506,15 +530,9 @@ void main() {
     await tester.pumpAndSettle();
     final pill = find.byKey(const ValueKey('source-explore-switcher'));
     expect(pill, findsOneWidget);
-    // Long pill, centred on screen.
-    expect(tester.getSize(pill).width, greaterThan(120));
-    expect(
-      tester.getCenter(pill).dx,
-      closeTo(
-        tester.view.physicalSize.width / tester.view.devicePixelRatio / 2,
-        1,
-      ),
-    );
+    // Long pill filling between back and login (no mirror
+    // spacer): at the default 800dp test width it is wide.
+    expect(tester.getSize(pill).width, greaterThan(400));
     // Tapping the long pill opens the source drawer; the
     // current source is highlighted there.
     expect(find.text('七猫小说'), findsNothing);
@@ -526,8 +544,9 @@ void main() {
     await tester.pumpAndSettle();
     expect(picked?.bookSourceName, '七猫小说');
 
-    // No-login source: login hidden, placeholder keeps the
-    // search button (and switcher) exactly where it was.
+    // Source without loginUrl/loginUi: login button still
+    // shows (login may live in jsLib/loginCheckJs; source
+    // manage always shows it too), search unmoved.
     await tester.pumpWidget(
       MaterialApp(
         home: SourceExploreScreen(
@@ -539,7 +558,7 @@ void main() {
       ),
     );
     await tester.pumpAndSettle();
-    expect(find.byKey(const ValueKey('source-explore-login')), findsNothing);
+    expect(find.byKey(const ValueKey('source-explore-login')), findsOneWidget);
     expect(
       tester.getCenter(find.byKey(const ValueKey('source-explore-search'))).dx,
       searchXWithLogin,
@@ -639,10 +658,13 @@ void main() {
     );
     await tester.pumpAndSettle();
 
-    // Switcher pill stretched long and screen-centred at 412dp.
+    // Switcher pill fills back..login at 412dp (~226dp).
     final switcher = find.byKey(const ValueKey('source-explore-switcher'));
-    expect(tester.getSize(switcher).width, greaterThan(170));
-    expect(tester.getCenter(switcher).dx, closeTo(206, 1));
+    expect(tester.getSize(switcher).width, greaterThan(220));
+    // No blur bands; header at normal page top (SafeArea+8,
+    // 48dp row -> centre y 32 in the test view).
+    expect(find.byType(EdgeBlurBand), findsNothing);
+    expect(tester.getCenter(switcher).dy, closeTo(32, 1));
 
     Finder bar(String title) =>
         find.byKey(ValueKey('source-explore-select-$title'));
@@ -732,5 +754,38 @@ void main() {
       tester.getSize(catBar).width,
       closeTo(tester.getSize(bar('板块')).width, 6),
     );
+    // Rows are centred with side margins, not edge to edge:
+    // the lone half-width 分类 bar centres on screen, and the
+    // full-width 频道 bar still leaves margin on both sides.
+    expect(tester.getCenter(catBar).dx, closeTo(412 / 2, 2));
+    expect(tester.getTopLeft(bar('频道')).dx, greaterThan(30));
+    expect(412 - tester.getBottomRight(bar('频道')).dx, greaterThan(30));
+    expect(tester.getTopLeft(bar('板块')).dx, greaterThan(30));
+  });
+
+  testWidgets('no-select source drawer is flat tag grid', (tester) async {
+    await tester.pumpWidget(
+      MaterialApp(
+        home: SourceExploreScreen(source: _source, dataSource: _FlatFake()),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('玄幻'), findsOneWidget);
+    await _openCategoryDrawer(tester);
+    // Flat grid directly: no filter bars, no done button.
+    expect(find.byKey(const ValueKey('source-explore-cat-bar')), findsNothing);
+    expect(
+      find.byKey(const ValueKey('source-explore-category-done')),
+      findsNothing,
+    );
+    for (var i = 0; i < 4; i++) {
+      expect(find.byKey(ValueKey('source-explore-cat-$i')), findsOneWidget);
+    }
+    // Tap a tag: drawer closes and the list refreshes.
+    await tester.tap(find.byKey(const ValueKey('source-explore-cat-1')));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('source-explore-cat-1')), findsNothing);
+    expect(find.text('都市书1'), findsOneWidget);
+    expect(find.text('都市'), findsOneWidget);
   });
 }

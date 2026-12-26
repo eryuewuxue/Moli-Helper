@@ -61,9 +61,17 @@ class BookSource {
     }
   }
 
-  /// Whether the source declares a login URL or a static login panel.
+  String get loginCheckJs => _s('loginCheckJs');
+
+  /// Whether the source declares any login metadata. Many
+  /// sources keep the whole flow in jsLib and only ship
+  /// `loginCheckJs` (no loginUrl/loginUi) — those still have
+  /// a login, so they count here.
   bool get supportsLogin =>
-      loginUrl.isNotEmpty || loginUi.isNotEmpty || loginUiConfig.isNotEmpty;
+      loginUrl.isNotEmpty ||
+      loginUi.isNotEmpty ||
+      loginUiConfig.isNotEmpty ||
+      loginCheckJs.isNotEmpty;
 
   Map<String, String> get header {
     final h = raw['header'];

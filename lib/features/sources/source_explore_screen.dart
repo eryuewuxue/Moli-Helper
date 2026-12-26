@@ -4,7 +4,6 @@ import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 
 import '../../core/app_theme.dart';
-import '../../widgets/edge_blur_band.dart';
 import '../../widgets/floating_button.dart';
 import '../../widgets/moli_page_route.dart';
 import '../../widgets/moli_sheet.dart';
@@ -74,7 +73,6 @@ class SourceExploreScreen extends StatefulWidget {
     this.onSourceSelected,
     this.onBack,
     this.bottomInset = 32,
-    this.blurEnabled = false,
   });
 
   final BookSource source;
@@ -89,12 +87,6 @@ class SourceExploreScreen extends StatefulWidget {
   /// shell passes a callback that returns to the shelf tab.
   final VoidCallback? onBack;
   final double bottomInset;
-
-  /// Shell's half of the root-page blur contract (embedded
-  /// discover root only): false while another root is showing,
-  /// the root fade is running, or a pushed route is
-  /// transitioning — same gate as the stats/settings roots.
-  final bool blurEnabled;
 
   @override
   State<SourceExploreScreen> createState() => _SourceExploreScreenState();
@@ -126,13 +118,6 @@ class _SourceExploreScreenState extends State<SourceExploreScreen> {
   String? _booksError;
   int _generation = 0;
 
-  /// Scroll/blur suspension, same pattern as the shelf, stats
-  /// and settings roots: bands drop backdrop passes while the
-  /// book list moves, fade back [_blurReturnDelay] after it
-  /// settles. A notifier, so scroll rebuilds only the bands.
-  final _scrolling = ValueNotifier<bool>(false);
-  Timer? _blurReturnTimer;
-
   /// Source-name pager inside the switcher pill: swiping the
   /// pill left/right slides to the next/previous source.
   /// Virtual pages (index = page % count, starting far from 0)
@@ -140,23 +125,6 @@ class _SourceExploreScreenState extends State<SourceExploreScreen> {
   PageController? _switcherPage;
   int _switcherCount = 0;
   bool _suppressSwitcherCallback = false;
-  static const _blurReturnDelay = Duration(milliseconds: 140);
-
-  bool _onScrollNotification(ScrollNotification notification) {
-    // Only the vertical book list suspends the bands; the
-    // horizontal source/category rails must not flicker them.
-    if (notification.metrics.axis != Axis.vertical) return false;
-    if (notification is ScrollStartNotification) {
-      _blurReturnTimer?.cancel();
-      _scrolling.value = true;
-    } else if (notification is ScrollEndNotification) {
-      _blurReturnTimer?.cancel();
-      _blurReturnTimer = Timer(_blurReturnDelay, () {
-        if (mounted) _scrolling.value = false;
-      });
-    }
-    return false; // observe only; never consume the notification
-  }
 
   @override
   void initState() {
@@ -204,8 +172,6 @@ class _SourceExploreScreenState extends State<SourceExploreScreen> {
   @override
   void dispose() {
     _generation++;
-    _blurReturnTimer?.cancel();
-    _scrolling.dispose();
     _scroll.dispose();
     _switcherPage?.dispose();
     super.dispose();
@@ -441,42 +407,29 @@ class _SourceExploreScreenState extends State<SourceExploreScreen> {
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
-    final insets = MediaQuery.paddingOf(context);
-    final content = Column(
-      children: [
-        // Embedded as the discover root, the source switcher
-        // row sits where the other roots' titles sit
-        // (insets.top+74 content padding + top:4 in _header),
-        // under a top blur band of the shelf's exact height.
-        if (widget.embedded) SizedBox(height: insets.top + 74),
-        _header(),
-        if (_loadingCategories)
-          Expanded(child: _skeleton())
-        else if (_categoriesError != null)
-          Expanded(child: _errorView(_categoriesError!, _init))
-        else ...[
-          _categorySummaryBar(),
-          Expanded(child: _booksArea()),
-        ],
-      ],
-    );
+    // No floating blur bands on discover (user decision): the
+    // header sits at the normal page top (SafeArea + 8dp),
+    // same as pushed pages like highlights / source manage,
+    // embedded root and pushed page alike.
     return Scaffold(
       key: const ValueKey('source-explore-screen'),
       backgroundColor: scheme.surface,
-      body: widget.embedded
-          ? Stack(
-              children: [
-                NotificationListener<ScrollNotification>(
-                  onNotification: _onScrollNotification,
-                  child: content,
-                ),
-                _DiscoverBlurBands(
-                  blurEnabled: widget.blurEnabled,
-                  scrolling: _scrolling,
-                ),
-              ],
-            )
-          : SafeArea(bottom: true, child: content),
+      body: SafeArea(
+        bottom: false,
+        child: Column(
+          children: [
+            _header(),
+            if (_loadingCategories)
+              Expanded(child: _skeleton())
+            else if (_categoriesError != null)
+              Expanded(child: _errorView(_categoriesError!, _init))
+            else ...[
+              _categorySummaryBar(),
+              Expanded(child: _booksArea()),
+            ],
+          ],
+        ),
+      ),
     );
   }
 
@@ -515,7 +468,7 @@ class _SourceExploreScreenState extends State<SourceExploreScreen> {
     // the 48dp mirror spacer equals the login button, so the
     // pill stays exactly screen-centred.
     return Padding(
-      padding: EdgeInsets.fromLTRB(12, widget.embedded ? 4 : 6, 12, 6),
+      padding: const EdgeInsets.fromLTRB(12, 8, 12, 6),
       child: Row(
         children: [
           MoliFloatingButton(
@@ -525,19 +478,19 @@ class _SourceExploreScreenState extends State<SourceExploreScreen> {
             onPressed: widget.onBack ?? () => Navigator.of(context).maybePop(),
           ),
           const SizedBox(width: 6),
-          const SizedBox(width: 48, height: 48),
-          const SizedBox(width: 6),
           Expanded(child: _switcherPill(sources, scheme, semantic)),
           const SizedBox(width: 6),
-          if (widget.source.supportsLogin)
-            MoliFloatingButton(
-              key: const ValueKey('source-explore-login'),
-              tooltip: '登录',
-              icon: Icons.login_rounded,
-              onPressed: () => _openLogin(widget.source),
-            )
-          else
-            const SizedBox(width: 48, height: 48),
+          // Login always shows, like source manage: many
+          // sources declare login only in jsLib/loginCheckJs
+          // (no loginUrl/loginUi), and gating on supportsLogin
+          // hid the button entirely on device. The sheet
+          // explains when a flow can't run yet.
+          MoliFloatingButton(
+            key: const ValueKey('source-explore-login'),
+            tooltip: '登录',
+            icon: Icons.login_rounded,
+            onPressed: () => _openLogin(widget.source),
+          ),
           const SizedBox(width: 6),
           MoliFloatingButton(
             key: const ValueKey('source-explore-search'),
@@ -1437,6 +1390,27 @@ class _CategorySwitchDrawerState extends State<_CategorySwitchDrawer> {
     final categories = widget.categories();
     final selectedValues = widget.selectedValues();
     final normals = categories.where((c) => !c.isSelect).toList();
+    // No select levels in the source file: nothing to filter,
+    // so the drawer is just the flat category tag grid —
+    // tap a tag, drawer closes, list refreshes.
+    if (!categories.any((c) => c.isSelect && c.chars.isNotEmpty)) {
+      return _DrawerShell(
+        title: '切换分类',
+        child: _TagWrap(
+          options: normals.map((c) => c.title).toList(),
+          selected: widget.activeTitle(),
+          optionKey: (title) => ValueKey(
+            'source-explore-cat-${normals.indexWhere((c) => c.title == title)}',
+          ),
+          onPick: (title) async {
+            await widget.onSelectCategory(
+              normals.firstWhere((c) => c.title == title),
+            );
+            if (context.mounted) Navigator.of(context).pop();
+          },
+        ),
+      );
+    }
     final entries = <_SelectorEntry>[];
     var categoryEntryAdded = false;
     for (final category in categories) {
@@ -1453,7 +1427,7 @@ class _CategorySwitchDrawerState extends State<_CategorySwitchDrawer> {
               value: selectedValues[category.title] ?? category.chars.first,
               onTap: () => _toggle(id),
             ),
-            grid: _TagGrid(
+            grid: _TagWrap(
               options: category.chars,
               selected: selectedValues[category.title],
               optionKey: (value) =>
@@ -1476,7 +1450,7 @@ class _CategorySwitchDrawerState extends State<_CategorySwitchDrawer> {
               value: widget.activeTitle() ?? '',
               onTap: () => _toggle(id),
             ),
-            grid: _TagGrid(
+            grid: _TagWrap(
               options: normals.map((c) => c.title).toList(),
               selected: widget.activeTitle(),
               optionKey: (title) => ValueKey(
@@ -1511,30 +1485,55 @@ class _CategorySwitchDrawerState extends State<_CategorySwitchDrawer> {
         children: [
           for (var r = 0; r < rows.length; r++) ...[
             if (r > 0) const SizedBox(height: 8),
-            Row(
-              children: [
-                for (var i = 0; i < rows[r].length; i++) ...[
-                  if (i > 0) const SizedBox(width: 8),
-                  Expanded(flex: rows[r][i].flex, child: rows[r][i].bar),
+            // Bars sit centred with side margins instead of
+            // stretching edge to edge; in-row widths still
+            // follow the source style weights (flex/basis).
+            Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 18),
+              child: Row(
+                children: [
+                  // A part-filled row (e.g. the odd third bar
+                  // at half width) splits its leftover share
+                  // to both sides so the bar stays centred,
+                  // unless it is the only entry.
+                  if (entries.length > 1 &&
+                      rows[r].fold<double>(0, (sum, e) => sum + e.basis) <
+                          0.999)
+                    Expanded(
+                      flex:
+                          (((1 -
+                                          rows[r].fold<double>(
+                                            0,
+                                            (sum, e) => sum + e.basis,
+                                          )) /
+                                      2) *
+                                  100)
+                              .round()
+                              .clamp(1, 10000),
+                      child: const SizedBox.shrink(),
+                    ),
+                  for (var i = 0; i < rows[r].length; i++) ...[
+                    if (i > 0) const SizedBox(width: 8),
+                    Expanded(flex: rows[r][i].flex, child: rows[r][i].bar),
+                  ],
+                  if (entries.length > 1 &&
+                      rows[r].fold<double>(0, (sum, e) => sum + e.basis) <
+                          0.999)
+                    Expanded(
+                      flex:
+                          (((1 -
+                                          rows[r].fold<double>(
+                                            0,
+                                            (sum, e) => sum + e.basis,
+                                          )) /
+                                      2) *
+                                  100)
+                              .round()
+                              .clamp(1, 10000),
+                      child: const SizedBox.shrink(),
+                    ),
                 ],
-                // Keep a part-filled row at its weighted share
-                // (e.g. the odd third bar stays half width),
-                // unless it is the only entry.
-                if (entries.length > 1 &&
-                    rows[r].fold<double>(0, (sum, e) => sum + e.basis) < 0.999)
-                  Expanded(
-                    flex:
-                        ((1 -
-                                    rows[r].fold<double>(
-                                      0,
-                                      (sum, e) => sum + e.basis,
-                                    )) *
-                                100)
-                            .round()
-                            .clamp(1, 10000),
-                    child: const SizedBox.shrink(),
-                  ),
-              ],
+              ),
             ),
             // Expanded tag grid sits right under its bar's row.
             for (final entry in rows[r])
@@ -1591,11 +1590,12 @@ class _DrawerShell extends StatelessWidget {
   }
 }
 
-/// Three-column tag grid in the reference style: rounded soft
-/// blocks, the selected one accent-filled. Tapping a tag picks
-/// it (the caller closes the drawer and refreshes).
-class _TagGrid extends StatelessWidget {
-  const _TagGrid({
+/// Flow-laid tag chips: each tag sizes to its text and
+/// every run is centred (no fixed-column grid). Rounded
+/// soft blocks, the selected one accent-filled. Tapping a
+/// tag picks it (the caller closes/refreshes as needed).
+class _TagWrap extends StatelessWidget {
+  const _TagWrap({
     required this.options,
     required this.selected,
     required this.optionKey,
@@ -1611,102 +1611,62 @@ class _TagGrid extends StatelessWidget {
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
     final semantic = MoliSemanticColors.of(context);
-    return GridView.builder(
-      shrinkWrap: true,
-      physics: const NeverScrollableScrollPhysics(),
-      gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
-        crossAxisCount: 3,
-        mainAxisSpacing: 12,
-        crossAxisSpacing: 12,
-        mainAxisExtent: 52,
-      ),
-      itemCount: options.length,
-      itemBuilder: (context, index) {
-        final value = options[index];
-        final isSelected = value == selected;
-        return Material(
-          color: isSelected
-              ? scheme.primary
-              : semantic.accentSoft.withValues(alpha: 0.55),
-          shape: RoundedRectangleBorder(
-            borderRadius: BorderRadius.circular(14),
-            side: BorderSide(
-              color: isSelected ? scheme.primary : semantic.hairline,
-              width: 0.8,
-            ),
-          ),
-          clipBehavior: Clip.antiAlias,
-          child: InkWell(
-            key: optionKey(value),
-            onTap: () => onPick(value),
-            child: Center(
-              child: Padding(
-                padding: const EdgeInsets.symmetric(horizontal: 6),
-                child: Text(
-                  value,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  textAlign: TextAlign.center,
-                  style: MoliType.sans(
-                    fontSize: 14,
-                    fontWeight: isSelected ? FontWeight.w700 : FontWeight.w600,
-                    color: isSelected ? scheme.onPrimary : scheme.onSurface,
+    return SizedBox(
+      width: double.infinity,
+      child: Wrap(
+        alignment: WrapAlignment.center,
+        spacing: 10,
+        runSpacing: 10,
+        children: [
+          for (final value in options)
+            Builder(
+              builder: (context) {
+                final isSelected = value == selected;
+                return Material(
+                  color: isSelected
+                      ? scheme.primary
+                      : semantic.accentSoft.withValues(alpha: 0.55),
+                  shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(14),
+                    side: BorderSide(
+                      color: isSelected ? scheme.primary : semantic.hairline,
+                      width: 0.8,
+                    ),
                   ),
-                ),
-              ),
+                  clipBehavior: Clip.antiAlias,
+                  child: InkWell(
+                    key: optionKey(value),
+                    onTap: () => onPick(value),
+                    child: ConstrainedBox(
+                      constraints: const BoxConstraints(minHeight: 44),
+                      child: Padding(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 18,
+                          vertical: 11,
+                        ),
+                        child: Text(
+                          value,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          textAlign: TextAlign.center,
+                          style: MoliType.sans(
+                            fontSize: 14,
+                            fontWeight: isSelected
+                                ? FontWeight.w700
+                                : FontWeight.w600,
+                            color: isSelected
+                                ? scheme.onPrimary
+                                : scheme.onSurface,
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                );
+              },
             ),
-          ),
-        );
-      },
-    );
-  }
-}
-
-/// Top/bottom edge blur bands for the embedded discover root,
-/// at the shelf's exact heights (top insets+150, bottom
-/// insets+110); content melts under both, blur suspends while
-/// the book list scrolls. Pushed discovery (embedded: false)
-/// never shows them.
-class _DiscoverBlurBands extends StatelessWidget {
-  const _DiscoverBlurBands({required this.blurEnabled, this.scrolling});
-
-  final bool blurEnabled;
-  final ValueNotifier<bool>? scrolling;
-
-  @override
-  Widget build(BuildContext context) {
-    final scheme = Theme.of(context).colorScheme;
-    final isDark = Theme.of(context).brightness == Brightness.dark;
-    final insets = MediaQuery.paddingOf(context);
-    Widget band({required bool fromTop, required bool scrollingNow}) {
-      return EdgeBlurBand(
-        fromTop: fromTop,
-        tint: scheme.surface,
-        isDark: isDark,
-        blurEnabled: !scrollingNow && blurEnabled,
-      );
-    }
-
-    Widget positioned({required bool fromTop}) {
-      final child = scrolling == null
-          ? band(fromTop: fromTop, scrollingNow: false)
-          : ValueListenableBuilder<bool>(
-              valueListenable: scrolling!,
-              builder: (context, scrollingNow, _) =>
-                  band(fromTop: fromTop, scrollingNow: scrollingNow),
-            );
-      return Positioned(
-        top: fromTop ? 0 : null,
-        bottom: fromTop ? null : 0,
-        left: 0,
-        right: 0,
-        height: fromTop ? insets.top + 150 : insets.bottom + 110,
-        child: child,
-      );
-    }
-
-    return Stack(
-      children: [positioned(fromTop: true), positioned(fromTop: false)],
+        ],
+      ),
     );
   }
 }
@@ -1717,7 +1677,6 @@ class SourceDiscoverRoot extends StatefulWidget {
     this.embedded = true,
     this.initialSourceKey,
     this.onBack,
-    this.blurEnabled = false,
   });
 
   final bool embedded;
@@ -1726,10 +1685,6 @@ class SourceDiscoverRoot extends StatefulWidget {
   /// Embedded-root back action (shell returns to the shelf
   /// tab); pushed discovery pops its route instead.
   final VoidCallback? onBack;
-
-  /// Root-page blur gate from the shell (tab 1 settled, no
-  /// route transition), same contract as stats/settings.
-  final bool blurEnabled;
 
   @override
   State<SourceDiscoverRoot> createState() => _SourceDiscoverRootState();
@@ -1755,74 +1710,67 @@ class _SourceDiscoverRootState extends State<SourceDiscoverRoot> {
           return Scaffold(
             key: const ValueKey('source-discover-empty'),
             backgroundColor: scheme.surface,
-            body: Stack(
-              children: [
-                SafeArea(
-                  bottom: false,
-                  child: Stack(
-                    children: [
-                      if (!widget.embedded)
-                        Positioned(
-                          left: 6,
-                          top: 4,
-                          child: IconButton(
-                            tooltip: '返回',
-                            onPressed: () => Navigator.of(context).pop(),
-                            icon: const Icon(Icons.arrow_back_rounded),
-                          ),
-                        )
-                      else if (widget.onBack != null)
-                        Positioned(
-                          left: 18,
-                          // Inside SafeArea: same row as the
-                          // embedded header (74 + top:4).
-                          top: 74 + 4,
-                          child: MoliFloatingButton(
-                            key: const ValueKey('source-explore-back'),
-                            tooltip: '返回',
-                            icon: Icons.arrow_back_rounded,
-                            onPressed: widget.onBack,
-                          ),
-                        ),
-                      Center(
-                        child: Padding(
-                          padding: const EdgeInsets.fromLTRB(32, 24, 32, 120),
-                          child: Column(
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              Icon(
-                                Icons.travel_explore_rounded,
-                                size: 40,
-                                color: scheme.onSurfaceVariant,
-                              ),
-                              const SizedBox(height: 12),
-                              Text(
-                                '还没有可用的发现书源',
-                                style: MoliType.sans(
-                                  fontSize: 14,
-                                  color: scheme.onSurfaceVariant,
-                                ),
-                              ),
-                              const SizedBox(height: 6),
-                              Text(
-                                '在设置 → 书源管理中导入并开启书源的发现',
-                                textAlign: TextAlign.center,
-                                style: MoliType.sans(
-                                  fontSize: 12.5,
-                                  height: 1.5,
-                                  color: scheme.onSurfaceVariant,
-                                ),
-                              ),
-                            ],
-                          ),
-                        ),
+            body: SafeArea(
+              bottom: false,
+              child: Stack(
+                children: [
+                  if (!widget.embedded)
+                    Positioned(
+                      left: 6,
+                      top: 4,
+                      child: IconButton(
+                        tooltip: '返回',
+                        onPressed: () => Navigator.of(context).pop(),
+                        icon: const Icon(Icons.arrow_back_rounded),
                       ),
-                    ],
+                    )
+                  else if (widget.onBack != null)
+                    Positioned(
+                      left: 12,
+                      // Same row as the normal page header.
+                      top: 8,
+                      child: MoliFloatingButton(
+                        key: const ValueKey('source-explore-back'),
+                        tooltip: '返回',
+                        icon: Icons.arrow_back_rounded,
+                        onPressed: widget.onBack,
+                      ),
+                    ),
+                  Center(
+                    child: Padding(
+                      padding: const EdgeInsets.fromLTRB(32, 24, 32, 120),
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Icon(
+                            Icons.travel_explore_rounded,
+                            size: 40,
+                            color: scheme.onSurfaceVariant,
+                          ),
+                          const SizedBox(height: 12),
+                          Text(
+                            '还没有可用的发现书源',
+                            style: MoliType.sans(
+                              fontSize: 14,
+                              color: scheme.onSurfaceVariant,
+                            ),
+                          ),
+                          const SizedBox(height: 6),
+                          Text(
+                            '在设置 → 书源管理中导入并开启书源的发现',
+                            textAlign: TextAlign.center,
+                            style: MoliType.sans(
+                              fontSize: 12.5,
+                              height: 1.5,
+                              color: scheme.onSurfaceVariant,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
                   ),
-                ),
-                if (widget.embedded)
-                  _DiscoverBlurBands(blurEnabled: widget.blurEnabled),
-              ],
+                ],
+              ),
             ),
           );
         }
@@ -1843,7 +1791,6 @@ class _SourceDiscoverRootState extends State<SourceDiscoverRoot> {
           bottomInset:
               MediaQuery.paddingOf(context).bottom +
               (widget.embedded ? 112 : 28),
-          blurEnabled: widget.blurEnabled,
         );
       },
     );

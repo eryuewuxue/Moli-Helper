@@ -487,17 +487,13 @@ class _LibraryScreenState extends State<LibraryScreen> {
           ),
           _rootPage(
             1,
-            // Same route-transition blur gate as the stats root.
-            ListenableBuilder(
-              listenable: _routeTransitioning,
-              builder: (context, _) => SourceDiscoverRoot(
-                key: const ValueKey('root-discover'),
-                // Root tab has no route to pop: back returns
-                // to the shelf tab.
-                onBack: () => _switchTab(0),
-                blurEnabled:
-                    _tab == 1 && _settledTab == 1 && !_routeTransitioning.value,
-              ),
+            // Discover has no blur bands (user decision), so
+            // no route-transition blur gate here.
+            SourceDiscoverRoot(
+              key: const ValueKey('root-discover'),
+              // Root tab has no route to pop: back returns
+              // to the shelf tab.
+              onBack: () => _switchTab(0),
             ),
           ),
           _rootPage(
