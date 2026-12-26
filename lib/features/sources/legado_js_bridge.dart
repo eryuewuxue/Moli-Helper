@@ -77,16 +77,17 @@ class JsAjaxRequest {
     ]);
   }
 
-  JsAjaxRequest copyWith({String? kind}) => JsAjaxRequest(
-    url: url,
-    method: method,
-    body: body,
-    headers: headers,
-    charset: charset,
-    kind: kind ?? this.kind,
-    timeoutMs: timeoutMs,
-    responseType: responseType,
-  );
+  JsAjaxRequest copyWith({String? kind, Map<String, String>? headers}) =>
+      JsAjaxRequest(
+        url: url,
+        method: method,
+        body: body,
+        headers: headers ?? this.headers,
+        charset: charset,
+        kind: kind ?? this.kind,
+        timeoutMs: timeoutMs,
+        responseType: responseType,
+      );
 
   @override
   String toString() => 'JsAjaxRequest($kind $method $url)';
@@ -257,6 +258,109 @@ typedef JsVerificationHandler = Future<String?> Function(
   JsVerificationRequest request,
 );
 
+/// One `java.startBrowser` / `startBrowserAwait` call from source JS. The app
+/// opens the page in the built-in browser, harvests its cookies into the
+/// source cookie jar, and only then replays the operation.
+class JsBrowserRequest {
+  const JsBrowserRequest({
+    required this.url,
+    this.title = '',
+    this.awaitResult = true,
+  });
+  final String url;
+  final String title;
+  final bool awaitResult;
+
+  String get cacheKey =>
+      'browser\n${awaitResult ? 'await' : 'open'}\n$url\n$title';
+
+  @override
+  String toString() => 'JsBrowserRequest($url)';
+}
+
+/// Control-flow signal: JS opened the source browser page and needs the
+/// operation replayed after the user finishes (cookies harvested).
+class NeedJsBrowser implements Exception {
+  NeedJsBrowser(this.request);
+  final JsBrowserRequest request;
+  @override
+  String toString() => 'NeedJsBrowser($request)';
+}
+
+class JsBrowserResult {
+  const JsBrowserResult({
+    required this.url,
+    this.body = '',
+    this.statusCode = 200,
+    this.reasonPhrase = 'OK',
+  });
+
+  final String url;
+  final String body;
+  final int statusCode;
+  final String reasonPhrase;
+
+  Map<String, dynamic> toJson() => <String, dynamic>{
+    'url': url,
+    'body': body,
+    'code': statusCode,
+    'statusCode': statusCode,
+    'message': reasonPhrase,
+    'headers': const <String, String>{},
+    'headerValues': const <String, List<String>>{},
+    'callTime': 0,
+  };
+}
+
+typedef JsBrowserHandler = Future<JsBrowserResult?> Function(
+  JsBrowserRequest request,
+);
+
+/// Browser results for one operation, occurrence-keyed like
+/// [JsAjaxCache] so a replay after another ajax call reuses the
+/// already-completed browser page instead of reopening it.
+class JsBrowserCache {
+  final Map<String, String> _results = <String, String>{};
+  final Map<String, String> _errors = <String, String>{};
+  final Map<String, int> _occurrences = <String, int>{};
+
+  void clear() {
+    _results.clear();
+    _errors.clear();
+    _occurrences.clear();
+  }
+
+  void beginRun() => _occurrences.clear();
+
+  String _nextKey(JsBrowserRequest request) {
+    final base = request.cacheKey;
+    final occ = _occurrences[base] ?? 0;
+    _occurrences[base] = occ + 1;
+    return '$base#$occ';
+  }
+
+  String lookup(JsBrowserRequest request) {
+    final key = _nextKey(request);
+    final error = _errors[key];
+    if (error != null) throw JsAjaxFetchException(error);
+    final result = _results[key];
+    if (result == null) throw NeedJsBrowser(request);
+    return result;
+  }
+
+  void store(JsBrowserRequest request, JsBrowserResult result) {
+    final base = request.cacheKey;
+    final occ = (_occurrences[base] ?? 1) - 1;
+    _results['$base#${occ < 0 ? 0 : occ}'] = jsonEncode(result.toJson());
+  }
+
+  void storeError(JsBrowserRequest request, String message) {
+    final base = request.cacheKey;
+    final occ = (_occurrences[base] ?? 1) - 1;
+    _errors['$base#${occ < 0 ? 0 : occ}'] = message;
+  }
+}
+
 /// Captcha answers for one operation, occurrence-keyed like
 /// [JsAjaxCache] so replays reproduce the same sequence and a
 /// rule asking twice (fresh image each time) prompts twice.
@@ -318,14 +422,46 @@ Future<T> runWithAjaxReplay<T>(
   String Function()? limitMessage,
   JsVerificationCache? verificationCache,
   JsVerificationHandler? verificationHandler,
+  JsBrowserCache? browserCache,
+  JsBrowserHandler? browserHandler,
 }) async {
   var fetches = 0;
   var effectiveDeadline = deadline;
   while (true) {
     cache.beginRun();
     verificationCache?.beginRun();
+    browserCache?.beginRun();
     try {
       return await action();
+    } on NeedJsBrowser catch (need) {
+      final bCache = browserCache;
+      final handler = browserHandler;
+      if (bCache == null || handler == null) {
+        throw StateError('当前环境无法打开内置浏览器页面');
+      }
+      fetches++;
+      if (fetches > maxFetches) {
+        throw StateError(limitMessage?.call() ?? '书源 JS 请求次数过多或操作超时');
+      }
+      final watch = Stopwatch()..start();
+      JsBrowserResult? result;
+      Object? failure;
+      try {
+        result = await handler(need.request);
+      } catch (e) {
+        failure = e;
+      }
+      watch.stop();
+      if (effectiveDeadline != null) {
+        effectiveDeadline = effectiveDeadline.add(watch.elapsed);
+      }
+      if (failure != null) {
+        bCache.storeError(need.request, _fetchErrorMessage(failure));
+      } else if (result == null) {
+        bCache.storeError(need.request, '未能打开内置浏览器页面');
+      } else {
+        bCache.store(need.request, result);
+      }
     } on NeedJsVerification catch (need) {
       // Captcha prompt: user think-time must not eat the
       // operation wall-clock budget, so the deadline slides by
@@ -407,6 +543,36 @@ Future<T> runWithAjaxReplay<T>(
           // loginCheckJs replays its captcha sequence from the
           // cached answers instead of prompting again.
           vCache.beginRun();
+          fetches--;
+        } on NeedJsBrowser catch (inner) {
+          // loginCheckJs opened the source's login page; show it, then
+          // retry the outer fetch with cookies harvested.
+          final bCache = browserCache;
+          final handler = browserHandler;
+          if (bCache == null || handler == null) {
+            cache.storeError(current.request, '当前环境无法打开内置浏览器页面');
+            break;
+          }
+          final watch = Stopwatch()..start();
+          JsBrowserResult? result;
+          Object? failure;
+          try {
+            result = await handler(inner.request);
+          } catch (e) {
+            failure = e;
+          }
+          watch.stop();
+          if (effectiveDeadline != null) {
+            effectiveDeadline = effectiveDeadline.add(watch.elapsed);
+          }
+          if (failure != null) {
+            bCache.storeError(inner.request, _fetchErrorMessage(failure));
+          } else if (result == null) {
+            bCache.storeError(inner.request, '未能打开内置浏览器页面');
+          } else {
+            bCache.store(inner.request, result);
+          }
+          bCache.beginRun();
           fetches--;
         } on NeedJsAjax catch (inner) {
           // The fetch itself ran JS (loginCheckJs) that needs
@@ -667,6 +833,7 @@ JsAjaxRequest parseJsAjaxRequest({
 // start with U+0000: use the STX/ETX control-character framing instead.
 const String jsAjaxPendingMarker = '\u0001MOLI_AJAX_PENDING\u0001';
 const String jsAjaxErrorMarker = '\u0001MOLI_AJAX_ERROR\u0001';
+const String jsBrowserPendingMarker = '\u0001MOLI_BROWSER_PENDING\u0001';
 
 /// Maps a loginCheckJs return value to a replacement response, or
 /// null to keep the original. Legado expects a StrResponse-like

@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter/material.dart';
@@ -110,9 +111,20 @@ class _SourceLoginSheetState extends State<SourceLoginSheet> {
     return const {};
   }
 
+  Timer? _inputActionTimer;
+
+  /// `java.reLoginView()`/`java.reUiView()`/`java.upLoginData()` calls reported
+  /// by the engine while a login action ran. They are applied once the action
+  /// finishes, mirroring Legado's `reUiView`/`handleUpUiData` callbacks.
+  bool _reLoginViewPending = false;
+  bool _reLoginViewDelta = false;
+  bool _upLoginDataPending = false;
+
   /// Create/reconcile controllers without clearing text that the user has
   /// already entered (important when a dynamic panel reloads its rows).
-  void _syncRows() {
+  /// [refreshValues] re-reads saved loginInfo after an action
+  /// (`java.upLoginData` / `source.putLoginInfo`) so the panel mirrors it.
+  void _syncRows({bool refreshValues = false}) {
     final inputs = _panel.inputs;
     final wanted = {for (final row in inputs) row.id};
     final removed = _controllers.keys
@@ -123,21 +135,30 @@ class _SourceLoginSheetState extends State<SourceLoginSheet> {
     }
     final saved = _savedInfo();
     for (final row in inputs) {
-      _controllers.putIfAbsent(
-        row.id,
-        () => TextEditingController(text: saved[row.name] ?? row.initialValue),
-      );
+      final savedText = saved[row.name] ?? row.initialValue;
+      final existing = _controllers[row.id];
+      if (existing == null) {
+        _controllers[row.id] = TextEditingController(text: savedText);
+      } else if (refreshValues && existing.text != savedText) {
+        existing.text = savedText;
+      }
       _obscured.putIfAbsent(row.id, () => row.obscure);
     }
     for (final row in _panel.fields.where((r) => r.isSelect || r.isToggle)) {
       final values = row.isSelect
           ? row.options.map((o) => o.value).toList(growable: false)
           : row.charValues;
-      if (values.isEmpty) {
-        _selected.putIfAbsent(row.id, () => saved[row.name] ?? '');
-      } else if (!_selected.containsKey(row.id)) {
+      if (refreshValues) {
         // Saved loginInfo always wins. For a fresh form the row default wins,
         // then the first entry of Legado's chars list.
+        _selected[row.id] = resolveSourceLoginValue(
+          values: values,
+          saved: saved[row.name],
+          defaultValue: row.initialValue,
+        );
+      } else if (values.isEmpty) {
+        _selected.putIfAbsent(row.id, () => saved[row.name] ?? '');
+      } else if (!_selected.containsKey(row.id)) {
         _selected[row.id] = resolveSourceLoginValue(
           values: values,
           saved: saved[row.name],
@@ -149,6 +170,7 @@ class _SourceLoginSheetState extends State<SourceLoginSheet> {
 
   @override
   void dispose() {
+    _inputActionTimer?.cancel();
     for (final controller in _controllers.values) {
       controller.dispose();
     }
@@ -184,7 +206,7 @@ class _SourceLoginSheetState extends State<SourceLoginSheet> {
       () => service
           .engineFor(widget.source)
           .evaluate(
-            '@js: ($script)',
+            '@js: $script',
             extra: {
               'loginInfo': saved,
               'book': null,
@@ -195,7 +217,7 @@ class _SourceLoginSheetState extends State<SourceLoginSheet> {
     );
   }
 
-  Future<void> _loadDynamicPanel() async {
+  Future<void> _loadDynamicPanel({bool refreshValues = false}) async {
     if (!mounted) return;
     final saved = _savedInfo();
     try {
@@ -206,10 +228,17 @@ class _SourceLoginSheetState extends State<SourceLoginSheet> {
         throw const FormatException('动态 loginUi 没有返回任何可渲染字段');
       }
       setState(() {
-        _panel = next;
-        _syncRows();
+        // Keep the dynamic expression: reLoginView()/refreshExplore() must
+        // still know this panel is re-evaluated rather than static.
+        _panel = SourceLoginPanel(
+          rows: next.rows,
+          submitLabel: next.submitLabel,
+          dynamicExpression: _panel.dynamicExpression,
+        );
+        _syncRows(refreshValues: refreshValues);
         _loadingPanel = false;
         _dynamicFailed = false;
+        _statusIsError = false;
       });
     } catch (error) {
       if (!mounted) return;
@@ -222,6 +251,23 @@ class _SourceLoginSheetState extends State<SourceLoginSheet> {
     }
   }
 
+  Future<void> _applyPendingUiHooks() async {
+    final reload = _reLoginViewPending;
+    final delta = _reLoginViewDelta;
+    final refresh = _upLoginDataPending;
+    _reLoginViewPending = false;
+    _reLoginViewDelta = false;
+    _upLoginDataPending = false;
+    if (!mounted || (!reload && !refresh)) return;
+    if (reload && _panel.isDynamic) {
+      await _loadDynamicPanel(refreshValues: refresh || !delta);
+      return;
+    }
+    if (refresh || reload) {
+      setState(() => _syncRows(refreshValues: true));
+    }
+  }
+
   Future<List<String>> _runAction(
     String action,
     Map<String, String> values,
@@ -231,22 +277,64 @@ class _SourceLoginSheetState extends State<SourceLoginSheet> {
     final service = SourceService.instanceFor(
       context.read<LibraryController>().repository,
     );
+    final engine = service.engineFor(widget.source);
     // Binding through the engine keeps the action values scoped to this
     // evaluation. `throwOnError` distinguishes a thrown JS error (or an
     // undefined login()) from a successful call that merely printed a toast.
-    return service
-        .engineFor(widget.source)
-        .runLoginAction(
-          action,
-          loginInfo: values,
-          throwOnError: true,
-          bindings: <String, dynamic>{
-            'result': values,
-            'book': null,
-            'chapter': null,
-            'isLongClick': false,
-          },
-        );
+    final toasts = await engine.runLoginAction(
+      action,
+      loginInfo: values,
+      throwOnError: true,
+      bindings: <String, dynamic>{
+        'result': values,
+        'book': null,
+        'chapter': null,
+        'isLongClick': false,
+      },
+    );
+    if (engine.js.reLoginViewRequested) {
+      _reLoginViewPending = true;
+      _reLoginViewDelta = engine.js.reLoginViewDelta;
+    }
+    if (engine.js.upLoginDataRequested) _upLoginDataPending = true;
+    return toasts;
+  }
+
+  /// Runs a row's inline `action` (text field debounce, select change, toggle
+  /// tap) the Legado way: save the form first so `result`/`loginInfo` and
+  /// `source.getLoginInfo()` are current, execute, then apply UI callbacks.
+  Future<void> _runRowAction(SourceLoginRow row) async {
+    final action = row.action.trim();
+    if (action.isEmpty || _busy) return;
+    _inputActionTimer?.cancel();
+    final values = _formValues();
+    await _saveInfo(values);
+    if (!mounted) return;
+    if (_isAbsoluteHttpUrl(action)) {
+      await _openAbsoluteAction(row);
+      return;
+    }
+    setState(() {
+      _busy = true;
+      _status = null;
+      _statusIsError = false;
+    });
+    try {
+      final toasts = await _runAction(action, values);
+      if (!mounted) return;
+      setState(() {
+        _busy = false;
+        if (toasts.isNotEmpty) _status = toasts.last;
+      });
+    } catch (error) {
+      if (!mounted) return;
+      setState(() {
+        _busy = false;
+        _status = '执行失败：$error';
+        _statusIsError = true;
+      });
+    }
+    await _applyPendingUiHooks();
   }
 
   bool _isAbsoluteHttpUrl(String value) {
@@ -274,6 +362,7 @@ class _SourceLoginSheetState extends State<SourceLoginSheet> {
   Future<void> _pressButton(SourceLoginRow button) async {
     if (_busy || button.action.trim().isEmpty) return;
     FocusScope.of(context).unfocus();
+    _inputActionTimer?.cancel();
     setState(() {
       _busy = true;
       _status = null;
@@ -298,6 +387,7 @@ class _SourceLoginSheetState extends State<SourceLoginSheet> {
         _status = toasts.isEmpty ? '已执行「${button.label}」' : toasts.last;
         _statusIsError = false;
       });
+      await _applyPendingUiHooks();
     } catch (error) {
       if (!mounted) return;
       setState(() {
@@ -331,6 +421,7 @@ class _SourceLoginSheetState extends State<SourceLoginSheet> {
 
   Future<void> _confirm() async {
     if (_busy) return;
+    _inputActionTimer?.cancel();
     final source = widget.source;
     final webLogin = source.loginUrlIsWebPage;
     // A loginUrl page is always handled by the login WebView. Legado does
@@ -402,6 +493,13 @@ class _SourceLoginSheetState extends State<SourceLoginSheet> {
       textInputAction: TextInputAction.next,
       onChanged: (_) {
         if (_status != null) setState(() => _status = null);
+        // Legado runs a text row's action 600ms after the last edit.
+        if (row.action.trim().isEmpty) return;
+        _inputActionTimer?.cancel();
+        _inputActionTimer = Timer(const Duration(milliseconds: 600), () {
+          if (!mounted) return;
+          _runRowAction(row);
+        });
       },
       decoration: InputDecoration(
         labelText: row.label,
@@ -455,6 +553,8 @@ class _SourceLoginSheetState extends State<SourceLoginSheet> {
           : (value) {
               if (value == null) return;
               setState(() => _selected[row.id] = value);
+              // Legado runs a select row's action immediately on selection.
+              if (row.action.trim().isNotEmpty) _runRowAction(row);
             },
       decoration: InputDecoration(
         labelText: row.label,
@@ -481,12 +581,16 @@ class _SourceLoginSheetState extends State<SourceLoginSheet> {
           borderRadius: BorderRadius.circular(16),
           onTap: _busy || values.isEmpty
               ? null
-              : () => setState(() {
-                  _selected[row.id] = nextSourceLoginValue(
-                    values: values,
-                    current: current,
-                  );
-                }),
+              : () {
+                  setState(() {
+                    _selected[row.id] = nextSourceLoginValue(
+                      values: values,
+                      current: current,
+                    );
+                  });
+                  // Legado toggles the value and then runs the row action.
+                  if (row.action.trim().isNotEmpty) _runRowAction(row);
+                },
           child: Padding(
             padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 11),
             child: Row(

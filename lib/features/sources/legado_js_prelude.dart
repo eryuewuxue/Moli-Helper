@@ -430,8 +430,9 @@ Packages.javax.crypto = { Cipher: __moliCipher };
 Packages.javax.crypto.__classes = { Cipher: __moliCipher };
 Packages.java.io = { ByteArrayOutputStream: __moliByteArrayOutputStream };
 Packages.java.io.__classes = { ByteArrayOutputStream: __moliByteArrayOutputStream };
-Packages.java.util = { Arrays: __moliArrays };
-Packages.java.util.__classes = { Arrays: __moliArrays };
+function __moliHashMap(init) { return __moliMap(init); }
+Packages.java.util = { Arrays: __moliArrays, HashMap: __moliHashMap };
+Packages.java.util.__classes = { Arrays: __moliArrays, HashMap: __moliHashMap };
 Packages.android.util = Packages.android.util;
 Packages.android.util.Base64 = {
   decode: function (s) { return __moliB64Decode(s); },
@@ -464,8 +465,164 @@ java.io.ByteArrayOutputStream = __moliByteArrayOutputStream;
 java.util.Arrays = __moliArrays;
 java.log = function () { try { console.log.apply(console, arguments); } catch (e) {} };
 java.getString = function (path) { return __moliJsonPath(globalThis.result, String(path)); };
-java.refreshExplore = function () { globalThis.__moliRefreshExplore = true; };
+java.refreshExplore = function () {
+  globalThis.__moliRefreshExplore = true;
+  try { if (typeof java.reLoginView === 'function') java.reLoginView(); } catch (e) {}
+};
 java.getVariable = function (k) { return __hostGetVariable(); };
+
+// Java Map-like facade (InfoMap / loginInfo / result / getHeaderMap).
+// Entries stay enumerable own properties (JSON/for..in/Object.keys keep
+// working); Map methods are non-enumerable so they never pollute payloads.
+function __moliMap(initial, onSet, onRemove) {
+  var map = {};
+  if (initial && typeof initial === 'object') {
+    for (var k in initial) {
+      if (Object.prototype.hasOwnProperty.call(initial, k)) map[k] = initial[k];
+    }
+  }
+  __moliHide(map, 'get', function (k) {
+    if (arguments.length === 0 || k === undefined) return map;
+    var key = String(k);
+    return Object.prototype.hasOwnProperty.call(map, key) ? map[key] : null;
+  });
+  __moliHide(map, 'put', function (k, v) {
+    var key = String(k);
+    var val = v === undefined || v === null ? '' : String(v);
+    map[key] = val;
+    if (onSet) { try { onSet(key, val); } catch (e) {} }
+    return val;
+  });
+  __moliHide(map, 'remove', function (k) {
+    var key = String(k);
+    var old = Object.prototype.hasOwnProperty.call(map, key) ? map[key] : null;
+    delete map[key];
+    if (onRemove) { try { onRemove(key); } catch (e) {} }
+    return old;
+  });
+  __moliHide(map, 'containsKey', function (k) {
+    return Object.prototype.hasOwnProperty.call(map, String(k));
+  });
+  __moliHide(map, 'containsValue', function (v) {
+    for (var key in map) {
+      if (Object.prototype.hasOwnProperty.call(map, key) && String(map[key]) === String(v)) return true;
+    }
+    return false;
+  });
+  __moliHide(map, 'putAll', function (other) {
+    if (!other || typeof other !== 'object') return;
+    for (var key in other) {
+      if (Object.prototype.hasOwnProperty.call(other, key) && typeof other[key] !== 'function') {
+        map[key] = other[key];
+        if (onSet) { try { onSet(key, String(other[key])); } catch (e) {} }
+      }
+    }
+  });
+  __moliHide(map, 'clear', function () {
+    for (var key in map) {
+      if (Object.prototype.hasOwnProperty.call(map, key)) delete map[key];
+    }
+  });
+  __moliHide(map, 'isEmpty', function () { return Object.keys(map).length === 0; });
+  __moliHide(map, 'size', function () { return Object.keys(map).length; });
+  __moliHide(map, 'keySet', function () { return Object.keys(map); });
+  __moliHide(map, 'values', function () {
+    var out = [];
+    var keys = Object.keys(map);
+    for (var i = 0; i < keys.length; i++) out.push(map[keys[i]]);
+    return out;
+  });
+  __moliHide(map, 'entrySet', function () {
+    var keys = Object.keys(map);
+    var out = [];
+    for (var i = 0; i < keys.length; i++) {
+      (function (key, val) {
+        out.push({
+          key: key, value: val,
+          getKey: function () { return key; },
+          getValue: function () { return val; }
+        });
+      })(keys[i], map[keys[i]]);
+    }
+    return out;
+  });
+  __moliHide(map, 'toString', function () { return JSON.stringify(map); });
+  __moliHide(map, 'toJSON', function () {
+    var out = {};
+    for (var key in map) {
+      if (Object.prototype.hasOwnProperty.call(map, key)) out[key] = map[key];
+    }
+    return out;
+  });
+  return map;
+}
+
+function __moliHexToBytes(hex) {
+  var s = String(hex === undefined || hex === null ? '' : hex).replace(/[^0-9a-fA-F]/g, '');
+  if (s.length % 2 === 1) s = '0' + s;
+  var out = [];
+  for (var i = 0; i + 1 < s.length; i += 2) out.push(parseInt(s.substr(i, 2), 16));
+  return out;
+}
+
+java.androidId = function () {
+  try { return String(__hostAndroidId()); } catch (e) { return ''; }
+};
+java.randomUUID = function () {
+  var hex = '0123456789abcdef';
+  var out = '';
+  for (var i = 0; i < 36; i++) {
+    if (i === 8 || i === 13 || i === 18 || i === 23) out += '-';
+    else if (i === 14) out += '4';
+    else if (i === 19) out += hex.charAt(8 + Math.floor(Math.random() * 4));
+    else out += hex.charAt(Math.floor(Math.random() * 16));
+  }
+  return out;
+};
+java.strToBytes = function (s, enc) {
+  var text = s === undefined || s === null ? '' : String(s);
+  var norm = String(enc || 'UTF-8').toUpperCase();
+  if (norm.indexOf('8859') >= 0 || norm === 'LATIN1' || norm === 'ASCII') {
+    var out = [];
+    for (var i = 0; i < text.length; i++) out.push(text.charCodeAt(i) & 255);
+    return out;
+  }
+  return __moliUtf8Encode(text);
+};
+java.bytesToStr = function (bytes, enc) {
+  return __moliDecodeBytes(bytes || [], enc);
+};
+java.base64Encode = function (s, flags) {
+  if (s === undefined || s === null) return null;
+  return __moliB64Encode(__moliUtf8Encode(String(s)));
+};
+java.base64Decode = function (s, charset) {
+  if (s === undefined || s === null) return '';
+  return __moliDecodeBytes(__moliB64Decode(String(s)), charset);
+};
+java.base64DecodeToByteArray = function (s, flags) {
+  if (s === undefined || s === null) return null;
+  return __moliB64Decode(String(s));
+};
+java.hexDecodeToByteArray = function (hex) { return __moliHexToBytes(hex); };
+java.hexDecodeToString = function (hex) {
+  if (hex === undefined || hex === null) return null;
+  return __moliDecodeBytes(__moliHexToBytes(hex), 'UTF-8');
+};
+java.hexEncodeToString = function (text) {
+  if (text === undefined || text === null) return null;
+  return __moliBytesToHex(__moliUtf8Encode(String(text)));
+};
+java.md5Encode = function (s) {
+  try {
+    var hex = __moliBytesToHex(__moliUtf8Encode(String(s === undefined || s === null ? '' : s)));
+    return String(__hostMd5Hex(hex));
+  } catch (e) { return ''; }
+};
+java.md5Encode16 = function (s) {
+  var h = java.md5Encode(s);
+  return h.length >= 24 ? h.substring(8, 24) : h;
+};
 
 // --- JS HTTP (java.ajax family) via the Dart replay bridge.
 // A pending request returns a sentinel here; Dart discards this evaluation,
@@ -837,6 +994,19 @@ java.getCookie = function (url) { return __hostCookieGet(String(url || '')); };
 
 var cookie = {
   getCookie: function (url) { return __hostCookieGet(String(url || '')); },
+  getKey: function (url, key) {
+    var raw = String(__hostCookieGet(String(url || '')) || '');
+    var want = String(key === undefined || key === null ? '' : key).trim();
+    if (!raw || !want) return '';
+    var parts = raw.split(';');
+    for (var i = 0; i < parts.length; i++) {
+      var piece = parts[i];
+      var eq = piece.indexOf('=');
+      if (eq < 0) continue;
+      if (piece.substring(0, eq).trim() === want) return piece.substring(eq + 1).trim();
+    }
+    return '';
+  },
   setCookie: function (url, value) {
     __hostCookieSet(String(url || ''), String(value || ''));
   },
@@ -845,6 +1015,74 @@ var cookie = {
 
 java.toast = function (msg) { __hostToast(String(msg === undefined || msg === null ? '' : msg)); };
 java.longToast = java.toast;
+java.open = function () {};
+java.reLoginView = function (deltaUp) {
+  globalThis.__moliReLoginView = true;
+  globalThis.__moliReLoginDelta = !!deltaUp;
+};
+// Legado exposes the same callback under both names (reLoginView / reUiView).
+java.reUiView = java.reLoginView;
+java.upLoginData = function (data) {
+  try {
+    var plain = {};
+    if (data && typeof data === 'object') {
+      if (typeof data.toJSON === 'function') plain = data.toJSON();
+      else {
+        for (var k in data) {
+          if (Object.prototype.hasOwnProperty.call(data, k) && typeof data[k] !== 'function') plain[k] = data[k];
+        }
+      }
+    } else if (data !== undefined && data !== null) {
+      // Legacy sources pass a Java Map facade (enumerable own props) whose
+      // values may live behind get()/entries; fall back to those.
+      if (typeof data.get === 'function' && typeof data.keySet === 'function') {
+        var ks = data.keySet();
+        for (var i = 0; i < ks.length; i++) plain[String(ks[i])] = data.get(ks[i]);
+      }
+    }
+    var existing = {};
+    try { existing = JSON.parse(source.getLoginInfo() || '{}') || {}; } catch (e0) { existing = {}; }
+    for (var key in plain) {
+      if (Object.prototype.hasOwnProperty.call(plain, key)) existing[key] = plain[key];
+    }
+    source.putLoginInfo(JSON.stringify(existing));
+  } catch (e) {}
+  globalThis.__moliUpLoginData = true;
+};
+java.getHeaderMap = function () {
+  var raw = {};
+  try { raw = JSON.parse(String(__hostGetHeaderMap() || '{}')) || {}; } catch (e) { raw = {}; }
+  return __moliMap(raw, function (name, value) {
+    try { __hostSetHeader(String(name), String(value)); } catch (e) {}
+  });
+};
+var __moliBrowserPending = '\u0001MOLI_BROWSER_PENDING\u0001';
+java.startBrowser = function (url, title) {
+  var raw = __hostStartBrowser(JSON.stringify({
+    url: url === undefined || url === null ? '' : String(url),
+    title: title === undefined || title === null ? '' : String(title),
+    awaitResult: false
+  }));
+  if (typeof raw === 'string' && raw.indexOf(__moliAjaxError) === 0) {
+    throw new Error(__moliErrorText(raw));
+  }
+  return true;
+};
+java.startBrowserAwait = function (url, title) {
+  var raw = __hostStartBrowser(JSON.stringify({
+    url: url === undefined || url === null ? '' : String(url),
+    title: title === undefined || title === null ? '' : String(title),
+    awaitResult: true
+  }));
+  if (raw === __moliBrowserPending) return __moliSyntheticErrorResponse(url, '');
+  if (typeof raw === 'string' && raw.indexOf(__moliAjaxError) === 0) {
+    return __moliSyntheticErrorResponse(url, __moliErrorText(raw));
+  }
+  var r = {};
+  try { r = JSON.parse(raw); } catch (e) {}
+  if (r && r.__moliPending) return __moliStrResponse(r);
+  return __moliStrResponse(r);
+};
 java.getVerificationCode = function (imageUrl) {
   var r = __hostVerificationCode(
     imageUrl === undefined || imageUrl === null ? '' : String(imageUrl));
@@ -856,8 +1094,20 @@ java.getVerificationCode = function (imageUrl) {
 
 var source = {
   key: (typeof __moliSourceKey !== 'undefined' ? __moliSourceKey : ''),
+  getKey: function () { return (typeof __moliSourceKey !== 'undefined' ? __moliSourceKey : ''); },
+  get: function (k) {
+    try { return String(__hostSourceGet(String(k === undefined || k === null ? '' : k)) || ''); } catch (e) { return ''; }
+  },
+  put: function (k, v) {
+    var key = String(k === undefined || k === null ? '' : k);
+    var val = v === undefined || v === null ? '' : String(v);
+    try { __hostSourcePut(key, val); } catch (e) {}
+    return val;
+  },
   getVariable: function () { return __hostGetVariable(); },
   setVariable: function (v) { __hostSetVariable(v === undefined || v === null ? '' : String(v)); },
+  putVariable: function (v) { __hostSetVariable(v === undefined || v === null ? '' : String(v)); },
+  refreshExplore: function () { globalThis.__moliRefreshExplore = true; },
   getLoginInfo: function () { return __hostGetLoginInfo() || ''; },
   putLoginInfo: function (info) {
     __hostPutLoginInfo(typeof info === 'string' ? info : JSON.stringify(info || {}));

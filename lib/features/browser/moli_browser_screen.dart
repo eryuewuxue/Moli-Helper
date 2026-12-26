@@ -208,11 +208,12 @@ class _MoliBrowserScreenState extends State<MoliBrowserScreen> {
     final uri = Uri.tryParse(url);
     if (uri == null) return;
     try {
-      var cookies = await WebViewCookies.getCookies(url);
+      var cookies = await WebViewCookies.getCookies(url)
+          .timeout(const Duration(milliseconds: 900), onTimeout: () => null);
       if (cookies == null || cookies.trim().isEmpty) {
-        final raw = await _controller?.runJavaScriptReturningResult(
-          'document.cookie',
-        );
+        final raw = await _controller
+            ?.runJavaScriptReturningResult('document.cookie')
+            .timeout(const Duration(milliseconds: 900), onTimeout: () => '');
         cookies = raw?.toString().replaceAll('"', '');
       }
       if (cookies != null && cookies.trim().isNotEmpty) {
@@ -223,12 +224,19 @@ class _MoliBrowserScreenState extends State<MoliBrowserScreen> {
 
   Future<void> _harvestVisitedCookies() async {
     if (!widget.harvestCookies) return;
-    final urls = <String>{..._visitedUrls};
-    final current = await _controller?.currentUrl();
-    if (current != null && current.isNotEmpty) urls.add(current);
-    for (final url in urls) {
-      await _harvestCookies(url);
-    }
+    try {
+      final urls = <String>{..._visitedUrls};
+      try {
+        final current = await _controller?.currentUrl().timeout(
+          const Duration(milliseconds: 900),
+          onTimeout: () => '',
+        );
+        if (current != null && current.isNotEmpty) urls.add(current);
+      } catch (_) {}
+      for (final url in urls) {
+        await _harvestCookies(url);
+      }
+    } catch (_) {}
   }
 
   Future<void> _close({bool confirmed = false}) async {
@@ -236,7 +244,12 @@ class _MoliBrowserScreenState extends State<MoliBrowserScreen> {
     _closing = true;
     // Final harvest before leaving: login may have completed
     // without another page-finished event (SPA form submit).
-    await _harvestVisitedCookies();
+    // Bound the native WebView reads: a stale platform channel
+    // must never keep the close button from popping (the source
+    // operation waiting on this route would stay frozen).
+    try {
+      await _harvestVisitedCookies().timeout(const Duration(seconds: 3));
+    } catch (_) {}
     if (!mounted) return;
     Navigator.of(context).pop(confirmed);
   }

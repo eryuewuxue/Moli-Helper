@@ -275,6 +275,56 @@ void main() {
   });
 
   testWidgets(
+    'online read opens preview reader without joining shelf; shelf sits above read',
+    (tester) async {
+      var addCalls = 0;
+      await pumpOnline(
+        tester,
+        loadInfo: (s, url) async => const SourceBookInfo(
+          bookUrl: '/book/1',
+          tocUrl: '/toc/1',
+          name: '在线预览书',
+          author: '预览作者',
+        ),
+        onAddToShelf: (s, item) async {
+          addCalls++;
+          return 'unexpected';
+        },
+      );
+      await tester.pump(const Duration(milliseconds: 50));
+
+      final tocRect = tester.getRect(
+        find.byKey(const ValueKey('detail-toc-button')),
+      );
+      final shelfRect = tester.getRect(
+        find.byKey(const ValueKey('detail-shelf-button')),
+      );
+      final readRect = tester.getRect(
+        find.byKey(const ValueKey('detail-read-button')),
+      );
+      // The shelf toggle is stacked directly above the read capsule, both in
+      // the right column next to the same 目录 capsule local books use.
+      expect(shelfRect.bottom, lessThan(readRect.top));
+      expect(shelfRect.left, moreOrLessEquals(readRect.left, epsilon: 0.5));
+      expect(shelfRect.width, moreOrLessEquals(readRect.width, epsilon: 0.5));
+      expect(shelfRect.left, greaterThan(tocRect.right));
+      expect(readRect.left, greaterThan(tocRect.right));
+      expect(tocRect.bottom, moreOrLessEquals(readRect.bottom, epsilon: 0.5));
+
+      await tester.tap(find.byKey(const ValueKey('detail-read-button')));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 50));
+      expect(find.byType(ReaderScreen), findsOneWidget);
+      expect(addCalls, 0);
+      expect(controller.allItems, isEmpty);
+      expect(tester.takeException(), isNull);
+
+      // Flush the preview reader's bootstrap timers/network failure.
+      await tester.pump(const Duration(milliseconds: 900));
+    },
+  );
+
+  testWidgets(
     'online shelf capsule adds without opening and removes in place',
     (tester) async {
       var addCalls = 0;

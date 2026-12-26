@@ -247,11 +247,13 @@ class _SourceExploreScreenState extends State<SourceExploreScreen> {
   }
 
   List<SourceCategory> get _normalCategories =>
-      _categories.where((c) => !c.isSelect).toList();
+      _categories.where((c) => !c.isSelect && !c.isButton).toList();
 
   SourceCategory? _pickActive(List<SourceCategory> categories) {
     final previous = _active?.title;
-    final normals = categories.where((c) => !c.isSelect).toList();
+    final normals = categories
+        .where((c) => !c.isSelect && !c.isButton)
+        .toList();
     if (previous != null) {
       for (final c in normals) {
         if (c.title == previous) return c;
@@ -267,7 +269,9 @@ class _SourceExploreScreenState extends State<SourceExploreScreen> {
   /// default, else the first option. Levels the source dropped
   /// are forgotten.
   void _syncSelectedValues(List<SourceCategory> categories) {
-    final channels = categories.where((c) => c.isSelect).toList();
+    final channels = categories
+        .where((c) => c.isSelect && c.chars.isNotEmpty)
+        .toList();
     final keep = <String>{};
     for (final channel in channels) {
       if (channel.chars.isEmpty) continue;
@@ -1533,6 +1537,52 @@ class _DropdownBar extends StatelessWidget {
   }
 }
 
+/// Tappable cell for a source explore `type: button` entry: runs the
+/// entry's `action` script (e.g. 立即刷新发现 / group caption toasts).
+class _ExploreActionBar extends StatelessWidget {
+  const _ExploreActionBar({required this.category, required this.onTap});
+
+  final SourceCategory category;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    final semantic = MoliSemanticColors.of(context);
+    return Material(
+      color: semantic.accentSoft.withValues(alpha: 0.55),
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(14),
+        side: BorderSide(color: semantic.hairline, width: 0.8),
+      ),
+      clipBehavior: Clip.antiAlias,
+      child: InkWell(
+        key: ValueKey('source-explore-action-${category.title}'),
+        onTap: onTap,
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(minHeight: 46),
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 11),
+            child: Center(
+              child: Text(
+                category.title,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                textAlign: TextAlign.center,
+                style: MoliType.sans(
+                  fontSize: 14,
+                  fontWeight: FontWeight.w600,
+                  color: scheme.primary,
+                ),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
 /// One selector entry inside the category drawer: a select
 /// level, or the normal categories collapsed into one 分类
 /// entry. [basis] is the row share (source
@@ -1615,31 +1665,79 @@ class _CategorySwitchDrawerState extends State<_CategorySwitchDrawer> {
   Widget build(BuildContext context) {
     final categories = widget.categories();
     final selectedValues = widget.selectedValues();
-    final normals = categories.where((c) => !c.isSelect).toList();
+    final normals = categories
+        .where((c) => !c.isSelect && !c.isButton)
+        .toList();
+    final actions = categories
+        .where((c) => c.isButton || (c.isSelect && c.chars.isEmpty))
+        .toList();
     // No select levels in the source file: nothing to filter,
     // so the drawer is just the flat category tag grid —
-    // tap a tag, drawer closes, list refreshes.
+    // tap a tag, drawer closes, list refreshes. Action buttons
+    // (`type: button`) run their source script and refresh.
     if (!categories.any((c) => c.isSelect && c.chars.isNotEmpty)) {
       return _DrawerShell(
         title: '切换分类',
-        child: _TagWrap(
-          options: normals.map((c) => c.title).toList(),
-          selected: widget.activeTitle(),
-          optionKey: (title) => ValueKey(
-            'source-explore-cat-${normals.indexWhere((c) => c.title == title)}',
-          ),
-          onPick: (title) async {
-            await widget.onSelectCategory(
-              normals.firstWhere((c) => c.title == title),
-            );
-            if (context.mounted) Navigator.of(context).pop();
-          },
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            if (normals.isNotEmpty)
+              _TagWrap(
+                options: normals.map((c) => c.title).toList(),
+                selected: widget.activeTitle(),
+                optionKey: (title) => ValueKey(
+                  'source-explore-cat-${normals.indexWhere((c) => c.title == title)}',
+                ),
+                onPick: (title) async {
+                  await widget.onSelectCategory(
+                    normals.firstWhere((c) => c.title == title),
+                  );
+                  if (context.mounted) Navigator.of(context).pop();
+                },
+              ),
+            if (normals.isNotEmpty && actions.isNotEmpty)
+              const SizedBox(height: 12),
+            if (actions.isNotEmpty)
+              Wrap(
+                alignment: WrapAlignment.center,
+                spacing: 10,
+                runSpacing: 10,
+                children: [
+                  for (final action in actions)
+                    _ExploreActionBar(
+                      category: action,
+                      onTap: () async {
+                        await widget.onSelectChannel(action, '');
+                        if (mounted) setState(() {});
+                      },
+                    ),
+                ],
+              ),
+          ],
         ),
       );
     }
     final entries = <_SelectorEntry>[];
     var categoryEntryAdded = false;
     for (final category in categories) {
+      if (category.isButton || (category.isSelect && category.chars.isEmpty)) {
+        final id = 'action:${category.title}';
+        entries.add(
+          _selectorEntry(
+            id: id,
+            styleSource: category,
+            bar: _ExploreActionBar(
+              category: category,
+              onTap: () async {
+                await widget.onSelectChannel(category, '');
+                if (mounted) setState(() => _expandedId = null);
+              },
+            ),
+            grid: const SizedBox.shrink(),
+          ),
+        );
+        continue;
+      }
       if (category.isSelect) {
         if (category.chars.isEmpty) continue;
         final id = 'select:${category.title}';

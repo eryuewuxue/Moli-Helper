@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'dart:math';
 
 import 'package:flutter/foundation.dart';
 
@@ -36,12 +37,17 @@ class BookSourceStore extends ChangeNotifier {
   static const loginInfoKey = 'book_source_login_info_v1';
   static const loginHeaderKey = 'book_source_login_header_v1';
   static const cookiesKey = 'book_source_cookies_v1';
+  static const sourceValuesKey = 'book_source_values_v1';
+  static const deviceIdKey = 'book_source_device_id_v1';
 
   LibraryRepository? _repository;
   List<BookSource> _sources = <BookSource>[];
   Map<String, String> _variables = <String, String>{};
   Map<String, String> _loginInfo = <String, String>{};
   Map<String, String> _loginHeader = <String, String>{};
+  Map<String, Map<String, String>> _sourceValues =
+      <String, Map<String, String>>{};
+  String _deviceId = '';
   bool _loaded = false;
 
   List<BookSource> get all => List.unmodifiable(_sources);
@@ -97,6 +103,37 @@ class BookSourceStore extends ChangeNotifier {
     _variables = vars;
     _loginInfo = await _readStringMap(repo, loginInfoKey);
     _loginHeader = await _readStringMap(repo, loginHeaderKey);
+    final valuesRaw = await repo.getSetting(sourceValuesKey);
+    final values = <String, Map<String, String>>{};
+    if (valuesRaw != null && valuesRaw.trim().isNotEmpty) {
+      try {
+        final decoded = jsonDecode(valuesRaw);
+        if (decoded is Map) {
+          for (final e in decoded.entries) {
+            if (e.value is Map) {
+              final inner = <String, String>{};
+              for (final kv in (e.value as Map).entries) {
+                inner[kv.key.toString()] = kv.value.toString();
+              }
+              values[e.key.toString()] = inner;
+            }
+          }
+        }
+      } catch (_) {}
+    }
+    _sourceValues = values;
+    final savedDeviceId = (await repo.getSetting(deviceIdKey) ?? '').trim();
+    if (savedDeviceId.isNotEmpty) {
+      _deviceId = savedDeviceId;
+    } else {
+      final random = Random.secure();
+      final buf = StringBuffer();
+      for (var i = 0; i < 16; i++) {
+        buf.write(random.nextInt(16).toRadixString(16));
+      }
+      _deviceId = buf.toString();
+      await repo.setSetting(deviceIdKey, _deviceId);
+    }
     // Login cookies persist across restarts (Legado CookieStore).
     SourceHttp.cookieJar.restore(await repo.getSetting(cookiesKey));
     SourceHttp.cookieJar.onChanged = (json) {
@@ -215,10 +252,12 @@ class BookSourceStore extends ChangeNotifier {
     _variables.remove(source.bookSourceUrl);
     _loginInfo.remove(source.bookSourceUrl);
     _loginHeader.remove(source.bookSourceUrl);
+    _sourceValues.remove(source.bookSourceUrl);
     await _persist();
     await _persistVariables();
     await _persistLoginInfo();
     await _persistLoginHeader();
+    await _persistSourceValues();
   }
 
   Future<void> setEnabled(BookSource source, bool enabled) async {
@@ -284,6 +323,30 @@ class BookSourceStore extends ChangeNotifier {
     }
     await _persistVariables();
   }
+
+  /// Per-source key/value data behind `source.get(key)` / `source.put(key, v)`
+  /// (Legado BaseSource.put/get). Persisted with the source settings.
+  String sourceValue(String sourceUrl, String key) =>
+      _sourceValues[sourceUrl]?[key] ?? '';
+
+  Future<void> setSourceValue(
+    String sourceUrl,
+    String key,
+    String value,
+  ) async {
+    final map = _sourceValues.putIfAbsent(sourceUrl, () => <String, String>{});
+    map[key] = value;
+    await _persistSourceValues();
+  }
+
+  Future<void> _persistSourceValues() async {
+    final repo = _repository;
+    if (repo == null) return;
+    await repo.setSetting(sourceValuesKey, jsonEncode(_sourceValues));
+  }
+
+  /// Stable per-install id for `java.androidId()` (Legado AppConst.androidId).
+  String get sourceDeviceId => _deviceId;
 }
 
 extension BookSourceLoginInfo on BookSourceStore {

@@ -396,17 +396,64 @@ class _BookDetailScreenState extends State<BookDetailScreen> {
     if (mounted) await _loadStats();
   }
 
-  Future<void> _addToShelf({int? chapterIndex}) async {
-    await _ensureOnShelf(chapterIndex: chapterIndex, openReader: true);
-  }
-
-  Future<void> _ensureOnShelf({
-    int? chapterIndex,
-    required bool openReader,
-  }) async {
+  /// Opens the online preview reader straight from the source. Reading never
+  /// adds the book to the shelf; 加入书架 stays an explicit, independent
+  /// action. The reader loads the source TOC/chapter itself, so this works
+  /// even while the detail page is still fetching its overview.
+  Future<void> _openReaderPreview({int? chapterIndex}) async {
     final source = _previewSource ?? _onlineSource ?? widget.source;
     final seed = _previewSeed ?? widget.item;
-    if (_adding || _onlineLoading || source == null || seed == null) return;
+    if (source == null || seed == null) return;
+    final controller = context.read<LibraryController>();
+    final sourceNow =
+        BookSourceStore.instance.byUrl(source.bookSourceUrl) ?? source;
+    final bookUrl = _firstNonEmpty([
+      seed.bookUrl,
+      _onlineMeta?.bookUrl,
+      widget.item?.bookUrl,
+      _onlineInfo?.bookUrl,
+    ], '');
+    if (bookUrl.isEmpty) {
+      showMoliSnackBar(context, '缺少原文网址，请返回书源重新打开。', isError: true);
+      return;
+    }
+    final info = _onlineInfo;
+    final title = _firstNonEmpty([info?.name, seed.title], '未命名');
+    final author = _firstNonEmpty([info?.author, seed.author], '佚名');
+    final wordCount = _firstNonEmpty([info?.wordCount, seed.wordCount], '');
+    final book = Book(
+      id: 'preview_${onlineBookId(sourceNow.bookSourceUrl, bookUrl)}',
+      title: title,
+      author: author,
+      format: 'online',
+      fileName: sourceNow.bookSourceName.isEmpty
+          ? '在线书源'
+          : sourceNow.bookSourceName,
+      totalWords: parseChineseCount(wordCount),
+      addedAt: DateTime.now().millisecondsSinceEpoch,
+      sourcePath: bookUrl,
+      sourceBytes: 0,
+    );
+    hideMoliSnackBar(context);
+    await Navigator.of(context).push<void>(
+      MoliPageRoute<void>(
+        builder: (_) => ReaderScreen(
+          book: book,
+          repository: controller.repository,
+          initialChapter: chapterIndex,
+          previewSource: sourceNow,
+          previewInfo: info,
+          previewBookUrl: bookUrl,
+        ),
+      ),
+    );
+    if (mounted) await _loadStats();
+  }
+
+  Future<void> _ensureOnShelf() async {
+    final source = _previewSource ?? _onlineSource ?? widget.source;
+    final seed = _previewSeed ?? widget.item;
+    if (_adding || source == null || seed == null) return;
     final controller = context.read<LibraryController>();
     setState(() {
       _adding = true;
@@ -428,13 +475,6 @@ class _BookDetailScreenState extends State<BookDetailScreen> {
           added?.book.title ??
           _firstNonEmpty([_onlineInfo?.name, seed.title], '未命名');
       showMoliSnackBar(context, '已加入书架《$title》');
-      if (added != null && openReader) {
-        if (chapterIndex != null) {
-          await _openReaderAtChapter(added, chapterIndex);
-        } else {
-          await _readItem(added);
-        }
-      }
     } catch (error) {
       if (!mounted) return;
       final message = sourceDetailErrorMessage(error);
@@ -448,8 +488,8 @@ class _BookDetailScreenState extends State<BookDetailScreen> {
 
   /// 目录 for a network book not on the shelf yet: same left capsule
   /// as local books. Fetches the source toc, lists it in the shared
-  /// drawer, and picking a chapter adds the book then opens the
-  /// reader at that chapter (mirrors the local pick flow).
+  /// drawer, and picking a chapter opens the preview reader there
+  /// without adding the book to the shelf.
   Future<void> _openOnlineToc() async {
     if (_busy || _adding || _openingToc) return;
     final source = _previewSource ?? _onlineSource ?? widget.source;
@@ -478,7 +518,7 @@ class _BookDetailScreenState extends State<BookDetailScreen> {
         builder: (_) => _OnlineTocSheet(chapters: chapters),
       );
       if (!mounted || picked == null) return;
-      await _addToShelf(chapterIndex: picked);
+      await _openReaderPreview(chapterIndex: picked);
     } catch (error) {
       if (mounted) {
         showMoliSnackBar(
@@ -529,9 +569,9 @@ class _BookDetailScreenState extends State<BookDetailScreen> {
   /// page they just added from. Removing from the shelf likewise keeps the
   /// current preview open, so the same capsule can add the book back.
   Future<void> _toggleShelf(BookShelfItem? item) async {
-    if (_busy || _adding || _onlineLoading) return;
+    if (_busy || _adding) return;
     if (item == null) {
-      await _ensureOnShelf(openReader: false);
+      await _ensureOnShelf();
       return;
     }
     final source = _previewSource ?? _onlineSource ?? widget.source;
@@ -1011,32 +1051,22 @@ class _BookDetailScreenState extends State<BookDetailScreen> {
                   child: ConstrainedBox(
                     constraints: const BoxConstraints(maxWidth: 640),
                     child: isOnlineDetail
-                        ? OverflowBar(
-                            alignment: MainAxisAlignment.center,
-                            overflowAlignment: OverflowBarAlignment.center,
-                            spacing: 8,
-                            overflowSpacing: 10,
+                        ? Row(
+                            crossAxisAlignment: CrossAxisAlignment.end,
                             children: [
-                              _buildTocCapsule(item, compact: true),
-                              _buildReadCapsule(item, compact: true),
-                              _DetailCapsuleButton(
-                                key: const ValueKey('detail-shelf-button'),
-                                icon: item == null
-                                    ? Icons.library_add_rounded
-                                    : Icons.library_add_check_rounded,
-                                label: _adding
-                                    ? (item == null ? '正在加入…' : '正在移除…')
-                                    : (item == null ? '加入书架' : '移除书架'),
-                                compact: true,
-                                onPressed:
-                                    _busy ||
-                                        _adding ||
-                                        _onlineLoading ||
-                                        (item == null &&
-                                            (_onlineSource ?? widget.source) ==
-                                                null)
-                                    ? null
-                                    : () => _toggleShelf(item),
+                              _buildTocCapsule(item),
+                              const SizedBox(width: 12),
+                              Expanded(
+                                child: Column(
+                                  mainAxisSize: MainAxisSize.min,
+                                  crossAxisAlignment:
+                                      CrossAxisAlignment.stretch,
+                                  children: [
+                                    _buildShelfCapsule(item),
+                                    const SizedBox(height: 8),
+                                    _buildReadCapsule(item),
+                                  ],
+                                ),
                               ),
                             ],
                           )
@@ -1132,7 +1162,25 @@ class _BookDetailScreenState extends State<BookDetailScreen> {
     );
   }
 
-  Widget _buildReadCapsule(BookShelfItem? item, {bool compact = false}) {
+  Widget _buildShelfCapsule(BookShelfItem? item) {
+    final hasSource =
+        (_previewSource ?? _onlineSource ?? widget.source) != null;
+    return _DetailCapsuleButton(
+      key: const ValueKey('detail-shelf-button'),
+      icon: item == null
+          ? Icons.library_add_rounded
+          : Icons.library_add_check_rounded,
+      label: _adding
+          ? (item == null ? '正在加入…' : '正在移除…')
+          : (item == null ? '加入书架' : '移除书架'),
+      compact: true,
+      onPressed: _busy || _adding || (item == null && !hasSource)
+          ? null
+          : () => _toggleShelf(item),
+    );
+  }
+
+  Widget _buildReadCapsule(BookShelfItem? item) {
     return _DetailCapsuleButton(
       key: const ValueKey('detail-read-button'),
       icon: Icons.chrome_reader_mode_outlined,
@@ -1140,14 +1188,12 @@ class _BookDetailScreenState extends State<BookDetailScreen> {
           ? (_adding ? '正在打开…' : '开始阅读')
           : (item.isUnread ? '开始阅读' : '继续阅读'),
       filled: true,
-      compact: compact,
-      onPressed: _busy || _adding || (item == null && _onlineLoading)
+      onPressed: _busy || _adding
           ? null
-          // Reading an online preview ensures it exists on the shelf first
-          // (the reader needs progress rows). This is the only action that
-          // auto-adds; the independent 加入书架 capsule never opens a page.
+          // Reading opens the source preview reader directly; it never
+          // adds the book to the shelf. 加入书架 stays independent above.
           : item == null
-          ? () => _ensureOnShelf(openReader: true)
+          ? () => _openReaderPreview()
           : () => _readItem(item),
     );
   }

@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:math' show min;
 
@@ -77,6 +78,7 @@ class SourceCategory {
   final bool wrapBefore;
 
   bool get isSelect => type == 'select' || action.isNotEmpty;
+  bool get isButton => type == 'button';
 }
 
 class SourceBookInfo {
@@ -142,6 +144,10 @@ class LegadoEngine {
     void Function(String value)? writeLoginInfo,
     this.readLoginHeader,
     this.writeLoginHeader,
+    this.readSourceValue,
+    this.writeSourceValue,
+    this.androidId,
+    this.browserHandler,
     this.inlineChapterImages = true,
   }) : _readVariable = readVariable ?? (() => null),
        _writeVariable = writeVariable ?? ((_) {}),
@@ -155,6 +161,17 @@ class LegadoEngine {
   final void Function(String value)? _writeLoginInfo;
   final String? Function()? readLoginHeader;
   final void Function(String value)? writeLoginHeader;
+
+  /// Per-source key/value store behind `source.get` / `source.put`.
+  final String Function(String key)? readSourceValue;
+  final void Function(String key, String value)? writeSourceValue;
+
+  /// Device identifier for `java.androidId()`.
+  final String Function()? androidId;
+
+  /// Test/caller seam for `java.startBrowser[Await]`; defaults to the
+  /// built-in web login browser.
+  final JsBrowserHandler? browserHandler;
 
   /// Decode chapter illustrations into data URIs so the existing offline HTML
   /// importer stores them as reader assets. Can be turned off by callers that
@@ -170,6 +187,9 @@ class LegadoEngine {
   /// Captcha answers for this operation (java.getVerificationCode).
   final JsVerificationCache _verificationCache = JsVerificationCache();
 
+  /// Browser pages completed for this operation (java.startBrowserAwait).
+  final JsBrowserCache _browserCache = JsBrowserCache();
+
   /// Source headers resolved for the current operation. Dynamic `header`
   /// rules (`@js:` / `<js>`) are evaluated once per operation so every page,
   /// JS ajax and image request sees the same base headers.
@@ -181,13 +201,20 @@ class LegadoEngine {
   /// the engine is cached per source, so an in-memory map preserves values
   /// across fields and operations without overwriting the JS source variable.
   final Map<String, String> _ruleVariables = <String, String>{};
-  int _operationDepth = 0;
   int _loginCheckDepth = 0;
   DateTime? _operationDeadline;
 
-  /// Last page URL fetched, for resolving relative ajax URLs and
-  /// the `baseUrl` binding.
+  /// Last page URL fetched, for resolving relative ajax URLs.
   String _currentBaseUrl = '';
+
+  /// Rule `baseUrl` binding. Legado passes the full page/chapter address
+  /// (including a `,{options}` suffix) so rules such as
+  /// `JSON.parse(baseUrl.slice(baseUrl.indexOf('{')))` can read request
+  /// metadata authored by the source.
+  String _currentRuleBaseUrl = '';
+
+  String get _ruleBaseUrl =>
+      _currentRuleBaseUrl.isNotEmpty ? _currentRuleBaseUrl : _currentBaseUrl;
 
   LegadoJs get js => _js ??= LegadoJs(
     jsLib: source.jsLib,
@@ -217,6 +244,10 @@ class LegadoEngine {
     writeLoginInfo: _writeLoginInfo,
     readLoginHeader: readLoginHeader,
     writeLoginHeader: writeLoginHeader,
+    browserCache: _browserCache,
+    readSourceValue: readSourceValue,
+    writeSourceValue: writeSourceValue,
+    androidId: androidId,
   );
 
   String _resolveAjaxUrl(String raw) {
@@ -316,7 +347,7 @@ class LegadoEngine {
     // Whole-rule JS.
     if (text.startsWith('@js:')) {
       final bindings = <String, dynamic>{
-        'baseUrl': _currentBaseUrl,
+        'baseUrl': _ruleBaseUrl,
         ...?extra,
         'result': _jsValue(result ?? extra?['result']),
       };
@@ -326,7 +357,7 @@ class LegadoEngine {
       final end = text.indexOf('</js>');
       if (end >= 0) {
         final bindings = <String, dynamic>{
-          'baseUrl': _currentBaseUrl,
+          'baseUrl': _ruleBaseUrl,
           ...?extra,
           'result': _jsValue(result ?? extra?['result']),
         };
@@ -348,7 +379,7 @@ class LegadoEngine {
         extra: extra,
       );
       final bindings = <String, dynamic>{
-        'baseUrl': _currentBaseUrl,
+        'baseUrl': _ruleBaseUrl,
         ...?extra,
         'result': _jsValue(left ?? extra?['result']),
       };
@@ -364,7 +395,7 @@ class LegadoEngine {
           extra: extra,
         );
         final bindings = <String, dynamic>{
-          'baseUrl': _currentBaseUrl,
+          'baseUrl': _ruleBaseUrl,
           ...?extra,
           'result': _jsValue(left ?? extra?['result']),
         };
@@ -461,6 +492,15 @@ class LegadoEngine {
         if (LegadoRuleParser.isSelectorRule(text)) {
           return LegadoRuleParser.evaluateAll(text, result);
         }
+        // JSON content turns every default-mode rule into a JSONPath
+        // lookup (AnalyzeRule: `isJSON -> Mode.Json`), so a plain field
+        // name with no matching key is empty — not the literal field
+        // name (`voltype` on a chapter row must not read as "true").
+        // Non-path prose keeps its legacy literal fallback.
+        if (LegadoRuleParser.isJsonContent(result) &&
+            _plainFieldPath.hasMatch(text)) {
+          return null;
+        }
         return text;
       case LegadoRuleMode.xpath:
         return LegadoRuleParser.evaluateAll(text, result);
@@ -547,6 +587,12 @@ class LegadoEngine {
   }
 
   static final RegExp _trailingRegexGroup = RegExp(r'\$(\d{1,2})\s*$');
+
+  /// Plain JSON field names / rootless dotted paths (`url`, `voltype`,
+  /// `data.bookId`), as opposed to literal prose such as `未知`.
+  static final RegExp _plainFieldPath = RegExp(
+    r'^[A-Za-z0-9_$-]+(?:\.[A-Za-z0-9_$-]+)*$',
+  );
 
   /// Splits the Legado regex field form into its pattern and optional `$n`
   /// capture selector. `$0` is the whole match; without a selector a field
@@ -783,7 +829,7 @@ class LegadoEngine {
     }
     try {
       final bindings = <String, dynamic>{
-        'baseUrl': _currentBaseUrl,
+        'baseUrl': _ruleBaseUrl,
         ...?extra,
         'result': _jsValue(result ?? extra?['result']),
       };
@@ -968,6 +1014,8 @@ class LegadoEngine {
       rethrow;
     } on NeedJsVerification {
       rethrow;
+    } on NeedJsBrowser {
+      rethrow;
     } catch (_) {
       // A broken header rule must not poison every request; Legado logs and
       // continues with no source headers when evaluation throws.
@@ -1029,30 +1077,80 @@ class LegadoEngine {
   }) async {
     var response = cacheRaw ? _ajaxCache.lookupOrNull(request) : null;
     if (response == null) {
-      final operationTimeout = _requestTimeout();
-      final res = await SourceHttp.request(
-        request.url,
-        method: request.method,
-        body: request.body,
-        headers: request.headers,
-        charset: request.charset,
-        responseType: request.responseType,
-        timeout: request.timeoutMs == null
-            ? operationTimeout
-            : Duration(
-                milliseconds: min(
-                  request.timeoutMs!,
-                  operationTimeout.inMilliseconds,
+      if (request.url.toLowerCase().startsWith('data:')) {
+        response = _dataUriResponse(request);
+      } else {
+        final operationTimeout = _requestTimeout();
+        final res = await SourceHttp.request(
+          request.url,
+          method: request.method,
+          body: request.body,
+          headers: request.headers,
+          charset: request.charset,
+          responseType: request.responseType,
+          timeout: request.timeoutMs == null
+              ? operationTimeout
+              : Duration(
+                  milliseconds: min(
+                    request.timeoutMs!,
+                    operationTimeout.inMilliseconds,
+                  ),
                 ),
-              ),
-        allowErrorStatus: allowErrorStatus,
-        useCookieJar: source.enabledCookieJar,
-      );
-      response = JsAjaxResponse.fromHttpResult(res);
+          allowErrorStatus: true,
+          useCookieJar: source.enabledCookieJar,
+        );
+        response = JsAjaxResponse.fromHttpResult(res);
+      }
       if (cacheRaw) _ajaxCache.storeFetched(request, response);
     }
     _currentBaseUrl = response.url;
-    return _applyLoginCheck(request, response);
+    // Legado hands every HTTP status to loginCheckJs (a 401/403 body is how
+    // sources detect an expired token and trigger re-login); only a response
+    // that still fails after the check surfaces as an HTTP error.
+    final checked = await _applyLoginCheck(request, response);
+    if (!allowErrorStatus &&
+        (checked.statusCode < 200 || checked.statusCode >= 300)) {
+      throw SourceHttpException('书源接口返回 ${checked.statusCode}');
+    }
+    return checked;
+  }
+
+  /// `data:` URLs are local payloads in Legado (used by sources to pass a
+  /// chapter/book id through a page request). With a `type` option Legado
+  /// returns the payload bytes hex-encoded, matching AnalyzeUrl.type.
+  JsAjaxResponse _dataUriResponse(JsAjaxRequest request) {
+    final raw = request.url;
+    final comma = raw.indexOf(',');
+    if (comma < 0) throw SourceRuleException('数据链接格式不正确');
+    final header = raw.substring(5, comma);
+    final payload = raw.substring(comma + 1);
+    List<int> bytes;
+    if (header.toLowerCase().contains(';base64')) {
+      try {
+        bytes = base64Decode(payload.replaceAll(RegExp(r'\s+'), ''));
+      } catch (_) {
+        bytes = <int>[];
+      }
+    } else {
+      try {
+        bytes = utf8.encode(Uri.decodeComponent(payload));
+      } catch (_) {
+        bytes = utf8.encode(payload);
+      }
+    }
+    final body = request.returnsHex
+        ? _hexOfBytes(bytes)
+        : utf8.decode(bytes, allowMalformed: true);
+    final contentType = header.split(';').first.trim();
+    return JsAjaxResponse(
+      url: raw,
+      statusCode: 200,
+      body: body,
+      headers: <String, String>{
+        if (contentType.isNotEmpty) 'content-type': contentType,
+      },
+      reasonPhrase: 'OK',
+    );
   }
 
   /// Runs the source's loginCheckJs over one response (Legado
@@ -1082,6 +1180,10 @@ class LegadoEngine {
       );
       return loginCheckReplacement(value, response) ?? response;
     } on NeedJsAjax {
+      rethrow;
+    } on NeedJsBrowser {
+      rethrow;
+    } on NeedJsVerification {
       rethrow;
     } catch (_) {
       // Broken check JS (or a missing QuickJS bridge) must never
@@ -1122,8 +1224,10 @@ class LegadoEngine {
     );
   }
 
-  Future<JsAjaxResponse> _fetchPage(String rawUrl) =>
-      _fetchWithLoginCheck(_pageRequestFor(rawUrl), cacheRaw: true);
+  Future<JsAjaxResponse> _fetchPage(String rawUrl) async {
+    final page = await _fetchPageWithHeaders(rawUrl);
+    return page.response;
+  }
 
   // ------------------------------------------------------------- operations
 
@@ -1135,21 +1239,49 @@ class LegadoEngine {
   /// fetched asynchronously and the operation re-runs with the
   /// response cached. Total wall time is bounded by the source's
   /// respondTime when set (clamped), else 90 seconds.
-  Future<T> _withBudget<T>(Future<T> Function() action) async {
-    final js = this.js;
-    if (_operationDepth > 0) {
-      js.beginOperation();
-      try {
-        return await action();
-      } finally {
-        js.endOperation();
-      }
+  /// The engine owns one QuickJS runtime and one replay cache, so
+  /// independent public operations on this source are serialised. A
+  /// second bookInfo/chapters call arriving while the first is awaiting
+  /// HTTP used to interleave cache entries on the same runtime, which
+  /// could loop until the fetch budget ran out (detail page freeze).
+  static final Object _operationZoneKey = Object();
+  Future<void> _operationTail = Future<void>.value();
+
+  Future<T> _withBudget<T>(Future<T> Function() action) {
+    if (identical(Zone.current[_operationZoneKey], this)) {
+      return _runNestedBudget(action);
     }
-    _operationDepth++;
+    final previous = _operationTail;
+    final gate = Completer<void>();
+    _operationTail = gate.future;
+    return previous
+        .then(
+          (_) => runZoned(
+            () => _runBudgeted(action),
+            zoneValues: {_operationZoneKey: this},
+          ),
+        )
+        .whenComplete(gate.complete);
+  }
+
+  Future<T> _runNestedBudget<T>(Future<T> Function() action) async {
+    final js = this.js;
+    js.beginOperation();
+    try {
+      return await action();
+    } finally {
+      js.endOperation();
+    }
+  }
+
+  Future<T> _runBudgeted<T>(Future<T> Function() action) async {
+    final js = this.js;
     _ajaxCache.clear();
     _verificationCache.clear();
+    _browserCache.clear();
     _sourceHeaderResolved = false;
     _resolvedSourceHeader = const <String, String>{};
+    _currentRuleBaseUrl = '';
     final respondMs = source.respondTimeMs;
     final wallMs = respondMs > 0 ? respondMs.clamp(30000, 180000) : 90000;
     _operationDeadline = DateTime.now().add(Duration(milliseconds: wallMs));
@@ -1171,13 +1303,21 @@ class LegadoEngine {
           headers: _effectiveBaseHeaders(),
           useCookieJar: source.enabledCookieJar,
         ),
+        browserCache: _browserCache,
+        browserHandler: (request) {
+          final custom = browserHandler;
+          if (custom != null) return custom(request);
+          return promptSourceBrowser(
+            request,
+            sourceName: source.bookSourceName,
+          );
+        },
       );
     } on StateError catch (e) {
       throw SourceRuleException(e.message);
     } finally {
       js.endOperation();
       _operationDeadline = null;
-      _operationDepth--;
     }
   }
 
@@ -1222,15 +1362,19 @@ class LegadoEngine {
       if (body.toString().trim().isEmpty) {
         throw SourceRuleException('该书源没有可执行的登录脚本');
       }
-      try {
-        js.eval(
-          body.toString(),
-          bindings: <String, dynamic>{
-            'baseUrl': source.bookSourceUrl,
-            ...bindings,
-            'loginInfo': loginInfo,
-          },
+      final actionBindings = <String, dynamic>{
+        'baseUrl': source.bookSourceUrl,
+        ...bindings,
+        'loginInfo': JsJavaMap(Map<String, dynamic>.from(loginInfo)),
+      };
+      final rawResult = bindings['result'];
+      if (rawResult is Map) {
+        actionBindings['result'] = JsJavaMap(
+          Map<String, dynamic>.from(rawResult),
         );
+      }
+      try {
+        js.eval(body.toString(), bindings: actionBindings);
       } on LegadoJsException {
         if (throwOnError) rethrow;
       }
@@ -1373,10 +1517,10 @@ class LegadoEngine {
         js.eval(
           category.action,
           bindings: {
-            'infoMap': <String, dynamic>{
+            'infoMap': JsJavaMap(<String, dynamic>{
               ...selectedValues,
-              category.title: value,
-            },
+              if (value.isNotEmpty) category.title: value,
+            }),
           },
         );
       }
@@ -1497,14 +1641,6 @@ class LegadoEngine {
             result: item,
             extra: extra,
           );
-          if (rawUrl.isEmpty) continue;
-          final spec = parseUrlSpec(rawUrl, baseUrl: finalUrl);
-          if (spec.url.isEmpty) continue;
-          final updateRule = source.rule('toc', 'updateTime');
-          var updateTime = '';
-          if (updateRule.trim().isNotEmpty) {
-            updateTime = evalString(updateRule, result: item, extra: extra);
-          }
           final volumeRule = source.rule('toc', 'isVolume');
           var isVolume = false;
           if (volumeRule.trim().isNotEmpty) {
@@ -1512,10 +1648,22 @@ class LegadoEngine {
               evalString(volumeRule, result: item, extra: extra),
             );
           }
+          // A volume heading carries no chapter link; Legado keeps it as a
+          // non-readable divider (BookChapterList fills a placeholder URL).
+          if (rawUrl.isEmpty && !isVolume) continue;
+          final spec = rawUrl.isEmpty
+              ? null
+              : parseUrlSpec(rawUrl, baseUrl: finalUrl);
+          if (spec != null && spec.url.isEmpty && !isVolume) continue;
+          final updateRule = source.rule('toc', 'updateTime');
+          var updateTime = '';
+          if (updateRule.trim().isNotEmpty) {
+            updateTime = evalString(updateRule, result: item, extra: extra);
+          }
           out.add(
             SourceChapterItem(
               title: title.isEmpty ? '第 ${out.length + 1} 章' : title,
-              locator: spec.encode(),
+              locator: spec?.encode() ?? '',
               updateTime: updateTime,
               isVolume: isVolume,
             ),
@@ -1620,15 +1768,16 @@ class LegadoEngine {
         final finalUrl = page.response.url;
         if (!visited.add(_urlHistoryKey(finalUrl))) return null;
         final pageUri = Uri.tryParse(finalUrl);
-        if (pageUri == null ||
-            (pageUri.scheme != 'http' && pageUri.scheme != 'https')) {
-          return null;
-        }
+        if (pageUri == null) return null;
+        final isHttp = pageUri.scheme == 'http' || pageUri.scheme == 'https';
+        final imageBase = isHttp
+            ? pageUri
+            : (Uri.tryParse(source.bookSourceUrl) ?? pageUri);
         final rawHtml = _extractChapterHtml(page.response.body);
         final html = inlineChapterImages
             ? await inlineLegadoChapterImages(
                 rawHtml,
-                pageUrl: pageUri,
+                pageUrl: imageBase,
                 baseHeaders: page.requestHeaders,
                 fetchImage: _fetchChapterImage,
               )
@@ -1683,8 +1832,13 @@ class LegadoEngine {
   }
 
   Future<_FetchedPage> _fetchPageWithHeaders(String rawUrl) async {
+    final spec = parseUrlSpec(rawUrl);
     final request = _pageRequestFor(rawUrl);
     final response = await _fetchWithLoginCheck(request, cacheRaw: true);
+    final optionsJson = spec.optionsJson;
+    _currentRuleBaseUrl = optionsJson == null || optionsJson.isEmpty
+        ? response.url
+        : '${response.url},$optionsJson';
     return _FetchedPage(response, request.headers);
   }
 
@@ -1781,6 +1935,14 @@ String _hexOfUtf8(String body) {
   final buf = StringBuffer();
   for (final b in utf8.encode(body)) {
     buf.write(b.toRadixString(16).padLeft(2, '0'));
+  }
+  return buf.toString();
+}
+
+String _hexOfBytes(List<int> bytes) {
+  final buf = StringBuffer();
+  for (final b in bytes) {
+    buf.write((b & 0xff).toRadixString(16).padLeft(2, '0'));
   }
   return buf.toString();
 }

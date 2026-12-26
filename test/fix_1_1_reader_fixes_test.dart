@@ -124,7 +124,25 @@ void main() {
           find.byKey(const ValueKey('reader-refresh-spinner')),
           findsOneWidget,
         );
-        expect(find.byType(CircularProgressIndicator), findsWidgets);
+        expect(
+          find.byKey(const ValueKey('reader-page-refreshing')),
+          findsOneWidget,
+        );
+        expect(
+          find.descendant(
+            of: find.byKey(const ValueKey('reader-page-refreshing')),
+            matching: find.byKey(const ValueKey('reader-refresh-icon')),
+          ),
+          findsOneWidget,
+        );
+        // The top-bar button must not carry the loading spinner any more.
+        expect(
+          find.descendant(
+            of: find.byKey(const ValueKey('reader-refresh')),
+            matching: find.byKey(const ValueKey('reader-refresh-spinner')),
+          ),
+          findsNothing,
+        );
         await tester.pump(const Duration(milliseconds: 100));
         expect(
           find.byKey(const ValueKey('reader-refresh-spinner')),

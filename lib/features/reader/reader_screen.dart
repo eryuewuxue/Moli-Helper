@@ -32,9 +32,12 @@ import '../../widgets/moli_sheet.dart';
 import '../../widgets/moli_snackbar.dart';
 import '../library/highlights_screen.dart';
 import '../library/user_error.dart';
+import '../sources/book_source.dart';
 import '../sources/legado_engine.dart';
 import '../sources/legado_js.dart';
 import '../sources/source_http.dart';
+import '../sources/source_service.dart';
+import '../sources/source_store.dart';
 import 'book_search_screen.dart';
 import 'contents_sheet.dart';
 import 'custom_background.dart';
@@ -700,6 +703,9 @@ class ReaderScreen extends StatefulWidget {
     this.initialBlock,
     this.initialOffset,
     this.onReselectSource,
+    this.previewSource,
+    this.previewInfo,
+    this.previewBookUrl,
   });
 
   final Book book;
@@ -714,6 +720,13 @@ class ReaderScreen extends StatefulWidget {
   final int? initialChapter;
   final int? initialBlock;
   final int? initialOffset;
+
+  /// Online preview (book not on the shelf yet): read straight from the
+  /// source without adding a shelf row. Progress, bookmarks and highlights
+  /// stay session-only and are not written to the library.
+  final BookSource? previewSource;
+  final SourceBookInfo? previewInfo;
+  final String? previewBookUrl;
 
   @override
   State<ReaderScreen> createState() => _ReaderScreenState();
@@ -839,7 +852,74 @@ class _ReaderScreenState extends State<ReaderScreen>
   Timer? _statsTimer;
   bool _finishedCounted = false;
   List<ChapterMeta> _metas = const [];
+  List<SourceChapterItem> _previewToc = const [];
   Chapter? _chapter;
+
+  bool get _isPreview => widget.previewSource != null;
+
+  BookSource get _previewBookSource {
+    final source = widget.previewSource!;
+    return BookSourceStore.instance.byUrl(source.bookSourceUrl) ?? source;
+  }
+
+  Future<List<ChapterMeta>> _loadPreviewMetas() async {
+    final source = _previewBookSource;
+    final service = SourceService.instanceFor(widget.repository);
+    final bookUrl = widget.previewBookUrl ?? widget.book.sourcePath ?? '';
+    final info = widget.previewInfo ?? await service.bookInfo(source, bookUrl);
+    final toc = await service.chapters(source, info);
+    _previewToc = toc;
+    return <ChapterMeta>[
+      for (var i = 0; i < toc.length; i++)
+        ChapterMeta(
+          index: i,
+          title: toc[i].title,
+          wordCount: 0,
+          locator: toc[i].isVolume && toc[i].locator.isEmpty
+              ? null
+              : toc[i].locator,
+          kind: toc[i].isVolume ? 'volume' : 'chapter',
+        ),
+    ];
+  }
+
+  Future<Chapter?> _chapterRowFor(int index) async {
+    if (_isPreview) {
+      if (index < 0 || index >= _previewToc.length) return null;
+      final item = _previewToc[index];
+      return Chapter(
+        id: index + 1,
+        bookId: widget.book.id,
+        idx: index,
+        title: item.title,
+        blocksJson: '',
+        wordCount: 0,
+        locator: item.isVolume && item.locator.isEmpty ? null : item.locator,
+        kind: item.isVolume ? 'volume' : 'chapter',
+      );
+    }
+    return widget.repository.getChapter(widget.book.id, index);
+  }
+
+  Future<LoadedChapterContent> _loadChapterFor(Chapter row) async {
+    if (!_isPreview) {
+      return widget.repository.loadChapterContent(widget.book, row);
+    }
+    if (row.kind == 'volume' || (row.locator ?? '').isEmpty) {
+      return LoadedChapterContent(
+        blocks: const <ContentBlock>[],
+        assets: const <int, Uint8List>{},
+        fonts: const [],
+        fixedLayout: false,
+      );
+    }
+    return SourceService.instanceFor(widget.repository).loadChapterPreview(
+      _previewBookSource,
+      bookUrl: widget.previewBookUrl ?? widget.book.sourcePath ?? '',
+      locator: row.locator!,
+    );
+  }
+
   List<ContentBlock> _blocks = const [];
   List<ReaderPage> _pages = const [];
   final Map<int, Uint8List> _assets = {};
@@ -1681,9 +1761,19 @@ class _ReaderScreenState extends State<ReaderScreen>
       final tableHintSeenFuture = widget.repository.getSetting(
         _tableHintSeenKey,
       );
-      final metasFuture = widget.repository.getChapterMetas(widget.book.id);
-      final progressFuture = widget.repository.getProgress(widget.book.id);
-      final cacheFuture = _loadPersistedPaginationCache();
+      final metasFuture = _isPreview
+          ? _loadPreviewMetas()
+          : widget.repository.getChapterMetas(widget.book.id);
+      // A preview chapter list request can fail before the settings reads
+      // finish; attach a listener now so the failure is handled by the
+      // await below instead of surfacing as an unhandled async error.
+      metasFuture.ignore();
+      final progressFuture = _isPreview
+          ? Future<ReadingProgress?>.value(null)
+          : widget.repository.getProgress(widget.book.id);
+      final cacheFuture = _isPreview
+          ? Future<void>.value()
+          : _loadPersistedPaginationCache();
       _settings = ReaderSettings.decode(await settingsFuture);
       final rawMenuPrefs = await menuPrefsFuture;
       _tableHintSeen = await tableHintSeenFuture == '1';
@@ -1728,6 +1818,14 @@ class _ReaderScreenState extends State<ReaderScreen>
         _chapterIndex = widget.initialChapter!.clamp(0, _metas.length - 1);
         _anchorBlock = widget.initialBlock ?? 0;
         _anchorOffset = widget.initialOffset ?? 0;
+      } else if (progress == null && widget.book.format == 'online') {
+        // Online sources often open with volume divider rows (`toc.isVolume`)
+        // that carry no body. Opening the book fresh ("开始阅读") should land
+        // on the first readable chapter instead of a volume title page.
+        while (_chapterIndex < _metas.length - 1 &&
+            _metas[_chapterIndex].isVolume) {
+          _chapterIndex++;
+        }
       }
       _finished = progress?.finished ?? false;
       // A book already finished before this session must not be
@@ -1753,9 +1851,11 @@ class _ReaderScreenState extends State<ReaderScreen>
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (!mounted || _disposed) return;
         unawaited(() async {
-          _bookmarks = await widget.repository.listBookmarks(widget.book.id);
-          await _loadChapterHighlights();
-          await widget.repository.touchBook(widget.book.id);
+          if (!_isPreview) {
+            _bookmarks = await widget.repository.listBookmarks(widget.book.id);
+            await _loadChapterHighlights();
+            await widget.repository.touchBook(widget.book.id);
+          }
           if (mounted && !_disposed) setState(() {});
         }());
       });
@@ -2380,12 +2480,9 @@ class _ReaderScreenState extends State<ReaderScreen>
     if (cached != null) return cached;
     late final Future<LoadedChapterContent> future;
     future = () async {
-      final row = await widget.repository.getChapter(widget.book.id, index);
+      final row = await _chapterRowFor(index);
       if (row == null) throw StateError('找不到第 ${index + 1} 章');
-      final loaded = await widget.repository.loadChapterContent(
-        widget.book,
-        row,
-      );
+      final loaded = await _loadChapterFor(row);
       // 1.1.0: the entry may have been evicted while this load was in
       // flight (edit/refresh) — then this is the stale answer and must
       // neither register itself nor its byte accounting.
@@ -2511,7 +2608,7 @@ class _ReaderScreenState extends State<ReaderScreen>
   /// interleaved build paginated the new chapter under the old index
   /// with the old anchor — wrong page, wrong header, wrong footer.
   Future<_FetchedChapter> _fetchChapterData(int index) async {
-    final row = await widget.repository.getChapter(widget.book.id, index);
+    final row = await _chapterRowFor(index);
     if (row == null) throw StateError('找不到第 ${index + 1} 章');
     final loaded = await _chapterContent(index);
     Uint8List? backgroundBytes;
@@ -2545,13 +2642,15 @@ class _ReaderScreenState extends State<ReaderScreen>
       }
     }
     var highlights = const <Highlight>[];
-    try {
-      highlights = await widget.repository.listHighlights(
-        widget.book.id,
-        chapterIndex: index,
-      );
-    } catch (_) {
-      // Highlights are an enhancement; never block the chapter.
+    if (!_isPreview) {
+      try {
+        highlights = await widget.repository.listHighlights(
+          widget.book.id,
+          chapterIndex: index,
+        );
+      } catch (_) {
+        // Highlights are an enhancement; never block the chapter.
+      }
     }
     return _FetchedChapter(
       index: index,
@@ -2856,6 +2955,10 @@ class _ReaderScreenState extends State<ReaderScreen>
     int? chapterIndex,
     int? generationToken,
   ]) async {
+    if (_isPreview) {
+      if (mounted) setState(() => _chapterHighlights = const []);
+      return;
+    }
     final generation = generationToken ?? _chapterGeneration;
     try {
       final highlights = await widget.repository.listHighlights(
@@ -3181,6 +3284,10 @@ class _ReaderScreenState extends State<ReaderScreen>
   /// the captured snapshot so a chapter switch cannot corrupt it.
   void _flushProgress({int attempt = 0}) {
     _persistTimer?.cancel();
+    if (_isPreview) {
+      _progressDirty = false;
+      return;
+    }
     if (!_progressDirty) return;
     final chapter = _chapter;
     if (chapter == null) return;
@@ -4190,9 +4297,14 @@ class _ReaderScreenState extends State<ReaderScreen>
             },
         ];
       }
-      unawaited(
-        widget.repository.setSetting(_paginationCacheKey, jsonEncode(entries)),
-      );
+      if (!_isPreview) {
+        unawaited(
+          widget.repository.setSetting(
+            _paginationCacheKey,
+            jsonEncode(entries),
+          ),
+        );
+      }
     });
   }
 
@@ -5776,15 +5888,9 @@ class _ReaderScreenState extends State<ReaderScreen>
     // load itself reuses the lazy-EPUB cache / database row.
     var blockIndex = 0;
     try {
-      final row = await widget.repository.getChapter(
-        widget.book.id,
-        targetChapter,
-      );
+      final row = await _chapterRowFor(targetChapter);
       if (row != null) {
-        final loaded = await widget.repository.loadChapterContent(
-          widget.book,
-          row,
-        );
+        final loaded = await _loadChapterFor(row);
         blockIndex = _anchorBlockIndex(loaded.blocks, anchor);
       }
     } catch (_) {
@@ -5836,15 +5942,9 @@ class _ReaderScreenState extends State<ReaderScreen>
       assets = _assets;
     } else {
       try {
-        final row = await widget.repository.getChapter(
-          widget.book.id,
-          chapterIndex,
-        );
+        final row = await _chapterRowFor(chapterIndex);
         if (row == null) throw StateError('missing chapter');
-        final loaded = await widget.repository.loadChapterContent(
-          widget.book,
-          row,
-        );
+        final loaded = await _loadChapterFor(row);
         blocks = loaded.blocks;
         assets = loaded.assets;
       } catch (_) {
@@ -7527,6 +7627,11 @@ class _ReaderScreenState extends State<ReaderScreen>
     final selection = _selection;
     final text = _selectionText;
     if (selection == null || text.trim().isEmpty) return;
+    if (_isPreview) {
+      _setSelection(null);
+      _toast('在线阅读暂不保存划线，加入书架后可用');
+      return;
+    }
     try {
       await widget.repository.addHighlight(
         bookId: widget.book.id,
@@ -8263,6 +8368,10 @@ class _ReaderScreenState extends State<ReaderScreen>
   );
 
   Future<void> _toggleBookmark() async {
+    if (_isPreview) {
+      _toast('在线阅读暂不保存书签，加入书架后可用');
+      return;
+    }
     final existing = _bookmarks.where(
       (b) =>
           b.chapterIndex == _chapterIndex &&
@@ -8407,6 +8516,10 @@ class _ReaderScreenState extends State<ReaderScreen>
   }
 
   Future<void> _editChapterContent() async {
+    if (_isPreview) {
+      _toast('在线阅读暂不支持编辑正文，加入书架后可用');
+      return;
+    }
     final source = _blocks
         .where(
           (block) =>
@@ -9513,9 +9626,8 @@ class _ReaderScreenState extends State<ReaderScreen>
                           final Widget base = !ready
                               ? (_showLoadingSpinner
                                     ? Center(
-                                        child: CircularProgressIndicator(
-                                          strokeWidth: 1.8,
-                                          color: palette.secondary,
+                                        child: _ReaderPageRefreshIndicator(
+                                          palette: palette,
                                         ),
                                       )
                                     : const SizedBox.shrink())
@@ -10116,7 +10228,6 @@ class _ReaderScreenState extends State<ReaderScreen>
                                 _ReaderTopBar(
                                   palette: chromePalette,
                                   book: widget.book,
-                                  refreshing: _refreshingPage,
                                   chapterTitle: _metas.isEmpty
                                       ? widget.book.title
                                       : _titleAt(_chapterIndex),
@@ -10277,6 +10388,17 @@ class _ReaderScreenState extends State<ReaderScreen>
                           strokeWidth: 1.8,
                           color: palette.secondary,
                         ),
+                      ),
+                    ),
+                  ),
+                ),
+              if (_refreshingPage)
+                Positioned.fill(
+                  child: IgnorePointer(
+                    child: Center(
+                      child: _ReaderPageRefreshIndicator(
+                        key: const ValueKey('reader-page-refreshing'),
+                        palette: palette,
                       ),
                     ),
                   ),
@@ -14262,7 +14384,71 @@ class _SelectionToolbar extends StatelessWidget {
   }
 }
 
-/// Reader top controls: back, chapter tools, scrollable title, refresh.
+/// Rotating refresh icon shown in the reading page while a refresh or a
+/// slow initial chapter load is in flight.
+class _ReaderPageRefreshIndicator extends StatefulWidget {
+  const _ReaderPageRefreshIndicator({super.key, required this.palette});
+
+  final ReadingPalette palette;
+
+  @override
+  State<_ReaderPageRefreshIndicator> createState() =>
+      _ReaderPageRefreshIndicatorState();
+}
+
+class _ReaderPageRefreshIndicatorState
+    extends State<_ReaderPageRefreshIndicator>
+    with SingleTickerProviderStateMixin {
+  late final AnimationController _controller = AnimationController(
+    vsync: this,
+    duration: const Duration(milliseconds: 850),
+  )..repeat();
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final palette = widget.palette;
+    return Semantics(
+      label: '正在刷新正文',
+      child: DecoratedBox(
+        decoration: BoxDecoration(
+          borderRadius: MoliRadius.pillBorder,
+          boxShadow: MoliShadow.floating(Theme.of(context).brightness),
+        ),
+        child: Material(
+          color: palette.surface,
+          shape: RoundedRectangleBorder(
+            borderRadius: MoliRadius.pillBorder,
+            side: BorderSide(color: palette.divider, width: 0.8),
+          ),
+          clipBehavior: Clip.antiAlias,
+          child: SizedBox(
+            width: 52,
+            height: 52,
+            child: Center(
+              child: RotationTransition(
+                key: const ValueKey('reader-refresh-spinner'),
+                turns: _controller,
+                child: Icon(
+                  Icons.refresh_rounded,
+                  key: const ValueKey('reader-refresh-icon'),
+                  size: 22,
+                  color: palette.accent,
+                ),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
 class _ReaderTopBar extends StatelessWidget {
   const _ReaderTopBar({
     required this.palette,
@@ -14271,7 +14457,6 @@ class _ReaderTopBar extends StatelessWidget {
     required this.onBack,
     required this.onMore,
     required this.onRefresh,
-    this.refreshing = false,
   });
 
   final ReadingPalette palette;
@@ -14280,7 +14465,6 @@ class _ReaderTopBar extends StatelessWidget {
   final VoidCallback onBack;
   final VoidCallback onMore;
   final VoidCallback onRefresh;
-  final bool refreshing;
 
   @override
   Widget build(BuildContext context) {
@@ -14351,56 +14535,15 @@ class _ReaderTopBar extends StatelessWidget {
                 ),
               ),
               const SizedBox(width: 8),
-              if (refreshing)
-                Semantics(
-                  button: true,
-                  enabled: false,
-                  label: '正在刷新',
-                  child: Tooltip(
-                    message: '正在刷新',
-                    child: DecoratedBox(
-                      decoration: BoxDecoration(
-                        borderRadius: MoliRadius.pillBorder,
-                        boxShadow: MoliShadow.floating(
-                          Theme.of(context).brightness,
-                        ),
-                      ),
-                      child: Material(
-                        color: palette.surface,
-                        shape: RoundedRectangleBorder(
-                          borderRadius: MoliRadius.pillBorder,
-                          side: BorderSide(color: border, width: 0.8),
-                        ),
-                        clipBehavior: Clip.antiAlias,
-                        child: SizedBox(
-                          key: const ValueKey('reader-refresh-spinner'),
-                          width: 48,
-                          height: 48,
-                          child: Center(
-                            child: SizedBox(
-                              width: 20,
-                              height: 20,
-                              child: CircularProgressIndicator(
-                                strokeWidth: 1.8,
-                                color: palette.accent,
-                              ),
-                            ),
-                          ),
-                        ),
-                      ),
-                    ),
-                  ),
-                )
-              else
-                MoliFloatingButton(
-                  key: const ValueKey('reader-refresh'),
-                  icon: Icons.refresh_rounded,
-                  tooltip: '刷新页面',
-                  onPressed: onRefresh,
-                  background: palette.surface,
-                  foreground: palette.text,
-                  borderColor: border,
-                ),
+              MoliFloatingButton(
+                key: const ValueKey('reader-refresh'),
+                icon: Icons.refresh_rounded,
+                tooltip: '刷新页面',
+                onPressed: onRefresh,
+                background: palette.surface,
+                foreground: palette.text,
+                borderColor: border,
+              ),
               const SizedBox(width: 8),
               MoliFloatingButton(
                 key: const ValueKey('reader-more'),

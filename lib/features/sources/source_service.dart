@@ -5,6 +5,7 @@ import 'dart:typed_data';
 import 'package:crypto/crypto.dart';
 import 'package:drift/drift.dart' show Value;
 
+import '../../core/content_block.dart';
 import '../../data/database.dart';
 import '../../data/library_repository.dart';
 import '../../import/epub_parser.dart';
@@ -120,6 +121,21 @@ class SourceService {
   final LibraryRepository repository;
   final Map<String, LegadoEngine> _engines = <String, LegadoEngine>{};
   final Map<String, BookSource> _engineSources = <String, BookSource>{};
+  final Map<String, Future<Object?>> _inflight = <String, Future<Object?>>{};
+
+  /// Collapses identical reads that are already in flight (detail page
+  /// background load + 目录/阅读 taps used to race two bookInfo/chapters
+  /// passes on the same single-threaded JS runtime).
+  Future<T> _join<T>(String key, Future<T> Function() start) {
+    final running = _inflight[key];
+    if (running != null) return running.then((value) => value as T);
+    late final Future<T> future;
+    future = start().whenComplete(() {
+      if (identical(_inflight[key], future)) _inflight.remove(key);
+    });
+    _inflight[key] = future;
+    return future;
+  }
 
   LegadoEngine engineFor(BookSource source) {
     final cached = _engines[source.key];
@@ -150,6 +166,18 @@ class SourceService {
           BookSourceStore.instance.setLoginHeader(source.bookSourceUrl, value),
         );
       },
+      readSourceValue: (key) =>
+          BookSourceStore.instance.sourceValue(source.bookSourceUrl, key),
+      writeSourceValue: (key, value) {
+        unawaited(
+          BookSourceStore.instance.setSourceValue(
+            source.bookSourceUrl,
+            key,
+            value,
+          ),
+        );
+      },
+      androidId: () => BookSourceStore.instance.sourceDeviceId,
     );
     _engines[source.key] = engine;
     _engineSources[source.key] = source;
@@ -189,13 +217,18 @@ class SourceService {
     Map<String, String> loginInfo = const <String, String>{},
   }) => engineFor(source).runLoginAction(action, loginInfo: loginInfo);
 
-  Future<SourceBookInfo> bookInfo(BookSource source, String bookUrl) =>
-      engineFor(source).bookInfo(bookUrl);
+  Future<SourceBookInfo> bookInfo(BookSource source, String bookUrl) => _join(
+    'bookInfo|${source.key}|$bookUrl',
+    () => engineFor(source).bookInfo(bookUrl),
+  );
 
   Future<List<SourceChapterItem>> chapters(
     BookSource source,
     SourceBookInfo info,
-  ) => engineFor(source).chapters(info);
+  ) => _join(
+    'chapters|${source.key}|${info.bookUrl}|${info.tocUrl}',
+    () => engineFor(source).chapters(info),
+  );
 
   // ------------------------------------------------------------- shelf ops
 
@@ -267,7 +300,9 @@ class SourceService {
             idx: i,
             title: toc[i].title,
             blocksJson: '',
-            locator: Value(toc[i].locator),
+            locator: Value(
+              toc[i].isVolume && toc[i].locator.isEmpty ? null : toc[i].locator,
+            ),
             kind: Value(toc[i].isVolume ? 'volume' : 'chapter'),
           ),
         );
@@ -383,16 +418,37 @@ class SourceService {
     if (locator == null || locator.isEmpty) {
       throw SourceRuleException('章节地址缺失');
     }
+    return _loadChapterFromSource(source, meta.bookUrl, locator);
+  }
+
+  /// Loads one online chapter straight from its source for the detail page's
+  /// preview reader (book not on the shelf yet, so there is no shelf row /
+  /// OnlineBookMeta). Never writes to the library.
+  Future<LoadedChapterContent> loadChapterPreview(
+    BookSource source, {
+    required String bookUrl,
+    required String locator,
+  }) {
+    if (locator.trim().isEmpty) {
+      throw SourceRuleException('章节地址缺失');
+    }
+    return _loadChapterFromSource(source, bookUrl, locator);
+  }
+
+  Future<LoadedChapterContent> _loadChapterFromSource(
+    BookSource source,
+    String bookUrl,
+    String locator,
+  ) async {
     final html = await engineFor(source).chapterContent(locator);
     if (html.trim().isEmpty) {
       throw SourceRuleException('这一章没有取到正文，请稍后点刷新重试');
     }
     final assets = <int, Uint8List>{};
     var nextAssetId = 1;
-    final blocks = htmlToContentBlocks(
+    final blocks = _onlineContentBlocks(
       html,
-      docDir: meta.bookUrl,
-      ensureAsset: (String url, {String? mimeHint}) => null,
+      docDir: bookUrl,
       ensureBytesAsset: (Uint8List data, String mimeHint) {
         final id = nextAssetId++;
         assets[id] = data;
@@ -423,4 +479,53 @@ class SourceService {
     if (item.wordCount.trim().isNotEmpty) parts.add(item.wordCount.trim());
     return parts.join(' · ');
   }
+}
+
+final RegExp _onlineBlockTag = RegExp(
+  r'<\s*/?\s*(?:p|div|h[1-6]|ul|ol|li|blockquote|section|article|pre|table|hr|figure|header|footer|aside|main|nav|dl|dt|dd)\b',
+  caseSensitive: false,
+);
+final RegExp _onlineLineBreak = RegExp(r'<\s*br\b[^>]*>', caseSensitive: false);
+
+/// Online chapters are often plain text with newline separated paragraphs
+/// (or `<br>` separated). The HTML walker collapses whitespace into a single
+/// paragraph, so split those lines into real paragraph blocks unless the
+/// markup already uses block elements.
+List<ContentBlock> _onlineContentBlocks(
+  String content, {
+  required String docDir,
+  required ({int id, String mimeType}) Function(Uint8List, String)
+  ensureBytesAsset,
+}) {
+  ({int id, String mimeType})? ensureAsset(String url, {String? mimeHint}) =>
+      null;
+  if (!_onlineBlockTag.hasMatch(content)) {
+    final normalized = content
+        .replaceAll('\r\n', '\n')
+        .replaceAll('\r', '\n')
+        .replaceAll(_onlineLineBreak, '\n');
+    final lines = normalized.split('\n');
+    if (lines.length > 1) {
+      final blocks = <ContentBlock>[];
+      for (final rawLine in lines) {
+        final line = rawLine.trim();
+        if (line.isEmpty) continue;
+        blocks.addAll(
+          htmlToContentBlocks(
+            '<p>$line</p>',
+            docDir: docDir,
+            ensureAsset: ensureAsset,
+            ensureBytesAsset: ensureBytesAsset,
+          ),
+        );
+      }
+      if (blocks.isNotEmpty) return blocks;
+    }
+  }
+  return htmlToContentBlocks(
+    content,
+    docDir: docDir,
+    ensureAsset: ensureAsset,
+    ensureBytesAsset: ensureBytesAsset,
+  );
 }

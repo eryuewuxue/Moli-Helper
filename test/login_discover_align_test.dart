@@ -1,13 +1,19 @@
 import 'dart:convert';
 
+import 'package:drift/native.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:moli_reader/core/app_theme.dart';
+import 'package:moli_reader/data/database.dart';
+import 'package:moli_reader/data/library_repository.dart';
+import 'package:moli_reader/features/library/library_controller.dart';
 import 'package:moli_reader/features/sources/book_source.dart';
 import 'package:moli_reader/features/sources/legado_engine.dart';
 import 'package:moli_reader/features/sources/source_cookie_jar.dart';
 import 'package:moli_reader/features/sources/source_explore_screen.dart';
 import 'package:moli_reader/features/sources/source_login_sheet.dart';
+import 'package:moli_reader/import/import_service.dart';
+import 'package:provider/provider.dart';
 
 BookSource _panelSource() => BookSource({
   'bookSourceName': '示例源',
@@ -69,6 +75,26 @@ class _KeyData implements SourceExploreDataSource {
         bookUrl: 'https://e.com/b$page',
       ),
     ];
+  }
+}
+
+class _ButtonData extends _KeyData {
+  final List<String> selects = [];
+
+  @override
+  Future<List<SourceCategory>> loadCategories() async => const [
+    SourceCategory(title: '新书', url: 'https://e.com/c?page={{page}}'),
+    SourceCategory(title: '✿ 发现设置 ✿', type: 'button', action: 'toast()'),
+  ];
+
+  @override
+  Future<List<SourceCategory>> selectChannel(
+    SourceCategory category,
+    String value, {
+    Map<String, String> selectedValues = const {},
+  }) async {
+    selects.add('${category.title}#$value');
+    return loadCategories();
   }
 }
 
@@ -135,6 +161,171 @@ void main() {
     expect(ranAction, 'dl()');
     expect(ranInfo?['帐号'], 'user1');
     expect(find.text('登录成功'), findsOneWidget);
+  });
+
+  testWidgets(
+    'login row actions follow Legado: input debounce, select and toggle run immediately',
+    (tester) async {
+      final ran = <String>[];
+      final source = BookSource({
+        'bookSourceName': '动作源',
+        'bookSourceUrl': 'https://actions.example',
+        'loginUrl': 'function noop() {}',
+        'loginUi': jsonEncode([
+          {'name': '接口', 'type': 'text', 'action': 'probeText()'},
+          {
+            'name': '频道',
+            'type': 'select',
+            'chars': ['男频', '女频'],
+            'action': 'probeSelect()',
+          },
+          {
+            'name': '开关',
+            'type': 'toggle',
+            'chars': ['关', '开'],
+            'action': 'probeToggle()',
+          },
+        ]),
+      });
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: MoliTheme.light(),
+          home: Scaffold(
+            body: SourceLoginSheet(
+              source: source,
+              actionRunner: (action, info) async {
+                ran.add(action);
+                return const <String>[];
+              },
+            ),
+          ),
+        ),
+      );
+
+      await tester.enterText(
+        find.byKey(const ValueKey('source-login-field-接口')),
+        'abc',
+      );
+      await tester.pump(const Duration(milliseconds: 599));
+      expect(ran, isEmpty);
+      await tester.pump(const Duration(milliseconds: 1));
+      await tester.pumpAndSettle();
+      expect(ran, <String>['probeText()']);
+
+      ran.clear();
+      await tester.tap(find.byKey(const ValueKey('source-login-field-频道')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('女频').last);
+      await tester.pumpAndSettle();
+      expect(ran, <String>['probeSelect()']);
+
+      ran.clear();
+      await tester.tap(
+        find.byKey(const ValueKey('source-login-toggle-toggle:开关')),
+      );
+      await tester.pumpAndSettle();
+      expect(ran, <String>['probeToggle()']);
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets(
+    'dynamic login panel follows java.upLoginData and java.reLoginView',
+    (tester) async {
+      final db = AppDatabase(NativeDatabase.memory());
+      final repo = LibraryRepository(db);
+      final controller = LibraryController(
+        repository: repo,
+        importService: ImportService(repo),
+      );
+      addTearDown(() async {
+        controller.dispose();
+        await db.close();
+      });
+      final source = BookSource({
+        'bookSourceName': '动态登录源',
+        'bookSourceUrl': 'https://dynamic-login.example',
+        'jsLib':
+            'var phase = 1; '
+            'function redraw() { phase = 2; java.reLoginView(true); } '
+            'function syncApi() { var m = new Packages.java.util.HashMap(); '
+            'm.put("API地址", "https://new-api.example"); java.upLoginData(m); }',
+        'loginUrl':
+            'function redrawLoginUi() { redraw(); } '
+            'function syncLoginApi() { syncApi(); }',
+        'loginUi':
+            "@js: JSON.stringify(["
+            "{name: 'API地址', type: 'text'}, "
+            "{name: '状态' + phase, type: 'button', action: 'redrawLoginUi()'}, "
+            "{name: '同步', type: 'button', action: 'syncLoginApi()'}])",
+      });
+      await tester.pumpWidget(
+        ChangeNotifierProvider<LibraryController>.value(
+          value: controller,
+          child: MaterialApp(
+            theme: MoliTheme.light(),
+            home: Scaffold(body: SourceLoginSheet(source: source)),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(
+        find.byKey(const ValueKey('source-login-field-API地址')),
+        findsOneWidget,
+      );
+      expect(find.text('状态1'), findsOneWidget);
+
+      await tester.tap(find.byKey(const ValueKey('source-login-button-同步')));
+      await tester.pumpAndSettle();
+      final field = tester.widget<TextField>(
+        find.byKey(const ValueKey('source-login-field-API地址')),
+      );
+      expect(field.controller?.text, 'https://new-api.example');
+
+      await tester.tap(find.byKey(const ValueKey('source-login-button-状态1')));
+      await tester.pumpAndSettle();
+      expect(find.text('状态2'), findsOneWidget);
+      expect(
+        find.byKey(const ValueKey('source-login-field-API地址')),
+        findsOneWidget,
+      );
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets('explore type: button entries render in the drawer and run', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(412, 915);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    final data = _ButtonData();
+    final source = BookSource({
+      'bookSourceName': '按钮源',
+      'bookSourceUrl': 'https://e.com',
+      'exploreUrl': 'x',
+      'enabledExplore': true,
+    });
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: MoliTheme.light(),
+        home: SourceExploreScreen(source: source, dataSource: data),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(
+      find.byKey(const ValueKey('source-explore-action-✿ 发现设置 ✿')),
+      findsNothing,
+    );
+    await tester.tap(find.byKey(const ValueKey('source-explore-category-bar')));
+    await tester.pumpAndSettle();
+    final action = find.byKey(const ValueKey('source-explore-action-✿ 发现设置 ✿'));
+    expect(action, findsOneWidget);
+    await tester.tap(action);
+    await tester.pumpAndSettle();
+    expect(data.selects, contains('✿ 发现设置 ✿#'));
+    expect(tester.takeException(), isNull);
   });
 
   testWidgets('discover {{key}} kind shows search box and passes key', (

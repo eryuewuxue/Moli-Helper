@@ -235,6 +235,7 @@ List<SourceLoginRow> _rowsFrom(Object? node) {
               ? initial
               : (options.isEmpty ? '' : options.first.value),
           hint: (raw['hint'] ?? raw['placeholder'] ?? '').toString(),
+          action: (raw['action'] ?? '').toString(),
           basisPercent: basis,
           options: List.unmodifiable(options),
           chars: chars,
@@ -261,6 +262,7 @@ List<SourceLoginRow> _rowsFrom(Object? node) {
         hint: (raw['hint'] ?? raw['placeholder'] ?? raw['tip'] ?? '')
             .toString(),
         obscure: obscureValue is bool ? obscureValue : isPassword,
+        action: (raw['action'] ?? '').toString(),
         basisPercent: basis,
         chars: chars,
       ),

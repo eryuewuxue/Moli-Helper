@@ -13,10 +13,15 @@ export 'legado_js_bridge.dart'
         JsAjaxCache,
         JsAjaxRequest,
         JsAjaxResponse,
+        JsBrowserCache,
+        JsBrowserHandler,
+        JsBrowserRequest,
+        JsBrowserResult,
         JsVerificationCache,
         JsVerificationHandler,
         JsVerificationRequest,
         NeedJsAjax,
+        NeedJsBrowser,
         NeedJsVerification;
 
 /// Raised when a Legado JS rule fails or exceeds the runtime budget.
@@ -34,6 +39,13 @@ class LegadoJsException implements Exception {
 class LegadoJsResponseBinding {
   const LegadoJsResponseBinding(this.response);
   final JsAjaxResponse response;
+}
+
+/// Marks a JS binding that must behave like a Java/Kotlin Map (`.get`,
+/// `.get()`, `.put`, `.containsKey` plus ordinary property access/JSON).
+class JsJavaMap {
+  const JsJavaMap(this.values);
+  final Map<String, dynamic> values;
 }
 
 /// Small synchronous bridge between a Legado book source's JS and Dart.
@@ -65,6 +77,10 @@ class LegadoJs {
     this.writeLoginInfo,
     this.readLoginHeader,
     this.writeLoginHeader,
+    this.browserCache,
+    this.readSourceValue,
+    this.writeSourceValue,
+    this.androidId,
   });
 
   final String jsLib;
@@ -103,6 +119,17 @@ class LegadoJs {
   final String? Function()? readLoginHeader;
   final void Function(String value)? writeLoginHeader;
 
+  /// Replay cache for `java.startBrowserAwait` pages; null disables the
+  /// built-in browser request (JS receives an unsupported error).
+  final JsBrowserCache? browserCache;
+
+  /// Per-source key/value storage behind `source.get(key)` / `source.put`.
+  final String Function(String key)? readSourceValue;
+  final void Function(String key, String value)? writeSourceValue;
+
+  /// Stable device identifier exposed as `java.androidId()`.
+  final String Function()? androidId;
+
   /// Messages from java.toast / java.longToast during the last
   /// evaluations (login actions report results this way).
   final List<String> toastMessages = <String>[];
@@ -117,6 +144,20 @@ class LegadoJs {
   /// First captcha request recorded during the current
   /// evaluation, same replay contract as [_pendingAjax].
   NeedJsVerification? _pendingVerification;
+
+  /// First browser-page request recorded during the current evaluation.
+  NeedJsBrowser? _pendingBrowser;
+
+  /// Header mutations applied through `java.getHeaderMap()` for the current
+  /// request (used by loginCheckJs before `java.getStrResponse()`).
+  final Map<String, String> _headerOverrides = <String, String>{};
+
+  /// Previous values of `source.put(key, …)` writes made during the current
+  /// [eval]. When an evaluation ends with a pending native request the pass
+  /// is discarded and the operation replays, so those writes must not leak
+  /// state into the replay (e.g. an auth-failure retry guard timestamp that
+  /// would otherwise suppress the retry after the login browser closes).
+  final Map<String, String> _sourceWriteJournal = <String, String>{};
 
   /// Upper bound for one guarded source operation (search, TOC, content …).
   static const int executionTimeoutMs = 15000;
@@ -139,6 +180,18 @@ class LegadoJs {
   /// Set by `java.refreshExplore()` inside a select action: the explore URL
   /// rule should be re-evaluated so the category list reflects new state.
   bool refreshExploreRequested = false;
+
+  /// Set by `java.reLoginView([deltaUp])` / `java.reUiView([deltaUp])` inside
+  /// a login action: the login panel re-evaluates its `loginUi` expression.
+  bool reLoginViewRequested = false;
+
+  /// `deltaUp` argument of the last `reLoginView`/`reUiView` call: true keeps
+  /// existing row text and only rebuilds changed rows.
+  bool reLoginViewDelta = false;
+
+  /// Set by `java.upLoginData(map)` inside a login action: the panel mirrors
+  /// the freshly written `source.getLoginInfo()` values.
+  bool upLoginDataRequested = false;
 
   bool get isOpen => _rt != null;
 
@@ -263,6 +316,22 @@ class LegadoJs {
       (dynamic url) => _hostVerificationCode('${url ?? ''}'),
     ]);
     setter.invoke([
+      '__hostStartBrowser',
+      (dynamic json) => _hostStartBrowser('${json ?? ''}'),
+    ]);
+    setter.invoke(['__hostAndroidId', () => androidId?.call() ?? '']);
+    setter.invoke(['__hostSourceGet', (dynamic key) => _hostSourceGet(key)]);
+    setter.invoke([
+      '__hostSourcePut',
+      (dynamic key, dynamic value) => _hostSourcePut(key, value),
+    ]);
+    setter.invoke(['__hostGetHeaderMap', () => _hostGetHeaderMap()]);
+    setter.invoke([
+      '__hostSetHeader',
+      (dynamic name, dynamic value) =>
+          _hostSetHeader('${name ?? ''}', '${value ?? ''}'),
+    ]);
+    setter.invoke([
       '__hostToast',
       (dynamic v) {
         final text = '${v ?? ''}'.trim();
@@ -271,6 +340,9 @@ class LegadoJs {
     ]);
     _runRaw(
       'globalThis.__moliRefreshExplore = false;'
+      'globalThis.__moliReLoginView = false;'
+      'globalThis.__moliReLoginDelta = false;'
+      'globalThis.__moliUpLoginData = false;'
       'globalThis.__moliSourceKey = ${_jsJson(sourceKey)};',
     );
     final pre = _runRaw(legadoJsPrelude);
@@ -322,7 +394,13 @@ class LegadoJs {
           ? bindings[name]
           : null;
       if (bindings != null && bindings.containsKey(name)) {
-        buf.write(_bindingLiteral(value));
+        if ((name == 'infoMap' || name == 'loginInfo') && value is Map) {
+          buf.write('__moliMap(');
+          buf.write(_jsJson(Map<String, dynamic>.from(value)));
+          buf.write(')');
+        } else {
+          buf.write(_bindingLiteral(value));
+        }
       } else {
         buf.write('undefined');
       }
@@ -343,6 +421,9 @@ class LegadoJs {
       LegadoJsResponseBinding(response);
 
   String _bindingLiteral(dynamic value) {
+    if (value is JsJavaMap) {
+      return '__moliMap(${_jsJson(value.values)})';
+    }
     if (value is LegadoJsResponseBinding) {
       return '__moliStrResponse(${_jsJson(value.response.toJson())})';
     }
@@ -410,10 +491,17 @@ class LegadoJs {
         if (current == null) {
           return jsonEncode({'__moliError': 'java.getStrResponse 没有当前请求可重发'});
         }
-        // Re-issue the checked request (now with any cookie
-        // loginCheckJs just set); kind keeps it cache-distinct
-        // from the original page fetch.
-        request = current.copyWith(kind: 'refetch');
+        // Re-issue the checked request (now with any cookie or header
+        // loginCheckJs just set); kind keeps it cache-distinct from the
+        // original page fetch.
+        final mergedHeaders = <String, String>{...current.headers};
+        _headerOverrides.forEach((name, value) {
+          mergedHeaders.removeWhere(
+            (key, _) => key.toLowerCase() == name.toLowerCase(),
+          );
+          mergedHeaders[name] = value;
+        });
+        request = current.copyWith(kind: 'refetch', headers: mergedHeaders);
       }
       return _ajaxResult('connect', request);
     } catch (e) {
@@ -468,6 +556,91 @@ class LegadoJs {
     }
   }
 
+  /// Host side of java.startBrowser / startBrowserAwait. Never throws
+  /// through the FFI callback; misses record a pending browser request
+  /// that [eval] turns into [NeedJsBrowser] after the script unwinds.
+  String _hostStartBrowser(String json) {
+    try {
+      final cache = browserCache;
+      if (cache == null) {
+        return '$jsAjaxErrorMarker此版本暂不支持书源内置浏览器';
+      }
+      final args = jsonDecode(json);
+      if (args is! Map) return '$jsAjaxErrorMarker java.startBrowser 参数不正确';
+      final request = JsBrowserRequest(
+        url: (args['url'] ?? '').toString().trim(),
+        title: (args['title'] ?? '').toString(),
+        awaitResult: args['awaitResult'] == true,
+      );
+      if (request.url.isEmpty) {
+        return '$jsAjaxErrorMarker浏览器地址为空';
+      }
+      try {
+        return cache.lookup(request);
+      } on NeedJsBrowser catch (need) {
+        _pendingBrowser ??= need;
+        return jsBrowserPendingMarker;
+      }
+    } on JsAjaxFetchException catch (e) {
+      return '$jsAjaxErrorMarker${e.message}';
+    } catch (e) {
+      return '$jsAjaxErrorMarker$e';
+    }
+  }
+
+  String _hostSourceGet(dynamic key) {
+    try {
+      return readSourceValue?.call('${key ?? ''}') ?? '';
+    } catch (_) {
+      return '';
+    }
+  }
+
+  String _hostSourcePut(dynamic key, dynamic value) {
+    final name = '${key ?? ''}';
+    try {
+      if (!_sourceWriteJournal.containsKey(name)) {
+        _sourceWriteJournal[name] = readSourceValue?.call(name) ?? '';
+      }
+      writeSourceValue?.call(name, '${value ?? ''}');
+    } catch (_) {}
+    return '${value ?? ''}';
+  }
+
+  /// Restores `source.put` values recorded during an evaluation that ended
+  /// with a pending request (the view is rolled back for the replay pass).
+  void _rollbackSourceWrites() {
+    if (_sourceWriteJournal.isEmpty) return;
+    final entries = _sourceWriteJournal.entries.toList(growable: false);
+    _sourceWriteJournal.clear();
+    for (final entry in entries) {
+      try {
+        writeSourceValue?.call(entry.key, entry.value);
+      } catch (_) {}
+    }
+  }
+
+  String _hostGetHeaderMap() {
+    final merged = <String, String>{};
+    final base = currentRequest?.headers ?? _baseHeaders;
+    merged.addAll(base);
+    merged.addAll(_headerOverrides);
+    try {
+      return jsonEncode(merged);
+    } catch (_) {
+      return '{}';
+    }
+  }
+
+  void _hostSetHeader(String name, String value) {
+    final key = name.trim();
+    if (key.isEmpty) return;
+    _headerOverrides.removeWhere(
+      (existing, _) => existing.toLowerCase() == key.toLowerCase(),
+    );
+    _headerOverrides[key] = value;
+  }
+
   /// Host side of java.getVerificationCode(imageUrl). Returns
   /// the user-typed code, an empty sentinel while the prompt is
   /// pending (discarded by the replay loop), or an error marker
@@ -477,11 +650,11 @@ class LegadoJs {
     try {
       final cache = verificationCache;
       if (cache == null) {
-        return '${jsAjaxErrorMarker}当前环境无法显示图形验证码弹窗';
+        return '$jsAjaxErrorMarker当前环境无法显示图形验证码弹窗';
       }
       final url = (resolveAjaxUrl ?? (u) => u)(rawUrl.trim());
       if (url.isEmpty) {
-        return '${jsAjaxErrorMarker}图形验证码图片地址为空';
+        return '$jsAjaxErrorMarker图形验证码图片地址为空';
       }
       return cache.lookup(JsVerificationRequest(imageUrl: url));
     } on NeedJsVerification catch (need) {
@@ -502,9 +675,16 @@ class LegadoJs {
   dynamic eval(String code, {Map<String, dynamic>? bindings}) {
     _pendingAjax = null;
     _pendingVerification = null;
+    _pendingBrowser = null;
+    _headerOverrides.clear();
+    _sourceWriteJournal.clear();
     _open();
     _bind(bindings);
+    reLoginViewRequested = false;
+    reLoginViewDelta = false;
+    upLoginDataRequested = false;
     final wrapped =
+        'globalThis.__moliReLoginView = false; globalThis.__moliReLoginDelta = false; globalThis.__moliUpLoginData = false; '
         '(function(){ try { var __moliV = (0, eval)(${_jsJson(code)}); '
         'if (__moliV instanceof String || (typeof __moliJavaString !== "undefined" && __moliV instanceof __moliJavaString)) __moliV = String(__moliV); '
         'return JSON.stringify({ok:true, value: (__moliV === undefined ? null : __moliV)}, function(k, v){ return typeof v === "bigint" ? v.toString() : v; }); '
@@ -512,10 +692,23 @@ class LegadoJs {
     final res = _evaluate(wrapped);
     final pending = _pendingAjax;
     _pendingAjax = null;
-    if (pending != null) throw pending;
+    if (pending != null) {
+      _rollbackSourceWrites();
+      throw pending;
+    }
     final pendingVerification = _pendingVerification;
     _pendingVerification = null;
-    if (pendingVerification != null) throw pendingVerification;
+    if (pendingVerification != null) {
+      _rollbackSourceWrites();
+      throw pendingVerification;
+    }
+    final pendingBrowser = _pendingBrowser;
+    _pendingBrowser = null;
+    if (pendingBrowser != null) {
+      _rollbackSourceWrites();
+      throw pendingBrowser;
+    }
+    _sourceWriteJournal.clear();
     if (res.isError) {
       throw LegadoJsException(res.stringResult);
     }
@@ -530,6 +723,22 @@ class LegadoJs {
     if (_rt != null) {
       final flag = _evaluate('globalThis.__moliRefreshExplore === true');
       if (flag.rawResult == true) refreshExploreRequested = true;
+      final loginFlag = _evaluate(
+        'JSON.stringify([globalThis.__moliReLoginView === true, '
+        'globalThis.__moliReLoginDelta === true, '
+        'globalThis.__moliUpLoginData === true])',
+      );
+      final loginRaw = loginFlag.rawResult;
+      if (loginRaw is String) {
+        try {
+          final flags = jsonDecode(loginRaw);
+          if (flags is List && flags.length == 3) {
+            if (flags[0] == true) reLoginViewRequested = true;
+            if (flags[1] == true) reLoginViewDelta = true;
+            if (flags[2] == true) upLoginDataRequested = true;
+          }
+        } catch (_) {}
+      }
     }
     return (decoded as Map)['value'];
   }

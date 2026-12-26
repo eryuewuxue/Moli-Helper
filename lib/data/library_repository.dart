@@ -146,8 +146,10 @@ class LoadedChapterContent {
 }
 
 /// 1.1.0: loads one chapter of an online book source book.
-typedef OnlineChapterLoader =
-    Future<LoadedChapterContent> Function(Book book, Chapter chapter);
+typedef OnlineChapterLoader = Future<LoadedChapterContent> Function(
+  Book book,
+  Chapter chapter,
+);
 
 /// app_settings keys for per-book EPUB rendering metadata. Keeping the
 /// font family -> asset id mapping and the fixed-layout flag here avoids
@@ -303,7 +305,9 @@ class LibraryRepository {
     // 1.1.0: online book-source chapters always come from the source (so the
     // reader refresh re-fetches). An edited chapter has its locator cleared,
     // so it falls through to the stored blocks below.
-    if (book.format == 'online' && chapter.locator != null) {
+    if (book.format == 'online' &&
+        chapter.locator != null &&
+        chapter.kind != 'volume') {
       final loader = onlineChapterLoader;
       if (loader == null) {
         throw StateError('在线书源未初始化');

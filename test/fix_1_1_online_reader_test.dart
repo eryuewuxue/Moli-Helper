@@ -101,12 +101,15 @@ void main() {
     await tester.pump(const Duration(milliseconds: 60));
   }
 
-  Future<void> openReader(WidgetTester tester) async {
+  Future<void> openReader(
+    WidgetTester tester, {
+    String bookId = onlineId,
+  }) async {
     tester.view.physicalSize = const Size(390, 844);
     tester.view.devicePixelRatio = 1.0;
     addTearDown(tester.view.resetPhysicalSize);
     addTearDown(tester.view.resetDevicePixelRatio);
-    final book = await repo.getBook(onlineId);
+    final book = await repo.getBook(bookId);
     await tester.pumpWidget(
       MaterialApp(
         home: ReaderScreen(key: UniqueKey(), book: book!, repository: repo),
@@ -163,9 +166,7 @@ void main() {
             ParsedChapter(
               title: '第1章',
               blocks: [
-                ContentBlock.paragraph(
-                  '本地正文。窗外的雨声一阵一阵，她把这一页读完，又忍不住再读一遍。',
-                ),
+                ContentBlock.paragraph('本地正文。窗外的雨声一阵一阵，她把这一页读完，又忍不住再读一遍。'),
               ],
             ),
           ],
@@ -188,6 +189,66 @@ void main() {
     await openMenu(tester);
     expect(find.text('原文网址'), findsNothing);
     expect(find.byKey(const ValueKey('reader-source-url-copy')), findsNothing);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('online book opening skips a leading volume heading row', (
+    tester,
+  ) async {
+    await tester.runAsync(() async {
+      // Source TOCs such as 次元姬 open with a volume divider that carries no
+      // chapter URL; 0.0.14 also persisted a placeholder locator on it.
+      const volId = 'online_with_volume';
+      await db
+          .into(db.books)
+          .insert(
+            BooksCompanion.insert(
+              id: volId,
+              title: '分卷测试书',
+              author: const Value('作者甲'),
+              format: 'online',
+              fileName: '测试书源',
+              addedAt: 1,
+              sourcePath: const Value(bookUrl),
+              sourceBytes: const Value(0),
+            ),
+          );
+      await db
+          .into(db.chapters)
+          .insert(
+            ChaptersCompanion.insert(
+              bookId: volId,
+              idx: 0,
+              title: '第一卷',
+              blocksJson: '',
+              locator: const Value('data:url'),
+              kind: const Value('volume'),
+            ),
+          );
+      for (var i = 1; i <= 2; i++) {
+        await db
+            .into(db.chapters)
+            .insert(
+              ChaptersCompanion.insert(
+                bookId: volId,
+                idx: i,
+                title: '第$i章',
+                blocksJson: '',
+                locator: Value('data:;base64,MTAw$i==,{"type":"novel"}'),
+              ),
+            );
+      }
+    });
+    final loaded = <int>[];
+    repo.onlineChapterLoader = (book, chapter) async {
+      loaded.add(chapter.idx);
+      return chapterContent(chapter.idx);
+    };
+    await openReader(tester, bookId: 'online_with_volume');
+    expect(loaded, isNot(contains(0)));
+    expect(loaded, contains(1));
+    expect(find.textContaining('在线正文第2章'), findsWidgets);
+    expect(find.text('第一卷'), findsNothing);
     expect(tester.takeException(), isNull);
   });
 

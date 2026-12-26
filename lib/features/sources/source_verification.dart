@@ -4,7 +4,9 @@ import 'package:flutter/material.dart';
 
 import '../../core/app_theme.dart';
 import '../../widgets/floating_button.dart';
+import '../../widgets/moli_page_route.dart';
 import '../../widgets/moli_sheet.dart';
+import '../browser/moli_browser_screen.dart';
 import 'legado_js_bridge.dart';
 import 'source_http.dart';
 
@@ -16,6 +18,36 @@ final GlobalKey<NavigatorState> moliNavigatorKey = GlobalKey<NavigatorState>();
 /// Captcha prompt entry point used by the engine's replay loop.
 /// Returns the typed code, or null when the user cancels (or no
 /// UI is available, which the bridge replays as a JS error).
+/// Opens a source-requested web page (`java.startBrowser` /
+/// `java.startBrowserAwait`) in the built-in browser. The WebView login
+/// cookies are harvested into the source cookie jar on close, then the
+/// source JS operation replays with the new session.
+Future<JsBrowserResult?> promptSourceBrowser(
+  JsBrowserRequest request, {
+  String sourceName = '',
+}) async {
+  final navigator = moliNavigatorKey.currentState;
+  if (navigator == null) return null;
+  final url = request.url.trim();
+  if (!url.startsWith('http://') && !url.startsWith('https://')) {
+    return null;
+  }
+  final title = request.title.trim().isNotEmpty
+      ? request.title.trim()
+      : (sourceName.isEmpty ? '网页登录' : '$sourceName · 登录');
+  await navigator.push<bool>(
+    MoliPageRoute<bool>(
+      builder: (_) => MoliBrowserScreen(
+        initialUrl: url,
+        title: title,
+        harvestCookies: true,
+        loginMode: request.awaitResult,
+      ),
+    ),
+  );
+  return JsBrowserResult(url: url);
+}
+
 Future<String?> promptSourceVerification(
   JsVerificationRequest request, {
   String sourceName = '',

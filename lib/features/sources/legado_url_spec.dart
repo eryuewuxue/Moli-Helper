@@ -124,6 +124,9 @@ String resolveLegadoUrl(String raw, String baseUrl) {
   if (lower.startsWith('http://') || lower.startsWith('https://')) {
     return value;
   }
+  // `data:` payload URLs (`data:;base64,<payload>,{json options}` in
+  // chapter locators) are absolute local payloads, never relative paths.
+  if (lower.startsWith('data:')) return value;
   final base = baseUrl.trim();
   if (value.startsWith('//')) {
     final scheme = Uri.tryParse(base)?.scheme ?? 'https';
