@@ -10,11 +10,32 @@ import 'package:moli_reader/data/library_repository.dart';
 import 'package:moli_reader/features/library/library_controller.dart';
 import 'package:moli_reader/features/sources/book_source.dart';
 import 'package:moli_reader/features/sources/legado_engine.dart';
+import 'package:moli_reader/features/sources/legado_js.dart';
 import 'package:moli_reader/features/sources/source_cookie_jar.dart';
 import 'package:moli_reader/features/sources/source_explore_screen.dart';
 import 'package:moli_reader/features/sources/source_login_sheet.dart';
 import 'package:moli_reader/import/import_service.dart';
 import 'package:provider/provider.dart';
+
+/// Null when QuickJS can actually evaluate here; otherwise the
+/// skip reason. The dynamic loginUi test drives real JS
+/// (`@js:` panel + upLoginData/reLoginView actions), and the
+/// cloud VM has no libquickjs_c_bridge_plugin.so.
+String? _quickJsSkip() {
+  final js = LegadoJs(
+    jsLib: '',
+    sourceKey: 'probe',
+    readVariable: () => '',
+    writeVariable: (_) {},
+  );
+  try {
+    return js.eval('1+1') == 2 ? null : 'QuickJS eval probe failed';
+  } catch (e) {
+    return 'QuickJS native bridge unavailable here: $e';
+  } finally {
+    js.dispose();
+  }
+}
 
 BookSource _panelSource() => BookSource({
   'bookSourceName': '示例源',
@@ -252,6 +273,11 @@ void main() {
   testWidgets(
     'dynamic login panel follows java.upLoginData and java.reLoginView',
     (tester) async {
+      final skipReason = _quickJsSkip();
+      if (skipReason != null) {
+        markTestSkipped(skipReason);
+        return;
+      }
       final db = AppDatabase(NativeDatabase.memory());
       final repo = LibraryRepository(db);
       final controller = LibraryController(
