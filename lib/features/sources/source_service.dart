@@ -143,6 +143,13 @@ class SourceService {
           BookSourceStore.instance.setLoginInfo(source.bookSourceUrl, value),
         );
       },
+      readLoginHeader: () =>
+          BookSourceStore.instance.loginHeader(source.bookSourceUrl),
+      writeLoginHeader: (value) {
+        unawaited(
+          BookSourceStore.instance.setLoginHeader(source.bookSourceUrl, value),
+        );
+      },
     );
     _engines[source.key] = engine;
     _engineSources[source.key] = source;
@@ -261,7 +268,7 @@ class SourceService {
             title: toc[i].title,
             blocksJson: '',
             locator: Value(toc[i].locator),
-            kind: const Value('chapter'),
+            kind: Value(toc[i].isVolume ? 'volume' : 'chapter'),
           ),
         );
       }
@@ -298,9 +305,15 @@ class SourceService {
   ) async {
     if (coverUrl.trim().isEmpty) return null;
     try {
+      Map<String, String> headers;
+      try {
+        headers = await engineFor(source).headersForRequest();
+      } catch (_) {
+        headers = source.header;
+      }
       final res = await SourceHttp.request(
         coverUrl,
-        headers: source.header,
+        headers: headers,
         maxBytes: 4 * 1024 * 1024,
       );
       final bytes = res.bytes;

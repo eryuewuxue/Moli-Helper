@@ -34,12 +34,14 @@ class BookSourceStore extends ChangeNotifier {
   static const sourcesKey = 'book_sources_v1';
   static const variablesKey = 'book_source_variables_v1';
   static const loginInfoKey = 'book_source_login_info_v1';
+  static const loginHeaderKey = 'book_source_login_header_v1';
   static const cookiesKey = 'book_source_cookies_v1';
 
   LibraryRepository? _repository;
   List<BookSource> _sources = <BookSource>[];
   Map<String, String> _variables = <String, String>{};
   Map<String, String> _loginInfo = <String, String>{};
+  Map<String, String> _loginHeader = <String, String>{};
   bool _loaded = false;
 
   List<BookSource> get all => List.unmodifiable(_sources);
@@ -94,6 +96,7 @@ class BookSourceStore extends ChangeNotifier {
     }
     _variables = vars;
     _loginInfo = await _readStringMap(repo, loginInfoKey);
+    _loginHeader = await _readStringMap(repo, loginHeaderKey);
     // Login cookies persist across restarts (Legado CookieStore).
     SourceHttp.cookieJar.restore(await repo.getSetting(cookiesKey));
     SourceHttp.cookieJar.onChanged = (json) {
@@ -211,9 +214,11 @@ class BookSourceStore extends ChangeNotifier {
     _sources.removeWhere((s) => s.key == source.key);
     _variables.remove(source.bookSourceUrl);
     _loginInfo.remove(source.bookSourceUrl);
+    _loginHeader.remove(source.bookSourceUrl);
     await _persist();
     await _persistVariables();
     await _persistLoginInfo();
+    await _persistLoginHeader();
   }
 
   Future<void> setEnabled(BookSource source, bool enabled) async {
@@ -298,5 +303,31 @@ extension BookSourceLoginInfo on BookSourceStore {
     final repo = _repository;
     if (repo == null) return;
     await repo.setSetting(BookSourceStore.loginInfoKey, jsonEncode(_loginInfo));
+  }
+}
+
+extension BookSourceLoginHeader on BookSourceStore {
+  /// Persisted JSON header map written by `source.putLoginHeader` and
+  /// automatically attached to this source's HTTP requests (Legado
+  /// BaseSource.getLoginHeader).
+  String? loginHeader(String sourceUrl) => _loginHeader[sourceUrl];
+
+  Future<void> setLoginHeader(String sourceUrl, String? value) async {
+    final trimmed = value?.trim() ?? '';
+    if (trimmed.isEmpty) {
+      _loginHeader.remove(sourceUrl);
+    } else {
+      _loginHeader[sourceUrl] = trimmed;
+    }
+    await _persistLoginHeader();
+  }
+
+  Future<void> _persistLoginHeader() async {
+    final repo = _repository;
+    if (repo == null) return;
+    await repo.setSetting(
+      BookSourceStore.loginHeaderKey,
+      jsonEncode(_loginHeader),
+    );
   }
 }

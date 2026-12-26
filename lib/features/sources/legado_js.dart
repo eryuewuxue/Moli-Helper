@@ -57,11 +57,14 @@ class LegadoJs {
     this.verificationCache,
     this.resolveAjaxUrl,
     this.ajaxBaseHeaders = const <String, String>{},
+    this.ajaxBaseHeadersProvider,
     this.cookieGet,
     this.cookieSet,
     this.cookieRemove,
     this.readLoginInfo,
     this.writeLoginInfo,
+    this.readLoginHeader,
+    this.writeLoginHeader,
   });
 
   final String jsLib;
@@ -78,6 +81,14 @@ class LegadoJs {
   final JsVerificationCache? verificationCache;
   final String Function(String url)? resolveAjaxUrl;
   final Map<String, String> ajaxBaseHeaders;
+
+  /// Resolved source headers for JS-issued requests. When supplied it is read
+  /// per call so dynamic header rules and freshly stored login headers apply
+  /// to java.ajax/connect without recreating the JS runtime.
+  final Map<String, String> Function()? ajaxBaseHeadersProvider;
+
+  Map<String, String> get _baseHeaders =>
+      ajaxBaseHeadersProvider?.call() ?? ajaxBaseHeaders;
   final String Function(String url)? cookieGet;
   final void Function(String url, String cookie)? cookieSet;
   final void Function(String url)? cookieRemove;
@@ -86,6 +97,11 @@ class LegadoJs {
   /// source.getLoginInfo / putLoginInfo).
   final String? Function()? readLoginInfo;
   final void Function(String value)? writeLoginInfo;
+
+  /// Login header JSON stored by `source.putLoginHeader` and read by
+  /// `source.getLoginHeader` / `getLoginHeaderMap` (Legado BaseSource).
+  final String? Function()? readLoginHeader;
+  final void Function(String value)? writeLoginHeader;
 
   /// Messages from java.toast / java.longToast during the last
   /// evaluations (login actions report results this way).
@@ -235,6 +251,14 @@ class LegadoJs {
       (dynamic v) => writeLoginInfo?.call('${v ?? ''}'),
     ]);
     setter.invoke([
+      '__hostGetLoginHeader',
+      () => readLoginHeader?.call() ?? '',
+    ]);
+    setter.invoke([
+      '__hostPutLoginHeader',
+      (dynamic v) => writeLoginHeader?.call('${v ?? ''}'),
+    ]);
+    setter.invoke([
       '__hostVerificationCode',
       (dynamic url) => _hostVerificationCode('${url ?? ''}'),
     ]);
@@ -359,7 +383,7 @@ class LegadoJs {
         bodyArg: args['body'],
         timeoutArg: args['timeout'],
         resolveUrl: resolveAjaxUrl ?? (u) => u,
-        baseHeaders: ajaxBaseHeaders,
+        baseHeaders: _baseHeaders,
       );
       return _ajaxResult(kind, request);
     } catch (e) {
@@ -379,7 +403,7 @@ class LegadoJs {
           kind: 'connect',
           urlArg: url,
           resolveUrl: resolveAjaxUrl ?? (u) => u,
-          baseHeaders: ajaxBaseHeaders,
+          baseHeaders: _baseHeaders,
         );
       } else {
         final current = currentRequest;

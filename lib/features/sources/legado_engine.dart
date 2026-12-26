@@ -108,11 +108,26 @@ class SourceChapterItem {
     required this.title,
     required this.locator,
     this.updateTime = '',
+    this.isVolume = false,
   });
 
   final String title;
   final String locator;
   final String updateTime;
+
+  /// `toc.isVolume` rule: a volume heading row, not a readable chapter
+  /// (Legado BookChapter.isVolume).
+  final bool isVolume;
+}
+
+/// Legado String?.isTrue(): blank / "null" / false-like values are false.
+bool _legadoRuleIsTrue(String value) {
+  final v = value.trim();
+  if (v.isEmpty || v.toLowerCase() == 'null') return false;
+  return !RegExp(
+    r'^(?:false|no|not|0|0\.0)$',
+    caseSensitive: false,
+  ).hasMatch(v);
 }
 
 /// Evaluates one Legado book source: rule strings (JS, templates, JSONPath),
@@ -125,6 +140,8 @@ class LegadoEngine {
     void Function(String value)? writeVariable,
     String? Function()? readLoginInfo,
     void Function(String value)? writeLoginInfo,
+    this.readLoginHeader,
+    this.writeLoginHeader,
     this.inlineChapterImages = true,
   }) : _readVariable = readVariable ?? (() => null),
        _writeVariable = writeVariable ?? ((_) {}),
@@ -136,6 +153,8 @@ class LegadoEngine {
   final void Function(String value) _writeVariable;
   final String? Function()? _readLoginInfo;
   final void Function(String value)? _writeLoginInfo;
+  final String? Function()? readLoginHeader;
+  final void Function(String value)? writeLoginHeader;
 
   /// Decode chapter illustrations into data URIs so the existing offline HTML
   /// importer stores them as reader assets. Can be turned off by callers that
@@ -150,6 +169,18 @@ class LegadoEngine {
 
   /// Captcha answers for this operation (java.getVerificationCode).
   final JsVerificationCache _verificationCache = JsVerificationCache();
+
+  /// Source headers resolved for the current operation. Dynamic `header`
+  /// rules (`@js:` / `<js>`) are evaluated once per operation so every page,
+  /// JS ajax and image request sees the same base headers.
+  bool _sourceHeaderResolved = false;
+  Map<String, String> _resolvedSourceHeader = const <String, String>{};
+
+  /// Rule variables written by `@put:{...}` and read by `@get:key`.
+  /// Legado keeps these in the chapter/book/ruleData/source scope chain;
+  /// the engine is cached per source, so an in-memory map preserves values
+  /// across fields and operations without overwriting the JS source variable.
+  final Map<String, String> _ruleVariables = <String, String>{};
   int _operationDepth = 0;
   int _loginCheckDepth = 0;
   DateTime? _operationDeadline;
@@ -167,6 +198,7 @@ class LegadoEngine {
     verificationCache: _verificationCache,
     resolveAjaxUrl: _resolveAjaxUrl,
     ajaxBaseHeaders: source.header,
+    ajaxBaseHeadersProvider: _effectiveBaseHeaders,
     cookieGet: (url) {
       if (!source.enabledCookieJar) return '';
       final uri = Uri.tryParse(resolveUrl(url));
@@ -183,6 +215,8 @@ class LegadoEngine {
     },
     readLoginInfo: _readLoginInfo,
     writeLoginInfo: _writeLoginInfo,
+    readLoginHeader: readLoginHeader,
+    writeLoginHeader: writeLoginHeader,
   );
 
   String _resolveAjaxUrl(String raw) {
@@ -276,7 +310,7 @@ class LegadoEngine {
     dynamic result,
     Map<String, dynamic>? extra,
   }) {
-    final text = rawRule.trim();
+    var text = rawRule.trim();
     if (text.isEmpty) return null;
 
     // Whole-rule JS.
@@ -372,6 +406,14 @@ class LegadoEngine {
       }
     }
 
+    // `@put:{...}` / `@get:key` rule variables (Legado RuleAnalyzer).
+    if (text.contains('@put:') || text.contains('@get:')) {
+      final resolved = _applyRuleVariables(text, result: result, extra: extra);
+      if (resolved.direct != null) return resolved.direct;
+      text = resolved.text;
+      if (text.isEmpty) return null;
+    }
+
     // `##pattern##replacement` suffix (outside templates).
     final hashAt = _hashSuffixAt(text);
     if (hashAt > 0) {
@@ -402,7 +444,10 @@ class LegadoEngine {
           _maybeDecodeJson(result),
           path,
         );
-        if (all.isNotEmpty) return all.first;
+        // A JSONPath getString joins every hit with '\n' (AnalyzeByJSonPath);
+        // returning the whole list lets evalString do that while evalList
+        // already receives the same items.
+        if (all.isNotEmpty) return all;
         // With JSON content the helper auto-detects JSONPath even for a
         // plain rule. Preserve the engine's legacy fallback when that
         // implicit path selects nothing: JS/HTML selectors still evaluate
@@ -437,6 +482,68 @@ class LegadoEngine {
           index: null,
         ), result);
     }
+  }
+
+  static final RegExp _putRulePattern = RegExp(
+    r'@put:(\{[^}]*\})',
+    caseSensitive: false,
+  );
+  static final RegExp _getRulePattern = RegExp(
+    r'@get:\{([^}]+)\}|@get:([^\s@#&|{}]+)',
+    caseSensitive: false,
+  );
+
+  /// Applies Legado's `@put` / `@get` protocol within one rule segment.
+  ///
+  /// Every `@put:{key: rule}` value is itself a rule evaluated against the
+  /// current `result`; it is removed from the working rule. `@get:key` (or
+  /// the braced `@get:{key}` form) is replaced by the stored value before the
+  /// rest of the selector/JS pipeline runs.
+  ({String text, String? direct}) _applyRuleVariables(
+    String rule, {
+    dynamic result,
+    Map<String, dynamic>? extra,
+  }) {
+    var text = rule;
+    if (text.contains('@put:')) {
+      for (final match in _putRulePattern.allMatches(rule).toList()) {
+        text = text.replaceFirst(match.group(0)!, '');
+        final raw = match.group(1)!;
+        Map<String, dynamic>? put;
+        try {
+          final decoded = jsonDecode(raw);
+          if (decoded is Map) put = Map<String, dynamic>.from(decoded);
+        } catch (_) {
+          put = null;
+        }
+        if (put == null) continue;
+        put.forEach((key, valueRule) {
+          _ruleVariables[key] = evalString(
+            valueRule.toString(),
+            result: result,
+            extra: extra,
+          );
+        });
+      }
+    }
+    text = text.trim();
+    // A rule that is only `@get:key` yields the stored value verbatim. The
+    // value may look like a URL or selector and must not be re-parsed as one.
+    final pureGet = RegExp(
+      r'^@get:\{?([^}@\s#&|{}]+)\}?$',
+      caseSensitive: false,
+    ).firstMatch(text);
+    if (pureGet != null) {
+      final key = pureGet.group(1)!.trim();
+      return (text: '', direct: _ruleVariables[key] ?? '');
+    }
+    if (text.contains('@get:')) {
+      text = text.replaceAllMapped(_getRulePattern, (match) {
+        final key = (match.group(1) ?? match.group(2) ?? '').trim();
+        return _ruleVariables[key] ?? '';
+      });
+    }
+    return (text: text.trim(), direct: null);
   }
 
   static final RegExp _trailingRegexGroup = RegExp(r'\$(\d{1,2})\s*$');
@@ -532,13 +639,15 @@ class LegadoEngine {
     final v = evaluate(rawRule, result: result, extra: extra);
     if (v == null) return '';
     if (v is List) {
-      if (v.every((e) => e is String || e is num || e is RuleElement)) {
-        return v
-            .map((e) => e is RuleElement ? e.text : stringify(e).trim())
-            .where((e) => e.isNotEmpty)
-            .join('\n')
-            .trim();
-      }
+      // AnalyzeByJSonPath.getString: every element is stringified and the
+      // results are joined by newlines. Booleans/maps must not collapse the
+      // whole list into one JSON array string (toc.isVolume is often a
+      // JSONPath boolean rule).
+      return v
+          .map((e) => e is RuleElement ? e.text : stringify(e).trim())
+          .where((e) => e.isNotEmpty)
+          .join('\n')
+          .trim();
     }
     return stringify(v).trim();
   }
@@ -649,6 +758,9 @@ class LegadoEngine {
     Map<String, dynamic>? extra,
   ) {
     if (expr.isEmpty) return '';
+    if (expr.toLowerCase().startsWith('@get:')) {
+      return evaluate(expr, result: result, extra: extra)?.toString() ?? '';
+    }
     // `{{@@rule}}` embeds a full rule; @css:/@xpath:/@json: and
     // Default-rule prefixes evaluate as rules too.
     String? rule;
@@ -784,6 +896,110 @@ class LegadoEngine {
     return cur;
   }
 
+  // ------------------------------------------------------------- headers
+
+  /// Default User-Agent used when neither the source header rule nor the
+  /// stored login header supplies one (Legado AppConfig.userAgent fallback).
+  static const String defaultUserAgent =
+      'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 '
+      '(KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36';
+
+  static void _putHeader(
+    Map<String, String> headers,
+    String name,
+    String value,
+  ) {
+    final key = name.trim();
+    if (key.isEmpty) return;
+    final lower = key.toLowerCase();
+    headers.removeWhere((existing, _) => existing.toLowerCase() == lower);
+    headers[key] = value;
+  }
+
+  Map<String, String> _parseHeaderValue(dynamic value) {
+    if (value is Map) {
+      return <String, String>{
+        for (final entry in value.entries)
+          if (entry.key.toString().trim().isNotEmpty)
+            entry.key.toString().trim(): '${entry.value ?? ''}',
+      };
+    }
+    if (value is! String) return const <String, String>{};
+    final text = value.trim();
+    if (text.isEmpty) return const <String, String>{};
+    try {
+      final decoded = jsonDecode(text);
+      if (decoded is Map) {
+        return <String, String>{
+          for (final entry in decoded.entries)
+            if (entry.key.toString().trim().isNotEmpty)
+              entry.key.toString().trim(): '${entry.value ?? ''}',
+        };
+      }
+    } catch (_) {}
+    return const <String, String>{};
+  }
+
+  Map<String, String> _loginHeaderMap() =>
+      _parseHeaderValue(readLoginHeader?.call() ?? '');
+
+  Future<Map<String, String>> _evaluateSourceHeaderRule() async {
+    final raw = source.raw['header'];
+    if (raw == null) return const <String, String>{};
+    if (raw is Map) return source.header;
+    final text = raw.toString().trim();
+    if (text.isEmpty) return const <String, String>{};
+    final lower = text.toLowerCase();
+    String? expression;
+    if (lower.startsWith('@js:')) {
+      expression = text.substring(4).trim();
+    } else if (lower.startsWith('<js>')) {
+      final end = lower.lastIndexOf('</js>');
+      if (end > 4) expression = text.substring(4, end).trim();
+    }
+    if (expression == null || expression.isEmpty) return source.header;
+    try {
+      final value = js.eval(
+        expression,
+        bindings: <String, dynamic>{'baseUrl': source.bookSourceUrl},
+      );
+      return _parseHeaderValue(value);
+    } on NeedJsAjax {
+      rethrow;
+    } on NeedJsVerification {
+      rethrow;
+    } catch (_) {
+      // A broken header rule must not poison every request; Legado logs and
+      // continues with no source headers when evaluation throws.
+      return const <String, String>{};
+    }
+  }
+
+  Future<void> _ensureSourceHeaders() async {
+    if (_sourceHeaderResolved) return;
+    _resolvedSourceHeader = await _evaluateSourceHeaderRule();
+    _sourceHeaderResolved = true;
+  }
+
+  /// Source headers with the default User-Agent and stored login headers
+  /// applied (Legado BaseSource.getHeaderMap(hasLoginHeader = true)).
+  Map<String, String> _effectiveBaseHeaders() {
+    final out = <String, String>{};
+    final base = _sourceHeaderResolved ? _resolvedSourceHeader : source.header;
+    base.forEach((name, value) => _putHeader(out, name, value));
+    if (!out.keys.any((key) => key.toLowerCase() == 'user-agent')) {
+      out['User-Agent'] = defaultUserAgent;
+    }
+    _loginHeaderMap().forEach((name, value) => _putHeader(out, name, value));
+    return out;
+  }
+
+  /// Resolved headers for a non-rule request such as a cover download.
+  Future<Map<String, String>> headersForRequest() async {
+    await _ensureSourceHeaders();
+    return _effectiveBaseHeaders();
+  }
+
   // ---------------------------------------------------------------- network
 
   Duration _requestTimeout() {
@@ -898,7 +1114,7 @@ class LegadoEngine {
       url: spec.url,
       method: spec.method,
       body: spec.body,
-      headers: _mergeRequestHeaders(source.header, spec.headers),
+      headers: _mergeRequestHeaders(_effectiveBaseHeaders(), spec.headers),
       charset: spec.charset,
       timeoutMs: spec.timeoutMs,
       responseType: spec.responseType,
@@ -932,13 +1148,18 @@ class LegadoEngine {
     _operationDepth++;
     _ajaxCache.clear();
     _verificationCache.clear();
+    _sourceHeaderResolved = false;
+    _resolvedSourceHeader = const <String, String>{};
     final respondMs = source.respondTimeMs;
     final wallMs = respondMs > 0 ? respondMs.clamp(30000, 180000) : 90000;
     _operationDeadline = DateTime.now().add(Duration(milliseconds: wallMs));
     js.beginOperation();
     try {
       return await runWithAjaxReplay<T>(
-        action,
+        () async {
+          await _ensureSourceHeaders();
+          return action();
+        },
         cache: _ajaxCache,
         fetcher: _fetchAjax,
         deadline: _operationDeadline,
@@ -947,7 +1168,7 @@ class LegadoEngine {
         verificationHandler: (request) => promptSourceVerification(
           request,
           sourceName: source.bookSourceName,
-          headers: source.header,
+          headers: _effectiveBaseHeaders(),
           useCookieJar: source.enabledCookieJar,
         ),
       );
@@ -1240,18 +1461,23 @@ class LegadoEngine {
     return _withBudget(() async {
       final out = <SourceChapterItem>[];
       final visited = <String>{};
-      var requested = info.tocUrl;
-      for (var pageIndex = 0; pageIndex < _maxTocPages; pageIndex++) {
+      final extra = <String, dynamic>{
+        'book': <String, dynamic>{
+          'tocUrl': info.tocUrl,
+          'bookUrl': info.bookUrl,
+        },
+      };
+      var pagesRead = 0;
+
+      Future<List<String>> readPage(String requested) async {
+        if (pagesRead >= _maxTocPages) return const <String>[];
+        final requestKey = _urlHistoryKey(requested);
+        if (visited.contains(requestKey)) return const <String>[];
         final page = await _fetchPage(requested);
         final finalUrl = page.url;
-        if (!visited.add(_urlHistoryKey(finalUrl))) break;
+        if (!visited.add(_urlHistoryKey(finalUrl))) return const <String>[];
+        pagesRead++;
         final body = page.body;
-        final extra = <String, dynamic>{
-          'book': <String, dynamic>{
-            'tocUrl': info.tocUrl,
-            'bookUrl': info.bookUrl,
-          },
-        };
         final list = evalList(
           source.rule('toc', 'chapterList'),
           result: body,
@@ -1279,31 +1505,48 @@ class LegadoEngine {
           if (updateRule.trim().isNotEmpty) {
             updateTime = evalString(updateRule, result: item, extra: extra);
           }
+          final volumeRule = source.rule('toc', 'isVolume');
+          var isVolume = false;
+          if (volumeRule.trim().isNotEmpty) {
+            isVolume = _legadoRuleIsTrue(
+              evalString(volumeRule, result: item, extra: extra),
+            );
+          }
           out.add(
             SourceChapterItem(
               title: title.isEmpty ? '第 ${out.length + 1} 章' : title,
               locator: spec.encode(),
               updateTime: updateTime,
+              isVolume: isVolume,
             ),
           );
         }
-        if (pageIndex == _maxTocPages - 1) break;
-        final next = _nextPageUrls(
+        return _nextPageUrls(
           source.rule('toc', 'nextTocUrl'),
           result: body,
           extra: extra,
           baseUrl: finalUrl,
         );
-        var advanced = false;
-        for (final candidate in next) {
-          if (candidate.trim().isEmpty) continue;
-          final key = _urlHistoryKey(candidate);
-          if (visited.contains(key)) continue;
-          requested = candidate;
-          advanced = true;
-          break;
+      }
+
+      final firstNext = await readPage(info.tocUrl);
+      if (firstNext.length == 1) {
+        // A single next link is followed repeatedly (Legado chain mode).
+        var next = firstNext.first;
+        while (next.isNotEmpty && pagesRead < _maxTocPages) {
+          if (visited.contains(_urlHistoryKey(next))) break;
+          final following = await readPage(next);
+          next = following.isEmpty ? '' : following.first;
         }
-        if (!advanced) break;
+      } else if (firstNext.length > 1) {
+        // Several links on the first page are parallel/alternative TOC
+        // pages: Legado fetches each once and does not follow them further.
+        for (final candidate in firstNext) {
+          if (pagesRead >= _maxTocPages) break;
+          if (candidate.trim().isEmpty) continue;
+          if (visited.contains(_urlHistoryKey(candidate))) continue;
+          await readPage(candidate);
+        }
       }
       return out;
     });

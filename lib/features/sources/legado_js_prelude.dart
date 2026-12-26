@@ -863,6 +863,35 @@ var source = {
     __hostPutLoginInfo(typeof info === 'string' ? info : JSON.stringify(info || {}));
   },
   removeLoginInfo: function () { __hostPutLoginInfo(''); },
+  getLoginHeader: function () {
+    var raw = __hostGetLoginHeader();
+    return raw ? raw : null;
+  },
+  putLoginHeader: function (header) {
+    if (header === undefined || header === null) {
+      __hostPutLoginHeader('');
+      return;
+    }
+    __hostPutLoginHeader(typeof header === 'string' ? header : JSON.stringify(header));
+  },
+  removeLoginHeader: function () { __hostPutLoginHeader(''); },
+  getLoginHeaderMap: function () {
+    var raw = __hostGetLoginHeader();
+    if (!raw) return null;
+    var map = null;
+    try { map = JSON.parse(raw); } catch (e) { map = null; }
+    if (!map || typeof map !== 'object') return null;
+    var out = {};
+    for (var k in map) out[k] = map[k];
+    out.get = function (k) {
+      return Object.prototype.hasOwnProperty.call(map, k) ? map[k] : null;
+    };
+    out.put = function (k, v) { map[k] = v; out[k] = v; };
+    out.containsKey = function (k) {
+      return Object.prototype.hasOwnProperty.call(map, k);
+    };
+    return out;
+  },
   getLoginInfoMap: function () {
     var raw = __hostGetLoginInfo() || '';
     var map = {};

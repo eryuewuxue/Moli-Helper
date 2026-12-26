@@ -263,7 +263,8 @@ class LegadoRuleParser {
     if (lower.startsWith('@xpath:')) {
       return _xpathRule(r.substring(7).trim(), content);
     }
-    if (r.startsWith('//') || r.startsWith('.//') || r.startsWith('(/')) {
+    if (r.startsWith('/') || r.startsWith('(//') || r.startsWith('(/')) {
+      // Legado: any rule starting with `/` is XPath (`/html/...`, `//...`).
       return _xpathRule(r, content);
     }
     return _defaultRule(r, content);
@@ -1350,6 +1351,7 @@ class LegadoRuleParser {
     final steps = <(bool, String)>[]; // (descendant?, step)
     var i = 0;
     var descendant = false;
+    var absolute = false;
     if (path.startsWith('.//')) {
       descendant = true;
       i = 3;
@@ -1360,13 +1362,15 @@ class LegadoRuleParser {
       i = 2;
     } else if (path.startsWith('/')) {
       i = 1;
-      // Absolute path: restart from the document element.
+      absolute = true;
+      // Absolute path: restart from the document element. The first step
+      // usually names that root element itself (`/html/...`), so it is
+      // consumed below instead of being applied as a child axis step.
       var top = root;
       while (top.parent != null) {
         top = top.parent!;
       }
       root = top;
-      // The first step usually names the root element itself (html).
       steps.add((false, '__self__'));
     }
     var depth = 0;
@@ -1398,6 +1402,26 @@ class LegadoRuleParser {
         if (depth > 0) depth--;
       }
       i++;
+    }
+
+    if (absolute) {
+      final first = steps.indexWhere((s) => s.$2 != '__self__');
+      if (first >= 0) {
+        var name = steps[first].$2;
+        final lower = name.toLowerCase();
+        if (lower.startsWith('self::')) {
+          name = name.substring(6).trim();
+          steps[first] = (steps[first].$1, name);
+          if (name == root.localName?.toLowerCase() || name == '*') {
+            steps.removeAt(first);
+          }
+        } else {
+          final bare = name.split('[').first.trim().toLowerCase();
+          if (bare == root.localName?.toLowerCase() || bare == '*') {
+            steps.removeAt(first);
+          }
+        }
+      }
     }
 
     var current = <dom.Element>[root];
