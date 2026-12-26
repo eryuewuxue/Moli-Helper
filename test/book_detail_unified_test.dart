@@ -109,7 +109,8 @@ void main() {
     expect(find.text('在线预览'), findsOneWidget);
     expect(find.text('未加入'), findsOneWidget);
     expect(find.text('正在从书源获取完整详情…'), findsOneWidget);
-    expect(find.byKey(const ValueKey('detail-refresh-button')), findsOneWidget);
+    expect(find.byKey(const ValueKey('detail-toc-button')), findsOneWidget);
+    expect(find.text('目录'), findsOneWidget);
     expect(find.byKey(const ValueKey('detail-read-button')), findsOneWidget);
     expect(find.text('加入书架并阅读'), findsOneWidget);
     expect(requestedSource?.bookSourceName, '测试书源');
@@ -241,7 +242,7 @@ void main() {
     expect(find.text('悬疑'), findsOneWidget);
     expect(find.text('继续阅读'), findsOneWidget);
     expect(find.byKey(const ValueKey('detail-toc-button')), findsOneWidget);
-    expect(find.byKey(const ValueKey('detail-refresh-button')), findsNothing);
+    expect(find.byKey(const ValueKey('detail-toc-button')), findsOneWidget);
     expect(find.byKey(const ValueKey('detail-bookmarks-link')), findsOneWidget);
     expect(find.byKey(const ValueKey('detail-edit-link')), findsOneWidget);
     expect(find.text('在线预览'), findsNothing);

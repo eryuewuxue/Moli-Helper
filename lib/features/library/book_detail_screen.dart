@@ -8,6 +8,7 @@ import '../../core/app_theme.dart';
 import '../../core/moli_date.dart';
 import '../../core/reader_settings.dart';
 import '../../data/library_repository.dart';
+import '../browser/moli_browser_screen.dart';
 import '../reader/contents_sheet.dart';
 import '../reader/reader_screen.dart';
 import '../sources/book_source.dart';
@@ -30,6 +31,10 @@ typedef OnlineBookInfoLoader = Future<SourceBookInfo> Function(
 typedef OnlineBookCoverLoader = Future<Uint8List?> Function(
   BookSource source,
   String coverUrl,
+);
+typedef OnlineTocLoader = Future<List<SourceChapterItem>> Function(
+  BookSource source,
+  SourceBookInfo info,
 );
 
 /// Keeps source-engine errors readable without leaking implementation class
@@ -107,7 +112,8 @@ class BookDetailScreen extends StatefulWidget {
   }) : source = null,
        item = null,
        onlineInfoLoader = null,
-       onlineCoverLoader = null;
+       onlineCoverLoader = null,
+       onlineTocLoader = null;
 
   /// The one detail page for every format. `.online` is used by search and
   /// explore results before a book has reached the shelf: the result snapshot
@@ -120,6 +126,7 @@ class BookDetailScreen extends StatefulWidget {
     required this.item,
     this.onlineInfoLoader,
     this.onlineCoverLoader,
+    this.onlineTocLoader,
   }) : bookId = null,
        onRead = null,
        onReadChapter = null;
@@ -151,6 +158,7 @@ class BookDetailScreen extends StatefulWidget {
   /// or replacing the real service in production.
   final OnlineBookInfoLoader? onlineInfoLoader;
   final OnlineBookCoverLoader? onlineCoverLoader;
+  final OnlineTocLoader? onlineTocLoader;
 
   @override
   State<BookDetailScreen> createState() => _BookDetailScreenState();
@@ -377,7 +385,7 @@ class _BookDetailScreenState extends State<BookDetailScreen> {
     if (mounted) await _loadStats();
   }
 
-  Future<void> _addToShelf() async {
+  Future<void> _addToShelf({int? chapterIndex}) async {
     final source = _onlineSource ?? widget.source;
     final seed = widget.item;
     if (_adding || _onlineLoading || source == null || seed == null) return;
@@ -397,7 +405,13 @@ class _BookDetailScreenState extends State<BookDetailScreen> {
           added?.book.title ??
           _firstNonEmpty([_onlineInfo?.name, seed.title], '未命名');
       showMoliSnackBar(context, '已加入书架《$title》');
-      if (added != null) await _readItem(added);
+      if (added != null) {
+        if (chapterIndex != null) {
+          await _openReaderAtChapter(added, chapterIndex);
+        } else {
+          await _readItem(added);
+        }
+      }
     } catch (error) {
       if (!mounted) return;
       final message = sourceDetailErrorMessage(error);
@@ -406,6 +420,52 @@ class _BookDetailScreenState extends State<BookDetailScreen> {
         _onlineError = message;
       });
       showMoliSnackBar(context, message, isError: true);
+    }
+  }
+
+  /// 目录 for a network book not on the shelf yet: same left capsule
+  /// as local books. Fetches the source toc, lists it in the shared
+  /// drawer, and picking a chapter adds the book then opens the
+  /// reader at that chapter (mirrors the local pick flow).
+  Future<void> _openOnlineToc() async {
+    if (_busy || _adding || _openingToc) return;
+    final source = _onlineSource ?? widget.source;
+    final seed = widget.item;
+    if (source == null || seed == null) return;
+    final controller = context.read<LibraryController>();
+    _openingToc = true;
+    try {
+      final service = SourceService.instanceFor(controller.repository);
+      var info = _onlineInfo;
+      info ??= widget.onlineInfoLoader != null
+          ? await widget.onlineInfoLoader!(source, seed.bookUrl)
+          : await service.bookInfo(source, seed.bookUrl);
+      if (!mounted) return;
+      setState(() => _onlineInfo = info);
+      final chapters = widget.onlineTocLoader != null
+          ? await widget.onlineTocLoader!(source, info)
+          : await service.chapters(source, info);
+      if (!mounted || ModalRoute.of(context)?.isCurrent != true) return;
+      if (chapters.isEmpty) {
+        showMoliSnackBar(context, '这本书暂无目录');
+        return;
+      }
+      final picked = await showMoliSheet<int>(
+        context: context,
+        builder: (_) => _OnlineTocSheet(chapters: chapters),
+      );
+      if (!mounted || picked == null) return;
+      await _addToShelf(chapterIndex: picked);
+    } catch (error) {
+      if (mounted) {
+        showMoliSnackBar(
+          context,
+          sourceDetailErrorMessage(error),
+          isError: true,
+        );
+      }
+    } finally {
+      _openingToc = false;
     }
   }
 
@@ -845,12 +905,10 @@ class _BookDetailScreenState extends State<BookDetailScreen> {
                           constraints: const BoxConstraints(maxWidth: 180),
                           child: item == null
                               ? _DetailCapsuleButton(
-                                  key: const ValueKey('detail-refresh-button'),
-                                  icon: Icons.refresh_rounded,
-                                  label: _onlineLoading ? '刷新中' : '刷新',
-                                  onPressed: _onlineLoading || _adding
-                                      ? null
-                                      : _retryOnline,
+                                  key: const ValueKey('detail-toc-button'),
+                                  icon: Icons.list_rounded,
+                                  label: '目录',
+                                  onPressed: _adding ? null : _openOnlineToc,
                                 )
                               : _DetailCapsuleButton(
                                   key: const ValueKey('detail-toc-button'),
@@ -1668,6 +1726,7 @@ class _OnlineOverview extends StatelessWidget {
               await Clipboard.setData(ClipboardData(text: bookUrl.trim()));
               if (context.mounted) showMoliSnackBar(context, '已复制原文网址');
             },
+            onOpen: () => openMoliBrowser(context, url: bookUrl.trim()),
           ),
         ],
       ],
@@ -1675,12 +1734,94 @@ class _OnlineOverview extends StatelessWidget {
   }
 }
 
+/// Toc drawer for a network book not on the shelf yet: same drawer
+/// language as the reader contents sheet （共 N 章 header, chapter
+/// rows), picking returns the chapter index to the detail page.
+class _OnlineTocSheet extends StatelessWidget {
+  const _OnlineTocSheet({required this.chapters});
+
+  final List<SourceChapterItem> chapters;
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    final semantic = MoliSemanticColors.of(context);
+    return SafeArea(
+      top: false,
+      child: ConstrainedBox(
+        constraints: BoxConstraints(
+          maxHeight: MediaQuery.sizeOf(context).height * 0.78,
+        ),
+        child: Column(
+          key: const ValueKey('online-toc-sheet'),
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Padding(
+              padding: const EdgeInsets.fromLTRB(20, 4, 20, 12),
+              child: Row(
+                children: [
+                  Text(
+                    '目录',
+                    style: MoliType.serif(
+                      fontSize: 22,
+                      fontWeight: FontWeight.w700,
+                      color: scheme.onSurface,
+                    ),
+                  ),
+                  const SizedBox(width: 10),
+                  Text(
+                    '共 ${chapters.length} 章',
+                    style: MoliType.sans(
+                      fontSize: 13,
+                      color: scheme.onSurfaceVariant,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            Flexible(
+              child: ListView.separated(
+                shrinkWrap: true,
+                padding: const EdgeInsets.fromLTRB(12, 0, 12, 16),
+                itemCount: chapters.length,
+                separatorBuilder: (_, _) =>
+                    Divider(height: 1, color: semantic.hairline),
+                itemBuilder: (context, index) => ListTile(
+                  key: ValueKey('online-toc-chapter-$index'),
+                  dense: true,
+                  title: Text(
+                    chapters[index].title,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: MoliType.sans(
+                      fontSize: 14.5,
+                      color: scheme.onSurface,
+                    ),
+                  ),
+                  onTap: () => Navigator.of(context).pop(index),
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
 class _OnlineFact extends StatelessWidget {
-  const _OnlineFact({required this.label, required this.value, this.onCopy});
+  const _OnlineFact({
+    required this.label,
+    required this.value,
+    this.onCopy,
+    this.onOpen,
+  });
 
   final String label;
   final String value;
   final VoidCallback? onCopy;
+  final VoidCallback? onOpen;
 
   @override
   Widget build(BuildContext context) {
@@ -1702,6 +1843,16 @@ class _OnlineFact extends StatelessWidget {
                 ),
               ),
             ),
+            if (onOpen != null)
+              IconButton(
+                key: const ValueKey('detail-open-source-url'),
+                onPressed: onOpen,
+                tooltip: '在内置浏览器打开',
+                visualDensity: VisualDensity.compact,
+                iconSize: 17,
+                color: scheme.onSurfaceVariant,
+                icon: const Icon(Icons.language_rounded),
+              ),
             if (onCopy != null)
               IconButton(
                 key: const ValueKey('detail-copy-source-url'),

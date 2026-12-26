@@ -31,6 +31,7 @@ class SourceHttpResult {
     required this.body,
     this.bytes,
     this.contentType,
+    this.headers = const <String, String>{},
   });
 
   /// The final URL after following redirects.
@@ -39,6 +40,10 @@ class SourceHttpResult {
   final String body;
   final Uint8List? bytes;
   final String? contentType;
+
+  /// Final-hop response headers, lower-cased names, multi-values
+  /// joined with `, ` (exposed to source JS as StrResponse.headers).
+  final Map<String, String> headers;
 
   bool get isOk => statusCode >= 200 && statusCode < 300;
 }
@@ -129,11 +134,15 @@ class SourceHttp {
   static String _decode(List<int> bytes, String? contentType) {
     var charset = '';
     if (contentType != null) {
-      final m = RegExp("charset\\s*=\\s*[\"']?([\\w-]+)", caseSensitive: false)
-          .firstMatch(contentType);
+      final m = RegExp(
+        "charset\\s*=\\s*[\"']?([\\w-]+)",
+        caseSensitive: false,
+      ).firstMatch(contentType);
       charset = (m?.group(1) ?? '').toLowerCase();
     }
-    if (charset.contains('gbk') || charset.contains('gb2312') || charset.contains('gb18030')) {
+    if (charset.contains('gbk') ||
+        charset.contains('gb2312') ||
+        charset.contains('gb18030')) {
       try {
         return gbk.decode(bytes);
       } catch (_) {}
@@ -171,7 +180,9 @@ class SourceHttp {
     }
 
     timer = Timer(limit, () {
-      fail(TimeoutException('book source response exceeded its overall deadline'));
+      fail(
+        TimeoutException('book source response exceeded its overall deadline'),
+      );
     });
     subscription = response.listen(
       (chunk) {
@@ -206,6 +217,7 @@ class SourceHttp {
     String? charset,
     Duration timeout = const Duration(seconds: 25),
     int maxBytes = defaultMaxResponseBytes,
+    bool allowErrorStatus = false,
   }) async {
     Uri uri;
     try {
@@ -227,7 +239,9 @@ class SourceHttp {
     var redirects = 0;
     try {
       while (true) {
-        final encodedBody = currentBody == null ? null : _encodeBody(currentBody, charset);
+        final encodedBody = currentBody == null
+            ? null
+            : _encodeBody(currentBody, charset);
         final h = <String, String>{..._defaultHeaders};
         String? explicitCookie;
         carriedHeaders.forEach((key, value) {
@@ -241,7 +255,8 @@ class SourceHttp {
         });
         final jarCookie = cookieJar.headerFor(currentUri);
         final cookieParts = <String>[
-          if (explicitCookie != null && explicitCookie!.trim().isNotEmpty) explicitCookie!.trim(),
+          if (explicitCookie != null && explicitCookie!.trim().isNotEmpty)
+            explicitCookie!.trim(),
           if (jarCookie.isNotEmpty) jarCookie,
         ];
         if (cookieParts.isNotEmpty) h['cookie'] = cookieParts.join('; ');
@@ -313,17 +328,22 @@ class SourceHttp {
           continue;
         }
 
-        if (status < 200 || status >= 300) {
+        if ((status < 200 || status >= 300) && !allowErrorStatus) {
           throw SourceHttpException('书源接口返回 $status');
         }
         final contentType = res.headers.value(HttpHeaders.contentTypeHeader);
         final text = _decode(bytes, contentType);
+        final responseHeaders = <String, String>{};
+        res.headers.forEach((name, values) {
+          responseHeaders[name.toLowerCase()] = values.join(', ');
+        });
         return SourceHttpResult(
           url: currentUri.toString(),
           statusCode: status,
           body: text,
           bytes: bytes,
           contentType: contentType,
+          headers: responseHeaders,
         );
       }
     } on SourceHttpException {
@@ -363,11 +383,20 @@ class SourceHttp {
     String body, {
     Map<String, String> headers = const <String, String>{},
     String? charset,
-  }) => request(url, method: 'POST', body: body, headers: headers, charset: charset);
+  }) => request(
+    url,
+    method: 'POST',
+    body: body,
+    headers: headers,
+    charset: charset,
+  );
 
   /// Downloads a remote book source document (URL, raw JSON or pasted text).
   static Future<String> fetchText(String url) async {
-    final res = await request(url, headers: const <String, String>{'accept': '*/*'});
+    final res = await request(
+      url,
+      headers: const <String, String>{'accept': '*/*'},
+    );
     final text = res.body.trim();
     if (text.isEmpty) throw SourceHttpException('链接返回了空内容');
     return text;

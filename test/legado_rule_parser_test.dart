@@ -1,0 +1,340 @@
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:flutter_test/flutter_test.dart';
+import 'package:moli_reader/features/sources/book_source.dart';
+import 'package:moli_reader/features/sources/legado_engine.dart';
+import 'package:moli_reader/features/sources/source_http.dart';
+
+/// HTML (web-page) Legado sources: Default / @css: / @xpath: / regex
+/// rules and the && / || / %% connectors, exercised end to end
+/// (search -> bookInfo -> toc -> content) against a local fixture site.
+const searchHtml = '''
+<html><body>
+<div class="result">
+  <div class="book"><a class="title" href="/book/1">剑来</a>
+    <span class="author">烽火戏诸侯</span><img class="cover" src="/c1.jpg">
+    <p class="intro">大千世界，无奇不有。</p><span class="kind">玄幻</span></div>
+  <div class="book"><a class="title" href="/book/2">雪中悍刀行</a>
+    <span class="author">烽火戏诸侯</span><img class="cover" src="/c2.jpg">
+    <p class="intro">江湖庙堂。</p><span class="kind">武侠</span></div>
+</div>
+</body></html>''';
+
+const bookHtml = '''
+<html><body>
+<div id="info">
+  <h1>剑来</h1><p class="author">作者：烽火戏诸侯</p>
+  <img id="cover" src="/big1.jpg">
+  <div class="intro"><p>第一段简介。</p><p>第二段简介。</p></div>
+  <a class="toc" href="/toc/1">查看目录</a>
+</div>
+</body></html>''';
+
+const tocHtml = '''
+<html><body>
+<ul class="chapters">
+  <li><a href="/read/11">第一章 惊蛰</a><span class="time">2026-01-01</span></li>
+  <li><a href="/read/12">第二章 压岁钱</a><span class="time">2026-01-02</span></li>
+  <li><a href="/read/13">第三章 泥瓶巷</a><span class="time">2026-01-03</span></li>
+</ul>
+</body></html>''';
+
+const chapterHtml = '''
+<html><body>
+<div id="content"><p>少年提剑。</p><p>走出泥瓶巷。</p><p>广告勿扰</p></div>
+</body></html>''';
+
+void main() {
+  LegadoEngine engineFor(Map<String, dynamic> rules) {
+    return LegadoEngine(
+      BookSource(<String, dynamic>{
+        'bookSourceUrl': 'http://fixture.test',
+        'bookSourceName': '网页测试源',
+        ...rules,
+      }),
+    );
+  }
+
+  group('Default rules', () {
+    final engine = engineFor(const {});
+    String s(String rule, [dynamic result = searchHtml]) =>
+        engine.evalString(rule, result: result);
+
+    test('class/tag/id/text selectors with @text/@href/@src', () {
+      expect(s('class.book.0@class.title@text'), '剑来');
+      expect(s('class.book.1@class.title@href'), '/book/2');
+      expect(s('class.book.0@class.cover@src'), '/c1.jpg');
+      expect(s('tag.h1@text', bookHtml), '剑来');
+      expect(s('id.info@class.toc@href', bookHtml), '/toc/1');
+      expect(s('text.查看目录@href', bookHtml), '/toc/1');
+    });
+
+    test('indexes: bracket, negative, range, exclude', () {
+      expect(s('class.book[-1]@class.title@text'), '雪中悍刀行');
+      expect(s('class.book[0:1]@class.title@text'), '剑来');
+      expect(
+        engine.evalList('class.book[0:2]@class.title@text', result: searchHtml),
+        ['剑来', '雪中悍刀行'],
+      );
+      expect(s('class.book[!0]@class.title@text'), '雪中悍刀行');
+      expect(s('class.chapters@children.1@tag.a@text', tocHtml), '第二章 压岁钱');
+      expect(s('class.chapters@children[-1]@tag.a@href', tocHtml), '/read/13');
+    });
+
+    test('value kinds: html/all/ownText/textNodes/attribute', () {
+      expect(s('id.content@html', chapterHtml), contains('<p>少年提剑。</p>'));
+      expect(s('id.content@all', chapterHtml), contains('id="content"'));
+      expect(s('id.content@text', chapterHtml), '少年提剑。\n走出泥瓶巷。\n广告勿扰');
+      expect(s('class.book.0@class.title@data-x'), '');
+      const own = '<div class="x">直接文字<span>子文字</span>尾巴</div>';
+      expect(s('class.x@ownText', own), '直接文字 尾巴');
+      expect(s('class.x@textNodes', own), '直接文字\n尾巴');
+    });
+
+    test('selector-only rule returns elements for list fields', () {
+      final items = engine.evalList('class.book', result: searchHtml);
+      expect(items, hasLength(2));
+      expect(engine.evalString('class.title@text', result: items.first), '剑来');
+      expect(engine.evalString('href', result: items.first), '');
+      final link = engine
+          .evalList('class.book.0@tag.a', result: searchHtml)
+          .single;
+      expect(engine.evalString('href', result: link), '/book/1');
+      expect(engine.evalString('text', result: link), '剑来');
+    });
+  });
+
+  group('@css: rules', () {
+    final engine = engineFor(const {});
+    String s(String rule, [dynamic result = searchHtml]) =>
+        engine.evalString(rule, result: result);
+
+    test('selector + value, combinators, attribute selectors', () {
+      expect(s('@css:.book .title@text'), '剑来\n雪中悍刀行');
+      expect(s('@css:.book > a[href="/book/2"]@text'), '雪中悍刀行');
+      expect(s('@css:#info h1@text', bookHtml), '剑来');
+      expect(s('@css:img.cover@src'), '/c1.jpg\n/c2.jpg');
+    });
+
+    test('Jsoup pseudos :eq/:contains/:has', () {
+      expect(s('@css:.book:eq(1) .title@text'), '雪中悍刀行');
+      expect(s('@css:.book:contains(江湖) .title@text'), '雪中悍刀行');
+      expect(
+        engine.evalList('@css:.book:has(img.cover)', result: searchHtml),
+        hasLength(2),
+      );
+    });
+  });
+
+  group('@xpath: rules', () {
+    final engine = engineFor(const {});
+    String s(String rule, [dynamic result = searchHtml]) =>
+        engine.evalString(rule, result: result);
+
+    test('descendant, predicates, @attr and text()', () {
+      expect(
+        s("@xpath://div[@class='book'][1]//a[@class='title']/text()"),
+        '剑来',
+      );
+      expect(s("//a[contains(@href,'/book/2')]/@href"), '/book/2');
+      expect(s("//span[@class='kind']/text()"), '玄幻\n武侠');
+      expect(s("//div[@id='info']//h1/text()", bookHtml), '剑来');
+      expect(s("//li[last()]/a/text()", tocHtml), '第三章 泥瓶巷');
+      expect(s("//li[position()=2]/a/@href", tocHtml), '/read/12');
+      expect(s("//a[contains(text(),'目录')]/@href", bookHtml), '/toc/1');
+    });
+
+    test('union and grouped index', () {
+      expect(s('//h1/text()|//a[@class="toc"]/@href', bookHtml), '剑来\n/toc/1');
+      expect(s('(//li/a)[2]/text()', tocHtml), '第二章 压岁钱');
+      expect(
+        engine.evalList('//ul[@class="chapters"]/li', result: tocHtml),
+        hasLength(3),
+      );
+    });
+  });
+
+  group('regex and connectors', () {
+    final engine = engineFor(const {});
+    String s(String rule, [dynamic result = searchHtml]) =>
+        engine.evalString(rule, result: result);
+
+    test('pure regex rule joins capture groups per match', () {
+      expect(
+        engine.evalList(
+          r':href="(/book/\d+)"[^>]*>([^<]+)</a>',
+          result: searchHtml,
+        ),
+        ['/book/1剑来', '/book/2雪中悍刀行'],
+      );
+      expect(s(r':<h1>([^<]+)</h1>', bookHtml), '剑来');
+    });
+
+    test('&& concatenates, || falls back, %% interleaves', () {
+      expect(
+        s('class.book.0@class.title@text&&class.book.0@class.author@text'),
+        '剑来烽火戏诸侯',
+      );
+      expect(s('class.nope@text||class.book.0@class.title@text'), '剑来');
+      expect(
+        engine.evalList(
+          'class.book@class.title@text%%class.book@class.kind@text',
+          result: searchHtml,
+        ),
+        ['剑来', '玄幻', '雪中悍刀行', '武侠'],
+      );
+      expect(
+        engine.evalList('class.book.0&&class.book.1', result: searchHtml),
+        hasLength(2),
+      );
+    });
+
+    test('## replace suffix and template rule embedding', () {
+      expect(s(r'class.book.0@class.author@text##烽火##火火'), '火火戏诸侯');
+      expect(s('{{@@class.book.1@class.title@text}}'), '雪中悍刀行');
+      expect(s('{{@css:.book:eq(0) .kind@text}}'), '玄幻');
+    });
+
+    // QuickJS native library is absent in the cloud test environment
+    // (pre-existing); the @js:/<js> chain is verified on device.
+    test('@js: chain after selector rule', () {
+      expect(s("class.book.0@class.title@text@js:result + '!'"), '剑来!');
+      expect(
+        s(
+          "@css:#content@text<js>result.replace('广告勿扰','').trim()</js>",
+          chapterHtml,
+        ),
+        '少年提剑。\n走出泥瓶巷。',
+      );
+    }, skip: 'QuickJS native library unavailable in cloud tests');
+  });
+
+  group('end to end web source', () {
+    late HttpServer server;
+    late int port;
+    late SourceNetworkGuard originalGuard;
+    const fixtureHost = 'fixture.test';
+
+    setUp(() async {
+      server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      port = server.port;
+      originalGuard = SourceHttp.networkGuard;
+      SourceHttp.cookieJar.clear();
+      SourceHttp.networkGuard = SourceNetworkGuard(
+        resolver: (host) async => <InternetAddress>[
+          InternetAddress('93.184.216.34'),
+        ],
+        connector: (address, port) async =>
+            Socket.startConnect(InternetAddress.loopbackIPv4, port),
+      );
+      server.listen((request) async {
+        final path = request.uri.path;
+        request.response.headers.contentType = ContentType.html;
+        final body = switch (path) {
+          '/search' => searchHtml,
+          '/book/1' => bookHtml,
+          '/toc/1' => tocHtml,
+          '/read/11' => chapterHtml,
+          _ => '<html><body></body></html>',
+        };
+        request.response.write(body);
+        await request.response.close();
+      });
+    });
+
+    tearDown(() async {
+      SourceHttp.cookieJar.clear();
+      SourceHttp.networkGuard = originalGuard;
+      await server.close(force: true);
+    });
+
+    test('search -> info -> toc -> content with mixed rule kinds', () async {
+      final engine = LegadoEngine(
+        BookSource(<String, dynamic>{
+          'bookSourceUrl': 'http://$fixtureHost:$port',
+          'bookSourceName': '网页源',
+          'searchUrl': '/search?q={{key}}',
+          'ruleSearch': {
+            'bookList': 'class.book',
+            'name': 'class.title@text',
+            'author': '@css:.author@text',
+            'coverUrl': 'class.cover@src',
+            'intro': 'class.intro@text',
+            'kind': 'class.kind@text',
+            'bookUrl': 'class.title@href',
+          },
+          'ruleBookInfo': {
+            'init': 'id.info',
+            'name': 'tag.h1@text',
+            'author': r'class.author@text##作者：##',
+            'coverUrl': '@xpath://img[@id="cover"]/@src',
+            'intro': 'class.intro@text',
+            'tocUrl': 'class.toc@href',
+          },
+          'ruleToc': {
+            'chapterList': '@xpath://ul[@class="chapters"]/li',
+            'chapterName': 'tag.a@text',
+            'chapterUrl': 'tag.a@href',
+            'updateTime': 'class.time@text',
+          },
+          'ruleContent': {
+            'content': 'id.content@html',
+            'replaceRegex': r'##<p>广告勿扰</p>##',
+          },
+        }),
+      );
+
+      final books = await engine.search('剑');
+      expect(books, hasLength(2));
+      expect(books.first.title, '剑来');
+      expect(books.first.author, '烽火戏诸侯');
+      expect(books.first.coverUrl, 'http://$fixtureHost:$port/c1.jpg');
+      expect(books.first.bookUrl, 'http://$fixtureHost:$port/book/1');
+
+      final info = await engine.bookInfo(books.first.bookUrl);
+      expect(info.name, '剑来');
+      expect(info.author, '烽火戏诸侯');
+      expect(info.coverUrl, 'http://$fixtureHost:$port/big1.jpg');
+      expect(info.intro, '第一段简介。\n第二段简介。');
+      expect(info.tocUrl, 'http://$fixtureHost:$port/toc/1');
+
+      final chapters = await engine.chapters(info);
+      expect(chapters.map((c) => c.title), ['第一章 惊蛰', '第二章 压岁钱', '第三章 泥瓶巷']);
+      expect(chapters.first.updateTime, '2026-01-01');
+      expect(chapters.first.locator, 'http://$fixtureHost:$port/read/11');
+
+      final html = await engine.chapterContent(chapters.first.locator);
+      expect(html, contains('少年提剑。'));
+      expect(html, isNot(contains('广告勿扰')));
+      engine.dispose();
+    });
+
+    test('regex bookList items feed regex field rules', () async {
+      final engine = LegadoEngine(
+        BookSource(<String, dynamic>{
+          'bookSourceUrl': 'http://$fixtureHost:$port',
+          'bookSourceName': '正则源',
+          'searchUrl': '/search?q={{key}}',
+          'ruleSearch': {
+            'bookList': r':<div class="book">(.*?)</div>',
+            'name': r':class="title"[^>]*>([^<]+)</a>',
+            'bookUrl': r':href="([^"]+)"',
+          },
+        }),
+      );
+      final books = await engine.search('剑');
+      expect(books.map((b) => b.title), ['剑来', '雪中悍刀行']);
+      expect(books.last.bookUrl, 'http://$fixtureHost:$port/book/2');
+      engine.dispose();
+    });
+  });
+
+  test('json rules do not regress', () {
+    final engine = engineFor(const {});
+    final data = jsonDecode('{"items":[{"name":"甲"},{"name":"乙"}]}');
+    expect(engine.evalList(r'$.items[*]', result: data), hasLength(2));
+    expect(engine.evalString(r'@json:$.items[1].name', result: data), '乙');
+    expect(engine.evalString('未知', result: data), '未知');
+  });
+}

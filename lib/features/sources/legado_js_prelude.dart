@@ -458,8 +458,85 @@ java.util.Arrays = __moliArrays;
 java.log = function () { try { console.log.apply(console, arguments); } catch (e) {} };
 java.getString = function (path) { return __moliJsonPath(globalThis.result, String(path)); };
 java.refreshExplore = function () { globalThis.__moliRefreshExplore = true; };
-java.ajax = function (url) { throw new Error('此版本暂不支持在 JS 中使用 java.ajax，请使用普通请求规则'); };
 java.getVariable = function (k) { return __hostGetVariable(); };
+
+// --- JS HTTP (java.ajax family) via the Dart replay bridge.
+// A pending request returns an empty sentinel here; Dart discards
+// this evaluation, fetches, and replays the operation, so rule
+// code never observes the sentinel in a completed run. A failed
+// fetch throws, as in Legado.
+var __moliAjaxPending = '\u0000MOLI_AJAX_PENDING\u0000';
+var __moliAjaxError = '\u0000MOLI_AJAX_ERROR\u0000';
+function __moliStrResponse(r) {
+  var resp = {
+    body: r.body === undefined || r.body === null ? '' : String(r.body),
+    url: r.url || '',
+    code: r.code || 0,
+    statusCode: r.code || 0,
+    headers: r.headers || {}
+  };
+  resp.header = function (name) {
+    var want = String(name).toLowerCase();
+    for (var k in resp.headers) {
+      if (k.toLowerCase() === want) return resp.headers[k];
+    }
+    return null;
+  };
+  resp.toString = function () { return resp.body; };
+  return resp;
+}
+function __moliAjaxCall(kind, url, options, body) {
+  var raw = __hostAjax(JSON.stringify({
+    kind: kind,
+    url: url === undefined || url === null ? '' : String(url),
+    options: options === undefined ? null : options,
+    body: body === undefined || body === null ? null : String(body)
+  }));
+  if (kind === 'ajax') {
+    if (raw === __moliAjaxPending) return '';
+    if (raw.indexOf(__moliAjaxError) === 0) {
+      throw new Error(raw.substring(__moliAjaxError.length));
+    }
+    return raw;
+  }
+  var r = JSON.parse(raw);
+  if (r.__moliPending) return __moliStrResponse(r);
+  if (r.__moliError) throw new Error(r.__moliError);
+  return __moliStrResponse(r);
+}
+java.ajax = function (url, options) { return __moliAjaxCall('ajax', url, options); };
+java.connect = function (url, options) { return __moliAjaxCall('connect', url, options); };
+java.post = function (url, body, options) { return __moliAjaxCall('post', url, options, body); };
+java.head = function (url, options) { return __moliAjaxCall('head', url, options); };
+java.ajaxAll = function (urls) {
+  var out = [];
+  var list = urls || [];
+  for (var i = 0; i < list.length; i++) {
+    var item = list[i];
+    if (item !== null && typeof item === 'object' && item.url !== undefined) {
+      out.push(__moliAjaxCall('connect', item.url, item.options));
+    } else {
+      out.push(__moliAjaxCall('connect', item));
+    }
+  }
+  return out;
+};
+java.getStrResponse = function (url) {
+  var r = JSON.parse(__hostGetStrResponse(
+    url === undefined || url === null ? null : String(url)));
+  if (r.__moliPending) return __moliStrResponse(r);
+  if (r.__moliError) throw new Error(r.__moliError);
+  return __moliStrResponse(r);
+};
+java.getCookie = function (url) { return __hostCookieGet(String(url || '')); };
+
+var cookie = {
+  getCookie: function (url) { return __hostCookieGet(String(url || '')); },
+  setCookie: function (url, value) {
+    __hostCookieSet(String(url || ''), String(value || ''));
+  },
+  removeCookie: function (url) { __hostCookieRemove(String(url || '')); }
+};
 
 var source = {
   getVariable: function () { return __hostGetVariable(); },

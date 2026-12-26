@@ -5,7 +5,11 @@ import 'package:crypto/crypto.dart' as crypto;
 
 import '../../third_party/quickjs/js_eval_result.dart';
 import '../../third_party/quickjs/quickjs_runtime2.dart';
+import 'legado_js_bridge.dart';
 import 'legado_js_prelude.dart';
+
+export 'legado_js_bridge.dart'
+    show JsAjaxCache, JsAjaxRequest, JsAjaxResponse, NeedJsAjax;
 
 /// Raised when a Legado JS rule fails or exceeds the runtime budget.
 class LegadoJsException implements Exception {
@@ -20,14 +24,24 @@ class LegadoJsException implements Exception {
 /// Every call creates its own QuickJS runtime (the jsLib may declare globals
 /// and state), installs the host functions the prelude expects, evaluates
 /// [legadoJsPrelude] and the source's jsLib, then runs rule snippets.
-/// All calls are synchronous: the source's rules only do pure computation
-/// (xxtea/md5/RSA). HTTP has already happened in Dart.
+/// Evaluation is synchronous; JS-issued HTTP (`java.ajax` etc.) goes
+/// through the replay bridge in legado_js_bridge.dart: a cache miss
+/// records a pending request, [eval] throws [NeedJsAjax] on the Dart
+/// side (never through the FFI callback, and even if the rule's own
+/// try/catch swallowed the sentinel), and the caller fetches and
+/// replays the operation.
 class LegadoJs {
   LegadoJs({
     required this.jsLib,
     required this.sourceKey,
     required this.readVariable,
     required this.writeVariable,
+    this.ajaxCache,
+    this.resolveAjaxUrl,
+    this.ajaxBaseHeaders = const <String, String>{},
+    this.cookieGet,
+    this.cookieSet,
+    this.cookieRemove,
   });
 
   final String jsLib;
@@ -35,14 +49,29 @@ class LegadoJs {
   final String? Function() readVariable;
   final void Function(String value) writeVariable;
 
+  /// Replay cache shared with the engine operation; null disables
+  /// JS HTTP (ajax then throws a plain unsupported error into JS).
+  final JsAjaxCache? ajaxCache;
+  final String Function(String url)? resolveAjaxUrl;
+  final Map<String, String> ajaxBaseHeaders;
+  final String Function(String url)? cookieGet;
+  final void Function(String url, String cookie)? cookieSet;
+  final void Function(String url)? cookieRemove;
+
+  /// The request/response loginCheckJs is currently checking, set
+  /// by the engine so `java.getStrResponse()` can re-issue it.
+  JsAjaxRequest? currentRequest;
+
+  /// First ajax request recorded during the current evaluation.
+  NeedJsAjax? _pendingAjax;
+
   /// Upper bound for one guarded source operation (search, TOC, content …).
   static const int executionTimeoutMs = 15000;
 
   /// QuickJS heap limit. Host-side decoded objects and Dart CPU work are not
   /// part of the JS heap, so this is a sandbox layer rather than an RPC cap.
   static const int memoryLimitBytes = 64 * 1024 * 1024;
-  static const String _timeoutMessage =
-      '书源 JavaScript 执行超时（单次操作预算 15 秒）';
+  static const String _timeoutMessage = '书源 JavaScript 执行超时（单次操作预算 15 秒）';
 
   QuickJsRuntime2? _rt;
   final Set<String> _boundNames = <String>{};
@@ -102,9 +131,10 @@ class LegadoJs {
         if (_budgetRemainingMicros < 0) _budgetRemainingMicros = 0;
       }
     }
-    final interrupted = res.isError &&
-        res.stringResult.toLowerCase().contains('interrupted');
-    if (interrupted || (budgeted && _budgetRemainingMicros <= 0 && res.isError)) {
+    final interrupted =
+        res.isError && res.stringResult.toLowerCase().contains('interrupted');
+    if (interrupted ||
+        (budgeted && _budgetRemainingMicros <= 0 && res.isError)) {
       _budgetRemainingMicros = 0;
       throw LegadoJsException(_timeoutMessage);
     }
@@ -118,8 +148,8 @@ class LegadoJs {
       memoryLimit: memoryLimitBytes,
     );
     _rt = rt;
-    final setter =
-        _evaluate('(name, fn) => { globalThis[name] = fn; }').rawResult;
+    final setter = _evaluate('(name, fn) => { globalThis[name] = fn; }')
+        .rawResult;
     if (setter is! JSInvokable) {
       throw LegadoJsException('QuickJS 宿主函数初始化失败');
     }
@@ -136,13 +166,32 @@ class LegadoJs {
     ]);
     setter.invoke([
       '__hostRsaDecrypt',
-      (dynamic spkiB64, dynamic chunkB64) => _rsaDecrypt(
-        spkiB64 as String,
-        chunkB64 as String,
-      ),
+      (dynamic spkiB64, dynamic chunkB64) =>
+          _rsaDecrypt(spkiB64 as String, chunkB64 as String),
     ]);
     setter.invoke(['__hostGetVariable', () => readVariable() ?? '']);
-    setter.invoke(['__hostSetVariable', (dynamic v) => writeVariable('${v ?? ''}')]);
+    setter.invoke([
+      '__hostSetVariable',
+      (dynamic v) => writeVariable('${v ?? ''}'),
+    ]);
+    setter.invoke(['__hostAjax', (dynamic json) => _hostAjax('${json ?? ''}')]);
+    setter.invoke([
+      '__hostGetStrResponse',
+      (dynamic url) => _hostGetStrResponse(url?.toString()),
+    ]);
+    setter.invoke([
+      '__hostCookieGet',
+      (dynamic url) => cookieGet?.call('${url ?? ''}') ?? '',
+    ]);
+    setter.invoke([
+      '__hostCookieSet',
+      (dynamic url, dynamic cookie) =>
+          cookieSet?.call('${url ?? ''}', '${cookie ?? ''}'),
+    ]);
+    setter.invoke([
+      '__hostCookieRemove',
+      (dynamic url) => cookieRemove?.call('${url ?? ''}'),
+    ]);
     _runRaw('globalThis.__moliRefreshExplore = false;');
     final pre = _runRaw(legadoJsPrelude);
     if (pre != null && pre['ok'] == false) {
@@ -150,6 +199,15 @@ class LegadoJs {
     }
     if (jsLib.trim().isNotEmpty) {
       final lib = _runRaw(jsLib);
+      final pending = _pendingAjax;
+      if (pending != null) {
+        // jsLib issued ajax at load time and aborted partway;
+        // drop the runtime so the replay re-runs jsLib from the
+        // top with the response cached.
+        _pendingAjax = null;
+        dispose();
+        throw pending;
+      }
       if (lib != null && lib['ok'] == false) {
         throw LegadoJsException('书源 jsLib 执行失败: ${lib['error']}');
       }
@@ -164,9 +222,7 @@ class LegadoJs {
 
   String _jsJson(dynamic value) {
     final s = jsonEncode(value);
-    return s
-        .replaceAll('\u2028', '\\u2028')
-        .replaceAll('\u2029', '\\u2029');
+    return s.replaceAll('\u2028', '\\u2028').replaceAll('\u2029', '\\u2029');
   }
 
   void _bind(Map<String, dynamic>? bindings) {
@@ -192,8 +248,92 @@ class LegadoJs {
     }
   }
 
+  /// Host side of java.ajax/connect/post/head/ajaxAll. Returns the
+  /// body string for `ajax`, a JSON response object for the rest,
+  /// or a sentinel marker for pending/failed requests. Never
+  /// throws: a Dart exception must not unwind through QuickJS.
+  String _hostAjax(String json) {
+    try {
+      final cache = ajaxCache;
+      if (cache == null) {
+        return '$jsAjaxErrorMarker此版本暂不支持在 JS 中使用 java.ajax';
+      }
+      final args = jsonDecode(json);
+      if (args is! Map) return '${jsAjaxErrorMarker}java.ajax 参数不正确';
+      final kind = (args['kind'] ?? 'ajax').toString();
+      final request = parseJsAjaxRequest(
+        kind: kind,
+        urlArg: args['url'],
+        optionsArg: args['options'],
+        bodyArg: args['body'],
+        resolveUrl: resolveAjaxUrl ?? (u) => u,
+        baseHeaders: ajaxBaseHeaders,
+      );
+      return _ajaxResult(kind, request);
+    } catch (e) {
+      return '$jsAjaxErrorMarker$e';
+    }
+  }
+
+  String _hostGetStrResponse(String? url) {
+    try {
+      final cache = ajaxCache;
+      if (cache == null) {
+        return jsonEncode({'__moliError': '此版本暂不支持 java.getStrResponse'});
+      }
+      final JsAjaxRequest request;
+      if (url != null && url.trim().isNotEmpty) {
+        request = parseJsAjaxRequest(
+          kind: 'connect',
+          urlArg: url,
+          resolveUrl: resolveAjaxUrl ?? (u) => u,
+          baseHeaders: ajaxBaseHeaders,
+        );
+      } else {
+        final current = currentRequest;
+        if (current == null) {
+          return jsonEncode({'__moliError': 'java.getStrResponse 没有当前请求可重发'});
+        }
+        // Re-issue the checked request (now with any cookie
+        // loginCheckJs just set); kind keeps it cache-distinct
+        // from the original page fetch.
+        request = current.copyWith(kind: 'refetch');
+      }
+      return _ajaxResult('connect', request);
+    } catch (e) {
+      return jsonEncode({'__moliError': '$e'});
+    }
+  }
+
+  String _ajaxResult(String kind, JsAjaxRequest request) {
+    final cache = ajaxCache!;
+    try {
+      final response = cache.lookup(request);
+      if (kind == 'ajax') return response.body;
+      return jsonEncode(response.toJson());
+    } on NeedJsAjax catch (need) {
+      _pendingAjax ??= need;
+      if (kind == 'ajax') return jsAjaxPendingMarker;
+      return jsonEncode({
+        '__moliPending': true,
+        'body': '',
+        'url': request.url,
+        'code': 0,
+        'headers': <String, String>{},
+      });
+    } on JsAjaxFetchException catch (e) {
+      if (kind == 'ajax') return '$jsAjaxErrorMarker${e.message}';
+      return jsonEncode({'__moliError': e.message});
+    }
+  }
+
   /// Evaluate a rule snippet, returning the script completion value.
+  ///
+  /// Throws [NeedJsAjax] if the snippet issued an ajax request
+  /// with no cached response yet; the caller fetches it and
+  /// replays the operation.
   dynamic eval(String code, {Map<String, dynamic>? bindings}) {
+    _pendingAjax = null;
     _open();
     _bind(bindings);
     final wrapped =
@@ -202,6 +342,9 @@ class LegadoJs {
         'return JSON.stringify({ok:true, value: (__moliV === undefined ? null : __moliV)}, function(k, v){ return typeof v === "bigint" ? v.toString() : v; }); '
         '} catch (e) { return JSON.stringify({ok:false, error: String((e && e.message) || e) + "\\n" + String((e && e.stack) || "")}); } })()';
     final res = _evaluate(wrapped);
+    final pending = _pendingAjax;
+    _pendingAjax = null;
+    if (pending != null) throw pending;
     if (res.isError) {
       throw LegadoJsException(res.stringResult);
     }

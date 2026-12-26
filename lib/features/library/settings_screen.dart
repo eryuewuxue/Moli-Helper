@@ -13,6 +13,7 @@ import 'backup_actions.dart';
 import 'import_dir.dart';
 import 'highlights_screen.dart';
 import '../../widgets/moli_page_route.dart';
+import '../browser/moli_browser_screen.dart';
 import '../sources/source_entry.dart';
 import '../sources/source_manage_screen.dart';
 
@@ -275,6 +276,14 @@ class _SettingsScreenState extends State<SettingsScreen> {
                         title: '导入书源',
                         subtitle: '网络链接或本地文件',
                         onTap: () => openBookSourceImport(context),
+                      ),
+                      MoliActionRow(
+                        key: const ValueKey('settings-browser'),
+                        showChevron: true,
+                        icon: Icons.language_rounded,
+                        title: '内置浏览器',
+                        subtitle: '打开书源站点或任意网页',
+                        onTap: () => openMoliBrowser(context),
                       ),
                     ],
                   ),

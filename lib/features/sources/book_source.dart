@@ -63,6 +63,12 @@ class BookSource {
 
   String get loginCheckJs => _s('loginCheckJs');
 
+  /// Legado per-source response budget in milliseconds (0 = unset).
+  int get respondTimeMs {
+    final v = raw['respondTime'];
+    return v is num ? v.toInt() : 0;
+  }
+
   /// Whether the source declares any login metadata. Many
   /// sources keep the whole flow in jsLib and only ship
   /// `loginCheckJs` (no loginUrl/loginUi) — those still have

@@ -69,7 +69,9 @@ class SourceCookieJar {
       String? expiresAttribute;
       for (final part in parts.skip(1)) {
         final i = part.indexOf('=');
-        final attrName = (i < 0 ? part : part.substring(0, i)).trim().toLowerCase();
+        final attrName = (i < 0 ? part : part.substring(0, i))
+            .trim()
+            .toLowerCase();
         final attrValue = i < 0 ? '' : _unquote(part.substring(i + 1).trim());
         switch (attrName) {
           case 'domain':
@@ -115,14 +117,18 @@ class SourceCookieJar {
 
       DateTime? expiresAt;
       var delete = false;
-      final maxAge = maxAgeAttribute == null ? null : int.tryParse(maxAgeAttribute.trim());
+      final maxAge = maxAgeAttribute == null
+          ? null
+          : int.tryParse(maxAgeAttribute.trim());
       if (maxAge != null) {
         if (maxAge <= 0) {
           delete = true;
         } else {
           // Avoid DateTime overflow for absurd values; 400 days matches
           // contemporary browser caps and keeps "forever" cookies practical.
-          expiresAt = now.add(Duration(seconds: maxAge > 34560000 ? 34560000 : maxAge));
+          expiresAt = now.add(
+            Duration(seconds: maxAge > 34560000 ? 34560000 : maxAge),
+          );
         }
       } else if (expiresAttribute != null) {
         try {
@@ -177,6 +183,55 @@ class SourceCookieJar {
       return byPath != 0 ? byPath : a.created.compareTo(b.created);
     });
     return matched.map((c) => '${c.name}=${c.value}').join('; ');
+  }
+
+  /// Stores cookies set from source JS (`cookie.setCookie(url, s)`).
+  ///
+  /// [cookieString] may be a single `name=value`, several pairs
+  /// (`a=1; b=2`, as Legado sources pass), or a full Set-Cookie
+  /// value with attributes (`a=1; Path=/; Max-Age=3600`). Pairs
+  /// whose name is a known attribute belong to the preceding
+  /// cookie; other `name=value` pairs start a new cookie. Domain
+  /// scoping follows [store]: cookies are bound to [uri]'s host
+  /// unless a valid `Domain` attribute says otherwise.
+  void storeFromJs(Uri uri, String cookieString) {
+    final s = cookieString.trim();
+    if (s.isEmpty) return;
+    const attributeNames = <String>{
+      'domain',
+      'path',
+      'secure',
+      'httponly',
+      'max-age',
+      'expires',
+      'samesite',
+    };
+    final headers = <String>[];
+    for (final rawPart in s.split(';')) {
+      final part = rawPart.trim();
+      if (part.isEmpty) continue;
+      final eq = part.indexOf('=');
+      final name = (eq < 0 ? part : part.substring(0, eq)).trim().toLowerCase();
+      if (headers.isNotEmpty && attributeNames.contains(name)) {
+        headers[headers.length - 1] = '${headers.last}; $part';
+      } else if (eq > 0) {
+        headers.add(part);
+      }
+    }
+    store(uri, headers);
+  }
+
+  /// Cookie string for source JS (`cookie.getCookie(url)`): the
+  /// same value that would be sent as the Cookie header.
+  String cookieForJs(Uri uri) => headerFor(uri);
+
+  /// Drops every cookie that would be sent to [uri]
+  /// (`cookie.removeCookie(url)`).
+  void removeFor(Uri uri) {
+    final host = _canonicalHost(uri.host);
+    _cookies.removeWhere(
+      (c) => c.hostOnly ? host == c.domain : _domainMatches(host, c.domain),
+    );
   }
 
   void clear() {

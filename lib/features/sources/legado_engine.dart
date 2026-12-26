@@ -2,6 +2,10 @@ import 'dart:convert';
 
 import 'book_source.dart';
 import 'legado_js.dart';
+import 'legado_js_bridge.dart';
+import 'legado_rule_parser.dart';
+
+export 'legado_rule_parser.dart' show RuleElement;
 import 'source_http.dart';
 
 /// A source rule or network step failed in a way worth showing to the user.
@@ -143,12 +147,54 @@ class LegadoEngine {
 
   LegadoJs? _js;
 
+  /// Replay cache for JS-issued HTTP and this operation's page
+  /// fetches; cleared at the start of every public operation.
+  final JsAjaxCache _ajaxCache = JsAjaxCache();
+  int _operationDepth = 0;
+  int _loginCheckDepth = 0;
+  DateTime? _operationDeadline;
+
+  /// Last page URL fetched, for resolving relative ajax URLs and
+  /// the `baseUrl` binding.
+  String _currentBaseUrl = '';
+
   LegadoJs get js => _js ??= LegadoJs(
     jsLib: source.jsLib,
     sourceKey: source.key,
     readVariable: _readVariable,
     writeVariable: _writeVariable,
+    ajaxCache: _ajaxCache,
+    resolveAjaxUrl: _resolveAjaxUrl,
+    ajaxBaseHeaders: source.header,
+    cookieGet: (url) {
+      final uri = Uri.tryParse(resolveUrl(url));
+      return uri == null ? '' : SourceHttp.cookieJar.cookieForJs(uri);
+    },
+    cookieSet: (url, cookie) {
+      final uri = Uri.tryParse(resolveUrl(url));
+      if (uri != null) SourceHttp.cookieJar.storeFromJs(uri, cookie);
+    },
+    cookieRemove: (url) {
+      final uri = Uri.tryParse(resolveUrl(url));
+      if (uri != null) SourceHttp.cookieJar.removeFor(uri);
+    },
   );
+
+  String _resolveAjaxUrl(String raw) {
+    final s = raw.trim();
+    if (s.isEmpty ||
+        s.startsWith('http://') ||
+        s.startsWith('https://') ||
+        s.startsWith('//')) {
+      return resolveUrl(s);
+    }
+    if (_currentBaseUrl.isNotEmpty) {
+      try {
+        return Uri.parse(_currentBaseUrl).resolve(s).toString();
+      } catch (_) {}
+    }
+    return resolveUrl(s);
+  }
 
   void dispose() {
     _js?.dispose();
@@ -204,9 +250,13 @@ class LegadoEngine {
       }
     }
     final type = options['type']?.toString();
-    if (type != null && type.isNotEmpty && !headers.containsKey('Content-Type')) {
+    if (type != null &&
+        type.isNotEmpty &&
+        !headers.containsKey('Content-Type')) {
       if (type == 'text/plain' || type == 'json' || type == 'form') {
-        headers['Content-Type'] = type == 'json' ? 'application/json' : 'text/plain';
+        headers['Content-Type'] = type == 'json'
+            ? 'application/json'
+            : 'text/plain';
       }
     }
     return SourceUrlSpec(
@@ -224,6 +274,7 @@ class LegadoEngine {
   String stringify(dynamic value) {
     if (value == null) return '';
     if (value is String) return value;
+    if (value is RuleElement) return value.text;
     if (value is num || value is bool) return value.toString();
     try {
       return jsonEncode(value);
@@ -232,53 +283,242 @@ class LegadoEngine {
     }
   }
 
-  /// Evaluates a rule (JS, template, JSONPath or literal).
-  dynamic evaluate(String rawRule, {dynamic result, Map<String, dynamic>? extra}) {
+  /// Converts a rule result into a JS-friendly value: elements become
+  /// their outer HTML, single-element lists unwrap.
+  static dynamic _jsValue(dynamic value) {
+    if (value is RuleElement) return value.outerHtml;
+    if (value is List) {
+      final converted = value.map(_jsValue).toList();
+      return converted.length == 1 ? converted.single : converted;
+    }
+    return value;
+  }
+
+  static bool _isEmptyValue(dynamic v) {
+    if (v == null) return true;
+    if (v is String) return v.trim().isEmpty;
+    if (v is List) return v.isEmpty || v.every(_isEmptyValue);
+    return false;
+  }
+
+  /// Evaluates a rule: connectors (`&&`/`||`/`%%`), JS (`@js:`/`<js>`,
+  /// also chained after a selector rule), templates, JSONPath,
+  /// Default/CSS/XPath/regex selector rules, `##` replace suffix, or a
+  /// literal. Selector rules return every match as a list.
+  dynamic evaluate(
+    String rawRule, {
+    dynamic result,
+    Map<String, dynamic>? extra,
+  }) {
     final text = rawRule.trim();
     if (text.isEmpty) return null;
-    String? jsCode;
-    String? suffix;
+
+    // Whole-rule JS.
     if (text.startsWith('@js:')) {
-      jsCode = text.substring(4).trim();
-    } else if (text.startsWith('<js>')) {
+      final bindings = <String, dynamic>{
+        'baseUrl': _currentBaseUrl,
+        ...?extra,
+        'result': _jsValue(result),
+      };
+      return js.eval(text.substring(4).trim(), bindings: bindings);
+    }
+    if (text.startsWith('<js>')) {
       final end = text.indexOf('</js>');
       if (end >= 0) {
-        jsCode = text.substring(4, end);
-        suffix = text.substring(end + 5).trim();
+        final bindings = <String, dynamic>{
+          'baseUrl': _currentBaseUrl,
+          ...?extra,
+          'result': _jsValue(result),
+        };
+        dynamic value = js.eval(text.substring(4, end), bindings: bindings);
+        final suffix = text.substring(end + 5).trim();
+        if (suffix.isNotEmpty) {
+          value = _applySuffix(value, suffix, extra: extra);
+        }
+        return value;
       }
     }
-    if (jsCode != null) {
-      final bindings = <String, dynamic>{...?extra, 'result': result};
-      dynamic value = js.eval(jsCode, bindings: bindings);
-      if (suffix != null && suffix.isNotEmpty) value = _applySuffix(value, suffix);
-      return value;
+    // Chained JS after a selector/template rule: `class.x@text@js:...`
+    // or `class.x@html<js>...</js>`.
+    final jsAt = text.indexOf('@js:');
+    if (jsAt > 0) {
+      final left = evaluate(
+        text.substring(0, jsAt),
+        result: result,
+        extra: extra,
+      );
+      final bindings = <String, dynamic>{
+        'baseUrl': _currentBaseUrl,
+        ...?extra,
+        'result': _jsValue(left),
+      };
+      return js.eval(text.substring(jsAt + 4).trim(), bindings: bindings);
     }
+    final tagAt = text.indexOf('<js>');
+    if (tagAt > 0) {
+      final end = text.indexOf('</js>', tagAt);
+      if (end >= 0) {
+        final left = evaluate(
+          text.substring(0, tagAt),
+          result: result,
+          extra: extra,
+        );
+        final bindings = <String, dynamic>{
+          'baseUrl': _currentBaseUrl,
+          ...?extra,
+          'result': _jsValue(left),
+        };
+        dynamic value = js.eval(
+          text.substring(tagAt + 4, end),
+          bindings: bindings,
+        );
+        final suffix = text.substring(end + 5).trim();
+        if (suffix.isNotEmpty) {
+          value = _applySuffix(value, suffix, extra: extra);
+        }
+        return value;
+      }
+    }
+
+    // Connectors. Pure-regex rules keep their pattern intact.
+    if (!text.startsWith(':')) {
+      final split = LegadoRuleParser.splitConnectors(text);
+      if (split != null) {
+        final (op, parts) = split;
+        final values = [
+          for (final part in parts)
+            evaluate(part, result: result, extra: extra),
+        ];
+        switch (op) {
+          case '||':
+            for (final v in values) {
+              if (!_isEmptyValue(v)) return v;
+            }
+            return null;
+          case '%%':
+            final lists = [
+              for (final v in values)
+                v is List ? v : (v == null ? const <dynamic>[] : [v]),
+            ];
+            final out = <dynamic>[];
+            final maxLen = lists.fold(0, (a, l) => l.length > a ? l.length : a);
+            for (var i = 0; i < maxLen; i++) {
+              for (final l in lists) {
+                if (i < l.length) out.add(l[i]);
+              }
+            }
+            return out;
+          default: // &&
+            // Single-value string parts concatenate as text
+            // (`name&&author`); multi-match parts concatenate lists.
+            if (values.every(
+              (v) => v is List && v.length <= 1 && v.every((e) => e is String),
+            )) {
+              return values
+                  .map((v) => (v as List).isEmpty ? '' : v.first as String)
+                  .join();
+            }
+            if (values.any((v) => v is List)) {
+              return <dynamic>[
+                for (final v in values)
+                  if (v is List) ...v else ?v,
+              ];
+            }
+            return values.map(stringify).join();
+        }
+      }
+    }
+
+    // `##pattern##replacement` suffix (outside templates).
+    final hashAt = _hashSuffixAt(text);
+    if (hashAt > 0) {
+      final left = evaluate(
+        text.substring(0, hashAt),
+        result: result,
+        extra: extra,
+      );
+      final joined = left is List
+          ? left.map(stringify).join('\n')
+          : stringify(left);
+      return _applyRegex(joined, text.substring(hashAt));
+    }
+
     if (text.contains('{{')) {
       return _evaluateTemplate(text, result, extra);
+    }
+    final lower = text.toLowerCase();
+    if (lower.startsWith('@json:')) {
+      final all = jsonPathAll(
+        _maybeDecodeJson(result),
+        text.substring(6).trim(),
+      );
+      return all.isEmpty ? null : all.first;
+    }
+    if (LegadoRuleParser.isSelectorRule(text)) {
+      return LegadoRuleParser.evaluateAll(text, result);
     }
     if (text.startsWith(r'$') || text.startsWith('@')) {
       final all = jsonPathAll(_maybeDecodeJson(result), text);
       return all.isEmpty ? null : all.first;
     }
-    if (text.contains('##')) {
-      return _applySuffix(text, text.substring(text.indexOf('##')));
-    }
     return text;
   }
 
-  String evalString(String rawRule, {dynamic result, Map<String, dynamic>? extra}) {
+  /// Index of a top-level `##` replace suffix, or -1. `##` inside a
+  /// `{{...}}` template does not count.
+  static int _hashSuffixAt(String text) {
+    var braceDepth = 0;
+    for (var i = 0; i + 1 < text.length; i++) {
+      if (text.startsWith('{{', i)) {
+        braceDepth++;
+        i++;
+      } else if (text.startsWith('}}', i)) {
+        if (braceDepth > 0) braceDepth--;
+        i++;
+      } else if (braceDepth == 0 && text.startsWith('##', i)) {
+        return i;
+      }
+    }
+    return -1;
+  }
+
+  String evalString(
+    String rawRule, {
+    dynamic result,
+    Map<String, dynamic>? extra,
+  }) {
     final v = evaluate(rawRule, result: result, extra: extra);
     if (v == null) return '';
+    if (v is List) {
+      if (v.every((e) => e is String || e is num || e is RuleElement)) {
+        return v
+            .map((e) => e is RuleElement ? e.text : stringify(e).trim())
+            .where((e) => e.isNotEmpty)
+            .join('\n')
+            .trim();
+      }
+    }
     return stringify(v).trim();
   }
 
-  List<dynamic> evalList(String rawRule, {dynamic result, Map<String, dynamic>? extra}) {
+  List<dynamic> evalList(
+    String rawRule, {
+    dynamic result,
+    Map<String, dynamic>? extra,
+  }) {
     final text = rawRule.trim();
-    if ((text.startsWith(r'$') || text.startsWith('@')) &&
-        !text.startsWith('@js:') &&
+    // JSONPath list rules return every match, not just the first.
+    final lower = text.toLowerCase();
+    final isJson =
+        lower.startsWith('@json:') ||
+        ((text.startsWith(r'$') || text.startsWith('@')) &&
+            !LegadoRuleParser.isSelectorRule(text));
+    if (isJson &&
         !text.contains('{{') &&
-        !text.contains('##')) {
-      return jsonPathAll(_maybeDecodeJson(result), text);
+        !text.contains('##') &&
+        LegadoRuleParser.splitConnectors(text) == null) {
+      final path = lower.startsWith('@json:') ? text.substring(6).trim() : text;
+      return jsonPathAll(_maybeDecodeJson(result), path);
     }
     var v = evaluate(rawRule, result: result, extra: extra);
     if (v is String) {
@@ -290,27 +530,39 @@ class LegadoEngine {
       }
     }
     if (v is List) return v;
-    if (v is Map) return <dynamic>[v];
+    if (v is Map || v is RuleElement) return <dynamic>[v];
     return const <dynamic>[];
   }
 
-  dynamic _applySuffix(dynamic value, String suffix) {
+  dynamic _applySuffix(
+    dynamic value,
+    String suffix, {
+    Map<String, dynamic>? extra,
+  }) {
     final s = suffix.trim();
     if (s.isEmpty) return value;
     if (s.startsWith('##')) return _applyRegex(stringify(value), s);
     var v = value;
-    if (s.startsWith(r'$') || s.startsWith('@')) {
-      if (v is String && (v.trim().startsWith('[') || v.trim().startsWith('{'))) {
+    if (v is String && (v.trim().startsWith('[') || v.trim().startsWith('{'))) {
+      // Only decode when the suffix is a JSON rule; HTML suffixes keep
+      // the raw string.
+      final lower = s.toLowerCase();
+      if (s.startsWith(r'$') || lower.startsWith('@json:')) {
         try {
           v = jsonDecode(v);
         } catch (_) {}
       }
-      return jsonPathAll(v, s);
     }
-    return value;
+    // Selector / JSONPath / template suffix chained after JS.
+    final result = evaluate(s, result: v, extra: extra);
+    return result ?? value;
   }
 
-  dynamic _evaluateTemplate(String tpl, dynamic result, Map<String, dynamic>? extra) {
+  dynamic _evaluateTemplate(
+    String tpl,
+    dynamic result,
+    Map<String, dynamic>? extra,
+  ) {
     final out = StringBuffer();
     var i = 0;
     while (i < tpl.length) {
@@ -349,15 +601,41 @@ class LegadoEngine {
     return value;
   }
 
-  String _templateExpr(String expr, dynamic result, Map<String, dynamic>? extra) {
+  String _templateExpr(
+    String expr,
+    dynamic result,
+    Map<String, dynamic>? extra,
+  ) {
     if (expr.isEmpty) return '';
+    // `{{@@rule}}` embeds a full rule; @css:/@xpath:/@json: and
+    // Default-rule prefixes evaluate as rules too.
+    String? rule;
+    if (expr.startsWith('@@')) {
+      rule = expr.substring(2).trim();
+    } else if (LegadoRuleParser.isSelectorRule(expr) ||
+        expr.toLowerCase().startsWith('@json:')) {
+      rule = expr;
+    }
+    if (rule != null) {
+      final v = evaluate(rule, result: result, extra: extra);
+      if (v is List) {
+        return v.isEmpty ? '' : stringify(v.first);
+      }
+      return stringify(v);
+    }
     if (expr.startsWith(r'$') || expr.startsWith('@')) {
       final all = jsonPathAll(_maybeDecodeJson(result), expr);
       return all.isEmpty ? '' : stringify(all.first);
     }
     try {
-      final bindings = <String, dynamic>{...?extra, 'result': result};
+      final bindings = <String, dynamic>{
+        'baseUrl': _currentBaseUrl,
+        ...?extra,
+        'result': _jsValue(result),
+      };
       return stringify(js.eval(expr, bindings: bindings));
+    } on NeedJsAjax {
+      rethrow;
     } catch (_) {
       return '';
     }
@@ -371,14 +649,18 @@ class LegadoEngine {
       if (pattern.isEmpty) continue;
       final repl = parts[i + 1];
       try {
-        out = out.replaceAll(RegExp(pattern, dotAll: true, multiLine: true), repl);
+        out = out.replaceAll(
+          RegExp(pattern, dotAll: true, multiLine: true),
+          repl,
+        );
       } catch (_) {}
     }
     return out;
   }
 
   /// Applies ruleContent.replaceRegex (##pattern##replacement).
-  String applyReplaceRegex(String text) => _applyRegex(text, source.rule('content', 'replaceRegex'));
+  String applyReplaceRegex(String text) =>
+      _applyRegex(text, source.rule('content', 'replaceRegex'));
 
   // ------------------------------------------------------------ JSONPath
 
@@ -471,23 +753,153 @@ class LegadoEngine {
 
   // ---------------------------------------------------------------- network
 
+  Duration _requestTimeout() {
+    const cap = Duration(seconds: 25);
+    final deadline = _operationDeadline;
+    if (deadline == null) return cap;
+    final left = deadline.difference(DateTime.now());
+    if (left <= Duration.zero) {
+      throw SourceRuleException('书源操作超时，请稍后重试');
+    }
+    return left < cap ? left : cap;
+  }
+
+  /// Fetches [request] through the guarded HTTP stack, then runs
+  /// loginCheckJs over the response.
+  ///
+  /// Page fetches ([cacheRaw]) cache the raw response before
+  /// loginCheckJs so a replay does not refetch the page;
+  /// loginCheckJs re-runs each replay and its getStrResponse hits
+  /// the ajax cache. JS-issued ajax must NOT cache raw: the replay
+  /// loop caches the post-loginCheck response under the ajax slot,
+  /// and a raw cache hit would hand JS the unchecked body.
+  Future<JsAjaxResponse> _fetchWithLoginCheck(
+    JsAjaxRequest request, {
+    bool allowErrorStatus = false,
+    bool cacheRaw = false,
+  }) async {
+    var response = cacheRaw ? _ajaxCache.lookupOrNull(request) : null;
+    if (response == null) {
+      final res = await SourceHttp.request(
+        request.url,
+        method: request.method,
+        body: request.body,
+        headers: request.headers,
+        charset: request.charset,
+        timeout: _requestTimeout(),
+        allowErrorStatus: allowErrorStatus,
+      );
+      response = JsAjaxResponse(
+        url: res.url,
+        statusCode: res.statusCode,
+        body: res.body,
+        headers: res.headers,
+      );
+      if (cacheRaw) _ajaxCache.storeFetched(request, response);
+    }
+    _currentBaseUrl = response.url;
+    return _applyLoginCheck(request, response);
+  }
+
+  /// Runs the source's loginCheckJs over one response (Legado
+  /// semantics): bindings `result` (StrResponse-like), `baseUrl`
+  /// and `src`; cookie.setCookie and java.getStrResponse are
+  /// available. A returned StrResponse/string replaces the
+  /// response. JS errors are ignored — a broken check must not
+  /// break otherwise-working pages — except [NeedJsAjax], which
+  /// drives the replay loop.
+  Future<JsAjaxResponse> _applyLoginCheck(
+    JsAjaxRequest request,
+    JsAjaxResponse response,
+  ) async {
+    final checkJs = source.loginCheckJs;
+    if (checkJs.isEmpty || _loginCheckDepth >= 3) return response;
+    _loginCheckDepth++;
+    final previousRequest = js.currentRequest;
+    js.currentRequest = request;
+    try {
+      final value = js.eval(
+        checkJs,
+        bindings: {
+          'result': <String, dynamic>{
+            'body': response.body,
+            'url': response.url,
+            'code': response.statusCode,
+            'statusCode': response.statusCode,
+            'headers': response.headers,
+          },
+          'baseUrl': response.url,
+          'src': response.url,
+        },
+      );
+      return loginCheckReplacement(value, response) ?? response;
+    } on NeedJsAjax {
+      rethrow;
+    } catch (_) {
+      // Broken check JS (or a missing QuickJS bridge) must never
+      // break an otherwise-working page.
+      return response;
+    } finally {
+      js.currentRequest = previousRequest;
+      _loginCheckDepth--;
+    }
+  }
+
+  /// Fetcher for JS-issued requests: same guarded stack, source
+  /// headers already merged at parse time, error statuses return
+  /// their body to JS instead of throwing.
+  Future<JsAjaxResponse> _fetchAjax(JsAjaxRequest request) =>
+      _fetchWithLoginCheck(request, allowErrorStatus: true);
+
   Future<String> _get(String url) async {
     if (url.trim().isEmpty) throw SourceRuleException('书源规则缺少网址');
-    final res = await SourceHttp.request(url, headers: source.header);
-    return res.body;
+    final response = await _fetchWithLoginCheck(
+      JsAjaxRequest(url: url, headers: source.header, kind: 'page'),
+      cacheRaw: true,
+    );
+    return response.body;
   }
 
   // ------------------------------------------------------------- operations
 
-  /// One public source operation gets one cumulative JavaScript CPU budget,
-  /// shared by every per-item/per-chapter/fallback eval it performs.
+  /// One public source operation gets one cumulative JavaScript CPU
+  /// budget, shared by every per-item/per-chapter/fallback eval it
+  /// performs and across ajax replays. The outermost operation
+  /// also owns the replay loop: when JS issues java.ajax (or
+  /// loginCheckJs re-requests via getStrResponse), the request is
+  /// fetched asynchronously and the operation re-runs with the
+  /// response cached. Total wall time is bounded by the source's
+  /// respondTime when set (clamped), else 90 seconds.
   Future<T> _withBudget<T>(Future<T> Function() action) async {
     final js = this.js;
+    if (_operationDepth > 0) {
+      js.beginOperation();
+      try {
+        return await action();
+      } finally {
+        js.endOperation();
+      }
+    }
+    _operationDepth++;
+    _ajaxCache.clear();
+    final respondMs = source.respondTimeMs;
+    final wallMs = respondMs > 0 ? respondMs.clamp(30000, 180000) : 90000;
+    _operationDeadline = DateTime.now().add(Duration(milliseconds: wallMs));
     js.beginOperation();
     try {
-      return await action();
+      return await runWithAjaxReplay<T>(
+        action,
+        cache: _ajaxCache,
+        fetcher: _fetchAjax,
+        deadline: _operationDeadline,
+        limitMessage: () => '书源 JS 请求次数过多或操作超时，请稍后重试',
+      );
+    } on StateError catch (e) {
+      throw SourceRuleException(e.message);
     } finally {
       js.endOperation();
+      _operationDeadline = null;
+      _operationDepth--;
     }
   }
 
@@ -512,9 +924,11 @@ class LegadoEngine {
     final list = evalList(listRule, result: body);
     final out = <SourceBookItem>[];
     for (final raw in list) {
-      if (raw is! Map) continue;
-      final item = Map<String, dynamic>.from(raw);
-      String f(String name) => evalString(source.rule(group, name), result: item);
+      // JSON items are maps; HTML selector items are elements;
+      // regex list items are strings re-matched by field rules.
+      final dynamic item = raw is Map ? Map<String, dynamic>.from(raw) : raw;
+      String f(String name) =>
+          evalString(source.rule(group, name), result: item);
       final title = f('name');
       if (title.isEmpty) continue;
       final bookUrl = resolveUrl(f('bookUrl'));
@@ -633,12 +1047,15 @@ class LegadoEngine {
     return _withBudget(() async {
       if (category.action.trim().isNotEmpty) {
         js.refreshExploreRequested = false;
-        js.eval(category.action, bindings: {
-          'infoMap': <String, dynamic>{
-            ...selectedValues,
-            category.title: value,
+        js.eval(
+          category.action,
+          bindings: {
+            'infoMap': <String, dynamic>{
+              ...selectedValues,
+              category.title: value,
+            },
           },
-        });
+        );
       }
       return exploreCategories();
     });
@@ -681,11 +1098,15 @@ class LegadoEngine {
           } else if (t.isNotEmpty) {
             data = v;
           }
+        } else if (v is List) {
+          // init selector narrowing the page to one element.
+          if (v.isNotEmpty) data = v.first;
         } else if (v != null) {
           data = v;
         }
       }
-      String f(String name) => evalString(source.rule('bookInfo', name), result: data);
+      String f(String name) =>
+          evalString(source.rule('bookInfo', name), result: data);
       final tocRaw = f('tocUrl');
       return SourceBookInfo(
         bookUrl: bookUrl,
@@ -708,19 +1129,27 @@ class LegadoEngine {
         source.rule('toc', 'chapterList'),
         result: body,
         extra: {
-          'book': <String, dynamic>{'tocUrl': info.tocUrl, 'bookUrl': info.bookUrl},
+          'book': <String, dynamic>{
+            'tocUrl': info.tocUrl,
+            'bookUrl': info.bookUrl,
+          },
         },
       );
       final out = <SourceChapterItem>[];
       for (final raw in list) {
-        if (raw is! Map) continue;
-        final item = Map<String, dynamic>.from(raw);
-        final title = evalString(source.rule('toc', 'chapterName'), result: item);
+        final dynamic item = raw is Map ? Map<String, dynamic>.from(raw) : raw;
+        final title = evalString(
+          source.rule('toc', 'chapterName'),
+          result: item,
+        );
         final rawUrl = evalString(
           source.rule('toc', 'chapterUrl'),
           result: item,
           extra: {
-            'book': <String, dynamic>{'tocUrl': info.tocUrl, 'bookUrl': info.bookUrl},
+            'book': <String, dynamic>{
+              'tocUrl': info.tocUrl,
+              'bookUrl': info.bookUrl,
+            },
           },
         );
         if (rawUrl.isEmpty) continue;
@@ -749,12 +1178,16 @@ class LegadoEngine {
       final spec = parseUrlSpec(locator);
       if (spec.url.isEmpty) throw SourceRuleException('章节地址为空');
       final headers = <String, String>{...source.header, ...spec.headers};
-      final res = await SourceHttp.request(
-        spec.url,
-        method: spec.method,
-        body: spec.body,
-        headers: headers,
-        charset: spec.charset,
+      final res = await _fetchWithLoginCheck(
+        JsAjaxRequest(
+          url: spec.url,
+          method: spec.method,
+          body: spec.body,
+          headers: headers,
+          charset: spec.charset,
+          kind: 'page',
+        ),
+        cacheRaw: true,
       );
       final rule = source.rule('content', 'content');
       String html;
