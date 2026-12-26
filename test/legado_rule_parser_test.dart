@@ -4,6 +4,7 @@ import 'dart:io';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:moli_reader/features/sources/book_source.dart';
 import 'package:moli_reader/features/sources/legado_engine.dart';
+import 'package:moli_reader/features/sources/legado_js.dart';
 import 'package:moli_reader/features/sources/legado_rule_parser.dart';
 import 'package:moli_reader/features/sources/source_http.dart';
 
@@ -45,6 +46,24 @@ const chapterHtml = '''
 <html><body>
 <div id="content"><p>少年提剑。</p><p>走出泥瓶巷。</p><p>广告勿扰</p></div>
 </body></html>''';
+
+/// Null when QuickJS can actually evaluate here; otherwise the skip
+/// reason (the cloud VM has no QuickJS native bridge).
+String? _quickJsSkip() {
+  final js = LegadoJs(
+    jsLib: '',
+    sourceKey: 'probe',
+    readVariable: () => '',
+    writeVariable: (_) {},
+  );
+  try {
+    return js.eval('1+1') == 2 ? null : 'QuickJS eval probe failed';
+  } catch (e) {
+    return 'QuickJS native bridge unavailable here: $e';
+  } finally {
+    js.dispose();
+  }
+}
 
 void main() {
   LegadoEngine engineFor(Map<String, dynamic> rules) {
@@ -606,6 +625,53 @@ void main() {
       );
     });
   });
+
+  test('connectors inside JS scripts are not rule connectors', () {
+    // 连尚读书 chapterList shape: top-level `||` inside <js> used to
+    // split the script in evalList and silently yield an empty TOC.
+    const chapterList =
+        r'''<js>var d=JSON.parse(result).data;var titles=d.titles||[];var items=d.items||[];JSON.stringify(items);</js>$[*]''';
+    expect(LegadoRuleParser.splitConnectors(chapterList), isNull);
+    // A connector after the script still splits.
+    final after = LegadoRuleParser.splitConnectors(
+      '$chapterList||\$.fallback',
+    )!;
+    expect(after.$1, '||');
+    expect(after.$2, [chapterList, r'$.fallback']);
+    // @js: consumes the rest of the rule.
+    expect(
+      LegadoRuleParser.splitConnectors(r'@js:var a=result.x||[];a&&a.length'),
+      isNull,
+    );
+    final before = LegadoRuleParser.splitConnectors(
+      r'$.items||@js:result.x||[]',
+    )!;
+    expect(before.$1, '||');
+    expect(before.$2, [r'$.items', r'@js:result.x||[]']);
+    // && / %% inside a script are likewise opaque.
+    expect(
+      LegadoRuleParser.splitConnectors(r'<js>var a=x&&y;var b=p%%q;a;</js>'),
+      isNull,
+    );
+  });
+
+  test('evalList runs a <js> chapterList containing top-level ||', () {
+    final engine = engineFor(const {});
+    final body = jsonEncode({
+      'data': {
+        'titles': ['name', 'chapter_id'],
+        'items': [
+          ['第一章', '11'],
+          ['第二章', '12'],
+        ],
+      },
+    });
+    const rule =
+        r'''<js>var d=JSON.parse(result).data;var titles=d.titles||[];var items=d.items||[];var list=[];for(var i=0;i<items.length;i++){var o={};for(var j=0;j<titles.length;j++){o[titles[j]]=items[i][j];}list.push(o);}JSON.stringify(list);</js>$[*]''';
+    final list = engine.evalList(rule, result: body);
+    expect(list, hasLength(2));
+    expect((list.first as Map)['name'], '第一章');
+  }, skip: _quickJsSkip());
 
   test('json rules do not regress', () {
     final engine = engineFor(const {});

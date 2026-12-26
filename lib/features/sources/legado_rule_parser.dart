@@ -137,7 +137,11 @@ class LegadoRuleParser {
   }
 
   /// Splits [rule] on a top-level connector (`&&`, `||`, `%%`).
-  /// Connectors inside `{{...}}`, quotes or `[...]` are not split.
+  /// Connectors inside `{{...}}`, quotes, `[...]` or a `<js>...</js>`
+  /// script are not split, and an `@js:` script consumes the rest of
+  /// the rule. Without the script guards a chapterList such as
+  /// `<js>var titles=d.titles||[];...</js>$[*]` was cut at the `||`
+  /// inside the script and silently produced an empty TOC.
   /// Returns null when there is no top-level connector.
   static (String, List<String>)? splitConnectors(String rule) {
     final (op, parts) = _earliestConnector(rule);
@@ -176,6 +180,18 @@ class LegadoRuleParser {
         i += 2;
         continue;
       } else if (depth == 0 && braceDepth == 0) {
+        // A `<js>...</js>` script is opaque: connectors inside it are
+        // JavaScript operators, not rule connectors. Skip the whole
+        // span so a connector after `</js>` still splits. An unclosed
+        // script (or an `@js:` script, which runs to the end of the
+        // rule) leaves nothing splittable after it.
+        if (rule.startsWith('<js>', i)) {
+          final end = rule.indexOf('</js>', i + 4);
+          if (end < 0) break;
+          i = end + 5;
+          continue;
+        }
+        if (rule.startsWith('@js:', i)) break;
         for (final op in const ['&&', '||', '%%']) {
           if (!rule.startsWith(op, i)) continue;
           final out = <String>[rule.substring(start, i).trim()];
