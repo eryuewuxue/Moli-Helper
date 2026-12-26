@@ -23,6 +23,7 @@ import android.util.Log
 import android.media.AudioManager
 import android.view.KeyEvent
 import android.view.WindowManager
+import android.webkit.CookieManager
 import android.widget.Toast
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
@@ -560,6 +561,36 @@ class MainActivity : FlutterActivity() {
                     result.notImplemented()
                 }
             }
+        // WebView login cookies: Android CookieManager returns
+        // HttpOnly cookies too, unlike document.cookie, so the
+        // Dart source jar gets the complete login session.
+        // Dart side: WebViewCookies in webview_cookies.dart.
+        MethodChannel(
+            flutterEngine.dartExecutor.binaryMessenger,
+            "com.moli.reader/webview_cookies"
+        ).setMethodCallHandler { call, result ->
+            when (call.method) {
+                "getCookies" -> {
+                    val url = call.argument<String>("url")?.trim().orEmpty()
+                    if (url.isEmpty()) {
+                        result.success(null)
+                    } else {
+                        try {
+                            val manager = CookieManager.getInstance()
+                            manager.setAcceptCookie(true)
+                            // Persist pending cookies so the read
+                            // sees the just-finished login.
+                            manager.flush()
+                            result.success(manager.getCookie(url))
+                        } catch (error: Exception) {
+                            Log.w(TAG, "webview getCookies failed", error)
+                            result.success(null)
+                        }
+                    }
+                }
+                else -> result.notImplemented()
+            }
+        }
         // Reader: setVolumeKeyTurn({'enabled': bool}) /
         // setKeepScreenOn({'enabled': bool}) from Dart; volume
         // presses go back as invokeMethod("volumeKey", "next" |

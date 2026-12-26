@@ -8,6 +8,7 @@ import 'core/app_theme.dart';
 import 'features/library/library_controller.dart';
 import 'features/library/library_screen.dart';
 import 'features/onboarding/welcome_flow.dart';
+import 'features/sources/source_verification.dart';
 
 /// Platform-native scroll feel (1.0.3): Android/Windows get clamping
 /// physics with the system stretch overscroll, iOS/macOS keep the
@@ -57,6 +58,7 @@ MaterialApp _moliMaterialApp({
   TransitionBuilder? builder,
 }) {
   return MaterialApp(
+    navigatorKey: moliNavigatorKey,
     title: '茉莉',
     debugShowCheckedModeBanner: false,
     theme: MoliTheme.light(),

@@ -4,6 +4,8 @@ import 'package:webview_flutter/webview_flutter.dart';
 import '../../core/app_theme.dart';
 import '../../widgets/floating_button.dart';
 import '../../widgets/moli_page_route.dart';
+import '../sources/source_http.dart';
+import 'webview_cookies.dart';
 
 /// Opens [url] in the built-in browser. Only http(s) links are
 /// accepted; anything else is ignored by the caller-facing helper.
@@ -11,10 +13,15 @@ Future<void> openMoliBrowser(
   BuildContext context, {
   String? url,
   String? title,
+  bool harvestCookies = false,
 }) {
   return Navigator.of(context).push<void>(
     MoliPageRoute<void>(
-      builder: (_) => MoliBrowserScreen(initialUrl: url, title: title),
+      builder: (_) => MoliBrowserScreen(
+        initialUrl: url,
+        title: title,
+        harvestCookies: harvestCookies,
+      ),
     ),
   );
 }
@@ -50,10 +57,19 @@ class MoliBrowserScreen extends StatefulWidget {
     this.initialUrl,
     this.title,
     this.bodyOverride,
+    this.harvestCookies = false,
   });
 
   final String? initialUrl;
   final String? title;
+
+  /// WebView login (Legado loginUrl page): after each page
+  /// load, copy the page's cookies into the source cookie jar
+  /// so later source requests carry the login session. Read
+  /// through Android's native CookieManager (includes
+  /// HttpOnly cookies); document.cookie is only a fallback
+  /// where the channel is unavailable.
+  final bool harvestCookies;
 
   /// Test seam: replaces the platform WebView (unavailable in
   /// widget tests / golden screenshots).
@@ -101,6 +117,9 @@ class _MoliBrowserScreenState extends State<MoliBrowserScreen> {
               if (mounted) setState(() => _progress = progress);
             },
             onPageFinished: (url) async {
+              if (widget.harvestCookies) {
+                await _harvestCookies(url);
+              }
               final title = await _controller!.getTitle();
               final canBack = await _controller!.canGoBack();
               final canForward = await _controller!.canGoForward();
@@ -135,6 +154,36 @@ class _MoliBrowserScreenState extends State<MoliBrowserScreen> {
   void dispose() {
     _address.dispose();
     super.dispose();
+  }
+
+  /// Copies the WebView's cookies for [url] into the source
+  /// jar. Native CookieManager first (HttpOnly included);
+  /// document.cookie only where the channel is unavailable.
+  Future<void> _harvestCookies(String url) async {
+    final uri = Uri.tryParse(url);
+    if (uri == null) return;
+    try {
+      var cookies = await WebViewCookies.getCookies(url);
+      if (cookies == null || cookies.trim().isEmpty) {
+        final raw = await _controller?.runJavaScriptReturningResult(
+          'document.cookie',
+        );
+        cookies = raw?.toString().replaceAll('"', '');
+      }
+      if (cookies != null && cookies.trim().isNotEmpty) {
+        SourceHttp.cookieJar.storeFromJs(uri, cookies);
+      }
+    } catch (_) {}
+  }
+
+  Future<void> _close() async {
+    // Final harvest before leaving: login may have completed
+    // without another page-finished event (SPA form submit).
+    if (widget.harvestCookies) {
+      final url = await _controller?.currentUrl();
+      if (url != null && url.isNotEmpty) await _harvestCookies(url);
+    }
+    if (mounted) Navigator.of(context).pop();
   }
 
   void _submitAddress() {
@@ -185,7 +234,7 @@ class _MoliBrowserScreenState extends State<MoliBrowserScreen> {
                         MoliFloatingButton(
                           icon: Icons.arrow_back_rounded,
                           tooltip: '返回',
-                          onPressed: () => Navigator.of(context).pop(),
+                          onPressed: _close,
                         ),
                         const Spacer(),
                         MoliFloatingButton(

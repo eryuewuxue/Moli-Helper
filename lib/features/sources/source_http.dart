@@ -218,6 +218,7 @@ class SourceHttp {
     Duration timeout = const Duration(seconds: 25),
     int maxBytes = defaultMaxResponseBytes,
     bool allowErrorStatus = false,
+    bool useCookieJar = true,
   }) async {
     Uri uri;
     try {
@@ -253,7 +254,7 @@ class SourceHttp {
           }
           h[key] = value;
         });
-        final jarCookie = cookieJar.headerFor(currentUri);
+        final jarCookie = useCookieJar ? cookieJar.headerFor(currentUri) : '';
         final cookieParts = <String>[
           if (explicitCookie != null && explicitCookie!.trim().isNotEmpty)
             explicitCookie!.trim(),
@@ -284,7 +285,7 @@ class SourceHttp {
         // Store cookies for the URI that actually produced this response, before
         // following any redirect (a redirect response may set cookies too).
         final setCookies = res.headers['set-cookie'];
-        if (setCookies != null && setCookies.isNotEmpty) {
+        if (useCookieJar && setCookies != null && setCookies.isNotEmpty) {
           cookieJar.store(currentUri, setCookies);
         }
         final bytes = await _readBody(

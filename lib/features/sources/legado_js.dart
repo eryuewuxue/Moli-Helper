@@ -9,7 +9,15 @@ import 'legado_js_bridge.dart';
 import 'legado_js_prelude.dart';
 
 export 'legado_js_bridge.dart'
-    show JsAjaxCache, JsAjaxRequest, JsAjaxResponse, NeedJsAjax;
+    show
+        JsAjaxCache,
+        JsAjaxRequest,
+        JsAjaxResponse,
+        JsVerificationCache,
+        JsVerificationHandler,
+        JsVerificationRequest,
+        NeedJsAjax,
+        NeedJsVerification;
 
 /// Raised when a Legado JS rule fails or exceeds the runtime budget.
 class LegadoJsException implements Exception {
@@ -37,11 +45,14 @@ class LegadoJs {
     required this.readVariable,
     required this.writeVariable,
     this.ajaxCache,
+    this.verificationCache,
     this.resolveAjaxUrl,
     this.ajaxBaseHeaders = const <String, String>{},
     this.cookieGet,
     this.cookieSet,
     this.cookieRemove,
+    this.readLoginInfo,
+    this.writeLoginInfo,
   });
 
   final String jsLib;
@@ -52,11 +63,24 @@ class LegadoJs {
   /// Replay cache shared with the engine operation; null disables
   /// JS HTTP (ajax then throws a plain unsupported error into JS).
   final JsAjaxCache? ajaxCache;
+
+  /// Replay cache for `java.getVerificationCode` captcha
+  /// answers; null disables the prompt (JS then throws).
+  final JsVerificationCache? verificationCache;
   final String Function(String url)? resolveAjaxUrl;
   final Map<String, String> ajaxBaseHeaders;
   final String Function(String url)? cookieGet;
   final void Function(String url, String cookie)? cookieSet;
   final void Function(String url)? cookieRemove;
+
+  /// Saved login form values as a JSON string (Legado
+  /// source.getLoginInfo / putLoginInfo).
+  final String? Function()? readLoginInfo;
+  final void Function(String value)? writeLoginInfo;
+
+  /// Messages from java.toast / java.longToast during the last
+  /// evaluations (login actions report results this way).
+  final List<String> toastMessages = <String>[];
 
   /// The request/response loginCheckJs is currently checking, set
   /// by the engine so `java.getStrResponse()` can re-issue it.
@@ -64,6 +88,10 @@ class LegadoJs {
 
   /// First ajax request recorded during the current evaluation.
   NeedJsAjax? _pendingAjax;
+
+  /// First captcha request recorded during the current
+  /// evaluation, same replay contract as [_pendingAjax].
+  NeedJsVerification? _pendingVerification;
 
   /// Upper bound for one guarded source operation (search, TOC, content …).
   static const int executionTimeoutMs = 15000;
@@ -192,7 +220,26 @@ class LegadoJs {
       '__hostCookieRemove',
       (dynamic url) => cookieRemove?.call('${url ?? ''}'),
     ]);
-    _runRaw('globalThis.__moliRefreshExplore = false;');
+    setter.invoke(['__hostGetLoginInfo', () => readLoginInfo?.call() ?? '']);
+    setter.invoke([
+      '__hostPutLoginInfo',
+      (dynamic v) => writeLoginInfo?.call('${v ?? ''}'),
+    ]);
+    setter.invoke([
+      '__hostVerificationCode',
+      (dynamic url) => _hostVerificationCode('${url ?? ''}'),
+    ]);
+    setter.invoke([
+      '__hostToast',
+      (dynamic v) {
+        final text = '${v ?? ''}'.trim();
+        if (text.isNotEmpty) toastMessages.add(text);
+      },
+    ]);
+    _runRaw(
+      'globalThis.__moliRefreshExplore = false;'
+      'globalThis.__moliSourceKey = ${_jsJson(sourceKey)};',
+    );
     final pre = _runRaw(legadoJsPrelude);
     if (pre != null && pre['ok'] == false) {
       throw LegadoJsException('JS 兼容层失败: ${pre['error']}');
@@ -207,6 +254,12 @@ class LegadoJs {
         _pendingAjax = null;
         dispose();
         throw pending;
+      }
+      final pendingVerification = _pendingVerification;
+      if (pendingVerification != null) {
+        _pendingVerification = null;
+        dispose();
+        throw pendingVerification;
       }
       if (lib != null && lib['ok'] == false) {
         throw LegadoJsException('书源 jsLib 执行失败: ${lib['error']}');
@@ -327,6 +380,32 @@ class LegadoJs {
     }
   }
 
+  /// Host side of java.getVerificationCode(imageUrl). Returns
+  /// the user-typed code, an empty sentinel while the prompt is
+  /// pending (discarded by the replay loop), or an error marker
+  /// the prelude turns into a JS throw (including user cancel).
+  /// Never throws through the QuickJS FFI callback.
+  String _hostVerificationCode(String rawUrl) {
+    try {
+      final cache = verificationCache;
+      if (cache == null) {
+        return '${jsAjaxErrorMarker}当前环境无法显示图形验证码弹窗';
+      }
+      final url = (resolveAjaxUrl ?? (u) => u)(rawUrl.trim());
+      if (url.isEmpty) {
+        return '${jsAjaxErrorMarker}图形验证码图片地址为空';
+      }
+      return cache.lookup(JsVerificationRequest(imageUrl: url));
+    } on NeedJsVerification catch (need) {
+      _pendingVerification ??= need;
+      return jsAjaxPendingMarker;
+    } on JsAjaxFetchException catch (e) {
+      return '$jsAjaxErrorMarker${e.message}';
+    } catch (e) {
+      return '$jsAjaxErrorMarker$e';
+    }
+  }
+
   /// Evaluate a rule snippet, returning the script completion value.
   ///
   /// Throws [NeedJsAjax] if the snippet issued an ajax request
@@ -334,6 +413,7 @@ class LegadoJs {
   /// replays the operation.
   dynamic eval(String code, {Map<String, dynamic>? bindings}) {
     _pendingAjax = null;
+    _pendingVerification = null;
     _open();
     _bind(bindings);
     final wrapped =
@@ -345,6 +425,9 @@ class LegadoJs {
     final pending = _pendingAjax;
     _pendingAjax = null;
     if (pending != null) throw pending;
+    final pendingVerification = _pendingVerification;
+    _pendingVerification = null;
+    if (pendingVerification != null) throw pendingVerification;
     if (res.isError) {
       throw LegadoJsException(res.stringResult);
     }

@@ -7,6 +7,7 @@ import 'legado_rule_parser.dart';
 
 export 'legado_rule_parser.dart' show RuleElement;
 import 'source_http.dart';
+import 'source_verification.dart';
 
 /// A source rule or network step failed in a way worth showing to the user.
 class SourceRuleException implements Exception {
@@ -138,18 +139,27 @@ class LegadoEngine {
     this.source, {
     String? Function()? readVariable,
     void Function(String value)? writeVariable,
+    String? Function()? readLoginInfo,
+    void Function(String value)? writeLoginInfo,
   }) : _readVariable = readVariable ?? (() => null),
-       _writeVariable = writeVariable ?? ((_) {});
+       _writeVariable = writeVariable ?? ((_) {}),
+       _readLoginInfo = readLoginInfo,
+       _writeLoginInfo = writeLoginInfo;
 
   final BookSource source;
   final String? Function() _readVariable;
   final void Function(String value) _writeVariable;
+  final String? Function()? _readLoginInfo;
+  final void Function(String value)? _writeLoginInfo;
 
   LegadoJs? _js;
 
   /// Replay cache for JS-issued HTTP and this operation's page
   /// fetches; cleared at the start of every public operation.
   final JsAjaxCache _ajaxCache = JsAjaxCache();
+
+  /// Captcha answers for this operation (java.getVerificationCode).
+  final JsVerificationCache _verificationCache = JsVerificationCache();
   int _operationDepth = 0;
   int _loginCheckDepth = 0;
   DateTime? _operationDeadline;
@@ -164,13 +174,16 @@ class LegadoEngine {
     readVariable: _readVariable,
     writeVariable: _writeVariable,
     ajaxCache: _ajaxCache,
+    verificationCache: _verificationCache,
     resolveAjaxUrl: _resolveAjaxUrl,
     ajaxBaseHeaders: source.header,
     cookieGet: (url) {
+      if (!source.enabledCookieJar) return '';
       final uri = Uri.tryParse(resolveUrl(url));
       return uri == null ? '' : SourceHttp.cookieJar.cookieForJs(uri);
     },
     cookieSet: (url, cookie) {
+      if (!source.enabledCookieJar) return;
       final uri = Uri.tryParse(resolveUrl(url));
       if (uri != null) SourceHttp.cookieJar.storeFromJs(uri, cookie);
     },
@@ -178,6 +191,8 @@ class LegadoEngine {
       final uri = Uri.tryParse(resolveUrl(url));
       if (uri != null) SourceHttp.cookieJar.removeFor(uri);
     },
+    readLoginInfo: _readLoginInfo,
+    writeLoginInfo: _writeLoginInfo,
   );
 
   String _resolveAjaxUrl(String raw) {
@@ -788,6 +803,7 @@ class LegadoEngine {
         charset: request.charset,
         timeout: _requestTimeout(),
         allowErrorStatus: allowErrorStatus,
+        useCookieJar: source.enabledCookieJar,
       );
       response = JsAjaxResponse(
         url: res.url,
@@ -882,6 +898,7 @@ class LegadoEngine {
     }
     _operationDepth++;
     _ajaxCache.clear();
+    _verificationCache.clear();
     final respondMs = source.respondTimeMs;
     final wallMs = respondMs > 0 ? respondMs.clamp(30000, 180000) : 90000;
     _operationDeadline = DateTime.now().add(Duration(milliseconds: wallMs));
@@ -893,6 +910,13 @@ class LegadoEngine {
         fetcher: _fetchAjax,
         deadline: _operationDeadline,
         limitMessage: () => '书源 JS 请求次数过多或操作超时，请稍后重试',
+        verificationCache: _verificationCache,
+        verificationHandler: (request) => promptSourceVerification(
+          request,
+          sourceName: source.bookSourceName,
+          headers: source.header,
+          useCookieJar: source.enabledCookieJar,
+        ),
       );
     } on StateError catch (e) {
       throw SourceRuleException(e.message);
@@ -901,6 +925,39 @@ class LegadoEngine {
       _operationDeadline = null;
       _operationDepth--;
     }
+  }
+
+  /// Runs a loginUi button action the Legado way: the saved
+  /// login info is stored first, then the source's loginUrl
+  /// script (function definitions) plus the button's action
+  /// expression execute with jsLib, java.ajax, cookie and
+  /// source.getLoginInfoMap available. Returns toast messages
+  /// the script reported (java.longToast), newest last.
+  Future<List<String>> runLoginAction(
+    String action, {
+    Map<String, String> loginInfo = const <String, String>{},
+  }) {
+    return _withBudget(() async {
+      _writeLoginInfo?.call(jsonEncode(loginInfo));
+      js.toastMessages.clear();
+      final script = source.loginUrl.trim();
+      final body = StringBuffer();
+      if (source.loginUrlIsScript) {
+        body.writeln(script.startsWith('@js:') ? script.substring(4) : script);
+      }
+      final act = action.trim();
+      if (act.isNotEmpty) {
+        body.writeln(act.endsWith(';') ? act : '$act;');
+      } else if (source.loginUrlIsScript) {
+        // Confirm-button semantics: run login() when defined.
+        body.writeln("if (typeof login === 'function') login();");
+      }
+      if (body.toString().trim().isEmpty) {
+        throw SourceRuleException('该书源没有可执行的登录脚本');
+      }
+      js.eval(body.toString(), bindings: {'baseUrl': source.bookSourceUrl});
+      return List<String>.of(js.toastMessages);
+    });
   }
 
   Future<List<SourceBookItem>> search(String keyword, {int page = 1}) {
@@ -1061,7 +1118,11 @@ class LegadoEngine {
     });
   }
 
-  Future<List<SourceBookItem>> exploreList(SourceCategory category, int page) {
+  Future<List<SourceBookItem>> exploreList(
+    SourceCategory category,
+    int page, {
+    String key = '',
+  }) {
     return _withBudget(() async {
       if (category.url.trim().isEmpty) return const <SourceBookItem>[];
       var raw = category.url.trim();
@@ -1071,7 +1132,8 @@ class LegadoEngine {
         // Kind urls may be templates or JS returning the url
         // (select values are usually already baked in by the
         // regenerated exploreKinds).
-        raw = stringify(evaluate(raw, extra: {'page': page})).trim();
+        raw = stringify(evaluate(raw, extra: {'page': page, 'key': key}))
+            .trim();
       }
       final url = resolveUrl(raw);
       if (url.isEmpty) return const <SourceBookItem>[];

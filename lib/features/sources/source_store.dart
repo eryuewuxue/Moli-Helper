@@ -4,6 +4,7 @@ import 'package:flutter/foundation.dart';
 
 import '../../data/library_repository.dart';
 import 'book_source.dart';
+import 'source_http.dart';
 
 class BookSourceImportOutcome {
   const BookSourceImportOutcome({required this.added, required this.updated});
@@ -32,10 +33,13 @@ class BookSourceStore extends ChangeNotifier {
 
   static const sourcesKey = 'book_sources_v1';
   static const variablesKey = 'book_source_variables_v1';
+  static const loginInfoKey = 'book_source_login_info_v1';
+  static const cookiesKey = 'book_source_cookies_v1';
 
   LibraryRepository? _repository;
   List<BookSource> _sources = <BookSource>[];
   Map<String, String> _variables = <String, String>{};
+  Map<String, String> _loginInfo = <String, String>{};
   bool _loaded = false;
 
   List<BookSource> get all => List.unmodifiable(_sources);
@@ -88,6 +92,16 @@ class BookSourceStore extends ChangeNotifier {
       } catch (_) {}
     }
     _variables = vars;
+    _loginInfo = await _readStringMap(repo, loginInfoKey);
+    // Login cookies persist across restarts (Legado CookieStore).
+    SourceHttp.cookieJar.restore(await repo.getSetting(cookiesKey));
+    SourceHttp.cookieJar.onChanged = (json) {
+      final r = _repository;
+      if (r != null) {
+        // Fire-and-forget: cookie writes must not block requests.
+        r.setSetting(cookiesKey, json);
+      }
+    };
     _loaded = true;
     notifyListeners();
   }
@@ -100,6 +114,25 @@ class BookSourceStore extends ChangeNotifier {
       jsonEncode([for (final s in _sources) s.raw]),
     );
     notifyListeners();
+  }
+
+  Future<Map<String, String>> _readStringMap(
+    LibraryRepository repo,
+    String key,
+  ) async {
+    final raw = await repo.getSetting(key);
+    final out = <String, String>{};
+    if (raw != null && raw.trim().isNotEmpty) {
+      try {
+        final decoded = jsonDecode(raw);
+        if (decoded is Map) {
+          for (final e in decoded.entries) {
+            out[e.key.toString()] = e.value.toString();
+          }
+        }
+      } catch (_) {}
+    }
+    return out;
   }
 
   Future<void> _persistVariables() async {
@@ -151,8 +184,10 @@ class BookSourceStore extends ChangeNotifier {
   Future<void> remove(BookSource source) async {
     _sources.removeWhere((s) => s.key == source.key);
     _variables.remove(source.bookSourceUrl);
+    _loginInfo.remove(source.bookSourceUrl);
     await _persist();
     await _persistVariables();
+    await _persistLoginInfo();
   }
 
   Future<void> setEnabled(BookSource source, bool enabled) async {
@@ -208,5 +243,25 @@ class BookSourceStore extends ChangeNotifier {
       _variables[sourceUrl] = value;
     }
     await _persistVariables();
+  }
+}
+
+extension BookSourceLoginInfo on BookSourceStore {
+  /// Saved login form values (Legado loginInfo), JSON per source.
+  String? loginInfo(String sourceUrl) => _loginInfo[sourceUrl];
+
+  Future<void> setLoginInfo(String sourceUrl, String? value) async {
+    if (value == null || value.isEmpty) {
+      _loginInfo.remove(sourceUrl);
+    } else {
+      _loginInfo[sourceUrl] = value;
+    }
+    await _persistLoginInfo();
+  }
+
+  Future<void> _persistLoginInfo() async {
+    final repo = _repository;
+    if (repo == null) return;
+    await repo.setSetting(BookSourceStore.loginInfoKey, jsonEncode(_loginInfo));
   }
 }

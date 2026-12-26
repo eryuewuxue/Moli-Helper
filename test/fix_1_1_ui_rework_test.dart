@@ -55,8 +55,9 @@ class _NoopExploreSource implements SourceExploreDataSource {
   @override
   Future<List<SourceBookItem>> loadBooks(
     SourceCategory category,
-    int page,
-  ) async => const [];
+    int page, {
+    String key = '',
+  }) async => const [];
 
   @override
   Future<List<SourceCategory>> selectChannel(

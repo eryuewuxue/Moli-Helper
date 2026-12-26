@@ -63,6 +63,24 @@ class BookSource {
 
   String get loginCheckJs => _s('loginCheckJs');
 
+  /// Legado `enabledCookieJar` (default on): when off, this
+  /// source neither sends nor stores cookies.
+  bool get enabledCookieJar => raw['enabledCookieJar'] != false;
+
+  /// `loginUrl` is either a web login page (http/https, opened
+  /// in a WebView in Legado/Sigma) or a JS script defining the
+  /// login functions that loginUi button actions call.
+  bool get loginUrlIsWebPage {
+    final uri = Uri.tryParse(loginUrl);
+    return uri != null &&
+        (uri.scheme == 'http' || uri.scheme == 'https') &&
+        uri.hasAuthority &&
+        !loginUrl.contains('function') &&
+        !loginUrl.contains('@js:');
+  }
+
+  bool get loginUrlIsScript => loginUrl.isNotEmpty && !loginUrlIsWebPage;
+
   /// Legado per-source response budget in milliseconds (0 = unset).
   int get respondTimeMs {
     final v = raw['respondTime'];

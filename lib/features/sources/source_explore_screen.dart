@@ -30,7 +30,11 @@ abstract class SourceExploreDataSource {
     Map<String, String> selectedValues = const <String, String>{},
   });
 
-  Future<List<SourceBookItem>> loadBooks(SourceCategory category, int page);
+  Future<List<SourceBookItem>> loadBooks(
+    SourceCategory category,
+    int page, {
+    String key = '',
+  });
 }
 
 class _ServiceExploreDataSource implements SourceExploreDataSource {
@@ -56,8 +60,11 @@ class _ServiceExploreDataSource implements SourceExploreDataSource {
   );
 
   @override
-  Future<List<SourceBookItem>> loadBooks(SourceCategory category, int page) =>
-      service.exploreList(source, category, page);
+  Future<List<SourceBookItem>> loadBooks(
+    SourceCategory category,
+    int page, {
+    String key = '',
+  }) => service.exploreList(source, category, page, key: key);
 }
 
 /// Source discovery: channel selects + category rail + paged book list.
@@ -93,8 +100,6 @@ class SourceExploreScreen extends StatefulWidget {
 }
 
 class _SourceExploreScreenState extends State<SourceExploreScreen> {
-  static const int _pageSize = 20;
-
   late final SourceExploreDataSource _data;
   final ScrollController _scroll = ScrollController();
   final Map<String, String> _selectedValues = <String, String>{};
@@ -117,6 +122,11 @@ class _SourceExploreScreenState extends State<SourceExploreScreen> {
   String? _categoriesError;
   String? _booksError;
   int _generation = 0;
+
+  /// Keyword for explore kinds whose url contains {{key}}
+  /// (Legado renders a search box on the discover page then).
+  final TextEditingController _keyController = TextEditingController();
+  String _exploreKey = '';
 
   /// Source-name pager inside the switcher pill: swiping the
   /// pill left/right slides to the next/previous source.
@@ -173,6 +183,7 @@ class _SourceExploreScreenState extends State<SourceExploreScreen> {
   void dispose() {
     _generation++;
     _scroll.dispose();
+    _keyController.dispose();
     _switcherPage?.dispose();
     super.dispose();
   }
@@ -338,12 +349,16 @@ class _SourceExploreScreenState extends State<SourceExploreScreen> {
       });
     }
     try {
-      final list = await _data.loadBooks(category, 1);
+      final list = await _data.loadBooks(category, 1, key: _exploreKey);
       if (!mounted || generation != _generation) return;
       setState(() {
         _books = list;
         _page = 1;
-        _hasMore = list.length >= _pageSize;
+        // Legado keeps paging until a page comes back empty
+        // (or repeats); page sizes vary per source, so no
+        // fixed-size heuristic; a non-paged url simply
+        // repeats page 1 and dedupe stops paging.
+        _hasMore = list.isNotEmpty;
         _loadingBooks = false;
         _loadingMore = false;
       });
@@ -378,12 +393,14 @@ class _SourceExploreScreenState extends State<SourceExploreScreen> {
       _booksError = null;
     });
     try {
-      final list = await _data.loadBooks(category, nextPage);
+      final list = await _data.loadBooks(category, nextPage, key: _exploreKey);
       if (!mounted || generation != _generation) return;
       setState(() {
-        _books = <SourceBookItem>[..._books, ...list];
+        final seen = _books.map((b) => b.bookUrl).toSet();
+        final fresh = list.where((b) => seen.add(b.bookUrl)).toList();
+        _books = <SourceBookItem>[..._books, ...fresh];
         _page = nextPage;
-        _hasMore = list.length >= _pageSize;
+        _hasMore = fresh.isNotEmpty;
         _loadingMore = false;
       });
     } catch (error) {
@@ -425,7 +442,11 @@ class _SourceExploreScreenState extends State<SourceExploreScreen> {
               Expanded(child: _errorView(_categoriesError!, _init))
             else ...[
               _categorySummaryBar(),
-              Expanded(child: _booksArea()),
+              if (_active != null && _active!.url.contains('{{key}}'))
+                _keySearchBar(),
+              Expanded(
+                child: RefreshIndicator(onRefresh: _init, child: _booksArea()),
+              ),
             ],
           ],
         ),
@@ -440,8 +461,11 @@ class _SourceExploreScreenState extends State<SourceExploreScreen> {
     return <BookSource>[widget.source, ...stored];
   }
 
-  void _openLogin(BookSource source) {
-    showSourceLoginSheet(context, source);
+  Future<void> _openLogin(BookSource source) async {
+    final done = await showSourceLoginSheet(context, source);
+    // Sigma refreshes discover after login so the new session
+    // applies immediately instead of asking for a reselection.
+    if (done && mounted) await _init();
   }
 
   void _openSourceSearch(BookSource source) {
@@ -696,6 +720,71 @@ class _SourceExploreScreenState extends State<SourceExploreScreen> {
     );
   }
 
+  Widget _keySearchBar() {
+    final scheme = Theme.of(context).colorScheme;
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(18, 8, 18, 2),
+      child: MoliFloatingCapsule(
+        padding: const EdgeInsets.symmetric(horizontal: 16),
+        // Icon + placeholder centred as one group (not pinned
+        // left); typed text is centred too.
+        child: Stack(
+          alignment: Alignment.center,
+          children: [
+            TextField(
+              key: const ValueKey('source-explore-key'),
+              controller: _keyController,
+              textAlign: TextAlign.center,
+              textInputAction: TextInputAction.search,
+              decoration: const InputDecoration(
+                filled: false,
+                border: InputBorder.none,
+                enabledBorder: InputBorder.none,
+                focusedBorder: InputBorder.none,
+                isDense: true,
+                contentPadding: EdgeInsets.zero,
+              ),
+              onSubmitted: (value) {
+                _exploreKey = value.trim();
+                _loadBooks(reset: true);
+              },
+            ),
+            ValueListenableBuilder<TextEditingValue>(
+              valueListenable: _keyController,
+              builder: (context, value, _) {
+                if (value.text.isNotEmpty) {
+                  return const SizedBox.shrink();
+                }
+                return IgnorePointer(
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    mainAxisAlignment: MainAxisAlignment.center,
+                    children: [
+                      Icon(
+                        Icons.search_rounded,
+                        size: 18,
+                        color: scheme.onSurfaceVariant,
+                      ),
+                      const SizedBox(width: 6),
+                      Text(
+                        '在发现中搜索',
+                        key: const ValueKey('source-explore-key-hint'),
+                        style: MoliType.sans(
+                          fontSize: 14,
+                          color: scheme.onSurfaceVariant,
+                        ),
+                      ),
+                    ],
+                  ),
+                );
+              },
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
   Future<void> _openCategorySwitchDrawer() async {
     await showMoliSheet<void>(
       context: context,
@@ -762,7 +851,12 @@ class _SourceExploreScreenState extends State<SourceExploreScreen> {
     if (_booksError != null && _books.isEmpty) {
       return _errorView(_booksError!, () => _loadBooks(reset: true));
     }
-    if (_books.isEmpty) return _emptyView();
+    if (_books.isEmpty) {
+      return ListView(
+        physics: const AlwaysScrollableScrollPhysics(),
+        children: [SizedBox(height: 420, child: _emptyView())],
+      );
+    }
     final ranking = _isRanking;
     return CustomScrollView(
       key: const ValueKey('source-explore-list'),

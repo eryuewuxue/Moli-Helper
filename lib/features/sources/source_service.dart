@@ -136,6 +136,13 @@ class SourceService {
           BookSourceStore.instance.setVariable(source.bookSourceUrl, value),
         );
       },
+      readLoginInfo: () =>
+          BookSourceStore.instance.loginInfo(source.bookSourceUrl),
+      writeLoginInfo: (value) {
+        unawaited(
+          BookSourceStore.instance.setLoginInfo(source.bookSourceUrl, value),
+        );
+      },
     );
     _engines[source.key] = engine;
     _engineSources[source.key] = source;
@@ -165,8 +172,15 @@ class SourceService {
   Future<List<SourceBookItem>> exploreList(
     BookSource source,
     SourceCategory category,
-    int page,
-  ) => engineFor(source).exploreList(category, page);
+    int page, {
+    String key = '',
+  }) => engineFor(source).exploreList(category, page, key: key);
+
+  Future<List<String>> runLoginAction(
+    BookSource source,
+    String action, {
+    Map<String, String> loginInfo = const <String, String>{},
+  }) => engineFor(source).runLoginAction(action, loginInfo: loginInfo);
 
   Future<SourceBookInfo> bookInfo(BookSource source, String bookUrl) =>
       engineFor(source).bookInfo(bookUrl);

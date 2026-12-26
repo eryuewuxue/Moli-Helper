@@ -62,8 +62,9 @@ class _FakeExploreDataSource implements SourceExploreDataSource {
   @override
   Future<List<SourceBookItem>> loadBooks(
     SourceCategory category,
-    int page,
-  ) async {
+    int page, {
+    String key = '',
+  }) async {
     bookCalls.add('${category.title}#$page');
     if (failBooks) throw SourceHttpException('网络连接失败');
     if (category.title == '玄幻') {
@@ -106,8 +107,9 @@ class _RankingFake implements SourceExploreDataSource {
   @override
   Future<List<SourceBookItem>> loadBooks(
     SourceCategory category,
-    int page,
-  ) async {
+    int page, {
+    String key = '',
+  }) async {
     if (category.title == '玄幻') return const <SourceBookItem>[];
     return List<SourceBookItem>.generate(6, (i) => _item('榜单书$i'));
   }
@@ -178,8 +180,9 @@ class _ThreeLevelFake implements SourceExploreDataSource {
   @override
   Future<List<SourceBookItem>> loadBooks(
     SourceCategory category,
-    int page,
-  ) async {
+    int page, {
+    String key = '',
+  }) async {
     bookUrls.add(category.url);
     return <SourceBookItem>[_item('三层书')];
   }
@@ -204,8 +207,9 @@ class _FlatFake implements SourceExploreDataSource {
   @override
   Future<List<SourceBookItem>> loadBooks(
     SourceCategory category,
-    int page,
-  ) async => <SourceBookItem>[_item('${category.title}书1')];
+    int page, {
+    String key = '',
+  }) async => <SourceBookItem>[_item('${category.title}书1')];
 }
 
 class _WeightedFake implements SourceExploreDataSource {
@@ -243,8 +247,9 @@ class _WeightedFake implements SourceExploreDataSource {
   @override
   Future<List<SourceBookItem>> loadBooks(
     SourceCategory category,
-    int page,
-  ) async => <SourceBookItem>[_item('权重书')];
+    int page, {
+    String key = '',
+  }) async => <SourceBookItem>[_item('权重书')];
 }
 
 final BookSource _source = BookSource(<String, dynamic>{

@@ -538,8 +538,42 @@ var cookie = {
   removeCookie: function (url) { __hostCookieRemove(String(url || '')); }
 };
 
+java.toast = function (msg) { __hostToast(String(msg === undefined || msg === null ? '' : msg)); };
+java.longToast = java.toast;
+java.getVerificationCode = function (imageUrl) {
+  var r = __hostVerificationCode(
+    imageUrl === undefined || imageUrl === null ? '' : String(imageUrl));
+  if (typeof r === 'string' && r.indexOf('\u0000MOLI_AJAX_ERROR\u0000') === 0) {
+    throw new Error(r.substring(__moliAjaxError.length));
+  }
+  return r;
+};
+
 var source = {
+  key: (typeof __moliSourceKey !== 'undefined' ? __moliSourceKey : ''),
   getVariable: function () { return __hostGetVariable(); },
-  setVariable: function (v) { __hostSetVariable(v === undefined || v === null ? '' : String(v)); }
+  setVariable: function (v) { __hostSetVariable(v === undefined || v === null ? '' : String(v)); },
+  getLoginInfo: function () { return __hostGetLoginInfo() || ''; },
+  putLoginInfo: function (info) {
+    __hostPutLoginInfo(typeof info === 'string' ? info : JSON.stringify(info || {}));
+  },
+  removeLoginInfo: function () { __hostPutLoginInfo(''); },
+  getLoginInfoMap: function () {
+    var raw = __hostGetLoginInfo() || '';
+    var map = {};
+    try { map = JSON.parse(raw) || {}; } catch (e) { map = {}; }
+    // Java Map style access, as Legado login scripts expect,
+    // with plain properties alongside for object-style scripts.
+    var out = {};
+    for (var k in map) out[k] = map[k];
+    out.get = function (k) {
+      return Object.prototype.hasOwnProperty.call(map, k) ? map[k] : null;
+    };
+    out.put = function (k, v) { map[k] = v; out[k] = v; };
+    out.containsKey = function (k) {
+      return Object.prototype.hasOwnProperty.call(map, k);
+    };
+    return out;
+  }
 };
 ''';

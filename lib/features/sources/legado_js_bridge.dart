@@ -186,6 +186,76 @@ class JsAjaxFetchException implements Exception {
 
 typedef JsAjaxFetcher = Future<JsAjaxResponse> Function(JsAjaxRequest request);
 
+/// One `java.getVerificationCode(imageUrl)` call from source JS:
+/// the user must read the captcha image and type the code.
+class JsVerificationRequest {
+  const JsVerificationRequest({required this.imageUrl});
+  final String imageUrl;
+  String get cacheKey => 'verification\n$imageUrl';
+  @override
+  String toString() => 'JsVerificationRequest($imageUrl)';
+}
+
+/// Control-flow signal: JS needs a captcha code from the user.
+/// Thrown only on the Dart side, like [NeedJsAjax].
+class NeedJsVerification implements Exception {
+  NeedJsVerification(this.request);
+  final JsVerificationRequest request;
+  @override
+  String toString() => 'NeedJsVerification($request)';
+}
+
+/// Shows the captcha prompt; returns the typed code, or null
+/// when the user cancels (replayed into JS as a thrown error).
+typedef JsVerificationHandler = Future<String?> Function(
+  JsVerificationRequest request,
+);
+
+/// Captcha answers for one operation, occurrence-keyed like
+/// [JsAjaxCache] so replays reproduce the same sequence and a
+/// rule asking twice (fresh image each time) prompts twice.
+class JsVerificationCache {
+  final Map<String, String> _codes = <String, String>{};
+  final Map<String, String> _errors = <String, String>{};
+  final Map<String, int> _occurrences = <String, int>{};
+
+  void clear() {
+    _codes.clear();
+    _errors.clear();
+    _occurrences.clear();
+  }
+
+  void beginRun() => _occurrences.clear();
+
+  String _nextKey(JsVerificationRequest request) {
+    final base = request.cacheKey;
+    final occ = _occurrences[base] ?? 0;
+    _occurrences[base] = occ + 1;
+    return '$base#$occ';
+  }
+
+  String lookup(JsVerificationRequest request) {
+    final key = _nextKey(request);
+    final error = _errors[key];
+    if (error != null) throw JsAjaxFetchException(error);
+    final code = _codes[key];
+    if (code == null) throw NeedJsVerification(request);
+    return code;
+  }
+
+  void store(JsVerificationRequest request, String code) {
+    final base = request.cacheKey;
+    final occ = (_occurrences[base] ?? 1) - 1;
+    _codes['$base#${occ < 0 ? 0 : occ}'] = code;
+  }
+
+  void storeError(JsVerificationRequest request, String message) {
+    final base = request.cacheKey;
+    final occ = (_occurrences[base] ?? 1) - 1;
+    _errors['$base#${occ < 0 ? 0 : occ}'] = message;
+  }
+}
+
 /// Runs [action], replaying it after each ajax fetch JS asks for.
 ///
 /// [fetcher] performs the real (guarded) HTTP request; its errors
@@ -200,24 +270,98 @@ Future<T> runWithAjaxReplay<T>(
   int maxFetches = 32,
   DateTime? deadline,
   String Function()? limitMessage,
+  JsVerificationCache? verificationCache,
+  JsVerificationHandler? verificationHandler,
 }) async {
   var fetches = 0;
+  var effectiveDeadline = deadline;
   while (true) {
     cache.beginRun();
+    verificationCache?.beginRun();
     try {
       return await action();
+    } on NeedJsVerification catch (need) {
+      // Captcha prompt: user think-time must not eat the
+      // operation wall-clock budget, so the deadline slides by
+      // however long the prompt was open. Cancellation is
+      // cached and replayed into JS as a thrown error.
+      final vCache = verificationCache;
+      final handler = verificationHandler;
+      if (vCache == null || handler == null) {
+        throw StateError('当前环境无法显示图形验证码弹窗');
+      }
+      fetches++;
+      if (fetches > maxFetches) {
+        throw StateError(limitMessage?.call() ?? '书源 JS 请求次数过多或操作超时');
+      }
+      final watch = Stopwatch()..start();
+      String? code;
+      Object? failure;
+      try {
+        code = await handler(need.request);
+      } catch (e) {
+        failure = e;
+      }
+      watch.stop();
+      if (effectiveDeadline != null) {
+        effectiveDeadline = effectiveDeadline.add(watch.elapsed);
+      }
+      if (failure != null) {
+        vCache.storeError(need.request, _fetchErrorMessage(failure));
+      } else if (code == null || code.trim().isEmpty) {
+        vCache.storeError(need.request, '用户取消了图形验证码输入');
+      } else {
+        vCache.store(need.request, code.trim());
+      }
     } on NeedJsAjax catch (need) {
       var current = need;
       while (true) {
         fetches++;
         if (fetches > maxFetches ||
-            (deadline != null && DateTime.now().isAfter(deadline))) {
+            (effectiveDeadline != null &&
+                DateTime.now().isAfter(effectiveDeadline))) {
           throw StateError(limitMessage?.call() ?? '书源 JS 请求次数过多或操作超时');
         }
         try {
           final response = await fetcher(current.request);
           cache.store(current.request, response);
           break;
+        } on NeedJsVerification catch (inner) {
+          // loginCheckJs asked for a captcha mid-fetch: prompt
+          // now, then retry the outer fetch; its loginCheckJs
+          // hits the verification cache on the retry.
+          final vCache = verificationCache;
+          final handler = verificationHandler;
+          if (vCache == null || handler == null) {
+            cache.storeError(current.request, '当前环境无法显示图形验证码弹窗');
+            break;
+          }
+          final watch = Stopwatch()..start();
+          String? code;
+          Object? failure;
+          try {
+            code = await handler(inner.request);
+          } catch (e) {
+            failure = e;
+          }
+          watch.stop();
+          if (effectiveDeadline != null) {
+            effectiveDeadline = effectiveDeadline.add(watch.elapsed);
+          }
+          if (failure != null) {
+            vCache.storeError(inner.request, _fetchErrorMessage(failure));
+          } else if (code == null || code.trim().isEmpty) {
+            vCache.storeError(inner.request, '用户取消了图形验证码输入');
+          } else {
+            vCache.store(inner.request, code.trim());
+          }
+          // Retry same outer request without consuming a fetch
+          // slot beyond the one already counted. Reset the
+          // verification occurrence counters so the retried
+          // loginCheckJs replays its captcha sequence from the
+          // cached answers instead of prompting again.
+          vCache.beginRun();
+          fetches--;
         } on NeedJsAjax catch (inner) {
           // The fetch itself ran JS (loginCheckJs) that needs
           // another request first. Fetch that inner request now;

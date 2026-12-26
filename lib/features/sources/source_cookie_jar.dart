@@ -1,3 +1,4 @@
+import 'dart:convert';
 import 'dart:io';
 
 /// One stored cookie. Identity follows RFC 6265: (name, domain, path).
@@ -42,9 +43,79 @@ class SourceCookieJar {
   final List<_StoredCookie> _cookies = <_StoredCookie>[];
   int _nextCreated = 0;
 
+  /// Persistence hook (Legado keeps login cookies across
+  /// restarts): called with the serialized jar after changes.
+  void Function(String json)? onChanged;
+
+  void _notify() => onChanged?.call(serialize());
+
+  String serialize() {
+    final now = DateTime.now().toUtc();
+    return jsonEncode([
+      for (final c in _cookies)
+        if (c.expiresAt == null || c.expiresAt!.isAfter(now))
+          {
+            'name': c.name,
+            'value': c.value,
+            'domain': c.domain,
+            'hostOnly': c.hostOnly,
+            'path': c.path,
+            'secure': c.secure,
+            'httpOnly': c.httpOnly,
+            'expiresAt': c.expiresAt?.millisecondsSinceEpoch,
+            'created': c.created,
+          },
+    ]);
+  }
+
+  void restore(String? json) {
+    _cookies.clear();
+    if (json == null || json.trim().isEmpty) return;
+    try {
+      final decoded = jsonDecode(json);
+      if (decoded is! List) return;
+      final now = DateTime.now().toUtc();
+      for (final raw in decoded) {
+        if (raw is! Map) continue;
+        final expiresMs = raw['expiresAt'];
+        final expiresAt = expiresMs is num
+            ? DateTime.fromMillisecondsSinceEpoch(
+                expiresMs.toInt(),
+                isUtc: true,
+              )
+            : null;
+        if (expiresAt != null && !expiresAt.isAfter(now)) continue;
+        final created = raw['created'] is num
+            ? (raw['created'] as num).toInt()
+            : _nextCreated;
+        if (created >= _nextCreated) _nextCreated = created + 1;
+        _cookies.add(
+          _StoredCookie(
+            name: (raw['name'] ?? '').toString(),
+            value: (raw['value'] ?? '').toString(),
+            domain: (raw['domain'] ?? '').toString(),
+            hostOnly: raw['hostOnly'] == true,
+            path: (raw['path'] ?? '/').toString(),
+            secure: raw['secure'] == true,
+            httpOnly: raw['httpOnly'] == true,
+            expiresAt: expiresAt,
+            created: created,
+          ),
+        );
+      }
+    } catch (_) {
+      _cookies.clear();
+    }
+  }
+
   /// Parses `Set-Cookie` header values received from [uri] and updates the jar.
   /// Expired cookies, foreign domains and invalid values are ignored.
   void store(Uri uri, List<String> setCookieHeaders) {
+    _store(uri, setCookieHeaders);
+    _notify();
+  }
+
+  void _store(Uri uri, List<String> setCookieHeaders) {
     if (setCookieHeaders.isEmpty) return;
     final now = DateTime.now().toUtc();
     final requestHost = _canonicalHost(uri.host);
@@ -232,6 +303,7 @@ class SourceCookieJar {
     _cookies.removeWhere(
       (c) => c.hostOnly ? host == c.domain : _domainMatches(host, c.domain),
     );
+    _notify();
   }
 
   void clear() {
