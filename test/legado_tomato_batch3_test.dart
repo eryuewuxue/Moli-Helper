@@ -1,10 +1,14 @@
 import 'dart:convert';
+import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:moli_reader/features/sources/book_source.dart';
 import 'package:moli_reader/features/sources/legado_engine.dart';
 import 'package:moli_reader/features/sources/legado_js.dart';
+import 'package:moli_reader/features/sources/explore_url_parser.dart';
 import 'package:moli_reader/features/sources/legado_rule_parser.dart';
+import 'package:moli_reader/features/sources/source_debug.dart';
+import 'package:moli_reader/features/sources/source_http.dart';
 
 LegadoEngine _engine() => LegadoEngine(
   BookSource(<String, dynamic>{
@@ -222,5 +226,98 @@ void main() {
         throwsA(isA<LegadoJsException>()),
       );
     }, skip: _quickJsSkip());
+  });
+
+  group('番茄 explore/search shape (device-empty regression)', () {
+    test('bare field rules read JS bookList object items', () {
+      final engine = _engine();
+      final item = <String, dynamic>{
+        'book_name': '凡骨',
+        'author': '壹更大师',
+        'fq_url': 'https://h/p?x=1,{"method":"GET","headers":{"A":"b"}}',
+        'thumb_url': 'https://i/c.jpg',
+        'book_type': 0,
+      };
+      expect(engine.evalString('book_name', result: item), '凡骨');
+      expect(engine.evalString('author', result: item), '壹更大师');
+      expect(
+        engine.evalString('fq_url', result: item),
+        'https://h/p?x=1,{"method":"GET","headers":{"A":"b"}}',
+      );
+    });
+
+    test('exploreUrl JSON: select first, url=null heading, @js category', () {
+      const value =
+          '[{"title":"频道","type":"select","chars":["男频","女频"],'
+          '"default":"男频","action":"x",'
+          '"style":{"layout_flexGrow":1,"layout_flexBasisPercent":0.4}},'
+          '{"title":"男频分类","url":null,'
+          '"style":{"layout_flexGrow":1,"layout_flexBasisPercent":1}},'
+          '{"title":"都市","url":"@js:fqCategoryUrl(1, 1, page)",'
+          '"style":{"layout_flexGrow":1,"layout_flexBasisPercent":0.4}}]';
+      final kinds = parseExploreUrlValue(value);
+      expect(kinds.length, 3);
+      expect(kinds[0].type, 'select');
+      expect(kinds[1].url, isEmpty);
+      expect(kinds[2].url, '@js:fqCategoryUrl(1, 1, page)');
+      final categories = [
+        for (final k in kinds)
+          SourceCategory(
+            title: k.title,
+            url: k.url,
+            type: k.type,
+            chars: k.chars,
+            defaultValue: k.defaultValue,
+            action: k.action,
+          ),
+      ];
+      // Only the @js category is tappable; select/heading never load.
+      expect(categories.where((c) => c.isCategory).single.title, '都市');
+    });
+
+    test('empty bookList logs response code/message for diagnosis', () async {
+      final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(() => server.close(force: true));
+      final originalGuard = SourceHttp.networkGuard;
+      addTearDown(() => SourceHttp.networkGuard = originalGuard);
+      SourceHttp.networkGuard = SourceNetworkGuard(
+        resolver: (host) async => <InternetAddress>[
+          InternetAddress('93.184.216.34'),
+        ],
+        connector: (address, port) =>
+            Socket.startConnect(InternetAddress.loopbackIPv4, port),
+      );
+      server.listen((request) async {
+        request.response.headers.contentType = ContentType.json;
+        request.response.write(
+          '{"code":1101,"message":"signature invalid","data":{}}',
+        );
+        await request.response.close();
+      });
+      final engine = LegadoEngine(
+        BookSource(<String, dynamic>{
+          'bookSourceUrl': 'http://fixture.test:${server.port}',
+          'bookSourceName': '番茄空列表诊断源',
+          'searchUrl': '/search?q={{key}}',
+          'ruleSearch': <String, dynamic>{
+            'bookList': r'$.data.book_info',
+            'name': 'book_name',
+            'bookUrl': 'fq_url',
+          },
+        }),
+      );
+      expect(await engine.search('斗破'), isEmpty);
+      expect(
+        SourceDebugLog.instance
+            .entriesFor(engine.source.key)
+            .any(
+              (e) =>
+                  e.message.contains('列表为空') &&
+                  e.message.contains('code=1101') &&
+                  e.message.contains('signature invalid'),
+            ),
+        isTrue,
+      );
+    });
   });
 }

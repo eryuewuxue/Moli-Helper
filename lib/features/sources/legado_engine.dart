@@ -2203,6 +2203,8 @@ class LegadoEngine {
     if (listRule.trim().isEmpty) return const <SourceBookItem>[];
     final list = evalList(listRule, result: body);
     final out = <SourceBookItem>[];
+    var droppedNoTitle = 0;
+    var droppedNoUrl = 0;
     for (final raw in list) {
       // JSON items are maps; HTML selector items are elements;
       // regex list items are strings re-matched by field rules.
@@ -2210,10 +2212,16 @@ class LegadoEngine {
       String f(String name) =>
           evalString(source.rule(group, name), result: item);
       final title = f('name');
-      if (title.isEmpty) continue;
+      if (title.isEmpty) {
+        droppedNoTitle++;
+        continue;
+      }
       final base = baseUrl ?? source.bookSourceUrl;
       final bookUrl = _resolvePageUrl(f('bookUrl'), base);
-      if (bookUrl.isEmpty) continue;
+      if (bookUrl.isEmpty) {
+        droppedNoUrl++;
+        continue;
+      }
       out.add(
         SourceBookItem(
           sourceUrl: source.bookSourceUrl,
@@ -2227,6 +2235,29 @@ class LegadoEngine {
           bookUrl: bookUrl,
         ),
       );
+    }
+    if (out.isEmpty) {
+      // An empty list must be diagnosable from the debug log alone:
+      // distinguish a source-side error payload (JSON code/message,
+      // e.g. a rejected signature returning HTTP 200) from a rule
+      // that matched nothing and from items dropped by field rules.
+      var detail = 'bookList 命中 ${list.length} 条';
+      if (droppedNoTitle > 0 || droppedNoUrl > 0) {
+        detail += '，丢弃：无书名 $droppedNoTitle、无链接 $droppedNoUrl';
+      }
+      final trimmed = body.trimLeft();
+      if (trimmed.startsWith('{')) {
+        try {
+          final decoded = jsonDecode(body);
+          if (decoded is Map &&
+              (decoded.containsKey('code') || decoded.containsKey('message'))) {
+            detail +=
+                '，响应 code=${decoded['code']} '
+                'message=${_preview('${decoded['message'] ?? ''}')}';
+          }
+        } catch (_) {}
+      }
+      _debug(group == 'search' ? '搜索' : '发现', '列表为空：$detail', error: true);
     }
     return out;
   }
