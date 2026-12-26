@@ -759,12 +759,15 @@ class SourceHttp {
           if (next.scheme != 'http' && next.scheme != 'https') {
             throw SourceHttpException('出于安全考虑，不跟随到不支持的网址协议', retryable: false);
           }
-          if (currentUri.scheme == 'https' && next.scheme == 'http') {
-            throw SourceHttpException(
-              '出于安全考虑，不跟随 HTTPS 到 HTTP 的重定向',
-              retryable: false,
-            );
-          }
+          // HTTPS -> HTTP downgrade redirects are followed, matching
+          // Legado/OkHttp (followSslRedirects defaults on): real sources
+          // (e.g. 得间小说's TOC on dj.palmestore.com) redirect their
+          // https API to a plain-http endpoint, and blocking the hop
+          // empties the chapter list. Safety is preserved by the
+          // cross-origin stripping below — a scheme change is an origin
+          // change, so Authorization/explicit Cookie never cross the
+          // downgrade, and Secure jar cookies are not sent over http —
+          // plus the network guard re-checking every hop's target.
           if (_origin(currentUri) != _origin(next)) {
             // Never forward credentials to a different scheme/host/port.
             carriedHeaders = _withoutHeaders(carriedHeaders, _sensitiveHeaders);
