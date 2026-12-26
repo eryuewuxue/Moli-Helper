@@ -122,6 +122,17 @@
                 <data android:pathPattern=".*\\..*\\.Txt"/>
                 <data android:pathPattern=".*\\..*\\.Epub"/>
             </intent-filter>
+            <!-- Legado one-click import deep links:
+                 legado://import/{type}?src={url} and the legacy
+                 yuedu://booksource/importonline?src={url}. Dart
+                 confirms with the user before downloading. -->
+            <intent-filter android:label="茉莉">
+                <action android:name="android.intent.action.VIEW"/>
+                <category android:name="android.intent.category.DEFAULT"/>
+                <category android:name="android.intent.category.BROWSABLE"/>
+                <data android:scheme="legado" android:host="import"/>
+                <data android:scheme="yuedu" android:host="booksource"/>
+            </intent-filter>
             <!-- Share a book to 茉莉. -->
             <intent-filter android:label="茉莉">
                 <action android:name="android.intent.action.SEND"/>

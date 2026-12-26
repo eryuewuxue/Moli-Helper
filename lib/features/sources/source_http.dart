@@ -5,6 +5,8 @@ import 'dart:typed_data';
 
 import 'package:fast_gbk/fast_gbk.dart';
 
+import 'manual_proxy_config.dart';
+import 'socks5.dart';
 import 'source_cookie_jar.dart';
 import 'source_network_guard.dart';
 
@@ -14,12 +16,19 @@ export 'source_network_guard.dart'
         SourceConnector,
         SourceHostResolver,
         SourceNetworkBlocked,
-        SourceNetworkGuard;
+        SourceNetworkGuard,
+        SourceProxySpec,
+        parseSourceProxy;
 
 /// Raised for any transport-level failure (DNS, timeout, TLS, HTTP status).
 class SourceHttpException implements Exception {
-  SourceHttpException(this.message);
+  SourceHttpException(this.message, {this.retryable = true});
   final String message;
+
+  /// Whether the Legado `retry` option may re-issue the request.
+  /// Deterministic failures (blocked destination, malformed URL,
+  /// oversized body, redirect loop) never become retryable.
+  final bool retryable;
   @override
   String toString() => message;
 }
@@ -110,8 +119,25 @@ class SourceHttp {
   /// Kept as a callback to avoid a source_http <-> source_proxy cycle.
   static Future<void> Function()? proxyRefresher;
 
-  /// Human-readable current routing for Settings diagnostics.
+  /// App 内手动代理（批次5）。优先级：书源自带 proxy（单请求）＞
+  /// 手动设置 ＞ 系统代理 ＞ 直连。默认跟随系统 = 原有行为。
+  static ManualProxyConfig manualProxy = const ManualProxyConfig();
+
+  /// Installs the manual proxy config and swaps the pooled client so
+  /// idle keep-alive connections cannot keep the old routing.
+  static void setManualProxy(ManualProxyConfig config) {
+    if (config == manualProxy) return;
+    manualProxy = config;
+    final old = _client;
+    _client = _newClient();
+    old.close();
+  }
+
+  /// Human-readable effective routing for Settings diagnostics.
   static String get proxyDescription {
+    final manual = manualProxy;
+    if (manual.isManual) return manual.description;
+    if (manual.isDirect) return manual.description;
     final proxy = proxyOverride;
     if (proxy == null) return '直连（无系统 HTTP 代理）';
     final host = proxy.host.contains(':') ? '[${proxy.host}]' : proxy.host;
@@ -149,7 +175,11 @@ class SourceHttp {
     }
   }
 
-  static String _routeLabel(Uri uri) {
+  static String _routeLabel(Uri uri, [SourceProxySpec? sourceProxy]) {
+    if (sourceProxy != null) return '书源代理 ${sourceProxy.authority}';
+    if (manualProxy.isManual && !manualProxy.bypasses(uri)) {
+      return proxyDescription;
+    }
     if (_findProxy(uri) != 'DIRECT') return proxyDescription;
     final guard = networkGuard;
     final chosen = guard.lastChosen;
@@ -163,6 +193,15 @@ class SourceHttp {
   }
 
   static String _findProxy(Uri uri) {
+    final manual = manualProxy;
+    if (manual.isDirect) return 'DIRECT';
+    if (manual.isManual) {
+      if (manual.bypasses(uri)) return 'DIRECT';
+      // SOCKS5 is tunnelled in _openConnection; HttpClient must not
+      // also try to speak HTTP-proxy protocol to it.
+      if (manual.type == ManualProxyType.socks5) return 'DIRECT';
+      return 'PROXY ${manual.authority}';
+    }
     final proxy = proxyOverride;
     if (proxy == null) return 'DIRECT';
     final host = uri.host.toLowerCase();
@@ -183,11 +222,65 @@ class SourceHttp {
     String? proxyHost,
     int? proxyPort,
   ) {
+    final manual = manualProxy;
+    if (manual.isManual &&
+        manual.type == ManualProxyType.socks5 &&
+        !manual.bypasses(uri)) {
+      networkGuard.validateProxyTarget(uri);
+      return _socks5Task(uri, manual);
+    }
     if (proxyHost != null && proxyPort != null) {
       networkGuard.validateProxyTarget(uri);
+      // System and manual HTTP proxies are user-configured, hence
+      // trusted endpoints (loopback/LAN allowed, e.g. Clash on
+      // 127.0.0.1:7890); the destination is validated above.
       return networkGuard.connectProxy(proxyHost, proxyPort);
     }
     return networkGuard.connect(uri);
+  }
+
+  /// SOCKS5 tunnel + (for https) TLS upgrade on the tunnelled
+  /// socket, mirroring SourceNetworkGuard.connect's contract:
+  /// connectionFactory returns a socket ready for HTTP bytes.
+  static Future<ConnectionTask<Socket>> _socks5Task(
+    Uri uri,
+    ManualProxyConfig manual,
+  ) async {
+    var cancelled = false;
+    final completer = Completer<Socket>();
+    unawaited(() async {
+      Socket? tunnel;
+      try {
+        tunnel = await socks5Connect(
+          proxyHost: manual.host,
+          proxyPort: manual.port,
+          targetHost: uri.host,
+          targetPort: uri.port,
+          username: manual.username,
+          password: manual.password,
+        );
+        if (cancelled) {
+          tunnel.destroy();
+          return;
+        }
+        final Socket ready = uri.scheme == 'https'
+            ? await SecureSocket.secure(tunnel, host: uri.host)
+            : tunnel;
+        if (cancelled) {
+          ready.destroy();
+          return;
+        }
+        if (!completer.isCompleted) completer.complete(ready);
+      } catch (error, stackTrace) {
+        tunnel?.destroy();
+        if (!completer.isCompleted) {
+          completer.completeError(error, stackTrace);
+        }
+      }
+    }());
+    return ConnectionTask.fromSocket<Socket>(completer.future, () {
+      cancelled = true;
+    });
   }
 
   static HttpClient _newClient() => HttpClient()
@@ -196,6 +289,24 @@ class SourceHttp {
     ..autoUncompress = true
     ..findProxy = _findProxy
     ..connectionFactory = _openConnection;
+
+  /// One-off client for a source-specified proxy (Legado `proxy`
+  /// option). It replaces system-proxy routing for this request only
+  /// and is closed by [request] afterwards; the destination is still
+  /// validated and the proxy endpoint itself is re-validated as a
+  /// public address at connect time (untrusted input, anti-SSRF).
+  static HttpClient _newSourceProxyClient(SourceProxySpec proxy) {
+    final client = HttpClient()
+      ..connectionTimeout = const Duration(seconds: 30)
+      ..idleTimeout = const Duration(seconds: 20)
+      ..autoUncompress = true;
+    client.findProxy = (_) => 'PROXY ${proxy.authority}';
+    client.connectionFactory = (uri, proxyHost, proxyPort) {
+      networkGuard.validateProxyTarget(uri);
+      return networkGuard.connectSourceProxy(proxy);
+    };
+    return client;
+  }
 
   static HttpClient _client = _newClient();
 
@@ -210,6 +321,10 @@ class SourceHttp {
     'transfer-encoding',
     'connection',
     'proxy-connection',
+    // Never forwarded: source-specified proxies take no credentials
+    // (see parseSourceProxy), and the system proxy must not receive a
+    // credential a book source invented for some other endpoint.
+    'proxy-authorization',
   };
 
   static const Set<String> _sensitiveHeaders = <String>{
@@ -482,7 +597,9 @@ class SourceHttp {
       (chunk) {
         if (settled) return;
         if (builder.length + chunk.length > maxBytes) {
-          fail(SourceHttpException('书源响应内容过大（上限 $maxBytes 字节）'));
+          fail(
+            SourceHttpException('书源响应内容过大（上限 $maxBytes 字节）', retryable: false),
+          );
           return;
         }
         builder.add(chunk);
@@ -510,6 +627,10 @@ class SourceHttp {
   /// headers and the BOM/meta sniff in [_decode]. A non-null [responseType]
   /// (the Legado URL-option `type`) exposes the raw bytes as lowercase hex in
   /// [SourceHttpResult.body], matching `AnalyzeUrl.getStrResponseAwait`.
+  ///
+  /// A non-null [proxy] (Legado URL option `proxy`, already validated by
+  /// [parseSourceProxy]) routes this request through that HTTP proxy
+  /// instead of the system proxy/direct routing.
   static Future<SourceHttpResult> request(
     String url, {
     String method = 'GET',
@@ -521,24 +642,27 @@ class SourceHttp {
     int maxBytes = defaultMaxResponseBytes,
     bool allowErrorStatus = false,
     bool useCookieJar = true,
+    SourceProxySpec? proxy,
   }) async {
     Uri uri;
     try {
       uri = Uri.parse(url);
     } catch (_) {
-      throw SourceHttpException('网址格式不正确：$url');
+      throw SourceHttpException('网址格式不正确：$url', retryable: false);
     }
     if (uri.scheme != 'http' && uri.scheme != 'https') {
-      throw SourceHttpException('不支持的网址：$url');
+      throw SourceHttpException('不支持的网址：$url', retryable: false);
     }
     if (maxBytes <= 0) {
       throw ArgumentError.value(maxBytes, 'maxBytes', 'must be positive');
     }
     // Pick up proxy toggles/node switches since startup (throttled in
     // SourceSystemProxy; a failure there keeps the previous routing).
-    try {
-      await proxyRefresher?.call();
-    } catch (_) {}
+    if (proxy == null && manualProxy.mode == ManualProxyMode.system) {
+      try {
+        await proxyRefresher?.call();
+      } catch (_) {}
+    }
     final watch = Stopwatch()..start();
     var currentUri = uri;
     var currentMethod = method.toUpperCase();
@@ -548,6 +672,7 @@ class SourceHttp {
     // Origins that already had one 403 recovery attempt during this request;
     // one attempt per origin so a genuinely forbidden page never loops.
     final forbiddenRecoveryOrigins = <String>{};
+    final client = proxy == null ? _client : _newSourceProxyClient(proxy);
     try {
       while (true) {
         final encodedBody = currentBody == null
@@ -578,7 +703,7 @@ class SourceHttp {
         ];
         if (cookieParts.isNotEmpty) h['cookie'] = cookieParts.join('; ');
 
-        final req = await _client
+        final req = await client
             .openUrl(currentMethod, currentUri)
             .timeout(_remaining(watch, timeout));
         req.followRedirects = false;
@@ -614,19 +739,22 @@ class SourceHttp {
 
         if (_redirectStatuses.contains(status) && location != null) {
           if (redirects >= maxRedirects) {
-            throw SourceHttpException('网页重定向次数过多');
+            throw SourceHttpException('网页重定向次数过多', retryable: false);
           }
           Uri next;
           try {
             next = currentUri.resolve(location.trim());
           } catch (_) {
-            throw SourceHttpException('网页重定向地址格式不正确');
+            throw SourceHttpException('网页重定向地址格式不正确', retryable: false);
           }
           if (next.scheme != 'http' && next.scheme != 'https') {
-            throw SourceHttpException('出于安全考虑，不跟随到不支持的网址协议');
+            throw SourceHttpException('出于安全考虑，不跟随到不支持的网址协议', retryable: false);
           }
           if (currentUri.scheme == 'https' && next.scheme == 'http') {
-            throw SourceHttpException('出于安全考虑，不跟随 HTTPS 到 HTTP 的重定向');
+            throw SourceHttpException(
+              '出于安全考虑，不跟随 HTTPS 到 HTTP 的重定向',
+              retryable: false,
+            );
           }
           if (_origin(currentUri) != _origin(next)) {
             // Never forward credentials to a different scheme/host/port.
@@ -671,7 +799,10 @@ class SourceHttp {
         }
 
         if ((status < 200 || status >= 300) && !allowErrorStatus) {
-          throw SourceHttpException('书源接口返回 $status');
+          throw SourceHttpException(
+            '书源接口返回 $status',
+            retryable: status == 502 || status == 503 || status == 504,
+          );
         }
         final contentType = res.headers.value(HttpHeaders.contentTypeHeader);
         final hex = responseType != null;
@@ -686,7 +817,7 @@ class SourceHttp {
           responseHeaderValues[lower] = List<String>.unmodifiable(values);
         });
         _recordRoute(
-          '${currentUri.host} · ${_routeLabel(currentUri)} · HTTP $status',
+          '${currentUri.host} · ${_routeLabel(currentUri, proxy)} · HTTP $status',
         );
         return SourceHttpResult(
           url: currentUri.toString(),
@@ -701,26 +832,31 @@ class SourceHttp {
         );
       }
     } on SourceHttpException catch (e) {
-      _recordRoute('${uri.host} · ${_routeLabel(uri)} · ${e.message}');
+      _recordRoute('${uri.host} · ${_routeLabel(uri, proxy)} · ${e.message}');
       rethrow;
-    } on SourceNetworkBlocked catch (e) {
-      _recordRoute('${uri.host} · ${_routeLabel(uri)} · ${e.message}');
+    } on Socks5Exception catch (e) {
+      _recordRoute('${uri.host} · ${_routeLabel(uri, proxy)} · ${e.message}');
       throw SourceHttpException(e.message);
+    } on SourceNetworkBlocked catch (e) {
+      _recordRoute('${uri.host} · ${_routeLabel(uri, proxy)} · ${e.message}');
+      throw SourceHttpException(e.message, retryable: false);
     } on TimeoutException {
-      _recordRoute('${uri.host} · ${_routeLabel(uri)} · 超时');
+      _recordRoute('${uri.host} · ${_routeLabel(uri, proxy)} · 超时');
       throw SourceHttpException('网络请求超时，请检查网络后重试');
     } on HandshakeException {
-      _recordRoute('${uri.host} · ${_routeLabel(uri)} · TLS 握手失败');
+      _recordRoute('${uri.host} · ${_routeLabel(uri, proxy)} · TLS 握手失败');
       throw SourceHttpException('无法建立安全连接，请检查网络后重试');
     } on SocketException {
-      _recordRoute('${uri.host} · ${_routeLabel(uri)} · 连接失败');
+      _recordRoute('${uri.host} · ${_routeLabel(uri, proxy)} · 连接失败');
       throw SourceHttpException('网络不可用或站点无法访问，请检查网络后重试');
     } on HttpException catch (e) {
-      _recordRoute('${uri.host} · ${_routeLabel(uri)} · ${e.message}');
+      _recordRoute('${uri.host} · ${_routeLabel(uri, proxy)} · ${e.message}');
       throw SourceHttpException('网络请求失败：${e.message}');
     } catch (e) {
-      _recordRoute('${uri.host} · ${_routeLabel(uri)} · 失败');
+      _recordRoute('${uri.host} · ${_routeLabel(uri, proxy)} · 失败');
       throw SourceHttpException('网络请求失败，请稍后重试');
+    } finally {
+      if (proxy != null) client.close();
     }
   }
 

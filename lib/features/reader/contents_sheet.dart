@@ -448,6 +448,17 @@ class _TocChaptersViewState extends State<TocChaptersView> {
                                       ),
                                     ),
                                   ),
+                                  if (meta.isVip || meta.isPay) ...[
+                                    const SizedBox(width: 8),
+                                    Text(
+                                      meta.isPay ? '已购' : 'VIP',
+                                      style: MoliType.sans(
+                                        fontSize: 11,
+                                        fontWeight: FontWeight.w700,
+                                        color: scheme.onSurfaceVariant,
+                                      ),
+                                    ),
+                                  ],
                                   if (selected) ...[
                                     const SizedBox(width: 8),
                                     Icon(

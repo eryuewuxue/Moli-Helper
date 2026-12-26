@@ -455,6 +455,66 @@ class _BookDetailScreenState extends State<BookDetailScreen> {
     if (mounted) await _loadStats();
   }
 
+  Map<String, dynamic> _eventBookBinding() {
+    final seed = widget.item ?? _previewSeed;
+    final info = _onlineInfo;
+    return <String, dynamic>{
+      'name': _firstNonEmpty([info?.name, seed?.title], ''),
+      'author': _firstNonEmpty([info?.author, seed?.author], ''),
+      'bookUrl': _firstNonEmpty([info?.bookUrl, seed?.bookUrl], ''),
+      'tocUrl': info?.tocUrl ?? '',
+      'coverUrl': _firstNonEmpty([info?.coverUrl, seed?.coverUrl], ''),
+      'intro': _firstNonEmpty([info?.intro, seed?.intro], ''),
+      'kind': _firstNonEmpty([info?.kind, seed?.kind], ''),
+      'lastChapter': _firstNonEmpty([info?.lastChapter, seed?.lastChapter], ''),
+      'wordCount': _firstNonEmpty([info?.wordCount, seed?.wordCount], ''),
+    };
+  }
+
+  /// Fires a source `eventListener` callback (custom button /
+  /// addBookShelf / delBookShelf). Toasts surface as snackbars;
+  /// `java.reGetBook()` / `java.refreshTocUrl()` reload the detail.
+  /// Event failures never break the underlying user action.
+  Future<void> _fireSourceEvent(
+    String event, {
+    bool isLongClick = false,
+    String buttonTitle = '',
+    String action = '',
+  }) async {
+    final source = _previewSource ?? _onlineSource ?? widget.source;
+    if (source == null) return;
+    if (!source.hasEventListener && action.trim().isEmpty) return;
+    try {
+      final service = SourceService.instanceFor(
+        context.read<LibraryController>().repository,
+      );
+      final result = await service.runSourceEvent(
+        source,
+        event,
+        book: _eventBookBinding(),
+        isLongClick: isLongClick,
+        buttonTitle: buttonTitle,
+        action: action,
+      );
+      if (!mounted) return;
+      for (final toast in result.toasts) {
+        showMoliSnackBar(context, toast);
+      }
+      if (result.reGetBook || result.refreshToc) {
+        await _retryOnline();
+      }
+    } catch (error) {
+      if (mounted &&
+          (event == 'clickCustomButton' || event == 'longClickCustomButton')) {
+        showMoliSnackBar(
+          context,
+          sourceDetailErrorMessage(error),
+          isError: true,
+        );
+      }
+    }
+  }
+
   Future<void> _ensureOnShelf() async {
     final source = _previewSource ?? _onlineSource ?? widget.source;
     final seed = _previewSeed ?? widget.item;
@@ -476,6 +536,7 @@ class _BookDetailScreenState extends State<BookDetailScreen> {
             added?.book.title ??
             _firstNonEmpty([_onlineInfo?.name, seed.title], '未命名');
         showMoliSnackBar(context, '已加入书架《$title》');
+        unawaited(_fireSourceEvent('addBookShelf'));
       } catch (error) {
         if (!mounted) return;
         final message = sourceDetailErrorMessage(error);
@@ -511,6 +572,7 @@ class _BookDetailScreenState extends State<BookDetailScreen> {
           added?.book.title ??
           _firstNonEmpty([_onlineInfo?.name, seed.title], '未命名');
       showMoliSnackBar(context, '已加入书架《$title》');
+      unawaited(_fireSourceEvent('addBookShelf'));
       unawaited(
         result.completion
             .then((_) async {
@@ -608,6 +670,10 @@ class _BookDetailScreenState extends State<BookDetailScreen> {
     final controller = context.read<LibraryController>();
     final item = _itemOf(controller);
     if (item == null || _busy) return;
+    if (_onlineInfo != null && !_onlineInfo!.canReName) {
+      showMoliSnackBar(context, '这个书源不允许重命名这本书');
+      return;
+    }
     final saved = await showMoliSheet<bool>(
       context: context,
       builder: (_) => _EditBookSheet(item: item),
@@ -721,6 +787,7 @@ class _BookDetailScreenState extends State<BookDetailScreen> {
       _stats = null;
     });
     showMoliSnackBar(context, '已从书架移除《$title》');
+    unawaited(_fireSourceEvent('delBookShelf'));
   }
 
   /// Top-right 功能收纳键 (1.0.10): the former shelf long-press
@@ -963,6 +1030,10 @@ class _BookDetailScreenState extends State<BookDetailScreen> {
     final displayWordCount = book != null && book.totalWords > 0
         ? formatWordCount(book.totalWords)
         : (wordCount.isEmpty ? '字数未知' : wordCount);
+    final detailSource = widget.source ?? _onlineSource ?? _previewSource;
+    final customButtons =
+        detailSource?.customButtons ?? const <SourceCustomButton>[];
+    final downloadUrls = info?.downloadUrls ?? const <String>[];
     final stats = _stats;
     final percent = ((item?.fraction ?? 0) * 100).round();
     final status = item == null
@@ -1099,6 +1170,50 @@ class _BookDetailScreenState extends State<BookDetailScreen> {
                                 _onlineLoading && info == null && intro.isEmpty,
                           ),
                         ),
+                      ],
+                      if (customButtons.isNotEmpty) ...[
+                        const SizedBox(height: 18),
+                        Wrap(
+                          spacing: 10,
+                          runSpacing: 10,
+                          children: [
+                            for (final button in customButtons)
+                              GestureDetector(
+                                onTap: () => _fireSourceEvent(
+                                  'clickCustomButton',
+                                  buttonTitle: button.title,
+                                  action: button.action,
+                                ),
+                                onLongPress: () => _fireSourceEvent(
+                                  'longClickCustomButton',
+                                  isLongClick: true,
+                                  buttonTitle: button.title,
+                                  action: button.action,
+                                ),
+                                child: Chip(
+                                  avatar: const Icon(
+                                    Icons.extension_outlined,
+                                    size: 18,
+                                  ),
+                                  label: Text(button.title),
+                                ),
+                              ),
+                          ],
+                        ),
+                      ],
+                      if (downloadUrls.isNotEmpty) ...[
+                        const SizedBox(height: 18),
+                        for (final url in downloadUrls)
+                          _DetailTextLink(
+                            icon: Icons.download_outlined,
+                            label: '下载链接 · $url',
+                            onTap: () async {
+                              await Clipboard.setData(ClipboardData(text: url));
+                              if (mounted) {
+                                showMoliSnackBar(context, '下载链接已复制');
+                              }
+                            },
+                          ),
                       ],
                       if (item != null) ...[
                         const SizedBox(height: 18),

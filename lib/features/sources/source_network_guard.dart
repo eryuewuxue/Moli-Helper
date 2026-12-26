@@ -25,6 +25,116 @@ class SourceNetworkBlocked implements Exception {
   String toString() => message;
 }
 
+/// A source-specified HTTP proxy (Legado URL option `proxy`).
+///
+/// Unlike the Android system proxy — which the user configured and is
+/// therefore trusted even on loopback — a proxy named by an imported
+/// book source is untrusted input. Pointing it at a LAN/router/localhost
+/// endpoint would make the app speak proxy protocol to internal
+/// services (SSRF / port probing), so [parseSourceProxy] only accepts
+/// public endpoints and [SourceNetworkGuard.connectSourceProxy]
+/// re-validates the resolved addresses at connect time.
+class SourceProxySpec {
+  const SourceProxySpec({required this.host, required this.port});
+
+  final String host;
+  final int port;
+
+  String get authority => host.contains(':') ? '[$host]:$port' : '$host:$port';
+
+  @override
+  String toString() => 'http://$authority';
+
+  @override
+  bool operator ==(Object other) =>
+      other is SourceProxySpec && other.host == host && other.port == port;
+
+  @override
+  int get hashCode => Object.hash(host, port);
+}
+
+const Set<String> _blockedHostSuffixes = <String>{
+  '.local',
+  '.internal',
+  '.lan',
+  '.home',
+  '.corp',
+  '.intranet',
+};
+
+/// True for hostnames that name this device or the local network by
+/// convention (`localhost`, `*.local`, single-label intranet names…)
+/// regardless of what DNS would answer.
+bool isLocalNetworkHostname(String host) {
+  final h = host.trim().toLowerCase().replaceAll(RegExp(r'\.$'), '');
+  if (h.isEmpty) return true;
+  if (h == 'localhost' || h.endsWith('.localhost')) return true;
+  if (!h.contains('.') && InternetAddress.tryParse(h) == null) return true;
+  return _blockedHostSuffixes.any(h.endsWith);
+}
+
+/// Parses a Legado `proxy` option: `http://host:port` or bare
+/// `host:port`. Throws [FormatException] with a user-facing message
+/// for anything else — SOCKS proxies (Dart's HttpClient cannot speak
+/// SOCKS), embedded credentials, paths, missing/invalid ports, and
+/// loopback/private/reserved or local-network endpoints.
+SourceProxySpec parseSourceProxy(String raw) {
+  final text = raw.trim();
+  if (text.isEmpty) {
+    throw const FormatException('书源代理地址为空');
+  }
+  var rest = text;
+  final schemeEnd = text.indexOf('://');
+  if (schemeEnd >= 0) {
+    final scheme = text.substring(0, schemeEnd).trim().toLowerCase();
+    if (scheme != 'http') {
+      throw FormatException('书源代理暂只支持 HTTP 代理，不支持 $scheme 代理');
+    }
+    rest = text.substring(schemeEnd + 3);
+  }
+  if (rest.contains('/') ||
+      rest.contains('?') ||
+      rest.contains('#') ||
+      rest.contains(' ') ||
+      rest.contains('\t')) {
+    throw const FormatException('书源代理地址格式不正确，应为 http://主机:端口');
+  }
+  if (rest.contains('@')) {
+    throw const FormatException('书源代理暂不支持带账号密码的代理地址');
+  }
+  String host;
+  String portText;
+  if (rest.startsWith('[')) {
+    final close = rest.indexOf(']');
+    if (close < 0 || close + 1 >= rest.length || rest[close + 1] != ':') {
+      throw const FormatException('书源代理地址格式不正确，应为 http://主机:端口');
+    }
+    host = rest.substring(1, close);
+    portText = rest.substring(close + 2);
+  } else {
+    final colon = rest.lastIndexOf(':');
+    if (colon <= 0) {
+      throw const FormatException('书源代理缺少端口，应为 http://主机:端口');
+    }
+    host = rest.substring(0, colon);
+    portText = rest.substring(colon + 1);
+  }
+  host = host.trim().toLowerCase().replaceAll(RegExp(r'\.$'), '');
+  final port = int.tryParse(portText.trim());
+  if (host.isEmpty || port == null || port <= 0 || port > 65535) {
+    throw const FormatException('书源代理地址格式不正确，应为 http://主机:端口');
+  }
+  final literal = InternetAddress.tryParse(host);
+  if (literal != null) {
+    if (!SourceNetworkGuard.isPublicAddress(literal)) {
+      throw const FormatException('出于安全考虑，书源指定的代理不能是本机、内网或保留地址');
+    }
+  } else if (isLocalNetworkHostname(host)) {
+    throw const FormatException('出于安全考虑，书源指定的代理不能是本机或内网地址');
+  }
+  return SourceProxySpec(host: host, port: port);
+}
+
 /// Destination policy for book-source HTTP requests.
 ///
 /// The same check is installed as [HttpClient.connectionFactory], so literal
@@ -117,6 +227,104 @@ class SourceNetworkGuard {
       }
     }
     return _connector(address, proxyPort);
+  }
+
+  /// Opens a socket to a *source-specified* proxy. The endpoint came
+  /// from an untrusted book source, so — unlike [connectProxy] — every
+  /// resolved address must be public (a TUN Fake-IP answer for a
+  /// hostname is accepted, as in [connect], because the tunnel then
+  /// recovers the real public host). A mixed answer containing any
+  /// private address is rejected outright (DNS-rebinding defence).
+  Future<ConnectionTask<Socket>> connectSourceProxy(
+    SourceProxySpec proxy,
+  ) async {
+    final literal = InternetAddress.tryParse(proxy.host);
+    if (literal != null) {
+      if (!isPublicAddress(literal)) {
+        throw SourceNetworkBlocked('出于安全考虑，书源指定的代理不能是本机、内网或保留地址');
+      }
+      return _connector(literal, proxy.port);
+    }
+    if (isLocalNetworkHostname(proxy.host)) {
+      throw SourceNetworkBlocked('出于安全考虑，书源指定的代理不能是本机或内网地址');
+    }
+    final List<InternetAddress> answers;
+    try {
+      answers = await _resolver(proxy.host).timeout(_resolveTimeout);
+    } on TimeoutException {
+      throw SourceNetworkBlocked('解析书源代理地址超时，请检查网络后重试');
+    } catch (_) {
+      throw SourceNetworkBlocked('无法解析书源代理地址，请检查网络后重试');
+    }
+    final target = _publicTarget(answers, hostname: true);
+    if (target == null) {
+      throw SourceNetworkBlocked('出于安全考虑，书源指定的代理不能是本机、内网或保留地址');
+    }
+    return _connector(target, proxy.port);
+  }
+
+  /// Picks a connectable public address from [answers], or null when
+  /// any answer is private/reserved (mixed answers are treated as a
+  /// rebinding attempt) or none is usable. Fake-IP answers only count
+  /// for hostnames, never for IP literals.
+  InternetAddress? _publicTarget(
+    List<InternetAddress> answers, {
+    required bool hostname,
+  }) {
+    InternetAddress? fakeIp;
+    InternetAddress? publicV4;
+    InternetAddress? publicV6;
+    for (final address in answers) {
+      if (hostname && _isFakeIpAddress(address)) {
+        fakeIp ??= address;
+      } else if (isPublicAddress(address)) {
+        if (address.rawAddress.length == 4) {
+          publicV4 ??= address;
+        } else {
+          publicV6 ??= address;
+        }
+      } else {
+        return null;
+      }
+    }
+    return fakeIp ?? publicV4 ?? publicV6;
+  }
+
+  /// Synchronous WebView navigation check: http(s) only, no
+  /// local-network hostname, no non-public IP literal. Hostname DNS
+  /// answers are checked separately by [validateWebViewTarget]
+  /// before the initial load; the WebView resolves redirects itself,
+  /// so this is the per-navigation floor, not a pinning guarantee.
+  static bool isAllowedWebViewUrl(Uri uri) {
+    final scheme = uri.scheme.toLowerCase();
+    if (scheme != 'http' && scheme != 'https') return false;
+    final host = uri.host.trim().toLowerCase();
+    if (host.isEmpty) return false;
+    final literal = InternetAddress.tryParse(host);
+    if (literal != null) return isPublicAddress(literal);
+    return !isLocalNetworkHostname(host);
+  }
+
+  /// Pre-load validation for a WebView target: [isAllowedWebViewUrl]
+  /// plus a DNS check that every answer is public (Fake-IP allowed
+  /// for hostnames). Throws [SourceNetworkBlocked] otherwise.
+  Future<void> validateWebViewTarget(Uri uri) async {
+    if (!isAllowedWebViewUrl(uri)) {
+      throw SourceNetworkBlocked('出于安全考虑，不能在内置浏览器中打开该地址');
+    }
+    final host = uri.host.trim().toLowerCase();
+    if (InternetAddress.tryParse(host) != null) return;
+    final List<InternetAddress> answers;
+    try {
+      answers = await _resolver(host).timeout(_resolveTimeout);
+    } on TimeoutException {
+      throw SourceNetworkBlocked('解析书源服务器地址超时，请检查网络后重试');
+    } catch (_) {
+      throw SourceNetworkBlocked('无法解析书源服务器地址，请检查网络后重试');
+    }
+    if (answers.isEmpty || _publicTarget(answers, hostname: true) == null) {
+      throw SourceNetworkBlocked('出于安全考虑，不能访问本机、内网或保留地址');
+    }
   }
 
   /// Opens a connection to a validated, pinned address and upgrades HTTPS on

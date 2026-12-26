@@ -1,7 +1,10 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:math' show min;
+import 'dart:typed_data';
 
+import '../../core/reader_settings.dart' show ChineseConversion;
+import '../reader/chinese_conversion.dart';
 import 'book_source.dart';
 import 'explore_url_parser.dart';
 import 'legado_chapter_images.dart';
@@ -12,8 +15,11 @@ import 'legado_url_spec.dart';
 
 export 'legado_rule_parser.dart' show RuleElement;
 export 'legado_url_spec.dart' show SourceUrlSpec;
+import 'source_debug.dart';
 import 'source_http.dart';
+import 'source_rate_limit.dart';
 import 'source_verification.dart';
+import 'source_webview.dart';
 
 /// A source rule or network step failed in a way worth showing to the user.
 class SourceRuleException implements Exception {
@@ -99,6 +105,8 @@ class SourceBookInfo {
     this.kind = '',
     this.lastChapter = '',
     this.wordCount = '',
+    this.downloadUrls = const <String>[],
+    this.canReName = true,
   });
 
   final String bookUrl;
@@ -110,6 +118,15 @@ class SourceBookInfo {
   final String kind;
   final String lastChapter;
   final String wordCount;
+
+  /// `ruleBookInfo.downloadUrls`: direct download links (file/cloud
+  /// sources). Shown on the detail page for copy/open; Moli does
+  /// not auto-download book files from them.
+  final List<String> downloadUrls;
+
+  /// `ruleBookInfo.canReName`: false forbids renaming this book.
+  /// Absent rule defaults to true (rename allowed), as in Legado.
+  final bool canReName;
 }
 
 class SourceChapterItem {
@@ -118,6 +135,8 @@ class SourceChapterItem {
     required this.locator,
     this.updateTime = '',
     this.isVolume = false,
+    this.isVip = false,
+    this.isPay = false,
   });
 
   final String title;
@@ -127,6 +146,10 @@ class SourceChapterItem {
   /// `toc.isVolume` rule: a volume heading row, not a readable chapter
   /// (Legado BookChapter.isVolume).
   final bool isVolume;
+
+  /// `toc.isVip` / `toc.isPay` rules: paid chapter / already bought.
+  final bool isVip;
+  final bool isPay;
 }
 
 /// Legado String?.isTrue(): blank / "null" / false-like values are false.
@@ -154,7 +177,9 @@ class LegadoEngine {
     this.readSourceValue,
     this.writeSourceValue,
     this.androidId,
+    this.cacheDirectoryProvider,
     this.browserHandler,
+    this.webViewHandler,
     this.inlineChapterImages = true,
   }) : _readVariable = readVariable ?? (() => null),
        _writeVariable = writeVariable ?? ((_) {}),
@@ -176,9 +201,17 @@ class LegadoEngine {
   /// Device identifier for `java.androidId()`.
   final String Function()? androidId;
 
+  /// App-private directory for `cache.putFile`/`getFile`.
+  final String? Function()? cacheDirectoryProvider;
+
   /// Test/caller seam for `java.startBrowser[Await]`; defaults to the
   /// built-in web login browser.
   final JsBrowserHandler? browserHandler;
+
+  /// Test/caller seam for the `webView` URL option and
+  /// `java.webView`/`webViewGetSource`; defaults to the overlay
+  /// WebView loader in source_webview.dart.
+  final JsWebViewHandler? webViewHandler;
 
   /// Decode chapter illustrations into data URIs so the existing offline HTML
   /// importer stores them as reader assets. Can be turned off by callers that
@@ -186,6 +219,14 @@ class LegadoEngine {
   final bool inlineChapterImages;
 
   LegadoJs? _js;
+
+  /// Runtime `concurrentRate` override from
+  /// `source.setConcurrentRate(...)`; null = use the declared rate.
+  ConcurrentRate? _rateOverride;
+  bool _rateOverridden = false;
+
+  ConcurrentRate? get _effectiveRate =>
+      _rateOverridden ? _rateOverride : source.rateLimit;
 
   /// Replay cache for JS-issued HTTP and this operation's page
   /// fetches; cleared at the start of every public operation.
@@ -196,6 +237,9 @@ class LegadoEngine {
 
   /// Browser pages completed for this operation (java.startBrowserAwait).
   final JsBrowserCache _browserCache = JsBrowserCache();
+
+  /// WebView pages loaded for this operation (java.webView family).
+  final JsWebViewCache _webViewCache = JsWebViewCache();
 
   /// Source headers resolved for the current operation. Dynamic `header`
   /// rules (`@js:` / `<js>`) are evaluated once per operation so every page,
@@ -210,6 +254,12 @@ class LegadoEngine {
   final Map<String, String> _ruleVariables = <String, String>{};
   int _loginCheckDepth = 0;
   DateTime? _operationDeadline;
+
+  /// Content/baseUrl set by `java.setContent` inside a JS snippet;
+  /// `java.getString` without explicit content falls back to it.
+  /// Cleared at every outermost JS evaluation and operation.
+  dynamic _jsContent;
+  String? _jsContentBaseUrl;
 
   /// Last page URL fetched, for resolving relative ajax URLs.
   String _currentBaseUrl = '';
@@ -252,10 +302,108 @@ class LegadoEngine {
     readLoginHeader: readLoginHeader,
     writeLoginHeader: writeLoginHeader,
     browserCache: _browserCache,
+    webViewCache: _webViewCache,
+    webViewUseCookieJar: source.enabledCookieJar,
     readSourceValue: readSourceValue,
     writeSourceValue: writeSourceValue,
     androidId: androidId,
+    respondTimeMs: source.respondTimeMs,
+    ruleGetString: _jsGetString,
+    ruleGetStringList: _jsGetStringList,
+    ruleGetElements: _jsGetElements,
+    ruleSetContent: _jsSetContent,
+    chineseConvert: (text, traditionalToSimplified) => convertChineseText(
+      text,
+      traditionalToSimplified
+          ? ChineseConversion.traditionalToSimplified
+          : ChineseConversion.simplifiedToTraditional,
+    ),
+    ruleVariables: _ruleVariables,
+    cookieReplace: (url, cookie) {
+      if (!source.enabledCookieJar) return;
+      final uri = Uri.tryParse(resolveUrl(url));
+      if (uri == null) return;
+      SourceHttp.cookieJar.removeFor(uri);
+      if (cookie.trim().isNotEmpty) {
+        SourceHttp.cookieJar.storeFromJs(uri, cookie);
+      }
+    },
+    cacheDirectoryProvider: cacheDirectoryProvider,
+    onDebugLog: (message) => _debug('java.log', message),
+    concurrentRate: source.concurrentRate,
+    onConcurrentRateChanged: (rate) {
+      _rateOverridden = true;
+      _rateOverride = ConcurrentRate.parse(rate);
+    },
   );
+
+  /// 规则逐步输出（批次5）：每步的输入摘要与结果计数进调试日志，
+  /// 校验页/调试页可见。只记摘要，不记整页 HTML/Cookie/正文全文。
+  void _debug(String stage, String message, {bool error = false}) {
+    SourceDebugLog.instance.add(
+      sourceKey: source.key,
+      sourceName: source.bookSourceName,
+      stage: stage,
+      message: message,
+      level: error ? SourceDebugLevel.error : SourceDebugLevel.info,
+    );
+  }
+
+  static String _preview(String text, [int max = 60]) {
+    final clean = text.replaceAll(RegExp(r'\s+'), ' ').trim();
+    return clean.length > max ? '${clean.substring(0, max)}…' : clean;
+  }
+
+  // ------------------------------------------- java.getString family
+
+  dynamic _jsRuleContent(dynamic content) => content ?? _jsContent;
+
+  /// `java.getString(rule, content, isUrl)`: the complete rule
+  /// pipeline (selector/XPath/JSONPath/regex/template/connectors/
+  /// `##` replace/JS), not just JSONPath.
+  String _jsGetString(String rule, dynamic content, bool isUrl) {
+    final value = evalString(rule, result: _jsRuleContent(content));
+    if (!isUrl || value.isEmpty) return value;
+    return _resolvePageUrl(value, _jsContentBaseUrl ?? _ruleBaseUrl);
+  }
+
+  /// `java.getStringList(rule, content)`.
+  List<String> _jsGetStringList(String rule, dynamic content) {
+    final items = evalList(rule, result: _jsRuleContent(content));
+    return [
+      for (final item in items)
+        item is RuleElement ? item.text : stringify(item),
+    ];
+  }
+
+  /// `java.getElements(rule, content)` / `java.getElement`: HTML
+  /// elements travel as `{__moliElement, html, text}` for the JS
+  /// element facade; JSON hits travel as their raw values.
+  List<dynamic> _jsGetElements(String rule, dynamic content) {
+    final items = evalList(rule, result: _jsRuleContent(content));
+    return [
+      for (final item in items)
+        if (item is RuleElement)
+          <String, dynamic>{
+            '__moliElement': true,
+            'html': item.outerHtml,
+            'text': item.text,
+          }
+        else
+          item,
+    ];
+  }
+
+  /// `java.setContent(content, baseUrl)`; a null content clears.
+  void _jsSetContent(dynamic content, String? baseUrl) {
+    _jsContent = content;
+    if (baseUrl != null && baseUrl.trim().isNotEmpty) {
+      _jsContentBaseUrl = baseUrl.trim();
+      _currentBaseUrl = baseUrl.trim();
+    } else if (content == null) {
+      _jsContentBaseUrl = null;
+    }
+  }
 
   String _resolveAjaxUrl(String raw) {
     final s = raw.trim();
@@ -510,6 +658,18 @@ class LegadoEngine {
         }
         return text;
       case LegadoRuleMode.xpath:
+        // A leading-`/` string with no content to select from is a
+        // relative URL literal, not an XPath: searchUrl values like
+        // `/list,{"webView":true}` (no {{key}} template) must reach
+        // the fetch layer intact. Real XPath rules always run
+        // against page content and keep the selector path.
+        if (result == null &&
+            !text.startsWith('//') &&
+            !text.startsWith('(/') &&
+            !text.contains('@') &&
+            !text.contains('[')) {
+          return text;
+        }
         return LegadoRuleParser.evaluateAll(text, result);
       case LegadoRuleMode.jsoup:
         // Default/Jsoup mode is only actionable for a selector or an
@@ -556,13 +716,7 @@ class LegadoEngine {
       for (final match in _putRulePattern.allMatches(rule).toList()) {
         text = text.replaceFirst(match.group(0)!, '');
         final raw = match.group(1)!;
-        Map<String, dynamic>? put;
-        try {
-          final decoded = jsonDecode(raw);
-          if (decoded is Map) put = Map<String, dynamic>.from(decoded);
-        } catch (_) {
-          put = null;
-        }
+        final put = _parsePutMap(raw);
         if (put == null) continue;
         put.forEach((key, valueRule) {
           _ruleVariables[key] = evalString(
@@ -591,6 +745,123 @@ class LegadoEngine {
       });
     }
     return (text: text.trim(), direct: null);
+  }
+
+  /// Parses the `@put:{...}` body. Legado sources write both the strict
+  /// JSON form (`{"bid":"$.book_id"}`) and the unquoted form
+  /// (`{bid:$.book_info.book_id}`, also single-quoted or mixed, several
+  /// pairs comma-separated); the value is a rule either way, so only the
+  /// key/value framing is normalised here. Returns null when no pair
+  /// parses, preserving the old skip-on-malformed behaviour.
+  static Map<String, String>? _parsePutMap(String raw) {
+    try {
+      final decoded = jsonDecode(raw);
+      if (decoded is Map) {
+        return {
+          for (final entry in decoded.entries) '${entry.key}': '${entry.value}',
+        };
+      }
+    } catch (_) {
+      // Fall through to the unquoted form.
+    }
+    final body = raw.trim();
+    if (!body.startsWith('{') || !body.endsWith('}')) return null;
+    final inner = body.substring(1, body.length - 1).trim();
+    if (inner.isEmpty) return null;
+    final out = <String, String>{};
+    for (final pair in _splitPutPairs(inner)) {
+      final colon = _putPairColon(pair);
+      if (colon <= 0) continue;
+      final key = _unquotePutToken(pair.substring(0, colon).trim());
+      final value = _unquotePutToken(pair.substring(colon + 1).trim());
+      if (key.isEmpty || value.isEmpty) continue;
+      out[key] = value;
+    }
+    return out.isEmpty ? null : out;
+  }
+
+  /// Splits `@put` pairs on top-level commas: commas inside quotes or
+  /// `[]`/`()`/`{}` (JSONPath unions, CSS `:contains(a,b)`, …) belong
+  /// to the value rule.
+  static List<String> _splitPutPairs(String inner) {
+    final parts = <String>[];
+    var depth = 0;
+    String? quote;
+    var start = 0;
+    for (var i = 0; i < inner.length; i++) {
+      final ch = inner[i];
+      if (quote != null) {
+        if (ch == r'\') {
+          i++;
+        } else if (ch == quote) {
+          quote = null;
+        }
+        continue;
+      }
+      if (ch == "'" || ch == '"') {
+        quote = ch;
+      } else if (ch == '[' || ch == '(' || ch == '{') {
+        depth++;
+      } else if (ch == ']' || ch == ')' || ch == '}') {
+        if (depth > 0) depth--;
+      } else if (ch == ',' && depth == 0) {
+        parts.add(inner.substring(start, i));
+        start = i + 1;
+      }
+    }
+    parts.add(inner.substring(start));
+    return parts;
+  }
+
+  /// Index of the key/value `:` in one `@put` pair: the first colon
+  /// outside quotes/brackets. Later colons belong to the value rule
+  /// (`@css:div`, `http://…`, XPath predicates).
+  static int _putPairColon(String pair) {
+    var depth = 0;
+    String? quote;
+    for (var i = 0; i < pair.length; i++) {
+      final ch = pair[i];
+      if (quote != null) {
+        if (ch == r'\') {
+          i++;
+        } else if (ch == quote) {
+          quote = null;
+        }
+        continue;
+      }
+      if (ch == "'" || ch == '"') {
+        quote = ch;
+      } else if (ch == '[' || ch == '(' || ch == '{') {
+        depth++;
+      } else if (ch == ']' || ch == ')' || ch == '}') {
+        if (depth > 0) depth--;
+      } else if (ch == ':' && depth == 0) {
+        return i;
+      }
+    }
+    return -1;
+  }
+
+  /// Strips one layer of matching single/double quotes (with backslash
+  /// escapes) from an `@put` key or value token; unquoted tokens pass
+  /// through unchanged.
+  static String _unquotePutToken(String token) {
+    if (token.length < 2) return token;
+    final quote = token[0];
+    if ((quote != "'" && quote != '"') || token[token.length - 1] != quote) {
+      return token;
+    }
+    final inner = token.substring(1, token.length - 1);
+    if (!inner.contains(r'\')) return inner;
+    return inner.replaceAllMapped(
+      RegExp(r'\\(.)', dotAll: true),
+      (m) => switch (m.group(1)) {
+        'n' => '\n',
+        'r' => '\r',
+        't' => '\t',
+        final other => other!,
+      },
+    );
   }
 
   static final RegExp _trailingRegexGroup = RegExp(r'\$(\d{1,2})\s*$');
@@ -1134,44 +1405,243 @@ class LegadoEngine {
     bool allowErrorStatus = false,
     bool cacheRaw = false,
   }) async {
-    var response = cacheRaw ? _ajaxCache.lookupOrNull(request) : null;
+    // Legado `js` URL option runs before the request (and before the
+    // raw-cache lookup, so replay slot order stays stable when the
+    // script itself issues java.ajax).
+    final effective = request.js == null ? request : _applyUrlJs(request);
+    var response = cacheRaw ? _ajaxCache.lookupOrNull(effective) : null;
     if (response == null) {
-      if (request.url.toLowerCase().startsWith('data:')) {
-        response = _dataUriResponse(request);
-      } else {
-        final operationTimeout = _requestTimeout();
-        final res = await SourceHttp.request(
-          request.url,
-          method: request.method,
-          body: request.body,
-          headers: request.headers,
-          charset: request.charset,
-          responseType: request.responseType,
-          timeout: request.timeoutMs == null
-              ? operationTimeout
-              : Duration(
-                  milliseconds: min(
-                    request.timeoutMs!,
-                    operationTimeout.inMilliseconds,
-                  ),
-                ),
-          allowErrorStatus: true,
-          useCookieJar: source.enabledCookieJar,
-        );
-        response = JsAjaxResponse.fromHttpResult(res);
-      }
-      if (cacheRaw) _ajaxCache.storeFetched(request, response);
+      response = await runWithSourceRetry<JsAjaxResponse>(
+        (_) => _fetchRaw(effective),
+        retry: effective.retry,
+        isRetryableResult: (r) =>
+            r.statusCode == 502 || r.statusCode == 503 || r.statusCode == 504,
+        deadline: _operationDeadline,
+      );
+      if (cacheRaw) _ajaxCache.storeFetched(effective, response);
     }
     _currentBaseUrl = response.url;
+    js.currentResponse = response;
     // Legado hands every HTTP status to loginCheckJs (a 401/403 body is how
     // sources detect an expired token and trigger re-login); only a response
     // that still fails after the check surfaces as an HTTP error.
-    final checked = await _applyLoginCheck(request, response);
+    final checked = await _applyLoginCheck(effective, response);
+    js.currentResponse = checked;
     if (!allowErrorStatus &&
         (checked.statusCode < 200 || checked.statusCode >= 300)) {
       throw SourceHttpException('书源接口返回 ${checked.statusCode}');
     }
     return checked;
+  }
+
+  /// One raw fetch attempt: `data:` payload, WebView channel
+  /// (`webView` option), source-specified proxy (`proxy` option), or
+  /// the guarded HTTP stack. Retry policy lives in
+  /// [_fetchWithLoginCheck]; loginCheckJs runs once, after retries.
+  Future<JsAjaxResponse> _fetchRaw(JsAjaxRequest request) async {
+    if (request.url.toLowerCase().startsWith('data:')) {
+      return _dataUriResponse(request);
+    }
+    // Legado concurrentRate: every real request of this source
+    // (page, ajax, WebView load, retry attempt) takes a slot.
+    await SourceRateLimiters.forSource(source.key).acquire(_effectiveRate);
+    final operationTimeout = _requestTimeout();
+    final timeout = request.timeoutMs == null
+        ? operationTimeout
+        : Duration(
+            milliseconds: min(
+              request.timeoutMs!,
+              operationTimeout.inMilliseconds,
+            ),
+          );
+    if (request.webView) {
+      // Like Legado's BackstageWebView this is a GET page load:
+      // method/body/charset do not apply to the WebView channel.
+      if (request.proxy != null) {
+        // The platform WebView only honours the system proxy; a
+        // per-request source proxy cannot be applied to it, and
+        // silently ignoring it would route traffic unexpectedly.
+        throw SourceRuleException('书源 webView 与 proxy 选项不能同时使用');
+      }
+      final handler = webViewHandler;
+      final result = handler != null
+          ? await handler(
+              JsWebViewRequest(
+                url: request.url,
+                js: request.webJs,
+                delayMs: request.webViewDelayMs,
+                headers: request.headers,
+                useCookieJar: source.enabledCookieJar,
+                timeoutMs: timeout.inMilliseconds,
+                title: source.bookSourceName,
+              ),
+            )
+          : await promptSourceWebView(
+              JsWebViewRequest(
+                url: request.url,
+                js: request.webJs,
+                delayMs: request.webViewDelayMs,
+                headers: request.headers,
+                useCookieJar: source.enabledCookieJar,
+                timeoutMs: timeout.inMilliseconds,
+                title: source.bookSourceName,
+              ),
+              sourceName: source.bookSourceName,
+            );
+      final body = request.returnsHex
+          ? _hexOfBytes(utf8.encode(result.body))
+          : result.body;
+      return JsAjaxResponse(
+        url: result.url,
+        statusCode: result.statusCode,
+        body: body,
+        reasonPhrase: result.statusCode == 200 ? 'OK' : '',
+        elapsedMilliseconds: result.elapsedMilliseconds,
+      );
+    }
+    SourceProxySpec? proxySpec;
+    final proxyText = request.proxy;
+    if (proxyText != null) {
+      try {
+        proxySpec = parseSourceProxy(proxyText);
+      } on FormatException catch (e) {
+        throw SourceRuleException(e.message);
+      }
+    }
+    final res = await SourceHttp.request(
+      request.url,
+      method: request.method,
+      body: request.body,
+      headers: request.headers,
+      charset: request.charset,
+      responseType: request.responseType,
+      timeout: timeout,
+      allowErrorStatus: true,
+      useCookieJar: source.enabledCookieJar,
+      proxy: proxySpec,
+    );
+    return JsAjaxResponse.fromHttpResult(res);
+  }
+
+  /// Legado `js` URL option: evaluated before the request with
+  /// `result` bound to the current URL and `baseUrl` to the page /
+  /// source URL. A returned string replaces the URL (it may itself
+  /// carry a `,{options}` suffix, whose options then override; a
+  /// nested `js` option is ignored so it cannot loop). A returned
+  /// object overrides individual request options. Anything else
+  /// keeps the original request. The option is cleared either way,
+  /// so retries/replays of this fetch never re-run it.
+  JsAjaxRequest _applyUrlJs(JsAjaxRequest request) {
+    final script = request.js!;
+    final dynamic value;
+    try {
+      value = js.eval(
+        script,
+        bindings: <String, dynamic>{
+          'result': request.url,
+          'baseUrl': _ruleBaseUrl.isNotEmpty
+              ? _ruleBaseUrl
+              : source.bookSourceUrl,
+        },
+      );
+    } on NeedJsAjax {
+      rethrow;
+    } on NeedJsBrowser {
+      rethrow;
+    } on NeedJsVerification {
+      rethrow;
+    } on NeedJsWebView {
+      rethrow;
+    } on LegadoJsException catch (e) {
+      throw SourceRuleException('书源 js 选项执行失败：${e.message}');
+    }
+    final base = request.copyWith(clearJs: true);
+    if (value is String && value.trim().isNotEmpty) {
+      final spec = parseLegadoUrlSpec(value.trim(), baseUrl: request.url);
+      if (spec.url.isEmpty) return base;
+      if (spec.optionsJson == null) return base.copyWith(url: spec.url);
+      // Only options the returned suffix actually declares override
+      // the original request (a bare {"retry":1} must not reset a
+      // POST to GET or drop its body/proxy).
+      final declared = <String>{};
+      try {
+        final decoded = jsonDecode(spec.optionsJson!);
+        if (decoded is Map) {
+          declared.addAll(decoded.keys.map((k) => k.toString().toLowerCase()));
+        }
+      } catch (_) {}
+      bool has(String name) => declared.contains(name);
+      return base.copyWith(
+        url: spec.url,
+        method: has('method') ? spec.method : base.method,
+        body: has('body') ? spec.body : base.body,
+        clearBody: has('body') && spec.body == null,
+        headers: has('headers')
+            ? _mergeRequestHeaders(base.headers, spec.headers)
+            : base.headers,
+        charset: has('charset') ? spec.charset : base.charset,
+        timeoutMs: has('timeout') ? spec.timeoutMs : base.timeoutMs,
+        responseType: has('type') ? spec.responseType : base.responseType,
+        webView: has('webview') ? spec.webView : base.webView,
+        webJs: has('webjs') ? spec.webJs : base.webJs,
+        webViewDelayMs: has('webviewdelaytime')
+            ? spec.webViewDelayMs
+            : base.webViewDelayMs,
+        retry: has('retry') ? spec.retry : base.retry,
+        proxy: has('proxy') ? spec.proxy : base.proxy,
+        clearProxy: has('proxy') && spec.proxy == null,
+      );
+    }
+    if (value is Map) {
+      final options = <String, dynamic>{
+        for (final entry in value.entries)
+          entry.key.toString().toLowerCase(): entry.value,
+      };
+      String? text(String name) {
+        final v = options[name];
+        if (v == null) return null;
+        final t = v.toString().trim();
+        return t.isEmpty ? null : t;
+      }
+
+      final headers = <String, String>{...base.headers};
+      final rawHeaders = options['headers'];
+      if (rawHeaders is Map) {
+        for (final entry in rawHeaders.entries) {
+          headers[entry.key.toString()] = entry.value.toString();
+        }
+      }
+      final urlText = text('url');
+      final timeoutValue = options['timeout'];
+      return base.copyWith(
+        url: urlText == null
+            ? base.url
+            : resolveLegadoUrl(urlText, request.url),
+        method: text('method')?.toUpperCase() ?? base.method,
+        body: options.containsKey('body')
+            ? options['body']?.toString()
+            : base.body,
+        clearBody: options.containsKey('body') && options['body'] == null,
+        headers: headers,
+        charset: text('charset') ?? base.charset,
+        timeoutMs: timeoutValue is num
+            ? timeoutValue.toInt()
+            : int.tryParse('${timeoutValue ?? ''}') ?? base.timeoutMs,
+        responseType: text('type') ?? base.responseType,
+        webView: options.containsKey('webview')
+            ? legadoOptionBool(options['webview'])
+            : base.webView,
+        webJs: text('webjs') ?? base.webJs,
+        webViewDelayMs:
+            legadoOptionDelayMs(options['webviewdelaytime']) ??
+            base.webViewDelayMs,
+        retry: options.containsKey('retry')
+            ? legadoOptionRetry(options['retry'])
+            : base.retry,
+        proxy: text('proxy') ?? base.proxy,
+      );
+    }
+    return base;
   }
 
   /// `data:` URLs are local payloads in Legado (used by sources to pass a
@@ -1279,6 +1749,12 @@ class LegadoEngine {
       charset: spec.charset,
       timeoutMs: spec.timeoutMs,
       responseType: spec.responseType,
+      webView: spec.webView,
+      webJs: spec.webJs,
+      webViewDelayMs: spec.webViewDelayMs,
+      retry: spec.retry,
+      proxy: spec.proxy,
+      js: spec.js,
       kind: 'page',
     );
   }
@@ -1338,9 +1814,12 @@ class LegadoEngine {
     _ajaxCache.clear();
     _verificationCache.clear();
     _browserCache.clear();
+    _webViewCache.clear();
     _sourceHeaderResolved = false;
     _resolvedSourceHeader = const <String, String>{};
     _currentRuleBaseUrl = '';
+    _jsContent = null;
+    _jsContentBaseUrl = null;
     final respondMs = source.respondTimeMs;
     final wallMs = respondMs > 0 ? respondMs.clamp(30000, 180000) : 90000;
     _operationDeadline = DateTime.now().add(Duration(milliseconds: wallMs));
@@ -1367,6 +1846,15 @@ class LegadoEngine {
           final custom = browserHandler;
           if (custom != null) return custom(request);
           return promptSourceBrowser(
+            request,
+            sourceName: source.bookSourceName,
+          );
+        },
+        webViewCache: _webViewCache,
+        webViewHandler: (request) {
+          final custom = webViewHandler;
+          if (custom != null) return custom(request);
+          return promptSourceWebView(
             request,
             sourceName: source.bookSourceName,
           );
@@ -1441,6 +1929,218 @@ class LegadoEngine {
     });
   }
 
+  /// Strips a whole-script `@js:` / `<js>…</js>` wrapper, returning
+  /// bare JS statements (eventListener / preUpdateJs / coverDecodeJs
+  /// are authored in all three shapes).
+  static String unwrapJsScript(String script) {
+    var text = script.trim();
+    if (text.toLowerCase().startsWith('@js:')) {
+      text = text.substring(4).trim();
+    } else if (text.toLowerCase().startsWith('<js>')) {
+      final end = text.toLowerCase().lastIndexOf('</js>');
+      if (end > 4) text = text.substring(4, end).trim();
+    }
+    return text;
+  }
+
+  /// `ruleToc.preUpdateJs`: runs before the TOC fetch with a
+  /// mutable `book` binding. A returned string, a returned
+  /// `{tocUrl: …}` map, or a mutated `book.tocUrl` replaces the
+  /// TOC address. Script errors are logged and the original
+  /// address is used (a broken hook must not break the TOC);
+  /// pending ajax/browser requests still replay normally.
+  String _runPreUpdateJs(SourceBookInfo info) {
+    final script = unwrapJsScript(source.rule('toc', 'preUpdateJs'));
+    if (script.isEmpty) return info.tocUrl;
+    final book = <String, dynamic>{
+      'name': info.name,
+      'author': info.author,
+      'bookUrl': info.bookUrl,
+      'tocUrl': info.tocUrl,
+      'coverUrl': info.coverUrl,
+      'intro': info.intro,
+      'kind': info.kind,
+      'lastChapter': info.lastChapter,
+      'wordCount': info.wordCount,
+    };
+    try {
+      final value = js.eval(
+        '$script\n;JSON.stringify({__moliBook: book})',
+        bindings: <String, dynamic>{
+          'baseUrl': info.bookUrl,
+          'book': book,
+          'result': info.tocUrl,
+        },
+      );
+      String? candidate;
+      if (value is String && value.trim().isNotEmpty) {
+        try {
+          final decoded = jsonDecode(value);
+          if (decoded is Map && decoded['__moliBook'] is Map) {
+            candidate = (decoded['__moliBook'] as Map)['tocUrl']
+                ?.toString()
+                .trim();
+          } else {
+            candidate = value.trim();
+          }
+        } catch (_) {
+          candidate = value.trim();
+        }
+      } else if (value is Map) {
+        candidate = (value['tocUrl'] ?? value['url'])?.toString().trim();
+      }
+      if (candidate != null && candidate.isNotEmpty) {
+        final resolved = _resolvePageUrl(candidate, info.bookUrl);
+        if (resolved.isNotEmpty) {
+          _debug('目录', 'preUpdateJs 改写目录地址');
+          return resolved;
+        }
+      }
+    } on NeedJsAjax {
+      rethrow;
+    } on NeedJsBrowser {
+      rethrow;
+    } on NeedJsVerification {
+      rethrow;
+    } on NeedJsWebView {
+      rethrow;
+    } catch (e) {
+      _debug('目录', 'preUpdateJs 执行失败，沿用原目录地址：$e', error: true);
+    }
+    return info.tocUrl;
+  }
+
+  /// `coverDecodeJs`: transforms downloaded cover bytes. Bindings:
+  /// `result` = byte array, `src`/`baseUrl` = cover URL. The script
+  /// may return a byte array, a base64/hex string, or a data URI.
+  /// Any failure (or an oversized/empty result) keeps the original
+  /// bytes — a broken decode hook must not lose the cover.
+  Future<Uint8List> decodeCoverBytes(
+    Uint8List bytes, {
+    required String coverUrl,
+  }) {
+    final script = unwrapJsScript(source.coverDecodeJs);
+    if (script.isEmpty || bytes.isEmpty) return Future<Uint8List>.value(bytes);
+    return _withBudget(() async {
+      try {
+        final value = js.eval(
+          script,
+          bindings: <String, dynamic>{
+            'baseUrl': coverUrl,
+            'src': coverUrl,
+            'result': bytes.toList(growable: false),
+          },
+        );
+        final decoded = _bytesFromJsValue(value);
+        if (decoded == null ||
+            decoded.isEmpty ||
+            decoded.length > 8 * 1024 * 1024) {
+          return bytes;
+        }
+        return decoded;
+      } on NeedJsAjax {
+        rethrow;
+      } on NeedJsBrowser {
+        rethrow;
+      } on NeedJsVerification {
+        rethrow;
+      } on NeedJsWebView {
+        rethrow;
+      } catch (e) {
+        _debug('封面', 'coverDecodeJs 执行失败，沿用原图：$e', error: true);
+        return bytes;
+      }
+    });
+  }
+
+  static Uint8List? _bytesFromJsValue(dynamic value) {
+    if (value is List) {
+      final out = Uint8List(value.length);
+      for (var i = 0; i < value.length; i++) {
+        final item = value[i];
+        if (item is! num) return null;
+        out[i] = item.toInt() & 0xff;
+      }
+      return out;
+    }
+    if (value is String) {
+      var text = value.trim();
+      if (text.isEmpty) return null;
+      if (text.toLowerCase().startsWith('data:')) {
+        final comma = text.indexOf(',');
+        if (comma < 0) return null;
+        text = text.substring(comma + 1).trim();
+      }
+      final compact = text.replaceAll(RegExp(r'\s+'), '');
+      if (compact.length >= 2 &&
+          compact.length.isEven &&
+          RegExp(r'^[0-9a-fA-F]+$').hasMatch(compact) &&
+          // A short all-hex string is more likely base64 text than
+          // a tiny image; only treat long hex as bytes.
+          compact.length >= 64) {
+        return Uint8List.fromList(<int>[
+          for (var i = 0; i < compact.length; i += 2)
+            int.parse(compact.substring(i, i + 2), radix: 16),
+        ]);
+      }
+      try {
+        return base64Decode(compact);
+      } catch (_) {
+        return null;
+      }
+    }
+    if (value is Map) {
+      final inner = value['bytes'] ?? value['data'] ?? value['result'];
+      if (inner != null) return _bytesFromJsValue(inner);
+    }
+    return null;
+  }
+
+  /// Runs the source's `eventListener` （回调操作） and/or a custom
+  /// button's own [action] for one book event. Bindings: `event`
+  /// (also `result`), `book`, `chapter`, `isLongClick`, `button`.
+  /// Returns toast messages plus the `java.reGetBook()` /
+  /// `java.refreshTocUrl()` requests the script made.
+  Future<({List<String> toasts, bool reGetBook, bool refreshToc})>
+  runSourceEvent(
+    String event, {
+    Map<String, dynamic> book = const <String, dynamic>{},
+    Map<String, dynamic> chapter = const <String, dynamic>{},
+    bool isLongClick = false,
+    String buttonTitle = '',
+    String action = '',
+  }) {
+    return _withBudget(() async {
+      js.toastMessages.clear();
+      final bindings = <String, dynamic>{
+        'baseUrl': (book['bookUrl'] ?? source.bookSourceUrl).toString(),
+        'event': event,
+        'result': event,
+        'book': Map<String, dynamic>.of(book),
+        'chapter': Map<String, dynamic>.of(chapter),
+        'isLongClick': isLongClick,
+        'button': buttonTitle,
+        'title': (chapter['title'] ?? '').toString(),
+      };
+      final listener = unwrapJsScript(source.eventListener);
+      if (listener.isNotEmpty) {
+        final script = listener.contains('function eventListener')
+            ? '$listener\n;eventListener(event, book, chapter, isLongClick);'
+            : listener;
+        js.eval(script, bindings: bindings);
+      }
+      final act = unwrapJsScript(action);
+      if (act.isNotEmpty) {
+        js.eval(act, bindings: bindings);
+      }
+      return (
+        toasts: List<String>.of(js.toastMessages),
+        reGetBook: js.reGetBookRequested,
+        refreshToc: js.refreshTocRequested,
+      );
+    });
+  }
+
   Future<List<SourceBookItem>> search(String keyword, {int page = 1}) {
     return _withBudget(() async {
       if (source.searchUrl.trim().isEmpty) {
@@ -1470,7 +2170,13 @@ class LegadoEngine {
           ),
         ];
       }
-      return _parseBookList('search', fetched.body, baseUrl: finalUrl);
+      final items = _parseBookList('search', fetched.body, baseUrl: finalUrl);
+      _debug(
+        '搜索',
+        '关键词「$keyword」第 $page 页 → ${items.length} 本'
+            '${items.isEmpty ? '' : '，首本《${items.first.title}》'}',
+      );
+      return items;
     });
   }
 
@@ -1533,7 +2239,7 @@ class LegadoEngine {
       try {
         final kinds = parseExploreUrlValue(value);
         final plainText = value is String && !value.trimLeft().startsWith('[');
-        return <SourceCategory>[
+        final categories = <SourceCategory>[
           for (final kind in kinds)
             // In the plain `title::url` format an entry without a URL is a
             // malformed line, not a tappable category. JSON categories may
@@ -1552,6 +2258,12 @@ class LegadoEngine {
                 wrapBefore: kind.wrapBefore,
               ),
         ];
+        _debug(
+          '发现',
+          '分类 ${categories.length} 个'
+              '${categories.isEmpty ? '' : '：${categories.take(6).map((c) => c.title).join('、')}'}',
+        );
+        return categories;
       } on FormatException {
         // A source-authoring mistake in exploreUrl should leave discovery
         // empty, not take down the whole source screen.
@@ -1606,14 +2318,27 @@ class LegadoEngine {
       }
       if (raw.isEmpty) return const <SourceBookItem>[];
       final fetched = await _fetchPage(raw);
-      return _parseBookList('explore', fetched.body, baseUrl: fetched.url);
+      final items = _parseBookList(
+        'explore',
+        fetched.body,
+        baseUrl: fetched.url,
+      );
+      _debug('发现', '分类「${category.title}」第 $page 页 → ${items.length} 本');
+      return items;
     });
   }
 
   Future<SourceBookInfo> bookInfo(String bookUrl) {
     return _withBudget(() async {
       final page = await _fetchPage(bookUrl);
-      return _evaluateBookInfo(page.body, page.url);
+      final info = _evaluateBookInfo(page.body, page.url);
+      _debug(
+        '详情',
+        '《${info.name}》${info.author.isEmpty ? '' : ' · ${info.author}'}'
+            ' · 目录 ${info.tocUrl.isEmpty ? '（空）' : Uri.tryParse(info.tocUrl)?.host ?? ''}'
+            '${info.lastChapter.isEmpty ? '' : ' · 最新 ${info.lastChapter}'}',
+      );
+      return info;
     });
   }
 
@@ -1660,6 +2385,34 @@ class LegadoEngine {
       extra: <String, dynamic>{'book': bookBinding},
     );
     final tocRaw = f('tocUrl');
+    final downloadRule = source.rule('bookInfo', 'downloadUrls');
+    final downloadUrls = <String>[];
+    if (downloadRule.trim().isNotEmpty) {
+      final seen = <String>{};
+      for (final entry in evalList(
+        downloadRule,
+        result: data,
+        extra: <String, dynamic>{'book': bookBinding},
+      )) {
+        for (final line in stringify(entry).split('\n')) {
+          final resolved = _resolvePageUrl(line.trim(), bookUrl);
+          final uri = Uri.tryParse(resolved);
+          if (resolved.isEmpty ||
+              uri == null ||
+              (uri.scheme != 'http' && uri.scheme != 'https') ||
+              !seen.add(resolved)) {
+            continue;
+          }
+          downloadUrls.add(resolved);
+          if (downloadUrls.length >= 20) break;
+        }
+        if (downloadUrls.length >= 20) break;
+      }
+    }
+    final canReNameRule = source.rule('bookInfo', 'canReName');
+    final canReName = canReNameRule.trim().isEmpty
+        ? true
+        : _legadoRuleIsTrue(f('canReName'));
     return SourceBookInfo(
       bookUrl: bookUrl,
       tocUrl: _resolvePageUrl(tocRaw.isEmpty ? bookUrl : tocRaw, bookUrl),
@@ -1670,6 +2423,8 @@ class LegadoEngine {
       kind: f('kind'),
       lastChapter: f('lastChapter'),
       wordCount: f('wordCount'),
+      downloadUrls: downloadUrls,
+      canReName: canReName,
     );
   }
 
@@ -1732,12 +2487,22 @@ class LegadoEngine {
           if (updateRule.trim().isNotEmpty) {
             updateTime = evalString(updateRule, result: item, extra: extra);
           }
+          bool tocFlag(String field) {
+            final rule = source.rule('toc', field);
+            if (rule.trim().isEmpty) return false;
+            return _legadoRuleIsTrue(
+              evalString(rule, result: item, extra: extra),
+            );
+          }
+
           out.add(
             SourceChapterItem(
               title: title.isEmpty ? '第 ${out.length + 1} 章' : title,
               locator: spec?.encode() ?? '',
               updateTime: updateTime,
               isVolume: isVolume,
+              isVip: tocFlag('isVip'),
+              isPay: tocFlag('isPay'),
             ),
           );
         }
@@ -1749,7 +2514,8 @@ class LegadoEngine {
         );
       }
 
-      final firstNext = await readPage(info.tocUrl);
+      final tocUrl = _runPreUpdateJs(info);
+      final firstNext = await readPage(tocUrl);
       if (firstNext.length == 1) {
         // A single next link is followed repeatedly (Legado chain mode).
         var next = firstNext.first;
@@ -1768,6 +2534,11 @@ class LegadoEngine {
           await readPage(candidate);
         }
       }
+      _debug(
+        '目录',
+        '共 ${out.length} 章（$pagesRead 页）'
+            '${out.isEmpty ? '' : '，首章「${out.first.title}」末章「${out.last.title}」'}',
+      );
       return out;
     });
   }
@@ -1915,10 +2686,45 @@ class LegadoEngine {
 
       // Reference joins before applying content.replaceRegex, so multiline
       // replacements can cross page boundaries.
-      final text = applyReplaceRegex(pages.join('\n'));
+      var text = applyReplaceRegex(pages.join('\n'));
+      // ruleContent.formatJs: post-format hook over the joined
+      // chapter text (`result` binding); a string return replaces
+      // it, errors keep the unformatted text.
+      final formatJs = unwrapJsScript(source.rule('content', 'formatJs'));
+      if (formatJs.isNotEmpty && text.trim().isNotEmpty) {
+        try {
+          final formatted = js.eval(
+            formatJs,
+            bindings: <String, dynamic>{
+              'baseUrl': _ruleBaseUrl,
+              'result': text,
+              'title': chapterTitle ?? '',
+              ...ruleExtra,
+            },
+          );
+          if (formatted is String && formatted.trim().isNotEmpty) {
+            text = formatted;
+          }
+        } on NeedJsAjax {
+          rethrow;
+        } on NeedJsBrowser {
+          rethrow;
+        } on NeedJsVerification {
+          rethrow;
+        } on NeedJsWebView {
+          rethrow;
+        } catch (e) {
+          _debug('正文', 'formatJs 执行失败，沿用原文：$e', error: true);
+        }
+      }
       if (text.trim().isEmpty) {
+        _debug('正文', '正文为空（${pages.length} 页）', error: true);
         throw SourceRuleException('这个书源没有返回正文，可能需要登录或购买该章节');
       }
+      _debug(
+        '正文',
+        '「${chapterTitle ?? ''}」${pages.length} 页共 ${text.length} 字：${_preview(text)}',
+      );
       return text;
     });
   }

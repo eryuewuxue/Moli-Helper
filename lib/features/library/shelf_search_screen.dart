@@ -11,6 +11,7 @@ import '../../widgets/moli_sheet.dart';
 import '../../widgets/moli_page_route.dart';
 import '../../widgets/moli_snackbar.dart';
 import '../reader/reader_screen.dart';
+import '../sources/aggregate_search.dart';
 import '../sources/book_source.dart';
 import '../sources/legado_engine.dart';
 import '../sources/source_service.dart';
@@ -64,6 +65,9 @@ class _ShelfSearchScreenState extends State<ShelfSearchScreen> {
   final Map<String, bool> _onlineHasMore = <String, bool>{};
   final Map<String, Set<String>> _onlineSeen = <String, Set<String>>{};
   final Set<String> _loadingMoreSources = <String>{};
+
+  /// 跨源去重已展示键（聚合搜索，批次5）：同名同作者只留权重最高源。
+  final Set<String> _aggregateSeen = <String>{};
   final Map<String, String> _moreErrors = <String, String>{};
 
   static String _bookKey(SourceBookItem item) =>
@@ -122,6 +126,7 @@ class _ShelfSearchScreenState extends State<ShelfSearchScreen> {
   }
 
   void _resetOnlinePaging() {
+    _aggregateSeen.clear();
     _onlinePages.clear();
     _onlineHasMore.clear();
     _onlineSeen.clear();
@@ -130,6 +135,9 @@ class _ShelfSearchScreenState extends State<ShelfSearchScreen> {
   }
 
   String _friendlyError(Object error) {
+    if (error.toString().startsWith('TimeoutException')) {
+      return '搜索超时（该书源响应太慢）';
+    }
     final message = error.toString();
     for (final prefix in const [
       'SourceHttpException: ',
@@ -171,18 +179,34 @@ class _ShelfSearchScreenState extends State<ShelfSearchScreen> {
     final service = SourceService.instanceFor(library.repository);
     final results = <String, List<SourceBookItem>>{};
     final errors = <String, String>{};
-    await Future.wait(
-      sources.map((source) async {
-        try {
-          final loader = widget.searchLoader;
-          results[source.key] = loader != null
-              ? await loader(source, term, 1)
-              : await service.search(source, term, page: 1);
-        } catch (error) {
-          errors[source.key] = _friendlyError(error);
-        }
-      }),
+    // 聚合搜索（批次5）：weight 排序 + 并发上限 + 单源超时；
+    // 多源时跨源去重，同名同作者只保留权重最高书源的结果。
+    final outcomes = await runAggregateSearch(
+      sources: sources,
+      load: (source) {
+        final loader = widget.searchLoader;
+        return loader != null
+            ? loader(source, term, 1)
+            : service.search(source, term, page: 1);
+      },
     );
+    final deduped = sources.length > 1
+        ? dedupeAggregateResults(outcomes)
+        : null;
+    for (final outcome in outcomes) {
+      if (outcome.ok) {
+        results[outcome.source.key] =
+            deduped?[outcome.source.key] ?? outcome.items;
+      } else {
+        errors[outcome.source.key] = _friendlyError(outcome.error!);
+      }
+    }
+    _aggregateSeen
+      ..clear()
+      ..addAll(<String>{
+        for (final list in results.values)
+          for (final item in list) aggregateDedupeKey(item),
+      });
     if (!mounted || generation != _generation) return;
     setState(() {
       _onlineLoading = false;
@@ -240,39 +264,46 @@ class _ShelfSearchScreenState extends State<ShelfSearchScreen> {
         _moreErrors.remove(source.key);
       }
     });
-    await Future.wait(
-      candidates.map((source) async {
-        try {
-          final nextPage = (_onlinePages[source.key] ?? 1) + 1;
-          final loader = widget.searchLoader;
-          final list = loader != null
-              ? await loader(source, term, nextPage)
-              : await service.search(source, term, page: nextPage);
-          if (!mounted || generation != _generation) return;
-          setState(() {
-            final seen = _onlineSeen.putIfAbsent(source.key, () => <String>{});
-            final fresh = <SourceBookItem>[];
-            for (final item in list) {
-              if (seen.add(_bookKey(item))) fresh.add(item);
-            }
-            _onlineResults[source.key] = <SourceBookItem>[
-              ...?_onlineResults[source.key],
-              ...fresh,
-            ];
-            _onlinePages[source.key] = nextPage;
-            _onlineHasMore[source.key] = fresh.isNotEmpty;
-            _loadingMoreSources.remove(source.key);
-            _moreErrors.remove(source.key);
-          });
-        } catch (error) {
-          if (!mounted || generation != _generation) return;
-          setState(() {
-            _loadingMoreSources.remove(source.key);
-            _moreErrors[source.key] = _friendlyError(error);
-          });
-        }
-      }),
+    final outcomes = await runAggregateSearch(
+      sources: candidates,
+      load: (source) {
+        final nextPage = (_onlinePages[source.key] ?? 1) + 1;
+        final loader = widget.searchLoader;
+        return loader != null
+            ? loader(source, term, nextPage)
+            : service.search(source, term, page: nextPage);
+      },
     );
+    if (!mounted || generation != _generation) return;
+    setState(() {
+      for (final outcome in outcomes) {
+        final source = outcome.source;
+        _loadingMoreSources.remove(source.key);
+        if (!outcome.ok) {
+          _moreErrors[source.key] = _friendlyError(outcome.error!);
+          continue;
+        }
+        final nextPage = (_onlinePages[source.key] ?? 1) + 1;
+        final seen = _onlineSeen.putIfAbsent(source.key, () => <String>{});
+        final fresh = <SourceBookItem>[];
+        for (final item in outcome.items) {
+          if (!seen.add(_bookKey(item))) continue;
+          // 跨源去重同样适用于后续页（单源搜索不启用）。
+          if (sources.length > 1 &&
+              !_aggregateSeen.add(aggregateDedupeKey(item))) {
+            continue;
+          }
+          fresh.add(item);
+        }
+        _onlineResults[source.key] = <SourceBookItem>[
+          ...?_onlineResults[source.key],
+          ...fresh,
+        ];
+        _onlinePages[source.key] = nextPage;
+        _onlineHasMore[source.key] = fresh.isNotEmpty;
+        _moreErrors.remove(source.key);
+      }
+    });
   }
 
   Future<void> _removeHistoryTerm(BuildContext context, String term) async {
@@ -865,9 +896,11 @@ class _ShelfSearchScreenState extends State<ShelfSearchScreen> {
     final single = widget.onlySource;
     final sources = single != null
         ? <BookSource>[single]
-        : BookSourceStore.instance.searchableSources
-              .where((s) => _selectedSourceKeys.contains(s.key))
-              .toList(growable: false);
+        : sortSourcesByWeight(
+            BookSourceStore.instance.searchableSources
+                .where((s) => _selectedSourceKeys.contains(s.key))
+                .toList(growable: false),
+          );
     final shelfMatches = _searchShelf
         ? controller.allItems
               .where(

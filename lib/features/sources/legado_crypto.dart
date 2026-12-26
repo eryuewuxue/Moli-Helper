@@ -712,24 +712,53 @@ class LegadoCrypto {
 
   /// Raw byte cipher for Legado's `java.createSymmetricCrypto`.
   /// [inputHex] and the returned hex are raw bytes; [outputFormat] may be
-  /// `hex` or `base64`. Supports AES/DES with ECB/CBC and PKCS5Padding;
-  /// omitted IV defaults to all zeroes (the Java/JCE behaviour in Legado).
+  /// `hex` or `base64`. Supports AES/DES with ECB/CBC/CFB/OFB/CTR and
+  /// PKCS5Padding (PKCS7 alias) or NoPadding; CFB/OFB accept an explicit
+  /// segment size (`CFB8`, `CFB128`, ...) and default to the full block,
+  /// matching JCE. [ivHex] is the raw IV from `setIv`/the constructor's
+  /// third argument; when omitted it defaults to all zeroes (the previous
+  /// behaviour, kept for sources that never set one). A supplied IV must
+  /// be exactly one block, as JCE's `IvParameterSpec` requires; it is
+  /// ignored for ECB. Unknown modes/paddings throw instead of silently
+  /// falling back to ECB.
   static String symmetric(
     String transformation,
     String key,
     bool encrypt,
     String outputFormat,
-    String inputHex,
-  ) {
+    String inputHex, {
+    String ivHex = '',
+  }) {
     final parts = transformation
         .toUpperCase()
         .split('/')
         .map((s) => s.trim())
         .toList();
     final algorithm = parts.isEmpty ? 'AES' : parts[0];
-    final mode = parts.length > 1 ? parts[1] : 'ECB';
-    final padding = parts.length > 2 ? parts[2] : 'PKCS5PADDING';
+    final mode = parts.length > 1 && parts[1].isNotEmpty ? parts[1] : 'ECB';
+    final padding = parts.length > 2 && parts[2].isNotEmpty
+        ? parts[2]
+        : 'PKCS5PADDING';
     final blockSize = algorithm == 'DES' ? 8 : 16;
+    if (padding != 'PKCS5PADDING' &&
+        padding != 'PKCS7PADDING' &&
+        padding != 'NOPADDING') {
+      throw ArgumentError('Unsupported padding: $padding');
+    }
+    // CFB/OFB may carry a segment size in bits (CFB8, OFB64, ...).
+    final segmentMatch = RegExp(r'^(CFB|OFB)(\d*)$').firstMatch(mode);
+    final isStreamMode = segmentMatch != null || mode == 'CTR';
+    if (mode != 'ECB' && mode != 'CBC' && !isStreamMode) {
+      throw ArgumentError('Unsupported cipher mode: $mode');
+    }
+    var segmentBytes = blockSize;
+    if (segmentMatch != null && segmentMatch.group(2)!.isNotEmpty) {
+      final bits = int.parse(segmentMatch.group(2)!);
+      if (bits % 8 != 0 || bits < 8 || bits > blockSize * 8) {
+        throw ArgumentError('Unsupported $mode segment size');
+      }
+      segmentBytes = bits ~/ 8;
+    }
 
     final rawKey = utf8.encode(key);
     Uint8List keyBytes;
@@ -752,14 +781,113 @@ class LegadoCrypto {
     }
 
     final data = _hexBytes(inputHex);
-    final iv = Uint8List(blockSize);
-    final result = switch (algorithm) {
-      'DES' => _desCbc(data, keyBytes, mode, encrypt, padding, iv),
-      _ => _aesCbc(data, keyBytes, mode, encrypt, padding, iv),
-    };
+    var iv = Uint8List(blockSize);
+    if (ivHex.trim().isNotEmpty) {
+      iv = _hexBytes(ivHex);
+      if (iv.length != blockSize) {
+        throw ArgumentError(
+          'IV must be $blockSize bytes for $algorithm, got ${iv.length}',
+        );
+      }
+    }
+    final Uint8List result;
+    if (isStreamMode) {
+      result = _streamMode(
+        data,
+        (block) => algorithm == 'DES'
+            ? _desCbc(block, keyBytes, 'ECB', true, 'NOPADDING', iv)
+            : _aesCbc(block, keyBytes, 'ECB', true, 'NOPADDING', iv),
+        mode == 'CTR' ? 'CTR' : segmentMatch!.group(1)!,
+        segmentBytes,
+        iv,
+        encrypt,
+        padding,
+      );
+    } else {
+      // Block modes need whole blocks: NoPadding always, PKCS on decrypt.
+      if (data.length % blockSize != 0 &&
+          (padding == 'NOPADDING' || !encrypt)) {
+        throw ArgumentError(
+          'Invalid $algorithm/$mode input length ${data.length}',
+        );
+      }
+      if (!encrypt && padding != 'NOPADDING' && data.isEmpty) {
+        throw ArgumentError('Invalid $algorithm/$mode ciphertext length 0');
+      }
+      result = switch (algorithm) {
+        'DES' => _desCbc(data, keyBytes, mode, encrypt, padding, iv),
+        _ => _aesCbc(data, keyBytes, mode, encrypt, padding, iv),
+      };
+    }
     return outputFormat.toLowerCase() == 'base64'
         ? base64Encode(result)
         : _hex(result);
+  }
+
+  /// CFB/OFB/CTR over a single-block encryptor. These are stream-like:
+  /// a partial final segment is allowed and NoPadding is the norm, but
+  /// PKCS padding is honoured when the transformation asks for it (JCE
+  /// allows e.g. `AES/CFB/PKCS5Padding`).
+  static Uint8List _streamMode(
+    Uint8List input,
+    Uint8List Function(Uint8List block) encryptBlock,
+    String mode,
+    int segmentBytes,
+    Uint8List iv,
+    bool encrypt,
+    String padding,
+  ) {
+    final blockSize = iv.length;
+    var data = input;
+    if (encrypt && padding != 'NOPADDING') {
+      final pad = blockSize - data.length % blockSize;
+      data = Uint8List.fromList([...data, ...List<int>.filled(pad, pad)]);
+    }
+    final out = Uint8List(data.length);
+    // Feedback register (CFB/OFB) or counter block (CTR), starts at IV.
+    var register = Uint8List.fromList(iv);
+    for (var offset = 0; offset < data.length; offset += segmentBytes) {
+      final segLen = segmentBytes.clamp(0, data.length - offset);
+      final keystream = encryptBlock(Uint8List.fromList(register));
+      for (var i = 0; i < segLen; i++) {
+        out[offset + i] = data[offset + i] ^ keystream[i];
+      }
+      if (mode == 'CTR') {
+        // Big-endian increment of the whole counter block (JCE/OpenSSL).
+        for (var i = blockSize - 1; i >= 0; i--) {
+          register[i] = (register[i] + 1) & 0xff;
+          if (register[i] != 0) break;
+        }
+      } else if (offset + segLen < data.length) {
+        // Shift the register left by one segment and feed back: CFB uses
+        // the ciphertext segment, OFB the keystream segment.
+        final feedback = mode == 'CFB'
+            ? (encrypt
+                  ? out.sublist(offset, offset + segLen)
+                  : data.sublist(offset, offset + segLen))
+            : keystream.sublist(0, segLen);
+        register = Uint8List.fromList([
+          ...register.sublist(segLen),
+          ...feedback,
+        ]);
+      }
+    }
+    if (!encrypt && padding != 'NOPADDING') {
+      if (out.isEmpty) {
+        throw ArgumentError('Invalid $mode ciphertext length 0');
+      }
+      final pad = out.last;
+      if (pad < 1 || pad > blockSize || pad > out.length) {
+        throw ArgumentError('Invalid $mode padding');
+      }
+      for (var i = out.length - pad; i < out.length; i++) {
+        if (out[i] != pad) {
+          throw ArgumentError('Invalid $mode padding');
+        }
+      }
+      return Uint8List.sublistView(out, 0, out.length - pad);
+    }
+    return out;
   }
 
   /// `Signature.getInstance("SHA1WithRSA")` with a PKCS#8 private key,

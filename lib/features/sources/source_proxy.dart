@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 
+import 'manual_proxy_config.dart';
 import 'source_http.dart';
 
 /// Discovers the Android system HTTP proxy and installs it into
@@ -86,7 +87,10 @@ class SourceSystemProxy {
             '${SourceHttp.proxyDescription}${source.isEmpty ? '' : '（$source）'}';
       } else {
         SourceHttp.setProxy(null);
-        status.value = raw?['type']?.toString() == 'pac'
+        // 手动代理/强制直连时状态行显示实际生效的路由，而非系统值。
+        status.value = SourceHttp.manualProxy.mode != ManualProxyMode.system
+            ? SourceHttp.proxyDescription
+            : raw?['type']?.toString() == 'pac'
             ? '系统为 PAC 代理（书源暂不支持，按直连）'
             : '直连（无系统 HTTP 代理）';
       }

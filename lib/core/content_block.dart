@@ -1831,6 +1831,7 @@ class ContentBlock {
     Object? widthFraction = _copyUnset,
     Object? cssClear = _copyUnset,
     List<InlineSpanData>? spans,
+    String? text,
   }) {
     return _copy(
       backgroundAssetId: backgroundAssetId,
@@ -1852,6 +1853,7 @@ class ContentBlock {
       widthFraction: widthFraction,
       cssClear: cssClear,
       spans: spans,
+      text: text,
     );
   }
 
@@ -1878,10 +1880,11 @@ class ContentBlock {
     Object? widthFraction = _copyUnset,
     Object? cssClear = _copyUnset,
     List<InlineSpanData>? spans,
+    String? text,
   }) {
     return ContentBlock._(
       type: type,
-      text: text,
+      text: text ?? this.text,
       assetId: identical(assetId, _copyUnset) ? this.assetId : assetId as int?,
       level: level,
       imageRole: imageRole,

@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'dart:math';
 
 import 'package:flutter/foundation.dart';
+import 'package:path_provider/path_provider.dart';
 
 import '../../data/library_repository.dart';
 import 'book_source.dart';
@@ -49,6 +50,12 @@ class BookSourceStore extends ChangeNotifier {
       <String, Map<String, String>>{};
   String _deviceId = '';
   bool _loaded = false;
+  String? _sourceCacheDirectoryPath;
+
+  /// App-private directory for book-source `cache.putFile` entries
+  /// (`<documents>/moli_source_cache`), resolved during [reload];
+  /// null until then (file cache falls back to the disk envelope).
+  String? get sourceCacheDirectoryPath => _sourceCacheDirectoryPath;
 
   List<BookSource> get all => List.unmodifiable(_sources);
   List<BookSource> get enabledSources =>
@@ -71,6 +78,14 @@ class BookSourceStore extends ChangeNotifier {
   Future<void> reload() async {
     final repo = _repository;
     if (repo == null) return;
+    if (_sourceCacheDirectoryPath == null) {
+      try {
+        final documents = await getApplicationDocumentsDirectory();
+        _sourceCacheDirectoryPath = '${documents.path}/moli_source_cache';
+      } catch (_) {
+        // No path_provider (tests): file cache uses its fallback.
+      }
+    }
     final raw = await repo.getSetting(sourcesKey);
     final list = <BookSource>[];
     if (raw != null && raw.trim().isNotEmpty) {
@@ -264,6 +279,14 @@ class BookSourceStore extends ChangeNotifier {
     final idx = _sources.indexWhere((s) => s.key == source.key);
     if (idx < 0) return;
     _sources[idx] = _sources[idx].copyWith({'enabled': enabled});
+    await _persist();
+  }
+
+  /// 聚合搜索权重（Legado `weight`，越大越靠前，批次5）。
+  Future<void> setWeight(BookSource source, int weight) async {
+    final idx = _sources.indexWhere((s) => s.key == source.key);
+    if (idx < 0) return;
+    _sources[idx] = _sources[idx].copyWith({'weight': weight});
     await _persist();
   }
 

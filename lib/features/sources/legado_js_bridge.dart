@@ -1,6 +1,8 @@
 import 'dart:async';
 import 'dart:convert';
 
+import 'legado_url_spec.dart'
+    show legadoOptionBool, legadoOptionDelayMs, legadoOptionRetry;
 import 'source_http.dart';
 
 /// Synchronous-bridge plumbing for `java.ajax` & friends.
@@ -38,6 +40,12 @@ class JsAjaxRequest {
     this.kind = 'ajax',
     this.timeoutMs,
     this.responseType,
+    this.webView = false,
+    this.webJs,
+    this.webViewDelayMs,
+    this.retry = 0,
+    this.proxy,
+    this.js,
   });
 
   final String url;
@@ -58,6 +66,26 @@ class JsAjaxRequest {
 
   bool get returnsHex => responseType != null;
 
+  /// Legado URL option `webView`: fetch through the built-in WebView
+  /// and take the rendered source (after [webJs]) as the body.
+  final bool webView;
+  final String? webJs;
+  final int? webViewDelayMs;
+
+  /// Legado URL option `retry`: extra attempts on transport failure
+  /// or 502/503/504 (clamped at parse time).
+  final int retry;
+
+  /// Legado URL option `proxy`: raw source-specified proxy text,
+  /// validated by `parseSourceProxy` at fetch time.
+  final String? proxy;
+
+  /// Legado URL option `js`: pre-request script; `result` is bound to
+  /// [url], a returned string replaces it, a returned object
+  /// overrides request options. Cleared once applied so replays and
+  /// retries never re-run it for the same fetch.
+  final String? js;
+
   /// `ajax`/`connect`/`post`/`head`/`refetch` — part of the cache
   /// identity so a loginCheckJs re-request never collides with the
   /// original page fetch of the same URL.
@@ -73,21 +101,50 @@ class JsAjaxRequest {
       charset ?? '',
       responseType ?? '\u0001none',
       timeoutMs ?? 0,
+      webView,
+      webJs ?? '',
+      webViewDelayMs ?? 0,
+      retry,
+      proxy ?? '',
+      js ?? '',
       for (final k in headerKeys) <String>[k.toLowerCase(), headers[k]!],
     ]);
   }
 
-  JsAjaxRequest copyWith({String? kind, Map<String, String>? headers}) =>
-      JsAjaxRequest(
-        url: url,
-        method: method,
-        body: body,
-        headers: headers ?? this.headers,
-        charset: charset,
-        kind: kind ?? this.kind,
-        timeoutMs: timeoutMs,
-        responseType: responseType,
-      );
+  JsAjaxRequest copyWith({
+    String? url,
+    String? method,
+    String? body,
+    bool clearBody = false,
+    Map<String, String>? headers,
+    String? charset,
+    String? kind,
+    int? timeoutMs,
+    String? responseType,
+    bool? webView,
+    String? webJs,
+    int? webViewDelayMs,
+    int? retry,
+    String? proxy,
+    bool clearProxy = false,
+    String? js,
+    bool clearJs = false,
+  }) => JsAjaxRequest(
+    url: url ?? this.url,
+    method: method ?? this.method,
+    body: clearBody ? null : (body ?? this.body),
+    headers: headers ?? this.headers,
+    charset: charset ?? this.charset,
+    kind: kind ?? this.kind,
+    timeoutMs: timeoutMs ?? this.timeoutMs,
+    responseType: responseType ?? this.responseType,
+    webView: webView ?? this.webView,
+    webJs: webJs ?? this.webJs,
+    webViewDelayMs: webViewDelayMs ?? this.webViewDelayMs,
+    retry: retry ?? this.retry,
+    proxy: clearProxy ? null : (proxy ?? this.proxy),
+    js: clearJs ? null : (js ?? this.js),
+  );
 
   @override
   String toString() => 'JsAjaxRequest($kind $method $url)';
@@ -389,6 +446,236 @@ class JsBrowserCache {
   }
 }
 
+/// One `java.webView` / `java.webViewGetSource` call from source JS,
+/// or one page fetch carrying the Legado `webView` URL option. The
+/// page is loaded in the built-in WebView (http/https only, no app
+/// JS bridge, bounded time) and the rendered source — or the [js]
+/// result inside the page — becomes the body. Cookies are synced
+/// with the source cookie jar in both directions by the handler.
+class JsWebViewRequest {
+  const JsWebViewRequest({
+    this.html,
+    this.url = '',
+    this.js,
+    this.sourceRegex,
+    this.overrideUrlRegex,
+    this.delayMs,
+    this.headers = const <String, String>{},
+    this.useCookieJar = true,
+    this.timeoutMs,
+    this.title = '',
+  });
+
+  /// Inline HTML to render instead of fetching [url] (Legado's
+  /// `java.webView(html, url, js)` first argument); [url] then acts
+  /// as the base URL. Null/empty loads [url] over the network.
+  final String? html;
+  final String url;
+
+  /// Script evaluated in the loaded page; a non-empty result
+  /// replaces the page source as the body.
+  final String? js;
+
+  /// `webViewGetSource` sourceRegex: keep waiting (until timeout)
+  /// until the page source matches.
+  final String? sourceRegex;
+
+  /// `webViewGetSource` overrideUrlRegex: a navigation URL matching
+  /// this completes the load with that URL as the body.
+  final String? overrideUrlRegex;
+
+  /// Extra wait after page load before taking the source.
+  final int? delayMs;
+  final Map<String, String> headers;
+  final bool useCookieJar;
+
+  /// Overall load budget; the handler clamps it to a hard cap.
+  final int? timeoutMs;
+
+  /// Source name shown on the loading capsule.
+  final String title;
+
+  String get cacheKey => jsonEncode(<dynamic>[
+    'webview',
+    html ?? '',
+    url,
+    js ?? '',
+    sourceRegex ?? '',
+    overrideUrlRegex ?? '',
+    delayMs ?? 0,
+    timeoutMs ?? 0,
+  ]);
+
+  @override
+  String toString() => 'JsWebViewRequest($url)';
+}
+
+/// Control-flow signal: JS needs a WebView page loaded before the
+/// operation can continue. Thrown only on the Dart side.
+class NeedJsWebView implements Exception {
+  NeedJsWebView(this.request);
+  final JsWebViewRequest request;
+  @override
+  String toString() => 'NeedJsWebView($request)';
+}
+
+class JsWebViewResult {
+  const JsWebViewResult({
+    required this.url,
+    required this.body,
+    this.statusCode = 200,
+    this.elapsedMilliseconds = 0,
+  });
+
+  final String url;
+  final String body;
+  final int statusCode;
+  final int elapsedMilliseconds;
+
+  JsAjaxResponse toAjaxResponse() => JsAjaxResponse(
+    url: url,
+    statusCode: statusCode,
+    body: body,
+    reasonPhrase: statusCode == 200 ? 'OK' : '',
+    elapsedMilliseconds: elapsedMilliseconds,
+  );
+
+  Map<String, dynamic> toJson() => <String, dynamic>{
+    'url': url,
+    'body': body,
+    'code': statusCode,
+    'statusCode': statusCode,
+    'message': statusCode == 200 ? 'OK' : '',
+    'headers': const <String, String>{},
+    'headerValues': const <String, List<String>>{},
+    'callTime': elapsedMilliseconds,
+  };
+}
+
+/// WebView load failure with a user-facing message. [retryable]
+/// feeds the Legado `retry` option: timeouts and main-frame load
+/// errors may succeed on another attempt; user cancel, blocked
+/// targets and oversized pages will not.
+class JsWebViewException implements Exception {
+  JsWebViewException(this.message, {this.retryable = true});
+  final String message;
+  final bool retryable;
+  @override
+  String toString() => message;
+}
+
+/// Loads one WebView page; throws [JsWebViewException] on
+/// failure/timeout/cancel. Implemented by the app overlay loader
+/// (source_webview.dart) or injected by tests.
+typedef JsWebViewHandler = Future<JsWebViewResult> Function(
+  JsWebViewRequest request,
+);
+
+/// WebView results for one operation, occurrence-keyed like
+/// [JsBrowserCache] so replays reuse the loaded page.
+class JsWebViewCache {
+  final Map<String, String> _results = <String, String>{};
+  final Map<String, String> _errors = <String, String>{};
+  final Map<String, int> _occurrences = <String, int>{};
+
+  void clear() {
+    _results.clear();
+    _errors.clear();
+    _occurrences.clear();
+  }
+
+  void beginRun() => _occurrences.clear();
+
+  String _nextKey(JsWebViewRequest request) {
+    final base = request.cacheKey;
+    final occ = _occurrences[base] ?? 0;
+    _occurrences[base] = occ + 1;
+    return '$base#$occ';
+  }
+
+  String lookup(JsWebViewRequest request) {
+    final key = _nextKey(request);
+    final error = _errors[key];
+    if (error != null) throw JsAjaxFetchException(error);
+    final result = _results[key];
+    if (result == null) throw NeedJsWebView(request);
+    return result;
+  }
+
+  void store(JsWebViewRequest request, JsWebViewResult result) {
+    final base = request.cacheKey;
+    final occ = (_occurrences[base] ?? 1) - 1;
+    _results['$base#${occ < 0 ? 0 : occ}'] = jsonEncode(result.toJson());
+  }
+
+  void storeError(JsWebViewRequest request, String message) {
+    final base = request.cacheKey;
+    final occ = (_occurrences[base] ?? 1) - 1;
+    _errors['$base#${occ < 0 ? 0 : occ}'] = message;
+  }
+}
+
+/// Runs [attempt] with the Legado `retry` policy: up to [retry]
+/// extra attempts when the attempt throws a retryable error or
+/// returns a retryable result (502/503/504). [isRetryableError] /
+/// [isRetryableResult] decide; replay control-flow signals
+/// ([NeedJsAjax] and friends) must never be retried — the default
+/// error predicate only retries [SourceHttpException]s flagged
+/// retryable. Backoff doubles from [baseDelay], capped at 2 s, and
+/// [deadline] stops further attempts. The last error/result wins.
+Future<T> runWithSourceRetry<T>(
+  Future<T> Function(int attempt) attempt, {
+  required int retry,
+  bool Function(Object error)? isRetryableError,
+  bool Function(T result)? isRetryableResult,
+  Duration baseDelay = const Duration(milliseconds: 400),
+  DateTime? deadline,
+  Future<void> Function(Duration delay)? sleep,
+}) async {
+  final retryError =
+      isRetryableError ??
+      (Object e) =>
+          (e is SourceHttpException && e.retryable) ||
+          (e is JsWebViewException && e.retryable);
+  var attemptIndex = 0;
+  while (true) {
+    T result;
+    try {
+      result = await attempt(attemptIndex);
+    } catch (e) {
+      if (attemptIndex >= retry || !retryError(e)) rethrow;
+      attemptIndex++;
+      if (!await _retryPause(attemptIndex, baseDelay, deadline, sleep)) {
+        rethrow;
+      }
+      continue;
+    }
+    if (attemptIndex >= retry || !(isRetryableResult?.call(result) ?? false)) {
+      return result;
+    }
+    attemptIndex++;
+    if (!await _retryPause(attemptIndex, baseDelay, deadline, sleep)) {
+      return result;
+    }
+  }
+}
+
+Future<bool> _retryPause(
+  int attemptIndex,
+  Duration baseDelay,
+  DateTime? deadline,
+  Future<void> Function(Duration delay)? sleep,
+) async {
+  var delay = baseDelay * (1 << (attemptIndex - 1));
+  const cap = Duration(seconds: 2);
+  if (delay > cap) delay = cap;
+  if (deadline != null && DateTime.now().add(delay).isAfter(deadline)) {
+    return false;
+  }
+  await (sleep?.call(delay) ?? Future<void>.delayed(delay));
+  return deadline == null || DateTime.now().isBefore(deadline);
+}
+
 /// Captcha answers for one operation, occurrence-keyed like
 /// [JsAjaxCache] so replays reproduce the same sequence and a
 /// rule asking twice (fresh image each time) prompts twice.
@@ -452,6 +739,8 @@ Future<T> runWithAjaxReplay<T>(
   JsVerificationHandler? verificationHandler,
   JsBrowserCache? browserCache,
   JsBrowserHandler? browserHandler,
+  JsWebViewCache? webViewCache,
+  JsWebViewHandler? webViewHandler,
 }) async {
   var fetches = 0;
   var effectiveDeadline = deadline;
@@ -460,6 +749,7 @@ Future<T> runWithAjaxReplay<T>(
     cache.beginRun();
     verificationCache?.beginRun();
     browserCache?.beginRun();
+    webViewCache?.beginRun();
     try {
       return await action();
     } on NeedJsBrowser catch (need) {
@@ -490,6 +780,28 @@ Future<T> runWithAjaxReplay<T>(
         bCache.storeError(need.request, '未能打开内置浏览器页面');
       } else {
         bCache.store(need.request, result);
+      }
+    } on NeedJsWebView catch (need) {
+      // java.webView / webViewGetSource: load the page in the
+      // built-in WebView, then replay with the source cached. The
+      // load counts against the operation deadline (handler caps
+      // its own timeout), unlike captcha/browser user think-time.
+      final wCache = webViewCache;
+      final handler = webViewHandler;
+      if (wCache == null || handler == null) {
+        throw StateError('当前环境无法使用内置浏览器加载书源页面');
+      }
+      fetches++;
+      if (fetches > maxFetches ||
+          (effectiveDeadline != null &&
+              DateTime.now().isAfter(effectiveDeadline))) {
+        throw StateError(limitMessage?.call() ?? '书源 JS 请求次数过多或操作超时');
+      }
+      try {
+        final result = await handler(need.request);
+        wCache.store(need.request, result);
+      } catch (e) {
+        wCache.storeError(need.request, _fetchErrorMessage(e));
       }
     } on NeedJsVerification catch (need) {
       // Captcha prompt: user think-time must not eat the
@@ -610,6 +922,27 @@ Future<T> runWithAjaxReplay<T>(
             bCache.store(inner.request, result);
           }
           bCache.beginRun();
+          fetches--;
+        } on NeedJsWebView catch (inner) {
+          // loginCheckJs loaded a page via java.webView; do it now,
+          // then retry the outer fetch with the result cached.
+          final wCache = webViewCache;
+          final handler = webViewHandler;
+          if (wCache == null || handler == null) {
+            cache.storeError(
+              current.request,
+              '当前环境无法使用内置浏览器加载书源页面',
+              slot: current.slot,
+            );
+            break;
+          }
+          try {
+            final result = await handler(inner.request);
+            wCache.store(inner.request, result);
+          } catch (e) {
+            wCache.storeError(inner.request, _fetchErrorMessage(e));
+          }
+          wCache.beginRun();
           fetches--;
         } on NeedJsAjax catch (inner) {
           // The fetch itself ran JS (loginCheckJs) that needs
@@ -855,6 +1188,13 @@ JsAjaxRequest parseJsAjaxRequest({
   final queryReady = method == 'POST'
       ? url
       : SourceHttp.encodeUrlQuery(url, charset);
+  String? optionText(String name) {
+    final value = options[name];
+    if (value == null) return null;
+    final text = value.toString().trim();
+    return text.isEmpty ? null : text;
+  }
+
   return JsAjaxRequest(
     url: resolveUrl(queryReady),
     method: method,
@@ -864,6 +1204,12 @@ JsAjaxRequest parseJsAjaxRequest({
     kind: kind,
     timeoutMs: timeoutMs,
     responseType: responseType,
+    webView: legadoOptionBool(options['webview']),
+    webJs: optionText('webjs'),
+    webViewDelayMs: legadoOptionDelayMs(options['webviewdelaytime']),
+    retry: legadoOptionRetry(options['retry']),
+    proxy: optionText('proxy'),
+    js: optionText('js'),
   );
 }
 
@@ -875,6 +1221,7 @@ JsAjaxRequest parseJsAjaxRequest({
 const String jsAjaxPendingMarker = '\u0001MOLI_AJAX_PENDING\u0001';
 const String jsAjaxErrorMarker = '\u0001MOLI_AJAX_ERROR\u0001';
 const String jsBrowserPendingMarker = '\u0001MOLI_BROWSER_PENDING\u0001';
+const String jsWebViewPendingMarker = '\u0001MOLI_WEBVIEW_PENDING\u0001';
 
 /// Maps a loginCheckJs return value to a replacement response, or
 /// null to keep the original. Legado expects a StrResponse-like

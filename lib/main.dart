@@ -12,6 +12,8 @@ import 'features/library/library_controller.dart';
 import 'features/library/search_history.dart';
 import 'features/onboarding/welcome_flow.dart';
 import 'import/import_service.dart';
+import 'features/sources/manual_proxy.dart';
+import 'features/sources/replace_rule.dart';
 import 'features/sources/source_service.dart';
 import 'features/sources/source_proxy.dart';
 import 'features/sources/source_store.dart';
@@ -61,6 +63,14 @@ Future<void> main() async {
   await MoliColorStore.instance.load(repository);
   await SearchHistoryStore.instance.load(repository);
   await BookSourceStore.instance.bind(repository);
+  await ReplaceRuleStore.instance.bind(
+    read: repository.getSetting,
+    write: repository.setSetting,
+  );
+  await ManualProxyStore.instance.bind(
+    read: repository.getSetting,
+    write: repository.setSetting,
+  );
   SourceService.instanceFor(repository);
   repository.onlineChapterLoader = SourceService.instanceFor(repository)
       .loadChapter;

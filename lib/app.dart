@@ -8,7 +8,10 @@ import 'core/app_theme.dart';
 import 'features/library/library_controller.dart';
 import 'features/library/library_screen.dart';
 import 'features/onboarding/welcome_flow.dart';
+import 'features/sources/legado_import_link.dart';
 import 'features/sources/source_verification.dart';
+import 'widgets/moli_dialog.dart';
+import 'widgets/moli_snackbar.dart';
 
 /// Platform-native scroll feel (1.0.3): Android/Windows get clamping
 /// physics with the system stretch overscroll, iOS/macOS keep the
@@ -101,10 +104,78 @@ class MoliApp extends StatefulWidget {
 }
 
 class _MoliAppState extends State<MoliApp> {
+  static const MethodChannel _deepLinkChannel = MethodChannel(
+    'com.moli.reader/deep_link',
+  );
+  bool _deepLinkBusy = false;
+
   @override
   void initState() {
     super.initState();
     _loadAppearance();
+    _deepLinkChannel.setMethodCallHandler((call) async {
+      if (call.method == 'link') {
+        await _handleDeepLink('${call.arguments ?? ''}');
+      }
+      return null;
+    });
+    WidgetsBinding.instance.addPostFrameCallback((_) async {
+      try {
+        final pending = await _deepLinkChannel.invokeMethod<String>(
+          'takePending',
+        );
+        if (pending != null && pending.isNotEmpty) {
+          await _handleDeepLink(pending);
+        }
+      } catch (_) {
+        // No native side (tests/embedding): deep links are inert.
+      }
+    });
+  }
+
+  /// legado://import/… deep link: confirm first (the payload is
+  /// executable source JS from an arbitrary URL), then import.
+  Future<void> _handleDeepLink(String raw) async {
+    if (_deepLinkBusy) return;
+    final link = parseLegadoImportLink(raw);
+    if (link == null) return;
+    _deepLinkBusy = true;
+    try {
+      // Wait for the navigator (cold start / welcome flow).
+      BuildContext? context;
+      for (var attempt = 0; attempt < 50; attempt++) {
+        context = moliNavigatorKey.currentContext;
+        if (context != null && context.mounted) break;
+        await Future<void>.delayed(const Duration(milliseconds: 100));
+      }
+      if (context == null || !context.mounted) return;
+      if (!link.isSupported) {
+        showMoliSnackBar(context, '暂不支持导入「${link.rawType}」类型');
+        return;
+      }
+      final confirmed = await showMoliConfirmDialog(
+        context,
+        title: '导入${link.typeLabel}？',
+        content:
+            '将从以下链接下载并导入${link.typeLabel}：\n${link.srcUrl}\n\n'
+            '书源包含可执行脚本，只导入你信任的来源。',
+        cancelLabel: '取消',
+        confirmLabel: '导入',
+      );
+      if (!confirmed || !context.mounted) return;
+      try {
+        final summary = await executeLegadoImport(link);
+        if (context.mounted) showMoliSnackBar(context, summary);
+      } on FormatException catch (e) {
+        if (context.mounted) showMoliSnackBar(context, e.message);
+      } catch (_) {
+        if (context.mounted) {
+          showMoliSnackBar(context, '导入失败，请确认链接有效后重试');
+        }
+      }
+    } finally {
+      _deepLinkBusy = false;
+    }
   }
 
   /// 外观三档（1.0.9）: restore the persisted choice from

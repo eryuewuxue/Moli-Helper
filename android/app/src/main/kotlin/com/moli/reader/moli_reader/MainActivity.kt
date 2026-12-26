@@ -89,6 +89,7 @@ class MainActivity : FlutterActivity() {
     private val io = Executors.newSingleThreadExecutor()
 
     private var incomingChannel: MethodChannel? = null
+    private var deepLinkChannel: MethodChannel? = null
     private var saveChannel: MethodChannel? = null
 
     // Reader channel (1.0.9): volume-key page turns + keep screen
@@ -480,6 +481,20 @@ class MainActivity : FlutterActivity() {
             flutterEngine.dartExecutor.binaryMessenger,
             "com.moli.reader/incoming_save"
         )
+        // legado://import/… deep links: persisted until Dart takes
+        // them (cold start / welcome flow), pushed live when warm.
+        // Dart confirms with the user before any download.
+        deepLinkChannel = MethodChannel(
+            flutterEngine.dartExecutor.binaryMessenger,
+            "com.moli.reader/deep_link"
+        ).also { channel ->
+            channel.setMethodCallHandler { call, result ->
+                when (call.method) {
+                    "takePending" -> result.success(takePendingDeepLink())
+                    else -> result.notImplemented()
+                }
+            }
+        }
         handleIncomingIntent(intent)
         // Offline dictionary: hand the selected word to the system
         // dictionary app via ACTION_DEFINE. Returns false when no app
@@ -585,6 +600,36 @@ class MainActivity : FlutterActivity() {
                         } catch (error: Exception) {
                             Log.w(TAG, "webview getCookies failed", error)
                             result.success(null)
+                        }
+                    }
+                }
+                "setCookies" -> {
+                    // Jar -> WebView direction: book-source cookies
+                    // (login session) must apply inside the WebView
+                    // channel. Only http(s) URLs, name=value pairs.
+                    val url = call.argument<String>("url")?.trim().orEmpty()
+                    val cookies =
+                        call.argument<String>("cookies")?.trim().orEmpty()
+                    if (url.isEmpty() || cookies.isEmpty() ||
+                        !(url.startsWith("http://") ||
+                            url.startsWith("https://"))
+                    ) {
+                        result.success(false)
+                    } else {
+                        try {
+                            val manager = CookieManager.getInstance()
+                            manager.setAcceptCookie(true)
+                            for (pair in cookies.split(";")) {
+                                val trimmed = pair.trim()
+                                if (trimmed.contains("=")) {
+                                    manager.setCookie(url, "$trimmed; Path=/")
+                                }
+                            }
+                            manager.flush()
+                            result.success(true)
+                        } catch (error: Exception) {
+                            Log.w(TAG, "webview setCookies failed", error)
+                            result.success(false)
                         }
                     }
                 }
@@ -1732,6 +1777,35 @@ class MainActivity : FlutterActivity() {
         handleIncomingIntent(intent)
     }
 
+    private fun pendingDeepLinkFile(): File =
+        File(filesDir, "pending_deep_link.txt")
+
+    private fun takePendingDeepLink(): String? {
+        val file = pendingDeepLinkFile()
+        if (!file.exists()) return null
+        val link = file.readText().trim()
+        file.delete()
+        return link.ifEmpty { null }
+    }
+
+    private fun deliverDeepLink(link: String) {
+        pendingDeepLinkFile().writeText(link)
+        runOnUiThread {
+            val channel = deepLinkChannel ?: return@runOnUiThread
+            val pending = takePendingDeepLink() ?: return@runOnUiThread
+            channel.invokeMethod("link", pending, object : MethodChannel.Result {
+                override fun success(result: Any?) {}
+                override fun error(code: String, message: String?, details: Any?) {
+                    // Dart not listening yet: keep for takePending.
+                    pendingDeepLinkFile().writeText(pending)
+                }
+                override fun notImplemented() {
+                    pendingDeepLinkFile().writeText(pending)
+                }
+            })
+        }
+    }
+
     private fun pendingFile(): File = File(filesDir, "incoming_pending.tsv")
 
     // Pending entries: path \t name \t size \t uri \t persistable \t
@@ -2187,6 +2261,17 @@ class MainActivity : FlutterActivity() {
                     clip.getItemAt(index).uri?.let { uris.add(it) }
                 }
             }
+        }
+        // Legado import deep link: hand the raw URI to Dart and
+        // consume the intent; never treated as a book file.
+        val deepLink = uris.firstOrNull {
+            it.scheme == "legado" || it.scheme == "yuedu"
+        }
+        if (deepLink != null) {
+            intent.action = Intent.ACTION_MAIN
+            intent.data = null
+            deliverDeepLink(deepLink.toString())
+            return
         }
         if (uris.isEmpty()) return
         // Consume the intent so a configuration change / relaunch does

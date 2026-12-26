@@ -1,5 +1,18 @@
 import 'dart:convert';
 
+import 'source_rate_limit.dart';
+
+/// One Sigma/Legado `customButton` entry: a button shown on the book
+/// detail page. [action] is optional JS; without it the tap is
+/// delivered to the source's `eventListener` as `clickCustomButton`
+/// (long-press as `longClickCustomButton`).
+class SourceCustomButton {
+  const SourceCustomButton({required this.title, this.action = ''});
+
+  final String title;
+  final String action;
+}
+
 /// A Legado (阅读) book source definition.
 ///
 /// We keep the original JSON map intact (so round-tripping an import/export
@@ -45,6 +58,81 @@ class BookSource {
   }
 
   bool get hasSearch => searchUrl.isNotEmpty;
+
+  /// Legado `weight`: aggregate-search priority, larger first.
+  /// Missing/malformed values are 0 (Legado's int default).
+  int get weight {
+    final value = raw['weight'];
+    if (value is num) return value.toInt();
+    return int.tryParse((value ?? '').toString().trim()) ?? 0;
+  }
+
+  /// Legado `concurrentRate` raw text (`"1000"` or `"20/60000"`),
+  /// kept verbatim; [rateLimit] is the parsed form.
+  String get concurrentRate => (raw['concurrentRate'] ?? '').toString().trim();
+
+  /// Parsed request throttle, or null when unset/malformed.
+  ConcurrentRate? get rateLimit => ConcurrentRate.parse(raw['concurrentRate']);
+
+  /// Sigma `eventListener` （回调操作）: JS run on book events
+  /// (clickCustomButton / addBookShelf / startRead / …) with
+  /// `event`, `book`, `chapter`, `isLongClick` bindings. Either a
+  /// `function eventListener(event) {...}` definition or bare
+  /// statements reading those bindings.
+  String get eventListener => (raw['eventListener'] ?? '').toString().trim();
+
+  bool get hasEventListener => eventListener.isNotEmpty;
+
+  /// Sigma `customButton`: detail-page button(s). Tolerated shapes:
+  /// a plain label string, a JSON string, or a raw list whose items
+  /// are label strings or `{title|name|text, action}` maps.
+  List<SourceCustomButton> get customButtons {
+    final value = raw['customButton'];
+    if (value == null) return const <SourceCustomButton>[];
+    dynamic decoded = value;
+    if (value is String) {
+      final text = value.trim();
+      if (text.isEmpty) return const <SourceCustomButton>[];
+      if (text.startsWith('[') || text.startsWith('{')) {
+        try {
+          decoded = jsonDecode(text);
+        } catch (_) {
+          return <SourceCustomButton>[SourceCustomButton(title: text)];
+        }
+      } else {
+        return <SourceCustomButton>[SourceCustomButton(title: text)];
+      }
+    }
+    final items = decoded is List ? decoded : <dynamic>[decoded];
+    final out = <SourceCustomButton>[];
+    for (final item in items) {
+      if (item is String) {
+        final title = item.trim();
+        if (title.isNotEmpty) out.add(SourceCustomButton(title: title));
+      } else if (item is Map) {
+        final title = (item['title'] ?? item['name'] ?? item['text'] ?? '')
+            .toString()
+            .trim();
+        if (title.isEmpty) continue;
+        out.add(
+          SourceCustomButton(
+            title: title,
+            action: (item['action'] ?? '').toString().trim(),
+          ),
+        );
+      }
+      if (out.length >= 8) break;
+    }
+    return out;
+  }
+
+  /// Cover-image decode JS. Sigma puts it in `ruleBookInfo`; some
+  /// exports carry it top-level. Either location is honoured.
+  String get coverDecodeJs {
+    final inRule = rule('bookInfo', 'coverDecodeJs').trim();
+    if (inRule.isNotEmpty) return inRule;
+    return (raw['coverDecodeJs'] ?? '').toString().trim();
+  }
 
   String get searchUrl => _s('searchUrl');
   String get exploreUrl => _s('exploreUrl');

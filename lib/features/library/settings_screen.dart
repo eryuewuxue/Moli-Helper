@@ -16,6 +16,8 @@ import '../../widgets/moli_page_route.dart';
 import '../browser/moli_browser_screen.dart';
 import '../sources/source_entry.dart';
 import '../sources/source_http.dart';
+import '../sources/manual_proxy_screen.dart';
+import '../sources/replace_rule_screen.dart';
 import '../sources/source_manage_screen.dart';
 import '../sources/source_proxy.dart';
 
@@ -320,6 +322,30 @@ class _SettingsScreenState extends State<SettingsScreen> {
                           title: '代理状态',
                           subtitle: proxyStatus,
                           onTap: () => _showProxyDiagnostics(context),
+                        ),
+                      ),
+                      MoliActionRow(
+                        key: const ValueKey('settings-manual-proxy'),
+                        showChevron: true,
+                        icon: Icons.vpn_key_outlined,
+                        title: '手动代理',
+                        subtitle: 'HTTP / SOCKS5，覆盖系统代理',
+                        onTap: () => Navigator.of(context).push(
+                          MoliPageRoute<void>(
+                            builder: (_) => const ManualProxyScreen(),
+                          ),
+                        ),
+                      ),
+                      MoliActionRow(
+                        key: const ValueKey('settings-replace-rules'),
+                        showChevron: true,
+                        icon: Icons.cleaning_services_outlined,
+                        title: '替换净化',
+                        subtitle: '去广告、水印与错别字（全局 / 按书）',
+                        onTap: () => Navigator.of(context).push(
+                          MoliPageRoute<void>(
+                            builder: (_) => const ReplaceRuleScreen(),
+                          ),
                         ),
                       ),
                       MoliActionRow(

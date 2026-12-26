@@ -13,6 +13,7 @@ import '../../widgets/moli_snackbar.dart';
 import '../library/shelf_search_screen.dart';
 import 'book_source.dart';
 import 'source_entry.dart';
+import 'source_check_screen.dart';
 import 'source_login_sheet.dart';
 import 'source_store.dart';
 
@@ -117,6 +118,52 @@ class BookSourceManageScreen extends StatelessWidget {
     return true;
   }
 
+  Future<void> _editWeight(BuildContext context, BookSource source) async {
+    final controller = TextEditingController(text: '${source.weight}');
+    final value = await showMoliDialog<int>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: const Text('聚合搜索权重'),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(
+              '「${source.bookSourceName}」在聚合搜索中的优先级，越大越靠前；'
+              '同名同作者的书只保留权重最高书源的结果。0 为默认。',
+            ),
+            const SizedBox(height: 14),
+            TextField(
+              key: const ValueKey('source-weight-input'),
+              controller: controller,
+              keyboardType: const TextInputType.numberWithOptions(signed: true),
+              decoration: const InputDecoration(labelText: '权重'),
+            ),
+          ],
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(dialogContext).pop(),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            key: const ValueKey('source-weight-save'),
+            onPressed: () =>
+                Navigator.of(dialogContext)
+                    .pop(int.tryParse(controller.text.trim()) ?? 0),
+            child: const Text('保存'),
+          ),
+        ],
+      ),
+    );
+    controller.dispose();
+    if (value == null) return;
+    await BookSourceStore.instance.setWeight(source, value);
+    if (context.mounted) {
+      showMoliSnackBar(context, '「${source.bookSourceName}」权重已设为 $value');
+    }
+  }
+
   Future<void> _handleAction(
     BuildContext context,
     BookSource source,
@@ -151,6 +198,15 @@ class BookSourceManageScreen extends StatelessWidget {
             builder: (_) => ShelfSearchScreen(onlySource: source),
           ),
         );
+      case 'check':
+        if (!context.mounted) return;
+        await Navigator.of(context).push(
+          MoliPageRoute<void>(
+            builder: (_) => SourceCheckScreen(source: source),
+          ),
+        );
+      case 'weight':
+        await _editWeight(context, source);
       case 'login':
         if (!context.mounted) return;
         await showSourceLoginSheet(context, source);
@@ -318,6 +374,8 @@ class BookSourceManageScreen extends StatelessWidget {
                                                 _tag(context, '搜索'),
                                               if (s.enabledExplore)
                                                 _tag(context, '发现'),
+                                              if (s.weight != 0)
+                                                _tag(context, '权重 ${s.weight}'),
                                               if (!s.enabled)
                                                 _tag(context, '已停用'),
                                             ],
@@ -391,6 +449,26 @@ class BookSourceManageScreen extends StatelessWidget {
                                           child: _menuRow(
                                             Icons.travel_explore_rounded,
                                             '单源搜索',
+                                          ),
+                                        ),
+                                        PopupMenuItem<String>(
+                                          key: ValueKey(
+                                            'source-action-check-${s.key}',
+                                          ),
+                                          value: 'check',
+                                          child: _menuRow(
+                                            Icons.fact_check_outlined,
+                                            '校验与调试',
+                                          ),
+                                        ),
+                                        PopupMenuItem<String>(
+                                          key: ValueKey(
+                                            'source-action-weight-${s.key}',
+                                          ),
+                                          value: 'weight',
+                                          child: _menuRow(
+                                            Icons.scale_outlined,
+                                            '聚合权重（${s.weight}）',
                                           ),
                                         ),
                                         PopupMenuItem<String>(

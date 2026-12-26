@@ -538,8 +538,39 @@ java.security.spec.PKCS8EncodedKeySpec = __moliPkcs8EncodedKeySpec;
 java.io.ByteArrayOutputStream = __moliByteArrayOutputStream;
 java.util.Arrays = __moliArrays;
 java.util.Base64 = __moliBase64;
-java.log = function () { try { console.log.apply(console, arguments); } catch (e) {} };
-java.getString = function (path) { return __moliJsonPath(globalThis.result, String(path)); };
+// java.log / console.* sink for the in-app debug log (批次5): buffered
+// in JS and drained by Dart after each successful eval. Replay runs
+// (pending ajax) re-execute snippets, so draining only on success
+// keeps each line once. Capped so a chatty source cannot grow it.
+globalThis.__moliDebugLogs = globalThis.__moliDebugLogs || [];
+function __moliDebugPush(args) {
+  try {
+    var parts = [];
+    for (var i = 0; i < args.length; i++) {
+      var v = args[i];
+      if (v === null || v === undefined) parts.push(String(v));
+      else if (typeof v === 'object') {
+        try { parts.push(JSON.stringify(v)); } catch (e) { parts.push(String(v)); }
+      } else parts.push(String(v));
+    }
+    var line = parts.join(' ');
+    if (line.length > 2000) line = line.slice(0, 2000) + '…';
+    if (globalThis.__moliDebugLogs.length < 200) globalThis.__moliDebugLogs.push(line);
+  } catch (e) {}
+}
+java.log = function () { __moliDebugPush(arguments); };
+try {
+  var __moliOrigConsole = (typeof console !== 'undefined') ? console : null;
+  globalThis.console = {
+    log: function () { __moliDebugPush(arguments); },
+    info: function () { __moliDebugPush(arguments); },
+    warn: function () { __moliDebugPush(arguments); },
+    error: function () { __moliDebugPush(arguments); },
+    debug: function () { __moliDebugPush(arguments); }
+  };
+} catch (e) {}
+// java.getString & friends are defined with the full rule bridge below;
+// __moliJsonPath remains the no-host fallback for plain JSONPath rules.
 java.refreshExplore = function () {
   globalThis.__moliRefreshExplore = true;
   try { if (typeof java.reLoginView === 'function') java.reLoginView(); } catch (e) {}
@@ -729,20 +760,28 @@ java.HMacHex = function (data, algorithm, key) {
   } catch (e) { return ''; }
 };
 java.hmacHex = java.HMacHex;
-java.createSymmetricCrypto = function (transformation, key) {
+java.createSymmetricCrypto = function (transformation, key, ivArg) {
   var t = String(transformation || 'AES/ECB/PKCS5Padding');
   var k = key === undefined || key === null ? '' : String(key);
-  var iv = '';
+  // IV from the third argument or setIv(); a string means its UTF-8
+  // bytes (Legado converts with toByteArray()), a byte array is raw.
+  var iv = ivArg === undefined || ivArg === null ? '' : ivArg;
   function utf8Hex(s) {
     return __moliBytesToHex(__moliUtf8Encode(String(s === undefined || s === null ? '' : s)));
   }
+  function ivHex() {
+    if (iv === '' || iv === undefined || iv === null) return '';
+    if (typeof iv === 'string') return utf8Hex(iv);
+    return __moliBytesToHex(iv);
+  }
   function call(encrypt, format, inputHex) {
     try {
-      return String(__hostSymmetricCrypto(t, k, encrypt, format, inputHex));
+      return String(__hostSymmetricCrypto(t, k, encrypt, format, inputHex, ivHex()));
     } catch (e) { return ''; }
   }
-  return {
-    setIv: function (v) { iv = String(v === undefined || v === null ? '' : v); },
+  var self = {
+    // Hutool's setIv returns the cipher, so calls may chain.
+    setIv: function (v) { iv = v === undefined || v === null ? '' : v; return self; },
     getIv: function () { return iv; },
     encryptHex: function (s) { return call(true, 'hex', utf8Hex(s)); },
     decryptHex: function (s) {
@@ -754,11 +793,270 @@ java.createSymmetricCrypto = function (transformation, key) {
       return __moliDecodeBytes(__moliHexToBytes(call(false, 'hex', rawHex)), 'UTF-8');
     }
   };
+  return self;
 };
 java.signRSA = function (pkcs8Base64, message, algorithm) {
   try {
-    return String(__hostRsaSha1Sign(String(pkcs8Base64 || ''), String(message || '')));
+    return String(__hostRsaSign(
+      String(pkcs8Base64 || ''),
+      String(message || ''),
+      algorithm ? String(algorithm) : 'SHA1WithRSA'
+    ));
   } catch (e) { return ''; }
+};
+
+
+// --- Full rule parsing (java.getString family) via the Dart host.
+// Content defaults to java.setContent's value, else the current
+// `result` binding (a StrResponse contributes its body). Element
+// results are facades over their outer HTML; passing one back as
+// content re-parses that HTML in the rule parser.
+function __moliElementFacade(html, text) {
+  var outer = html === undefined || html === null ? '' : String(html);
+  var plain = text === undefined || text === null ? null : String(text);
+  var el = {};
+  __moliHide(el, '__moliElementHtml', outer);
+  el.text = function () {
+    if (plain !== null) return plain;
+    return java.htmlFormat(outer);
+  };
+  el.ownText = el.text;
+  el.html = function () {
+    var m = /^<[^>]+>([\s\S]*)<\/[^>]+>\s*$/.exec(outer.trim());
+    return m ? m[1] : outer;
+  };
+  el.outerHtml = function () { return outer; };
+  el.attr = function (name) {
+    var tag = /^<[^>]+>/.exec(outer.trim());
+    if (!tag) return '';
+    var re = new RegExp(String(name) + '\\s*=\\s*(?:"([^"]*)"|\'([^\']*)\'|([^\\s>]+))', 'i');
+    var m = re.exec(tag[0]);
+    return m ? (m[1] !== undefined ? m[1] : (m[2] !== undefined ? m[2] : m[3])) : '';
+  };
+  el.hasAttr = function (name) { return el.attr(name) !== ''; };
+  el.toString = function () { return outer; };
+  el.toJSON = function () { return outer; };
+  return el;
+}
+function __moliNormalizeRuleContent(value) {
+  if (value === undefined || value === null) return { has: false, content: null };
+  if (typeof value === 'object' && value.__moliElementHtml !== undefined) {
+    return { has: true, content: { __moliElement: true, html: String(value.__moliElementHtml) } };
+  }
+  if (typeof value === 'object' && value.body !== undefined &&
+      value.headers !== undefined && value.code !== undefined) {
+    // StrResponse / Jsoup response facade: rules run on the body.
+    try { return { has: true, content: String(value.body) }; } catch (e) {}
+  }
+  if (typeof value === 'function') return { has: true, content: String(value) };
+  return { has: true, content: value };
+}
+function __moliRuleCall(kind, rule, content, hasContent, extra) {
+  var normalized = hasContent
+    ? __moliNormalizeRuleContent(content)
+    : (globalThis.__moliContentSet
+        ? __moliNormalizeRuleContent(globalThis.__moliContent)
+        : __moliNormalizeRuleContent(globalThis.result));
+  var payload = {
+    kind: kind,
+    rule: rule === undefined || rule === null ? '' : String(rule),
+    hasContent: normalized.has,
+    content: normalized.content
+  };
+  if (extra) {
+    for (var k in extra) payload[k] = extra[k];
+  }
+  var envelope = JSON.parse(String(__hostRule(JSON.stringify(payload))));
+  if (!envelope.ok) {
+    var err = new Error(String(envelope.error || 'rule failed'));
+    err.__moliRuleError = String(envelope.error || '');
+    throw err;
+  }
+  return envelope.value;
+}
+java.getString = function (rule, content, isUrl) {
+  var has = arguments.length >= 2 && typeof content !== 'boolean';
+  if (typeof content === 'boolean') isUrl = content;
+  try {
+    var value = __moliRuleCall('getString', rule, content, has, { isUrl: !!isUrl });
+    return value === undefined || value === null ? '' : String(value);
+  } catch (e) {
+    if (e && e.__moliRuleError === '__moliNoRuleHost') {
+      // No engine host (direct JS use): JSONPath subset on result,
+      // the historical behaviour.
+      var data = has ? content : globalThis.result;
+      var hit = __moliJsonPath(data, String(rule));
+      return hit === undefined || hit === null ? '' : String(hit);
+    }
+    // Legado's AnalyzeRule.getString swallows rule errors as "".
+    // A pending replay request lands here too; that pass is
+    // discarded by the host, so the placeholder is never observed.
+    return '';
+  }
+};
+java.getStringList = function (rule, content) {
+  var has = arguments.length >= 2;
+  try {
+    var value = __moliRuleCall('getStringList', rule, content, has);
+    if (!Array.isArray(value)) return [];
+    return value.map(function (v) { return v === undefined || v === null ? '' : String(v); });
+  } catch (e) {
+    if (e && e.__moliRuleError === '__moliNoRuleHost') {
+      var one = java.getString(rule, content);
+      return one === '' ? [] : [one];
+    }
+    return [];
+  }
+};
+function __moliWrapElements(value) {
+  if (!Array.isArray(value)) return [];
+  return value.map(function (item) {
+    if (item !== null && typeof item === 'object' && item.__moliElement) {
+      return __moliElementFacade(item.html, item.text);
+    }
+    return item;
+  });
+}
+java.getElements = function (rule, content) {
+  var has = arguments.length >= 2;
+  try {
+    return __moliWrapElements(__moliRuleCall('getElements', rule, content, has));
+  } catch (e) {
+    return [];
+  }
+};
+java.getElement = function (rule, content) {
+  var has = arguments.length >= 2;
+  try {
+    var value = __moliRuleCall('getElement', rule, content, has);
+    if (value !== null && typeof value === 'object' && value.__moliElement) {
+      return __moliElementFacade(value.html, value.text);
+    }
+    return value === undefined ? null : value;
+  } catch (e) {
+    return null;
+  }
+};
+java.setContent = function (content, baseUrl) {
+  globalThis.__moliContent = content;
+  globalThis.__moliContentSet = true;
+  try {
+    __moliRuleCall('setContent', '', content, true, {
+      baseUrl: baseUrl === undefined || baseUrl === null ? null : String(baseUrl)
+    });
+  } catch (e) {}
+  return java;
+};
+java.setBaseUrl = function (url) {
+  try {
+    __moliRuleCall('setContent', '', globalThis.__moliContent, !!globalThis.__moliContentSet, {
+      baseUrl: url === undefined || url === null ? null : String(url)
+    });
+  } catch (e) {}
+  return java;
+};
+
+// --- Easy JsExtensions bindings.
+java.t2s = function (text) {
+  return String(__hostChineseConvert(
+    text === undefined || text === null ? '' : String(text), true));
+};
+java.s2t = function (text) {
+  return String(__hostChineseConvert(
+    text === undefined || text === null ? '' : String(text), false));
+};
+java.timeFormat = function (time, pattern) {
+  var ms = time instanceof Date ? time.getTime() : Number(time);
+  if (!isFinite(ms)) ms = 0;
+  // Sources occasionally pass epoch seconds.
+  if (Math.abs(ms) > 0 && Math.abs(ms) < 100000000000) ms = ms * 1000;
+  return String(__hostTimeFormat(ms,
+    pattern === undefined || pattern === null ? null : String(pattern)));
+};
+java.htmlFormat = function (text) {
+  return String(__hostHtmlFormat(
+    text === undefined || text === null ? '' : String(text)));
+};
+function __moliDataHex(data) {
+  if (data === undefined || data === null) return '';
+  if (typeof data === 'string') return __moliBytesToHex(__moliUtf8Encode(data));
+  if (Array.isArray(data)) return __moliBytesToHex(data);
+  return __moliBytesToHex(__moliUtf8Encode(String(data)));
+}
+function __moliDigestCall(kind, algorithm, data, key) {
+  var raw = __hostDigest(kind, String(algorithm || 'MD5'),
+    __moliDataHex(data), __moliDataHex(key));
+  if (typeof raw === 'string' && raw.indexOf(__moliAjaxError) === 0) {
+    throw new Error(__moliErrorText(raw));
+  }
+  return String(raw);
+}
+java.digestHex = function (data, algorithm) {
+  return __moliDigestCall('hex', algorithm || 'MD5', data);
+};
+java.digestBase64Str = function (data, algorithm) {
+  return __moliDigestCall('base64', algorithm || 'MD5', data);
+};
+java.digestBase64 = java.digestBase64Str;
+java.HMacBase64 = function (data, algorithm, key) {
+  return __moliDigestCall('hmacBase64', algorithm || 'HmacSHA256', data, key);
+};
+java.hmacBase64 = java.HMacBase64;
+java.replaceCookie = function (url, value) {
+  __hostCookieReplace(String(url || ''), String(value || ''));
+};
+
+// --- java.createAsymmetricCrypto (Hutool AsymmetricCrypto, RSA).
+var KeyType = { PublicKey: 'PublicKey', PrivateKey: 'PrivateKey' };
+java.createAsymmetricCrypto = function (algorithm, privateKey, publicKey) {
+  var alg = String(algorithm || 'RSA');
+  var priv = privateKey === undefined || privateKey === null ? '' : String(privateKey);
+  var pub = publicKey === undefined || publicKey === null ? '' : String(publicKey);
+  function keyTypeName(keyType, encrypt) {
+    if (keyType !== undefined && keyType !== null && String(keyType) !== '') {
+      return String(keyType).toLowerCase().indexOf('private') >= 0
+        ? 'PrivateKey' : 'PublicKey';
+    }
+    if (encrypt) return pub ? 'PublicKey' : 'PrivateKey';
+    return priv ? 'PrivateKey' : 'PublicKey';
+  }
+  function call(encrypt, keyType, inputHex) {
+    var raw = __hostAsymmetricCrypto(alg, priv, pub, encrypt,
+      keyTypeName(keyType, encrypt), inputHex);
+    if (typeof raw === 'string' && raw.indexOf(__moliAjaxError) === 0) {
+      throw new Error(__moliErrorText(raw));
+    }
+    return String(raw);
+  }
+  function plainHex(data) { return __moliDataHex(data); }
+  function cipherHex(data) {
+    if (Array.isArray(data)) return __moliBytesToHex(data);
+    return __moliBytesToHex(__moliB64Decode(String(data || '')));
+  }
+  var self = {
+    setPrivateKey: function (k) { priv = k === undefined || k === null ? '' : String(k); return self; },
+    setPublicKey: function (k) { pub = k === undefined || k === null ? '' : String(k); return self; },
+    getPrivateKey: function () { return priv; },
+    getPublicKey: function () { return pub; },
+    encrypt: function (data, keyType) {
+      return __moliHexToBytes(call(true, keyType, plainHex(data)));
+    },
+    encryptHex: function (data, keyType) { return call(true, keyType, plainHex(data)); },
+    encryptBase64: function (data, keyType) {
+      return __moliB64Encode(__moliHexToBytes(call(true, keyType, plainHex(data))));
+    },
+    decrypt: function (data, keyType) {
+      return __moliHexToBytes(call(false, keyType, cipherHex(data)));
+    },
+    decryptStr: function (data, keyType) {
+      return __moliDecodeBytes(__moliHexToBytes(call(false, keyType, cipherHex(data))), 'UTF-8');
+    },
+    decryptHex: function (data, keyType) {
+      var hex = Array.isArray(data) ? __moliBytesToHex(data) : String(data || '');
+      return __moliDecodeBytes(__moliHexToBytes(call(false, keyType, hex)), 'UTF-8');
+    }
+  };
+  return self;
 };
 
 // --- JS HTTP (java.ajax family) via the Dart replay bridge.
@@ -1102,8 +1400,24 @@ java.ajax = function (url, options, timeout) {
 java.connect = function (url, options, timeout) {
   return __moliAjaxCall('connect', url, options, undefined, timeout);
 };
+// Legado overloads java.get: get(key) reads a rule variable (the same
+// table @put:{...} writes and @get:key reads), get(url[, headers])
+// issues an HTTP GET. The host decides: a one-argument call whose
+// argument is not URL-shaped and hits the variable table returns the
+// variable; everything else fetches, as before.
 java.get = function (url, options, timeout) {
+  if (options === undefined && timeout === undefined &&
+      url !== undefined && url !== null) {
+    var hit = JSON.parse(__hostRuleVariableGet(String(url)));
+    if (hit && hit.hit) return hit.value;
+  }
   return __moliAjaxCall('get', url, options, undefined, timeout);
+};
+java.put = function (key, value) {
+  var val = value === undefined || value === null ? ''
+    : (typeof value === 'object' ? JSON.stringify(value) : String(value));
+  return __hostRuleVariablePut(
+    String(key === undefined || key === null ? '' : key), val);
 };
 java.post = function (url, body, options, timeout) {
   return __moliAjaxCall('post', url, options, body, timeout);
@@ -1151,7 +1465,10 @@ var cookie = {
   setCookie: function (url, value) {
     __hostCookieSet(String(url || ''), String(value || ''));
   },
-  removeCookie: function (url) { __hostCookieRemove(String(url || '')); }
+  removeCookie: function (url) { __hostCookieRemove(String(url || '')); },
+  replaceCookie: function (url, value) {
+    __hostCookieReplace(String(url || ''), String(value || ''));
+  }
 };
 
 java.toast = function (msg) { __hostToast(String(msg === undefined || msg === null ? '' : msg)); };
@@ -1170,14 +1487,34 @@ java.searchBook = function (key, sourceName) {
   globalThis.__moliSearchSource = String(sourceName === undefined || sourceName === null ? '' : sourceName);
 };
 
-// Legado's cache object: memory cache backed by source.get/put keys.
+// Legado's cache object (CacheManager): memory, disk and file
+// entries, each honouring saveTime in seconds (0 = keep forever).
+// The host owns expiry, persistence and file isolation; values are
+// strings, as in Legado (objects are JSON-stringified by sources).
+function __moliCacheCall(op, key, value, saveTime) {
+  var raw = __hostCache(JSON.stringify({
+    op: op,
+    key: key === undefined || key === null ? '' : String(key),
+    value: value === undefined || value === null ? '' : String(value),
+    saveTime: saveTime === undefined || saveTime === null ? 0 : Number(saveTime) || 0
+  }));
+  if (typeof raw === 'string' && raw.indexOf(__moliAjaxError) === 0) {
+    throw new Error(__moliErrorText(raw));
+  }
+  return raw === undefined || raw === null ? '' : String(raw);
+}
 var cache = {
-  getFromMemory: function (k) { return source.get(k); },
-  putMemory: function (k, v) { return source.put(k, v); },
-  removeFromMemory: function (k) { return source.put(k, ''); },
-  get: function (k) { return source.get(k); },
-  put: function (k, v) { return source.put(k, v); },
-  remove: function (k) { return source.put(k, ''); }
+  getFromMemory: function (k) { return __moliCacheCall('getMemory', k); },
+  putMemory: function (k, v, saveTime) { return __moliCacheCall('putMemory', k, v, saveTime); },
+  removeFromMemory: function (k) { return __moliCacheCall('removeMemory', k); },
+  deleteMemory: function (k) { return __moliCacheCall('removeMemory', k); },
+  get: function (k) { return __moliCacheCall('get', k); },
+  put: function (k, v, saveTime) { return __moliCacheCall('put', k, v, saveTime); },
+  remove: function (k) { return __moliCacheCall('remove', k); },
+  delete: function (k) { return __moliCacheCall('remove', k); },
+  getFile: function (k) { return __moliCacheCall('getFile', k); },
+  putFile: function (k, v, saveTime) { return __moliCacheCall('putFile', k, v, saveTime); },
+  deleteFile: function (k) { return __moliCacheCall('deleteFile', k); }
 };
 java.reLoginView = function (deltaUp) {
   globalThis.__moliReLoginView = true;
@@ -1246,6 +1583,41 @@ java.startBrowserAwait = function (url, title) {
   if (r && r.__moliPending) return __moliStrResponse(r);
   return __moliStrResponse(r);
 };
+// Legado java.webView(html, url, js): load html (or url) in the
+// built-in WebView, run js in the page, return its result or the
+// rendered source as a string. java.webViewGetSource(html, url, js,
+// sourceRegex, overrideUrlRegex, delayTime) returns a StrResponse
+// and waits for the source/url regexes. Both go through the replay
+// bridge: a pending load returns a sentinel the Dart side discards
+// before replaying with the real page; failures throw.
+var __moliWebViewPending = '\u0001MOLI_WEBVIEW_PENDING\u0001';
+function __moliWebViewCall(html, url, js, sourceRegex, overrideUrlRegex, delayTime) {
+  var raw = __hostWebView(JSON.stringify({
+    html: html === undefined || html === null ? null : String(html),
+    url: url === undefined || url === null ? null : String(url),
+    js: js === undefined || js === null ? null : String(js),
+    sourceRegex: sourceRegex === undefined || sourceRegex === null ? null : String(sourceRegex),
+    overrideUrlRegex: overrideUrlRegex === undefined || overrideUrlRegex === null ? null : String(overrideUrlRegex),
+    delayTime: delayTime === undefined || delayTime === null ? null : Number(delayTime) || 0
+  }));
+  if (raw === __moliWebViewPending) return null;
+  if (typeof raw === 'string' && raw.indexOf(__moliAjaxError) === 0) {
+    throw new Error(__moliErrorText(raw));
+  }
+  var r = {};
+  try { r = JSON.parse(raw); } catch (e) {}
+  return r;
+}
+java.webView = function (html, url, js) {
+  var r = __moliWebViewCall(html, url, js, null, null, null);
+  if (r === null) return '';
+  return r.body === undefined || r.body === null ? '' : String(r.body);
+};
+java.webViewGetSource = function (html, url, js, sourceRegex, overrideUrlRegex, delayTime) {
+  var r = __moliWebViewCall(html, url, js, sourceRegex, overrideUrlRegex, delayTime);
+  if (r === null) return __moliSyntheticErrorResponse(url, '');
+  return __moliStrResponse(r);
+};
 java.getVerificationCode = function (imageUrl) {
   var r = __hostVerificationCode(
     imageUrl === undefined || imageUrl === null ? '' : String(imageUrl));
@@ -1253,6 +1625,147 @@ java.getVerificationCode = function (imageUrl) {
     throw new Error(r.substring(__moliAjaxError.length));
   }
   return r;
+};
+
+// --- File APIs + importScript/cacheFile (批次6 P2) ---
+// All paths are relative to this source's isolated app directory;
+// the Dart host rejects absolute/traversal paths and caps sizes.
+// Downloads ride the ajax replay bridge as hex bodies (type:'hex'),
+// so a pending fetch discards this pass exactly like java.ajax.
+function __moliFileCall(op, args) {
+  var payload = { op: op };
+  if (args) for (var k in args) payload[k] = args[k];
+  var raw = __hostFile(JSON.stringify(payload));
+  var r = {};
+  try { r = JSON.parse(raw); } catch (e) {}
+  if (!r || r.ok !== true) {
+    throw new Error((r && r.error) ? String(r.error) : '书源文件操作失败');
+  }
+  return r.value;
+}
+function __moliDownloadHex(url) {
+  var r = __moliAjaxCall('get', url, { type: 'hex' }, undefined, undefined);
+  if (!r || Number(r.statusCode()) === 0) return null; // pending replay
+  return String(r.body() || '');
+}
+java.getFile = function (path) {
+  return __moliFileCall('getFile', { path: String(path || '') });
+};
+java.readFile = function (path) {
+  var hex = __moliFileCall('readFile', { path: String(path || '') });
+  return hex === null || hex === undefined ? null : __moliHexToBytes(hex);
+};
+java.readTxtFile = function (path, charset) {
+  return __moliFileCall('readTxtFile', {
+    path: String(path || ''),
+    charset: charset === undefined || charset === null ? '' : String(charset)
+  });
+};
+java.deleteFile = function (path) {
+  return __moliFileCall('deleteFile', { path: String(path || '') }) === true;
+};
+java.writeFile = function (path, content) {
+  var hex;
+  if (content instanceof Array) {
+    hex = '';
+    for (var i = 0; i < content.length; i++) {
+      var b = (content[i] & 255).toString(16);
+      hex += b.length < 2 ? '0' + b : b;
+    }
+  } else {
+    var bytes = __moliUtf8Encode(content === undefined || content === null ? '' : String(content));
+    hex = '';
+    for (var j = 0; j < bytes.length; j++) {
+      var c = bytes[j].toString(16);
+      hex += c.length < 2 ? '0' + c : c;
+    }
+  }
+  return __moliFileCall('writeFile', { path: String(path || ''), hex: hex });
+};
+java.downloadFile = function (url) {
+  var target = String(url || '');
+  var hex = __moliDownloadHex(target);
+  if (hex === null) return '';
+  return __moliFileCall('downloadFile', { url: target, hex: hex });
+};
+java.cacheFile = function (url, saveTime) {
+  var target = String(url || '');
+  var key = '__moli_cachefile__' + java.md5Encode(target);
+  var cached = cache.get(key);
+  if (cached) return cached;
+  var r = __moliAjaxCall('get', target, null, undefined, undefined);
+  if (!r || Number(r.statusCode()) === 0) return ''; // pending replay
+  var body = String(r.body() || '');
+  if (body) cache.put(key, body, saveTime === undefined || saveTime === null ? 0 : Number(saveTime) || 0);
+  return body;
+};
+java.importScript = function (path) {
+  var target = String(path || '').trim();
+  if (!target) throw new Error('importScript 路径为空');
+  var code;
+  if (/^https?:\/\//i.test(target)) {
+    code = java.cacheFile(target);
+    if (!code) return null; // pending replay; pass is discarded
+  } else {
+    code = java.readTxtFile(target);
+  }
+  if (!code || !String(code).trim()) {
+    throw new Error('importScript 脚本为空: ' + target);
+  }
+  return (0, eval)(String(code));
+};
+java.unzipFile = function (zipPath) {
+  return __moliFileCall('unzipFile', { path: String(zipPath || '') });
+};
+java.unArchiveFile = java.unzipFile;
+java.un7zFile = function () { throw new Error('暂不支持 7z 解压'); };
+java.unrarFile = function () { throw new Error('暂不支持 RAR 解压'); };
+java.getZipStringContent = function (url, path) {
+  var target = String(url || '').trim();
+  var entry = String(path || '');
+  if (/^https?:\/\//i.test(target)) {
+    var hex = __moliDownloadHex(target);
+    if (hex === null) return '';
+    return __moliFileCall('zipString', { hex: hex, entry: entry });
+  }
+  if (/^[0-9a-fA-F]{64,}$/.test(target) && target.length % 2 === 0) {
+    return __moliFileCall('zipString', { hex: target, entry: entry });
+  }
+  return __moliFileCall('zipString', { path: target, entry: entry });
+};
+java.getRarStringContent = function () { throw new Error('暂不支持 RAR 解压'); };
+java.get7zStringContent = function () { throw new Error('暂不支持 7z 解压'); };
+java.getTxtInFolder = function (path) {
+  return __moliFileCall('txtInFolder', { path: String(path || '') });
+};
+// --- Request-context helpers (批次6 P2 易补) ---
+java.initUrl = function () {
+  // Legado re-parses the current AnalyzeUrl after JS mutated
+  // java.url/headerMap; Moli's url-js is return-value based, so
+  // this is a no-op returning the current request URL.
+  try { return String(__hostCurrentUrl() || ''); } catch (e) { return ''; }
+};
+java.getResponse = function () {
+  var raw = '';
+  try { raw = __hostGetResponse(); } catch (e) {}
+  if (!raw) return null;
+  var r = {};
+  try { r = JSON.parse(raw); } catch (e) { return null; }
+  return __moliStrResponse(r);
+};
+java.reGetBook = function () { globalThis.__moliReGetBook = true; };
+java.refreshTocUrl = function () { globalThis.__moliRefreshToc = true; };
+java.openUrl = function (url, title) { return java.startBrowser(url, title); };
+java.getWebViewUA = function () {
+  return 'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 ' +
+    '(KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36';
+};
+java.logType = function (type, msg) {
+  __moliDebugPush(['[' + String(type || '') + ']', msg]);
+};
+java.toURL = function (url) {
+  try { return String(__hostResolveUrl(String(url || '')) || ''); }
+  catch (e) { return String(url || ''); }
 };
 
 var source = {
@@ -1288,6 +1801,14 @@ var source = {
     __hostPutLoginHeader(typeof header === 'string' ? header : JSON.stringify(header));
   },
   removeLoginHeader: function () { __hostPutLoginHeader(''); },
+  getHeaderMap: function () { return java.getHeaderMap(); },
+  getConcurrentRate: function () {
+    try { return String(__hostGetConcurrentRate() || ''); } catch (e) { return ''; }
+  },
+  setConcurrentRate: function (rate) {
+    try { __hostSetConcurrentRate(rate === undefined || rate === null ? '' : String(rate)); } catch (e) {}
+  },
+  refreshJSLib: function () { globalThis.__moliRefreshJsLib = true; },
   getLoginHeaderMap: function () {
     var raw = __hostGetLoginHeader();
     if (!raw) return null;

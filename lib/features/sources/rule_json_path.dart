@@ -8,11 +8,7 @@ import 'dart:convert';
 class LegadoJsonPath {
   LegadoJsonPath._();
 
-  static List<dynamic> query(
-    dynamic root,
-    String path, {
-    dynamic current,
-  }) {
+  static List<dynamic> query(dynamic root, String path, {dynamic current}) {
     var p = path.trim();
     if (p.toLowerCase().startsWith('@json:')) p = p.substring(6).trim();
     if (p.isEmpty) return <dynamic>[current ?? root];
@@ -235,10 +231,7 @@ class _JsonPathEvaluator {
   }
 
   static String _unescapeName(String name) {
-    return name.replaceAllMapped(
-      RegExp(r'\\(.)'),
-      (m) => m.group(1)!,
-    );
+    return name.replaceAllMapped(RegExp(r'\\(.)'), (m) => m.group(1)!);
   }
 
   static String? _quotedKey(String token) {
@@ -372,7 +365,16 @@ class _JsonSlice {
 
 // ---------------------------------------------------------------- filters
 
-enum _TokenKind { path, string, number, regex, word, operator, leftParen, rightParen }
+enum _TokenKind {
+  path,
+  string,
+  number,
+  regex,
+  word,
+  operator,
+  leftParen,
+  rightParen,
+}
 
 class _Token {
   const _Token(this.kind, this.text, [this.value]);
@@ -392,11 +394,11 @@ class _RegexValue {
   final String flags;
 
   RegExp compile() => RegExp(
-        source,
-        caseSensitive: !flags.contains('i'),
-        multiLine: flags.contains('m'),
-        dotAll: flags.contains('s'),
-      );
+    source,
+    caseSensitive: !flags.contains('i'),
+    multiLine: flags.contains('m'),
+    dotAll: flags.contains('s'),
+  );
 }
 
 class _FilterLexer {
@@ -419,8 +421,8 @@ class _FilterLexer {
         tokens.add(const _Token(_TokenKind.rightParen, ')'));
         _at++;
       } else if (ch == "'" || ch == '"') {
-        tokens.add(_Token(_TokenKind.string, ch, _readString()));
-      } else if (ch == '/' ) {
+        tokens.add(_readString());
+      } else if (ch == '/') {
         tokens.add(_readRegex());
       } else if (ch == '@' || ch == r'$') {
         tokens.add(_readPath());
@@ -432,11 +434,21 @@ class _FilterLexer {
           _at++;
         }
         final word = source.substring(start, _at);
-        tokens.add(_Token(
-          word == 'in' || word == 'nin' ? _TokenKind.operator : _TokenKind.word,
-          word,
-          word == 'true' ? true : word == 'false' ? false : word == 'null' ? null : word,
-        ));
+        tokens.add(
+          _Token(
+            word == 'in' || word == 'nin'
+                ? _TokenKind.operator
+                : _TokenKind.word,
+            word,
+            word == 'true'
+                ? true
+                : word == 'false'
+                ? false
+                : word == 'null'
+                ? null
+                : word,
+          ),
+        );
       } else {
         tokens.add(_readOperator());
       }
@@ -529,7 +541,9 @@ class _FilterLexer {
     }
     if (_at < source.length && (source[_at] == 'e' || source[_at] == 'E')) {
       _at++;
-      if (_at < source.length && (source[_at] == '+' || source[_at] == '-')) _at++;
+      if (_at < source.length && (source[_at] == '+' || source[_at] == '-')) {
+        _at++;
+      }
       while (_at < source.length && _isDigit(source[_at])) {
         _at++;
       }
@@ -576,7 +590,18 @@ class _FilterLexer {
   }
 
   _Token _readOperator() {
-    for (final op in const ['&&', '||', '==', '!=', '<=', '>=', '=~', '<', '>', '!']) {
+    for (final op in const [
+      '&&',
+      '||',
+      '==',
+      '!=',
+      '<=',
+      '>=',
+      '=~',
+      '<',
+      '>',
+      '!',
+    ]) {
       if (source.startsWith(op, _at)) {
         _at += op.length;
         return _Token(_TokenKind.operator, op);
@@ -598,7 +623,9 @@ class _FilterParser {
   dynamic parse() {
     if (tokens.isEmpty) return false;
     final value = _or();
-    if (_at != tokens.length) throw const FormatException('filter trailing input');
+    if (_at != tokens.length) {
+      throw const FormatException('filter trailing input');
+    }
     return value;
   }
 
@@ -610,7 +637,9 @@ class _FilterParser {
     while (!_done && _peek.kind == _TokenKind.operator && _peek.text == '||') {
       _at++;
       final right = _and();
-      value = _JsonPathEvaluator._truthy(value) || _JsonPathEvaluator._truthy(right);
+      value =
+          _JsonPathEvaluator._truthy(value) ||
+          _JsonPathEvaluator._truthy(right);
     }
     return value;
   }
@@ -620,7 +649,9 @@ class _FilterParser {
     while (!_done && _peek.kind == _TokenKind.operator && _peek.text == '&&') {
       _at++;
       final right = _not();
-      value = _JsonPathEvaluator._truthy(value) && _JsonPathEvaluator._truthy(right);
+      value =
+          _JsonPathEvaluator._truthy(value) &&
+          _JsonPathEvaluator._truthy(right);
     }
     return value;
   }
@@ -646,7 +677,17 @@ class _FilterParser {
     final left = _primary();
     if (_done ||
         _peek.kind != _TokenKind.operator ||
-        !const ['==', '!=', '<', '<=', '>', '>=', '=~', 'in', 'nin'].contains(_peek.text)) {
+        !const [
+          '==',
+          '!=',
+          '<',
+          '<=',
+          '>',
+          '>=',
+          '=~',
+          'in',
+          'nin',
+        ].contains(_peek.text)) {
       return left;
     }
     final op = _peek.text;
@@ -727,6 +768,18 @@ class _FilterParser {
     if (left == null || right == null) return left == right;
     if (left is num && right is num) return left == right;
     if (left is String && right is String) return left == right;
+    // Jayway-style cross-type equality: sources routinely compare a
+    // numeric field against a quoted literal (`@.chapter_type == '0'`
+    // over `0`) or the reverse (`== 0` over `"0"`). A string that is
+    // not a number never equals a number.
+    if (left is num && right is String) {
+      final parsed = num.tryParse(right.trim());
+      return parsed != null && left == parsed;
+    }
+    if (left is String && right is num) {
+      final parsed = num.tryParse(left.trim());
+      return parsed != null && parsed == right;
+    }
     if (left is bool && right is bool) return left == right;
     if (left is List && right is List) {
       if (left.length != right.length) return false;

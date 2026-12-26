@@ -9,6 +9,7 @@ import 'package:flutter/foundation.dart' show visibleForTesting;
 import '../core/content_block.dart';
 import '../core/volume_title.dart';
 import '../features/reader/pagination.dart' show chineseSearchVariants;
+import '../features/sources/replace_rule.dart';
 import '../import/epub_parser.dart';
 import '../import/epub_source_channel.dart';
 import '../import/parsed_book.dart';
@@ -33,6 +34,8 @@ class ChapterMeta {
     required this.wordCount,
     this.locator,
     this.kind = 'chapter',
+    this.isVip = false,
+    this.isPay = false,
   });
 
   bool get isVolume => kind == 'volume';
@@ -47,6 +50,10 @@ class ChapterMeta {
 
   /// 'chapter' or 'volume' （卷扉页， not counted as a chapter).
   final String kind;
+
+  /// Online TOC `isVip`/`isPay` markers (paid / already bought).
+  final bool isVip;
+  final bool isPay;
 }
 
 class BookShelfItem {
@@ -298,7 +305,27 @@ class LibraryRepository {
   /// indexed EPUBs keep only their original file and read one XHTML entry and
   /// its referenced images on demand, so opening a chapter never materialises
   /// the whole illustrated book in RAM.
+  /// 正文加载统一入口：原始加载后套用替换净化（全局+按书，批次5）。
+  /// 原始存储不变，关掉规则即恢复；预览/搜索同样走这里，保持一致。
   Future<LoadedChapterContent> loadChapterContent(
+    Book book,
+    Chapter chapter,
+  ) async {
+    final loaded = await _loadChapterContentRaw(book, chapter);
+    final blocks = ReplaceRuleStore.instance.applyToBlocks(
+      loaded.blocks,
+      book.id,
+    );
+    if (identical(blocks, loaded.blocks)) return loaded;
+    return LoadedChapterContent(
+      blocks: blocks,
+      assets: loaded.assets,
+      fonts: loaded.fonts,
+      fixedLayout: loaded.fixedLayout,
+    );
+  }
+
+  Future<LoadedChapterContent> _loadChapterContentRaw(
     Book book,
     Chapter chapter,
   ) async {

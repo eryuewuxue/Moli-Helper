@@ -17,6 +17,12 @@ class SourceUrlSpec {
     this.optionsJson,
     this.timeoutMs,
     this.responseType,
+    this.webView = false,
+    this.webJs,
+    this.webViewDelayMs,
+    this.retry = 0,
+    this.proxy,
+    this.js,
   });
 
   final String url;
@@ -28,7 +34,76 @@ class SourceUrlSpec {
   final int? timeoutMs;
   final String? responseType;
 
+  /// Legado `webView`: load the page in the built-in WebView and take the
+  /// rendered source (after [webJs], when given) as the response body.
+  final bool webView;
+
+  /// Legado `webJs`: script evaluated inside the WebView page; a non-empty
+  /// result replaces the page source as the body.
+  final String? webJs;
+
+  /// Legado `webViewDelayTime`: extra wait after page load before the
+  /// source is taken (clamped, see [parseLegadoUrlSpec]).
+  final int? webViewDelayMs;
+
+  /// Legado `retry`: extra attempts after a transport failure or a
+  /// 502/503/504 response. Clamped to [legadoMaxRetry].
+  final int retry;
+
+  /// Legado `proxy`: source-specified HTTP proxy (`http://host:port` or
+  /// `host:port`). Validated against SSRF abuse at fetch time; see
+  /// `parseSourceProxy` in source_network_guard.dart.
+  final String? proxy;
+
+  /// Legado `js`: script evaluated before the request with `result`
+  /// bound to the current URL; a returned string replaces the URL and a
+  /// returned object overrides request options.
+  final String? js;
+
   String encode() => optionsJson == null ? url : '$url,$optionsJson';
+}
+
+/// Hard cap for the Legado `retry` option: a hostile or broken source
+/// must not turn one page fetch into an unbounded request loop.
+const int legadoMaxRetry = 5;
+
+/// Hard cap for `webViewDelayTime` (milliseconds).
+const int legadoMaxWebViewDelayMs = 30000;
+
+/// Legado boolean option values arrive as JSON booleans, numbers, or
+/// strings (`"true"` / `"1"`) depending on the source author.
+bool legadoOptionBool(dynamic value) {
+  if (value is bool) return value;
+  if (value is num) return value != 0;
+  if (value is String) {
+    final v = value.trim().toLowerCase();
+    return v == 'true' || v == '1' || v == 'yes';
+  }
+  return false;
+}
+
+/// Parses/clamps a Legado `retry` value to `0..[legadoMaxRetry]`.
+int legadoOptionRetry(dynamic value) {
+  final parsed = value is num
+      ? value.toInt()
+      : int.tryParse((value ?? '').toString().trim());
+  if (parsed == null || parsed <= 0) return 0;
+  return parsed > legadoMaxRetry ? legadoMaxRetry : parsed;
+}
+
+/// Parses/clamps a `webViewDelayTime` value; null when absent/invalid.
+int? legadoOptionDelayMs(dynamic value) {
+  final parsed = value is num
+      ? value.toInt()
+      : int.tryParse((value ?? '').toString().trim());
+  if (parsed == null || parsed <= 0) return null;
+  return parsed > legadoMaxWebViewDelayMs ? legadoMaxWebViewDelayMs : parsed;
+}
+
+String? _optionText(dynamic value) {
+  if (value == null) return null;
+  final text = value.toString().trim();
+  return text.isEmpty ? null : text;
 }
 
 /// Splits a Legado URL request and resolves its address against [baseUrl].
@@ -57,17 +132,25 @@ SourceUrlSpec parseLegadoUrlSpec(String raw, {required String baseUrl}) {
     idx = text.lastIndexOf(',{', idx - 1);
   }
 
-  final methodText = (options['method'] ?? 'GET').toString().trim();
+  // Option keys are matched case-insensitively: Legado writes
+  // `webView`/`webJs`/`webViewDelayTime`, some sources write them
+  // lower-case, and both spellings must take effect.
+  final lowerOptions = <String, dynamic>{
+    for (final entry in options.entries) entry.key.toLowerCase(): entry.value,
+  };
+  dynamic opt(String name) => lowerOptions[name];
+
+  final methodText = (opt('method') ?? 'GET').toString().trim();
   final method = (methodText.isEmpty ? 'GET' : methodText).toUpperCase();
   final headers = <String, String>{};
-  final rawHeaders = options['headers'];
+  final rawHeaders = opt('headers');
   if (rawHeaders is Map) {
     for (final entry in rawHeaders.entries) {
       headers[entry.key.toString()] = entry.value.toString();
     }
   }
 
-  final type = options['type']?.toString().trim();
+  final type = opt('type')?.toString().trim();
   final responseType = type == null || type.isEmpty ? null : type;
   final hasContentType = headers.keys.any(
     (key) => key.trim().toLowerCase() == 'content-type',
@@ -85,18 +168,18 @@ SourceUrlSpec parseLegadoUrlSpec(String raw, {required String baseUrl}) {
     }
   }
 
-  final charsetText = options['charset']?.toString().trim();
+  final charsetText = opt('charset')?.toString().trim();
   final charset = charsetText == null || charsetText.isEmpty
       ? null
       : charsetText;
-  final timeoutValue = options['timeout'];
+  final timeoutValue = opt('timeout');
   final parsedTimeout = timeoutValue is num
       ? timeoutValue.toInt()
       : int.tryParse((timeoutValue ?? '').toString().trim());
   final timeoutMs = parsedTimeout != null && parsedTimeout > 0
       ? parsedTimeout
       : null;
-  var body = options['body']?.toString();
+  var body = opt('body')?.toString();
   if (body != null && type?.toLowerCase() == 'form') {
     body = encodeLegadoFormBody(body, charset: charset);
   }
@@ -109,6 +192,12 @@ SourceUrlSpec parseLegadoUrlSpec(String raw, {required String baseUrl}) {
     optionsJson: optionsJson,
     timeoutMs: timeoutMs,
     responseType: responseType,
+    webView: legadoOptionBool(opt('webview')),
+    webJs: _optionText(opt('webjs')),
+    webViewDelayMs: legadoOptionDelayMs(opt('webviewdelaytime')),
+    retry: legadoOptionRetry(opt('retry')),
+    proxy: _optionText(opt('proxy')),
+    js: _optionText(opt('js')),
   );
 }
 

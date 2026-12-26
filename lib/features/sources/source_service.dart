@@ -13,6 +13,7 @@ import '../../data/library_repository.dart';
 import '../../import/epub_parser.dart';
 import 'book_source.dart';
 import 'legado_engine.dart';
+import 'replace_rule.dart';
 import 'source_http.dart';
 import 'source_store.dart';
 
@@ -270,6 +271,8 @@ class SourceService {
         );
       },
       androidId: () => BookSourceStore.instance.sourceDeviceId,
+      cacheDirectoryProvider: () =>
+          BookSourceStore.instance.sourceCacheDirectoryPath,
     );
     _engines[source.key] = engine;
     _engineSources[source.key] = source;
@@ -326,8 +329,29 @@ class SourceService {
       kind: info.kind,
       lastChapter: info.lastChapter,
       wordCount: info.wordCount,
+      downloadUrls: info.downloadUrls,
+      canReName: info.canReName,
     );
   }
+
+  /// Runs a source event callback (custom button / addBookShelf …).
+  Future<({List<String> toasts, bool reGetBook, bool refreshToc})>
+  runSourceEvent(
+    BookSource source,
+    String event, {
+    Map<String, dynamic> book = const <String, dynamic>{},
+    Map<String, dynamic> chapter = const <String, dynamic>{},
+    bool isLongClick = false,
+    String buttonTitle = '',
+    String action = '',
+  }) => engineFor(source).runSourceEvent(
+    event,
+    book: book,
+    chapter: chapter,
+    isLongClick: isLongClick,
+    buttonTitle: buttonTitle,
+    action: action,
+  );
 
   Future<List<SourceChapterItem>> chapters(
     BookSource source,
@@ -355,6 +379,8 @@ class SourceService {
             ? null
             : toc[i].locator,
         kind: toc[i].isVolume ? 'volume' : 'chapter',
+        isVip: toc[i].isVip,
+        isPay: toc[i].isPay,
       ),
   ];
 
@@ -435,6 +461,8 @@ class SourceService {
         chapter.locator,
         chapter.updateTime,
         chapter.isVolume ? 1 : 0,
+        chapter.isVip ? 1 : 0,
+        chapter.isPay ? 1 : 0,
       ],
   ]);
 
@@ -454,6 +482,12 @@ class SourceService {
             isVolume:
                 row.length > 3 &&
                 (row[3] == 1 || row[3] == true || row[3] == '1'),
+            isVip:
+                row.length > 4 &&
+                (row[4] == 1 || row[4] == true || row[4] == '1'),
+            isPay:
+                row.length > 5 &&
+                (row[5] == 1 || row[5] == true || row[5] == '1'),
           ),
         );
       }
@@ -729,13 +763,29 @@ class SourceService {
         headers: headers,
         maxBytes: 4 * 1024 * 1024,
       );
-      final bytes = res.bytes;
-      if (bytes == null ||
-          bytes.length < 128 ||
-          bytes.length > 4 * 1024 * 1024) {
+      final downloaded = res.bytes;
+      if (downloaded == null ||
+          downloaded.length < 128 ||
+          downloaded.length > 4 * 1024 * 1024) {
         return null;
       }
+      var bytes = downloaded;
+      // coverDecodeJs may unscramble the payload; a hook failure
+      // keeps the original bytes (engine guarantee).
+      if (source.coverDecodeJs.isNotEmpty) {
+        try {
+          bytes = await engineFor(source)
+              .decodeCoverBytes(bytes, coverUrl: coverUrl);
+        } catch (_) {}
+        if (bytes.length < 128 || bytes.length > 8 * 1024 * 1024) {
+          return null;
+        }
+      }
       var mime = (res.contentType ?? '').split(';').first.trim().toLowerCase();
+      // After coverDecodeJs the declared type may describe the
+      // scrambled payload; magic bytes win when they disagree.
+      final magic = _imageMimeFromMagic(bytes);
+      if (magic != null && source.coverDecodeJs.isNotEmpty) mime = magic;
       if (!mime.startsWith('image/')) {
         final lower = coverUrl.toLowerCase();
         if (lower.contains('.png')) {
@@ -824,6 +874,9 @@ class SourceService {
       locator,
       bookName: bookName,
       chapterTitle: chapterTitle,
+      // Preview bypasses LibraryRepository, so apply 替换净化 here
+      // with the same id the book will have on the shelf.
+      replaceBookId: onlineBookId(source.bookSourceUrl, bookUrl),
     );
   }
 
@@ -833,6 +886,7 @@ class SourceService {
     String locator, {
     String? bookName,
     String? chapterTitle,
+    String? replaceBookId,
   }) async {
     final html = await engineFor(source).chapterContent(
       locator,
@@ -863,11 +917,48 @@ class SourceService {
       throw SourceRuleException('这一章没有可显示的正文，请稍后点刷新重试');
     }
     return LoadedChapterContent(
-      blocks: blocks,
+      blocks: replaceBookId == null
+          ? blocks
+          : ReplaceRuleStore.instance.applyToBlocks(blocks, replaceBookId),
       assets: assets,
       fonts: const [],
       fixedLayout: false,
     );
+  }
+
+  static String? _imageMimeFromMagic(Uint8List bytes) {
+    if (bytes.length >= 3 &&
+        bytes[0] == 0xFF &&
+        bytes[1] == 0xD8 &&
+        bytes[2] == 0xFF) {
+      return 'image/jpeg';
+    }
+    if (bytes.length >= 4 &&
+        bytes[0] == 0x89 &&
+        bytes[1] == 0x50 &&
+        bytes[2] == 0x4E &&
+        bytes[3] == 0x47) {
+      return 'image/png';
+    }
+    if (bytes.length >= 4 &&
+        bytes[0] == 0x47 &&
+        bytes[1] == 0x49 &&
+        bytes[2] == 0x46 &&
+        bytes[3] == 0x38) {
+      return 'image/gif';
+    }
+    if (bytes.length >= 12 &&
+        bytes[0] == 0x52 &&
+        bytes[1] == 0x49 &&
+        bytes[2] == 0x46 &&
+        bytes[3] == 0x46 &&
+        bytes[8] == 0x57 &&
+        bytes[9] == 0x45 &&
+        bytes[10] == 0x42 &&
+        bytes[11] == 0x50) {
+      return 'image/webp';
+    }
+    return null;
   }
 
   /// One-line description for a source result (kind · 作者 · 字数).
