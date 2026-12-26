@@ -46,6 +46,7 @@ class JsAjaxRequest {
     this.retry = 0,
     this.proxy,
     this.js,
+    this.bodyJs,
   });
 
   final String url;
@@ -86,6 +87,13 @@ class JsAjaxRequest {
   /// retries never re-run it for the same fetch.
   final String? js;
 
+  /// Legado Max URL option `bodyJs`: post-response script;
+  /// `result`/`src` bind the body, `baseUrl` the final URL, and a
+  /// returned string replaces the body (XML responses skip it).
+  /// Unlike [js] it is never cleared: page fetches cache the raw
+  /// response and re-apply it on every replay for determinism.
+  final String? bodyJs;
+
   /// `ajax`/`connect`/`post`/`head`/`refetch` — part of the cache
   /// identity so a loginCheckJs re-request never collides with the
   /// original page fetch of the same URL.
@@ -107,6 +115,7 @@ class JsAjaxRequest {
       retry,
       proxy ?? '',
       js ?? '',
+      bodyJs ?? '',
       for (final k in headerKeys) <String>[k.toLowerCase(), headers[k]!],
     ]);
   }
@@ -129,6 +138,8 @@ class JsAjaxRequest {
     bool clearProxy = false,
     String? js,
     bool clearJs = false,
+    String? bodyJs,
+    bool clearBodyJs = false,
   }) => JsAjaxRequest(
     url: url ?? this.url,
     method: method ?? this.method,
@@ -144,6 +155,7 @@ class JsAjaxRequest {
     retry: retry ?? this.retry,
     proxy: clearProxy ? null : (proxy ?? this.proxy),
     js: clearJs ? null : (js ?? this.js),
+    bodyJs: clearBodyJs ? null : (bodyJs ?? this.bodyJs),
   );
 
   @override
@@ -1210,6 +1222,7 @@ JsAjaxRequest parseJsAjaxRequest({
     retry: legadoOptionRetry(options['retry']),
     proxy: optionText('proxy'),
     js: optionText('js'),
+    bodyJs: optionText('bodyjs'),
   );
 }
 

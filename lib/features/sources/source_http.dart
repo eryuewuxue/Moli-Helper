@@ -643,6 +643,7 @@ class SourceHttp {
     bool allowErrorStatus = false,
     bool useCookieJar = true,
     SourceProxySpec? proxy,
+    bool omitUserAgent = false,
   }) async {
     Uri uri;
     try {
@@ -709,6 +710,14 @@ class SourceHttp {
         req.followRedirects = false;
         req.maxRedirects = 0;
         h.forEach((key, value) => req.headers.set(key, value));
+        if (omitUserAgent) {
+          // Legado Max `#requestWithoutUA` import links: send no
+          // User-Agent at all. HttpClient pre-seeds its Dart UA on
+          // every request, so removing the header after the fact
+          // (rather than merely not setting one) is what actually
+          // keeps it off the wire, on every redirect hop.
+          req.headers.removeAll(HttpHeaders.userAgentHeader);
+        }
         if (encodedBody != null) {
           req.headers.contentLength = encodedBody.length;
           req.add(encodedBody);
@@ -1099,11 +1108,26 @@ class SourceHttp {
     charset: charset,
   );
 
+  /// Legado Max import-link suffix: `https://…/sources.json
+  /// #requestWithoutUA` asks for the document without any
+  /// User-Agent header (some hosts serve different content, or
+  /// block, based on it).
+  static const String requestWithoutUaSuffix = '#requestWithoutUA';
+
   /// Downloads a remote book source document (URL, raw JSON or pasted text).
   static Future<String> fetchText(String url) async {
+    var target = url.trim();
+    var omitUserAgent = false;
+    if (target.endsWith(requestWithoutUaSuffix)) {
+      omitUserAgent = true;
+      target = target
+          .substring(0, target.length - requestWithoutUaSuffix.length)
+          .trim();
+    }
     final res = await request(
-      url,
+      target,
       headers: const <String, String>{'accept': '*/*'},
+      omitUserAgent: omitUserAgent,
     );
     final text = res.body.trim();
     if (text.isEmpty) throw SourceHttpException('链接返回了空内容');

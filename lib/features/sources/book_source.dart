@@ -79,16 +79,64 @@ class BookSource {
   /// `event`, `book`, `chapter`, `isLongClick` bindings. Either a
   /// `function eventListener(event) {...}` definition or bare
   /// statements reading those bindings.
-  String get eventListener => (raw['eventListener'] ?? '').toString().trim();
+  ///
+  /// Legado Max also writes a boolean here (`true` = "events are
+  /// handled", with the script itself in `ruleContent.callBackJs`);
+  /// a bool is never JS, so it reads as empty and the engine falls
+  /// back to [callBackJs].
+  String get eventListener {
+    final value = raw['eventListener'];
+    return value is String ? value.trim() : '';
+  }
 
   bool get hasEventListener => eventListener.isNotEmpty;
+
+  /// Legado Max `ruleContent.callBackJs`: event callback script
+  /// used when [eventListener] carries no script (bool/absent).
+  /// Either a `function callBackJs(...) {...}` definition or bare
+  /// statements reading `event`/`result`/`book`/`chapter`/
+  /// `isLongClick`/`title`.
+  String get callBackJs {
+    final value = ruleMap('content')['callBackJs'];
+    return value is String ? value.trim() : '';
+  }
+
+  bool get hasCallBackJs => callBackJs.isNotEmpty;
+
+  /// Default keyword for source checking when the source does not
+  /// declare a usable `ruleSearch.checkKeyWord`.
+  static const String defaultCheckKeyWord = '斗破苍穹';
+
+  /// Legado Max `ruleSearch.checkKeyWord`: the keyword the source
+  /// author wants one-tap checking to search for. Values that look
+  /// like a URL or a rule expression (`http`, `::`, `++`, `--`)
+  /// are rejected and fall back to [defaultCheckKeyWord], as does
+  /// a missing/blank value.
+  String get checkKeyWord {
+    final value = rule('search', 'checkKeyWord').trim();
+    if (value.isEmpty ||
+        value.toLowerCase().contains('http') ||
+        value.contains('::') ||
+        value.contains('++') ||
+        value.contains('--')) {
+      return defaultCheckKeyWord;
+    }
+    return value;
+  }
 
   /// Sigma `customButton`: detail-page button(s). Tolerated shapes:
   /// a plain label string, a JSON string, or a raw list whose items
   /// are label strings or `{title|name|text, action}` maps.
+  /// Legado Max also writes a boolean: `true` shows one fixed
+  /// button (its tap goes to the event callback), `false` none.
   List<SourceCustomButton> get customButtons {
     final value = raw['customButton'];
-    if (value == null) return const <SourceCustomButton>[];
+    if (value == null || value == false) {
+      return const <SourceCustomButton>[];
+    }
+    if (value == true) {
+      return const <SourceCustomButton>[SourceCustomButton(title: '自定义')];
+    }
     dynamic decoded = value;
     if (value is String) {
       final text = value.trim();
@@ -266,6 +314,33 @@ class BookSource {
   BookSource copyWith(Map<String, dynamic> overrides) =>
       BookSource({...raw, ...overrides});
 
+  /// Legado Max import wrapper `{"sourceUrls": [url, ...]}`: a
+  /// list of links to source documents, fetched and merged by the
+  /// import flow. Returns the declared URLs (blank/non-string
+  /// entries dropped), or null when [text] is not such a wrapper
+  /// (including a real source that merely carries the field).
+  static List<String>? sourceUrlsOf(String text) {
+    final trimmed = text.replaceFirst('\uFEFF', '').trim();
+    if (!trimmed.startsWith('{')) return null;
+    final dynamic decoded;
+    try {
+      decoded = jsonDecode(trimmed);
+    } catch (_) {
+      return null;
+    }
+    if (decoded is! Map ||
+        !decoded.containsKey('sourceUrls') ||
+        decoded.containsKey('bookSourceUrl')) {
+      return null;
+    }
+    final urls = decoded['sourceUrls'];
+    if (urls is! List) return const <String>[];
+    return <String>[
+      for (final url in urls)
+        if (url is String && url.trim().isNotEmpty) url.trim(),
+    ];
+  }
+
   static List<BookSource> parseJson(String text) {
     final trimmed = text.replaceFirst('\uFEFF', '').trim();
     if (trimmed.isEmpty) {
@@ -282,6 +357,10 @@ class BookSource {
         list = decoded;
       } else if (decoded is Map && decoded.containsKey('bookSourceUrl')) {
         list = [decoded];
+      } else if (decoded is Map && decoded.containsKey('sourceUrls')) {
+        // A link-list wrapper, not a source document: only the
+        // import flow can resolve it (it has to fetch each URL).
+        throw const FormatException('这是书源链接列表（sourceUrls），需要通过导入功能逐个拉取后导入');
       } else if (decoded is Map) {
         // Some exports wrap the array in an object.
         final inner =

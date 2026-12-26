@@ -99,13 +99,102 @@ String onlineBookId(String sourceUrl, String bookUrl) {
   return 'online_$digest';
 }
 
+/// Legado Max `<md>…</md>` intro rules return Markdown. The detail
+/// page shows plain text, so degrade the Markdown syntax (headings,
+/// emphasis, links, images, lists, …) to readable text instead of
+/// leaking the markers.
+String _markdownIntroToPlainText(String markdown) {
+  var text = markdown.replaceAll('\r\n', '\n');
+  // Fenced code blocks keep their content, lose the fences.
+  text = text.replaceAll(RegExp(r'^[ \t]*```[^\n]*$', multiLine: true), '');
+  // Images first (they share the link syntax): keep the alt text.
+  text = text.replaceAllMapped(
+    RegExp(r'!\[([^\]]*)\]\([^)]*\)'),
+    (m) => m.group(1) ?? '',
+  );
+  // Inline and reference links keep their visible text.
+  text = text.replaceAllMapped(
+    RegExp(r'\[([^\]]+)\]\([^)]*\)'),
+    (m) => m.group(1) ?? '',
+  );
+  text = text.replaceAllMapped(
+    RegExp(r'\[([^\]]+)\]\[[^\]]*\]'),
+    (m) => m.group(1) ?? '',
+  );
+  // Autolinks keep the address itself.
+  text = text.replaceAllMapped(
+    RegExp(r'<((?:https?|ftp)://[^>\s]+)>'),
+    (m) => m.group(1) ?? '',
+  );
+  // Line-level structure.
+  final lines = <String>[];
+  for (final rawLine in text.split('\n')) {
+    var line = rawLine;
+    if (RegExp(r'^[ \t]*([-*_])(?:[ \t]*\1){2,}[ \t]*$').hasMatch(line)) {
+      continue; // horizontal rule
+    }
+    line = line.replaceFirst(RegExp(r'^[ \t]{0,3}#{1,6}[ \t]+'), '');
+    line = line.replaceFirst(RegExp(r'^[ \t]{0,3}>[ \t]?'), '');
+    line = line.replaceFirstMapped(
+      RegExp(r'^([ \t]*)[-*+][ \t]+'),
+      (m) => '${m.group(1)}• ',
+    );
+    lines.add(line);
+  }
+  text = lines.join('\n');
+  // Inline emphasis/code, strongest first so nested markers unwind.
+  text = text.replaceAllMapped(
+    RegExp(r'\*\*([^*]+)\*\*'),
+    (m) => m.group(1) ?? '',
+  );
+  text = text.replaceAllMapped(RegExp(r'__([^_]+)__'), (m) => m.group(1) ?? '');
+  text = text.replaceAllMapped(RegExp(r'~~([^~]+)~~'), (m) => m.group(1) ?? '');
+  text = text.replaceAllMapped(
+    RegExp(r'\*([^*\n]+)\*'),
+    (m) => m.group(1) ?? '',
+  );
+  text = text.replaceAllMapped(
+    RegExp(r'(^|[^A-Za-z0-9_])_([^_\n]+)_(?![A-Za-z0-9_])'),
+    (m) => '${m.group(1)}${m.group(2)}',
+  );
+  text = text.replaceAllMapped(RegExp(r'`([^`\n]+)`'), (m) => m.group(1) ?? '');
+  // Any HTML mixed into the Markdown: <br> becomes a line break,
+  // other tags are dropped.
+  text = text.replaceAll(RegExp(r'<br\s*/?>', caseSensitive: false), '\n');
+  text = text.replaceAll(RegExp(r'<[^>]+>'), '');
+  // Escaped punctuation loses its backslash.
+  text = text.replaceAllMapped(
+    RegExp(r'\\([\\`*_{}\[\]()#+\-.!>])'),
+    (m) => m.group(1) ?? '',
+  );
+  return text
+      .split('\n')
+      .map((line) => line.replaceAll(RegExp(r'[ \t]+$'), ''))
+      .join('\n')
+      .replaceAll(RegExp(r'\n{3,}'), '\n\n')
+      .trim();
+}
+
 /// Legado `<useweb>`/`<usehtml>` intro rules return an HTML template (with
 /// inline `<style>`/markup). The detail page shows plain text, so reduce the
 /// rendered template to its readable text instead of leaking markup and CSS.
+/// Legado Max `<md>` intros get the same treatment for Markdown.
 String cleanSourceIntro(String intro) {
   final text = intro.trim();
   if (text.isEmpty) return intro;
   final lower = text.toLowerCase();
+  if (lower.contains('<md>')) {
+    final degraded = text.replaceAllMapped(
+      RegExp(r'<md>(.*?)</md>', caseSensitive: false, dotAll: true),
+      (m) => _markdownIntroToPlainText(m.group(1) ?? ''),
+    );
+    if (degraded != text) return degraded.trim();
+    // An unclosed <md> still marks the rest as Markdown.
+    final open = lower.indexOf('<md>');
+    final before = text.substring(0, open).trim();
+    final after = _markdownIntroToPlainText(text.substring(open + 4));
+    return [before, after].where((part) => part.isNotEmpty).join('\n');
+  }
   if (!lower.startsWith('<useweb>') && !lower.startsWith('<usehtml>')) {
     return intro;
   }

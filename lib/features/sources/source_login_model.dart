@@ -3,7 +3,9 @@ import 'dart:convert';
 import 'book_source.dart';
 
 /// The row kinds Legado's `RowUi` uses. Unknown input types degrade to text.
-enum SourceLoginRowKind { input, select, button, toggle }
+/// [label] is Legado Max's static-text row: it carries no value
+/// and must never render as an input field.
+enum SourceLoginRowKind { input, select, button, toggle, label }
 
 /// Saved loginInfo wins over the row default, which wins over the first
 /// entry in Legado's `chars` list. Values not offered by the current row
@@ -82,6 +84,10 @@ class SourceLoginRow {
   bool get isInput => kind == SourceLoginRowKind.input;
   bool get isSelect => kind == SourceLoginRowKind.select;
   bool get isToggle => kind == SourceLoginRowKind.toggle;
+
+  /// Static text row (Max `type: "label"`): display only, excluded
+  /// from [SourceLoginPanel.fields] and never an input.
+  bool get isLabel => kind == SourceLoginRowKind.label;
   bool get isCode => isInput && inputType == 'code';
 
   /// `layout_flexBasisPercent` is a percentage in Legado (50 means half a
@@ -146,6 +152,72 @@ List<String?> _charsOf(Object? value) {
   return const <String?>[];
 }
 
+/// Legado Max v1 `options`: the candidate list for select/toggle
+/// rows, taking priority over `chars` when present and non-empty.
+/// Tolerated shapes: a list of scalars (value == label), a list of
+/// `{value, label|title|name|text}` maps, a `{value: label}` map,
+/// or any of those JSON-encoded as a string. Returns null when the
+/// row declares no usable options, so callers fall back to chars.
+List<SourceLoginOption>? _optionsOf(Object? value) {
+  Object? node = value;
+  if (node is String) {
+    final trimmed = node.trim();
+    if (trimmed.isEmpty) return null;
+    try {
+      node = jsonDecode(trimmed);
+    } catch (_) {
+      return null;
+    }
+  }
+  final out = <SourceLoginOption>[];
+  if (node is Map) {
+    for (final entry in node.entries) {
+      final optionValue = entry.key.toString();
+      final label = (entry.value ?? '').toString();
+      if (optionValue.isEmpty && label.isEmpty) continue;
+      out.add(
+        SourceLoginOption(
+          value: optionValue,
+          label: label.isEmpty ? optionValue : label,
+        ),
+      );
+    }
+  } else if (node is List) {
+    for (final item in node) {
+      if (item == null) continue;
+      if (item is Map) {
+        final optionValue =
+            (item['value'] ??
+                    item['name'] ??
+                    item['title'] ??
+                    item['label'] ??
+                    item['text'] ??
+                    '')
+                .toString();
+        final label =
+            (item['label'] ??
+                    item['title'] ??
+                    item['name'] ??
+                    item['text'] ??
+                    optionValue)
+                .toString();
+        if (optionValue.isEmpty && label.isEmpty) continue;
+        out.add(
+          SourceLoginOption(
+            value: optionValue.isEmpty ? label : optionValue,
+            label: label.isEmpty ? optionValue : label,
+          ),
+        );
+      } else {
+        final text = item.toString();
+        if (text.isEmpty) continue;
+        out.add(SourceLoginOption(value: text, label: text));
+      }
+    }
+  }
+  return out.isEmpty ? null : List.unmodifiable(out);
+}
+
 double? _basisOf(Map<dynamic, dynamic> raw) {
   final style = raw['style'];
   if (style is! Map) return null;
@@ -173,6 +245,36 @@ List<SourceLoginRow> _rowsFrom(Object? node) {
     final label = viewName.isNotEmpty ? viewName : name;
     final chars = _charsOf(raw['chars']);
     final usableChars = chars.whereType<String>().toList(growable: false);
+    // Max v1: a declared `options` list is the candidate set for
+    // select/toggle rows and wins over `chars`.
+    final declaredOptions = _optionsOf(raw['options']);
+    final candidateValues = declaredOptions != null
+        ? declaredOptions.map((o) => o.value).toList(growable: false)
+        : usableChars;
+    // Toggle rendering cycles through charValues, so when options
+    // win, chars mirrors the option values to stay in sync.
+    final effectiveChars = declaredOptions != null
+        ? List<String?>.unmodifiable(candidateValues)
+        : chars;
+
+    if (typeDefault == 'label') {
+      // Static text only: marked [SourceLoginRowKind.label] so it
+      // is excluded from fields/inputs; the renderer shows the
+      // label text instead of a text field.
+      rows.add(
+        SourceLoginRow(
+          id: 'label:$id',
+          name: name,
+          label: label,
+          isButton: false,
+          kind: SourceLoginRowKind.label,
+          inputType: 'label',
+          initialValue: (raw['default'] ?? raw['value'] ?? '').toString(),
+          basisPercent: basis,
+        ),
+      );
+      return;
+    }
 
     if (typeDefault == 'toggle') {
       final rawDefault = raw['default'];
@@ -187,10 +289,11 @@ List<SourceLoginRow> _rowsFrom(Object? node) {
           inputType: 'toggle',
           initialValue: defaultText.isNotEmpty
               ? defaultText
-              : (usableChars.isEmpty ? '' : usableChars.first),
+              : (candidateValues.isEmpty ? '' : candidateValues.first),
           action: (raw['action'] ?? '').toString(),
           basisPercent: basis,
-          chars: chars,
+          options: declaredOptions ?? const [],
+          chars: effectiveChars,
         ),
       );
       return;
@@ -212,17 +315,20 @@ List<SourceLoginRow> _rowsFrom(Object? node) {
     }
 
     if (typeDefault == 'select') {
-      // Select rows are self-describing in Legado: chars is the complete
-      // list of choices (there is no options/items object schema).
-      final options = [
-        for (final value in usableChars)
-          SourceLoginOption(value: value, label: value),
-      ];
+      // Classic Legado select rows are self-describing: chars is
+      // the complete list of choices. Max v1 rows may instead
+      // declare `options`, which then wins over chars.
+      final options =
+          declaredOptions ??
+          [
+            for (final value in usableChars)
+              SourceLoginOption(value: value, label: value),
+          ];
       final rawDefault = raw['default'];
       final defaultText = rawDefault == null ? '' : rawDefault.toString();
       final initial = defaultText.isNotEmpty
           ? defaultText
-          : (usableChars.isEmpty ? '' : usableChars.first);
+          : (candidateValues.isEmpty ? '' : candidateValues.first);
       rows.add(
         SourceLoginRow(
           id: id,
@@ -238,7 +344,7 @@ List<SourceLoginRow> _rowsFrom(Object? node) {
           action: (raw['action'] ?? '').toString(),
           basisPercent: basis,
           options: List.unmodifiable(options),
-          chars: chars,
+          chars: effectiveChars,
         ),
       );
       return;

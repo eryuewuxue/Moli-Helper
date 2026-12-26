@@ -99,6 +99,7 @@ class LegadoJs {
     this.onDebugLog,
     this.concurrentRate = '',
     this.onConcurrentRateChanged,
+    this.sourceFields = const <String, dynamic>{},
     Map<String, String>? ruleVariables,
   }) : ruleVariables = ruleVariables ?? <String, String>{};
 
@@ -115,6 +116,11 @@ class LegadoJs {
   /// the engine's limiter picks it up for subsequent requests.
   String concurrentRate;
   final void Function(String rate)? onConcurrentRateChanged;
+
+  /// Read-only book-source fields exposed to JS as `source.*`
+  /// properties (Legado Max / BaseSource entity fields). The engine
+  /// passes a snapshot; scripts cannot write back through it.
+  final Map<String, dynamic> sourceFields;
 
   /// Isolated file area behind the file JS APIs.
   late final LegadoJsFileStore fileStore = LegadoJsFileStore(
@@ -639,14 +645,20 @@ class LegadoJs {
       'globalThis.__moliReGetBook = false;'
       'globalThis.__moliRefreshToc = false;'
       'globalThis.__moliRefreshJsLib = false;'
-      'globalThis.__moliSourceKey = ${_jsJson(sourceKey)};',
+      'globalThis.__moliSourceKey = ${_jsJson(sourceKey)};'
+      'globalThis.__moliSourceFields = ${_jsJson(sourceFields)};'
+      'globalThis.__moliJsLibResources = ${_jsJson(_jsLibPlan.resources)};',
     );
     final pre = _runRaw(legadoJsPrelude);
     if (pre != null && pre['ok'] == false) {
       throw LegadoJsException('JS 兼容层失败: ${pre['error']}');
     }
-    if (jsLib.trim().isNotEmpty) {
-      final lib = _runRaw(jsLib);
+    if (_jsLibPlan.cryptoJs == false) {
+      // Structured bundle opted out of the built-in CryptoJS.
+      _runRaw('delete globalThis.CryptoJS;');
+    }
+    if (_jsLibPlan.script.trim().isNotEmpty) {
+      final lib = _runRaw(_jsLibPlan.script);
       final pending = _pendingAjax;
       if (pending != null) {
         // jsLib issued ajax at load time and aborted partway;
@@ -673,6 +685,64 @@ class LegadoJs {
       }
     }
     _jsLibLoaded = true;
+  }
+
+  /// Parsed jsLib: plain JS, a Legado Max structured bundle
+  /// (`legado.js.library/1`), or a JSON name→script/URL mapping.
+  late final _JsLibPlan _jsLibPlan = _parseJsLib(jsLib);
+
+  static _JsLibPlan _parseJsLib(String raw) {
+    final text = raw.trim();
+    if (!text.startsWith('{')) return _JsLibPlan(script: raw);
+    dynamic decoded;
+    try {
+      decoded = jsonDecode(text);
+    } catch (_) {
+      return _JsLibPlan(script: raw);
+    }
+    if (decoded is! Map) return _JsLibPlan(script: raw);
+    final map = Map<String, dynamic>.from(decoded);
+    if (map['format'] == 'legado.js.library/1') {
+      if (utf8.encode(raw).length > 2 * 1024 * 1024) {
+        throw LegadoJsException('书源 jsLib 包超过 2MB 上限');
+      }
+      final scripts = map['scripts'];
+      final resources = map['resources'];
+      final builtins = map['builtins'];
+      return _JsLibPlan(
+        script: scripts is List
+            ? scripts.take(32).map((e) => e.toString()).join('\n;\n')
+            : '',
+        resources: resources is Map
+            ? <String, String>{
+                for (final e in resources.entries.take(64))
+                  e.key.toString(): e.value.toString(),
+              }
+            : const <String, String>{},
+        cryptoJs: builtins is List
+            ? builtins.map((e) => e.toString()).contains('cryptoJS')
+            : null,
+      );
+    }
+    // JSON mapping form: {"name": "inline JS or https://…/lib.js"}.
+    // Remote fragments ride java.cacheFile (guarded HTTP + cache +
+    // replay); inline fragments evaluate directly. Only treat the
+    // object as a mapping when every value is a string.
+    if (map.isNotEmpty && map.values.every((v) => v is String)) {
+      final buf = StringBuffer();
+      for (final value in map.values.cast<String>()) {
+        final v = value.trim();
+        if (v.isEmpty) continue;
+        if (v.startsWith('http://') || v.startsWith('https://')) {
+          buf.writeln('(0, eval)(java.cacheFile(${jsonEncode(v)}));');
+        } else {
+          buf.writeln(v);
+          buf.writeln(';');
+        }
+      }
+      return _JsLibPlan(script: buf.toString());
+    }
+    return _JsLibPlan(script: raw);
   }
 
   Map<String, dynamic>? _runRaw(String code) {
@@ -1620,4 +1690,19 @@ class LegadoJs {
     final eBytes = der.sublist(i, i + eLen);
     return (_bytesToBigInt(nBytes), _bytesToBigInt(eBytes));
   }
+}
+
+/// Result of parsing a source jsLib (plain / bundle / mapping).
+class _JsLibPlan {
+  const _JsLibPlan({
+    required this.script,
+    this.resources = const <String, String>{},
+    this.cryptoJs,
+  });
+
+  final String script;
+  final Map<String, String> resources;
+
+  /// Bundle `builtins` opt-in for CryptoJS; null = default (on).
+  final bool? cryptoJs;
 }

@@ -226,8 +226,12 @@ class BookSourceStore extends ChangeNotifier {
   }
 
   /// Parses [text] as a book source export and merges it into the store.
+  ///
+  /// A Legado Max `{"sourceUrls": [...]}` wrapper is resolved by
+  /// fetching each link (see [_resolveImportedSources]) and
+  /// merging everything that came back.
   Future<BookSourceImportOutcome> importText(String text) async {
-    final incoming = BookSource.parseJson(text);
+    final incoming = await _resolveImportedSources(text, depth: 0);
     final existing = <String, int>{
       for (var i = 0; i < _sources.length; i++) _sources[i].key: i,
     };
@@ -249,6 +253,60 @@ class BookSourceStore extends ChangeNotifier {
       await _persist();
     }
     return BookSourceImportOutcome(added: added, updated: updated);
+  }
+
+  /// Upper bound on links fetched for one `sourceUrls` wrapper:
+  /// a hostile or broken wrapper must not fan out unboundedly.
+  static const int maxSourceUrlsPerImport = 20;
+
+  /// Resolves import [text] to concrete sources. Plain exports
+  /// parse directly; a `{"sourceUrls": [...]}` wrapper fetches
+  /// each http/https link (at most [maxSourceUrlsPerImport],
+  /// `#requestWithoutUA` suffixes honoured by [SourceHttp]) and
+  /// merges the results. One bad link never sinks the rest, but
+  /// if nothing at all could be fetched the import fails loudly
+  /// instead of silently importing zero sources. Wrappers nested
+  /// inside fetched documents resolve one more level, then stop.
+  Future<List<BookSource>> _resolveImportedSources(
+    String text, {
+    required int depth,
+  }) async {
+    final urls = BookSource.sourceUrlsOf(text);
+    if (urls == null) return BookSource.parseJson(text);
+    if (urls.isEmpty) {
+      throw const FormatException('书源链接列表（sourceUrls）为空，没有可导入的链接');
+    }
+    if (depth >= 2) {
+      throw const FormatException('书源链接列表（sourceUrls）嵌套过深，已停止拉取');
+    }
+    final limited = urls.take(maxSourceUrlsPerImport).toList(growable: false);
+    final out = <BookSource>[];
+    var failures = 0;
+    Object? lastError;
+    for (final url in limited) {
+      final uri = Uri.tryParse(url);
+      if (uri == null ||
+          (uri.scheme != 'http' && uri.scheme != 'https') ||
+          uri.host.isEmpty) {
+        failures++;
+        lastError = FormatException('不支持的书源链接：$url');
+        continue;
+      }
+      try {
+        final body = await SourceHttp.fetchText(url);
+        out.addAll(await _resolveImportedSources(body, depth: depth + 1));
+      } catch (e) {
+        failures++;
+        lastError = e;
+      }
+    }
+    if (out.isEmpty) {
+      throw FormatException(
+        '书源链接全部拉取失败（共 ${limited.length} 个，失败 $failures 个）'
+        '${lastError == null ? '' : '：$lastError'}',
+      );
+    }
+    return out;
   }
 
   Future<void> addSource(BookSource source) async {

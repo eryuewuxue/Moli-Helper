@@ -23,6 +23,7 @@ class SourceUrlSpec {
     this.retry = 0,
     this.proxy,
     this.js,
+    this.bodyJs,
   });
 
   final String url;
@@ -59,6 +60,12 @@ class SourceUrlSpec {
   /// bound to the current URL; a returned string replaces the URL and a
   /// returned object overrides request options.
   final String? js;
+
+  /// Legado Max `bodyJs`: script evaluated after the response body
+  /// arrives, with `result`/`src` bound to the body and `baseUrl`
+  /// to the final URL; a returned string becomes the new body.
+  /// Skipped for XML responses (Max semantics).
+  final String? bodyJs;
 
   String encode() => optionsJson == null ? url : '$url,$optionsJson';
 }
@@ -198,6 +205,7 @@ SourceUrlSpec parseLegadoUrlSpec(String raw, {required String baseUrl}) {
     retry: legadoOptionRetry(opt('retry')),
     proxy: _optionText(opt('proxy')),
     js: _optionText(opt('js')),
+    bodyJs: _optionText(opt('bodyjs')),
   );
 }
 

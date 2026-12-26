@@ -146,9 +146,17 @@ class SourceChecker {
 
   Future<List<SourceCheckResult>> run(
     BookSource source, {
-    String keyword = '斗破苍穹',
+    String keyword = BookSource.defaultCheckKeyWord,
     void Function(List<SourceCheckResult> results)? onUpdate,
   }) async {
+    // Legado Max `ruleSearch.checkKeyWord`: when the caller left
+    // the default keyword in place, the source author's declared
+    // check keyword wins. An explicitly different keyword (the
+    // user typed one) is respected as-is.
+    if (keyword.trim().isEmpty ||
+        keyword.trim() == BookSource.defaultCheckKeyWord) {
+      keyword = source.checkKeyWord;
+    }
     final results = <SourceCheckResult>[
       for (final step in SourceCheckStep.values) SourceCheckResult(step: step),
     ];

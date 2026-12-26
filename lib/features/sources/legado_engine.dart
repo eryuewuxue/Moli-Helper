@@ -150,6 +150,15 @@ class SourceChapterItem {
   /// `toc.isVip` / `toc.isPay` rules: paid chapter / already bought.
   final bool isVip;
   final bool isPay;
+
+  SourceChapterItem copyWith({String? title}) => SourceChapterItem(
+    title: title ?? this.title,
+    locator: locator,
+    updateTime: updateTime,
+    isVolume: isVolume,
+    isVip: isVip,
+    isPay: isPay,
+  );
 }
 
 /// Legado String?.isTrue(): blank / "null" / false-like values are false.
@@ -335,6 +344,51 @@ class LegadoEngine {
       _rateOverridden = true;
       _rateOverride = ConcurrentRate.parse(rate);
     },
+    // Read-only entity fields for `source.*` JS properties
+    // (Legado Max BaseSource). Scalars verbatim; rule objects as
+    // JSON text, matching how sources read them back.
+    sourceFields: <String, dynamic>{
+      for (final key in const <String>[
+        'bookSourceUrl',
+        'bookSourceName',
+        'bookSourceGroup',
+        'bookSourceType',
+        'searchUrl',
+        'exploreUrl',
+        'loginUrl',
+        'loginUi',
+        'header',
+        'jsLib',
+        'concurrentRate',
+        'enabledCookieJar',
+        'loginCheckJs',
+        'respondTime',
+        'weight',
+        'mainJs',
+        'enabled',
+        'enabledExplore',
+        'customOrder',
+        'bookUrlPattern',
+        'coverDecodeJs',
+        'eventListener',
+        'customButton',
+      ])
+        if (source.raw[key] != null)
+          key:
+              source.raw[key] is String ||
+                  source.raw[key] is num ||
+                  source.raw[key] is bool
+              ? source.raw[key]
+              : jsonEncode(source.raw[key]),
+      for (final key in const <String>[
+        'ruleSearch',
+        'ruleExplore',
+        'ruleBookInfo',
+        'ruleToc',
+        'ruleContent',
+      ])
+        if (source.raw[key] != null) key: jsonEncode(source.raw[key]),
+    },
   );
 
   /// 规则逐步输出（批次5）：每步的输入摘要与结果计数进调试日志，
@@ -503,6 +557,7 @@ class LegadoEngine {
     if (text.startsWith('@js:')) {
       final bindings = <String, dynamic>{
         'baseUrl': _ruleBaseUrl,
+        'src': _jsValue(result),
         ...?extra,
         'result': _jsValue(result ?? extra?['result']),
       };
@@ -535,6 +590,7 @@ class LegadoEngine {
       );
       final bindings = <String, dynamic>{
         'baseUrl': _ruleBaseUrl,
+        'src': _jsValue(result),
         ...?extra,
         'result': _jsValue(left ?? extra?['result']),
       };
@@ -1160,6 +1216,7 @@ class LegadoEngine {
     try {
       final bindings = <String, dynamic>{
         'baseUrl': _ruleBaseUrl,
+        'src': _jsValue(result),
         ...?extra,
         'result': _jsValue(result ?? extra?['result']),
       };
@@ -1422,10 +1479,16 @@ class LegadoEngine {
     }
     _currentBaseUrl = response.url;
     js.currentResponse = response;
+    // Legado Max `bodyJs` transforms the body before loginCheckJs
+    // sees it. [cacheRaw] stored the raw response above, so every
+    // replay re-applies the script to the same input (and a
+    // java.ajax inside it replays through the usual slot cache).
+    final transformed = _applyBodyJs(effective, response);
+    js.currentResponse = transformed;
     // Legado hands every HTTP status to loginCheckJs (a 401/403 body is how
     // sources detect an expired token and trigger re-login); only a response
     // that still fails after the check surfaces as an HTTP error.
-    final checked = await _applyLoginCheck(effective, response);
+    final checked = await _applyLoginCheck(effective, transformed);
     js.currentResponse = checked;
     if (!allowErrorStatus &&
         (checked.statusCode < 200 || checked.statusCode >= 300)) {
@@ -1590,6 +1653,8 @@ class LegadoEngine {
         retry: has('retry') ? spec.retry : base.retry,
         proxy: has('proxy') ? spec.proxy : base.proxy,
         clearProxy: has('proxy') && spec.proxy == null,
+        bodyJs: has('bodyjs') ? spec.bodyJs : base.bodyJs,
+        clearBodyJs: has('bodyjs') && spec.bodyJs == null,
       );
     }
     if (value is Map) {
@@ -1639,9 +1704,62 @@ class LegadoEngine {
             ? legadoOptionRetry(options['retry'])
             : base.retry,
         proxy: text('proxy') ?? base.proxy,
+        bodyJs: options.containsKey('bodyjs') ? text('bodyjs') : base.bodyJs,
+        clearBodyJs: options.containsKey('bodyjs') && text('bodyjs') == null,
       );
     }
     return base;
+  }
+
+  /// Legado Max `bodyJs` URL option: evaluated once the response
+  /// body is in hand, with `result`/`src` bound to the body and
+  /// `baseUrl` to the final URL. A returned string becomes the new
+  /// body; anything else keeps the original. XML responses skip
+  /// the script entirely (Max semantics). A broken script is
+  /// logged and the original body is used — it must not destroy
+  /// an otherwise-working page — while pending ajax/browser/
+  /// verification requests propagate so the replay loop can serve
+  /// them (`java.ajax` inside bodyJs works like anywhere else).
+  JsAjaxResponse _applyBodyJs(JsAjaxRequest request, JsAjaxResponse response) {
+    final script = request.bodyJs;
+    if (script == null || script.trim().isEmpty) return response;
+    final contentType = (response.headers['content-type'] ?? '').toLowerCase();
+    if (contentType.contains('xml')) return response;
+    final previousRequest = js.currentRequest;
+    js.currentRequest = request;
+    try {
+      final value = js.eval(
+        unwrapJsScript(script),
+        bindings: <String, dynamic>{
+          'result': response.body,
+          'src': response.body,
+          'baseUrl': response.url,
+        },
+      );
+      if (value is! String) return response;
+      return JsAjaxResponse(
+        url: response.url,
+        statusCode: response.statusCode,
+        body: value,
+        headers: response.headers,
+        headerValues: response.headerValues,
+        reasonPhrase: response.reasonPhrase,
+        elapsedMilliseconds: response.elapsedMilliseconds,
+      );
+    } on NeedJsAjax {
+      rethrow;
+    } on NeedJsBrowser {
+      rethrow;
+    } on NeedJsVerification {
+      rethrow;
+    } on NeedJsWebView {
+      rethrow;
+    } catch (e) {
+      _debug('bodyJs', '执行失败，沿用原响应：$e', error: true);
+      return response;
+    } finally {
+      js.currentRequest = previousRequest;
+    }
   }
 
   /// `data:` URLs are local payloads in Legado (used by sources to pass a
@@ -1704,7 +1822,7 @@ class LegadoEngine {
         bindings: {
           'result': js.bindResponse(response),
           'baseUrl': response.url,
-          'src': response.url,
+          'src': response.body,
         },
       );
       return loginCheckReplacement(value, response) ?? response;
@@ -1755,6 +1873,7 @@ class LegadoEngine {
       retry: spec.retry,
       proxy: spec.proxy,
       js: spec.js,
+      bodyJs: spec.bodyJs,
       kind: 'page',
     );
   }
@@ -2096,9 +2215,11 @@ class LegadoEngine {
     return null;
   }
 
-  /// Runs the source's `eventListener` （回调操作） and/or a custom
-  /// button's own [action] for one book event. Bindings: `event`
-  /// (also `result`), `book`, `chapter`, `isLongClick`, `button`.
+  /// Runs the source's `eventListener` （回调操作； Legado Max
+  /// sources without one fall back to `ruleContent.callBackJs`)
+  /// and/or a custom button's own [action] for one book event.
+  /// Bindings: `event` (also `result`), `book`, `chapter`,
+  /// `isLongClick`, `button`, `title`.
   /// Returns toast messages plus the `java.reGetBook()` /
   /// `java.refreshTocUrl()` requests the script made.
   Future<({List<String> toasts, bool reGetBook, bool refreshToc})>
@@ -2128,6 +2249,25 @@ class LegadoEngine {
             ? '$listener\n;eventListener(event, book, chapter, isLongClick);'
             : listener;
         js.eval(script, bindings: bindings);
+      } else {
+        // Legado Max: with no eventListener script (absent or the
+        // boolean form), `ruleContent.callBackJs` receives the
+        // event instead. Both a `function callBackJs(...) {...}`
+        // definition and bare statements are honoured; bindings
+        // already carry event/result/book/chapter/isLongClick/title.
+        final callBack = unwrapJsScript(source.callBackJs);
+        if (callBack.isNotEmpty) {
+          final definesFunction = RegExp(
+            r'(?:function\s+callBackJs\s*\(|'
+            r'(?:var|let|const)\s+callBackJs\s*=|'
+            r'callBackJs\s*=\s*function\b)',
+          ).hasMatch(callBack);
+          final script = definesFunction
+              ? '$callBack\n;callBackJs(event, result, book, chapter, '
+                    'isLongClick, title);'
+              : callBack;
+          js.eval(script, bindings: bindings);
+        }
       }
       final act = unwrapJsScript(action);
       if (act.isNotEmpty) {
@@ -2565,6 +2705,51 @@ class LegadoEngine {
           await readPage(candidate);
         }
       }
+      // Legado Max `ruleToc.formatJs`: per-chapter title hook run
+      // once the whole TOC is assembled. Bindings: `index`/`gInt`
+      // (1-based), `chapter` ({title, url}), `title`, and `result`
+      // (the current title). A returned non-empty string replaces
+      // the title; errors keep the original title and are logged.
+      final tocFormatJs = unwrapJsScript(source.rule('toc', 'formatJs'));
+      if (tocFormatJs.isNotEmpty && out.isNotEmpty) {
+        for (var i = 0; i < out.length; i++) {
+          final item = out[i];
+          final index = i + 1;
+          try {
+            final value = js.eval(
+              tocFormatJs,
+              bindings: <String, dynamic>{
+                'baseUrl': _ruleBaseUrl,
+                'index': index,
+                'gInt': index,
+                'chapter': <String, dynamic>{
+                  'title': item.title,
+                  'url': item.locator,
+                },
+                'title': item.title,
+                'result': item.title,
+              },
+            );
+            if (value is String && value.trim().isNotEmpty) {
+              out[i] = item.copyWith(title: value);
+            }
+          } on NeedJsAjax {
+            rethrow;
+          } on NeedJsBrowser {
+            rethrow;
+          } on NeedJsVerification {
+            rethrow;
+          } on NeedJsWebView {
+            rethrow;
+          } catch (e) {
+            _debug(
+              '目录',
+              'ruleToc.formatJs 第 $index 章执行失败，沿用原标题：$e',
+              error: true,
+            );
+          }
+        }
+      }
       _debug(
         '目录',
         '共 ${out.length} 章（$pagesRead 页）'
@@ -2623,6 +2808,30 @@ class LegadoEngine {
     return uri.removeFragment().toString();
   }
 
+  /// `ruleContent.webJs` (Legado/Max): the chapter page itself is
+  /// loaded in the WebView and this script runs in the page; its
+  /// return value replaces the page source. Equivalent to adding
+  /// `{"webView":true,"webJs":...}` to the chapter URL options,
+  /// unless the locator already declares its own webJs.
+  String _withContentWebJs(String rawUrl) {
+    final webJs = source.rule('content', 'webJs').trim();
+    if (webJs.isEmpty) return rawUrl;
+    final spec = parseUrlSpec(rawUrl);
+    if (spec.webJs != null) return rawUrl;
+    final options = <String, dynamic>{};
+    if (spec.optionsJson != null) {
+      try {
+        final decoded = jsonDecode(spec.optionsJson!);
+        if (decoded is Map) {
+          options.addAll(Map<String, dynamic>.from(decoded));
+        }
+      } catch (_) {}
+    }
+    options['webView'] = true;
+    options['webJs'] = webJs;
+    return '${spec.url},${jsonEncode(options)}';
+  }
+
   /// Fetches + decrypts one chapter body (HTML text, before block parsing).
   ///
   /// A content rule may split a chapter across pages with `nextContentUrl`.
@@ -2655,7 +2864,7 @@ class LegadoEngine {
       };
 
       Future<_FetchedPage?> readPage(String rawUrl) async {
-        final page = await _fetchPageWithHeaders(rawUrl);
+        final page = await _fetchPageWithHeaders(_withContentWebJs(rawUrl));
         final finalUrl = page.response.url;
         if (!visited.add(_urlHistoryKey(finalUrl))) return null;
         final pageUri = Uri.tryParse(finalUrl);
