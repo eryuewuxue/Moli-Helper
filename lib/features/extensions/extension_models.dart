@@ -365,3 +365,34 @@ class ExtensionException implements Exception {
   @override
   String toString() => message;
 }
+
+/// 多选整组移动一步：选中项保持相对顺序，整组向 [delta] 方向
+/// （-1 上移 / +1 下移）移动一格，与相邻未选中项交换位置。
+/// 非连续选中时各选中项同步移动一格，逐步聚拢；已到边缘的
+/// 选中项不动（其余仍移动）。返回新顺序的 id 列表。
+List<String> moveSelectedIds(
+  List<String> ids,
+  Set<String> selected,
+  int delta,
+) {
+  final next = List.of(ids);
+  if (selected.isEmpty || delta == 0) return next;
+  if (delta < 0) {
+    for (var i = 1; i < next.length; i++) {
+      if (selected.contains(next[i]) && !selected.contains(next[i - 1])) {
+        final tmp = next[i - 1];
+        next[i - 1] = next[i];
+        next[i] = tmp;
+      }
+    }
+  } else {
+    for (var i = next.length - 2; i >= 0; i--) {
+      if (selected.contains(next[i]) && !selected.contains(next[i + 1])) {
+        final tmp = next[i + 1];
+        next[i + 1] = next[i];
+        next[i] = tmp;
+      }
+    }
+  }
+  return next;
+}

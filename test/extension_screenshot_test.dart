@@ -131,7 +131,8 @@ void main() {
     expect(find.text('从文件导入 .js'), findsOneWidget);
     expect(find.text('粘贴代码导入'), findsOneWidget);
     await _shoot(tester, 'disc', 'extension-import.png');
-    await tester.pageBack();
+    // 悬浮头无 AppBar 返回钮，用系统返回。
+    await tester.binding.handlePopRoute();
     await tester.pumpAndSettle();
 
     // 聚合搜索：同书两来源合并

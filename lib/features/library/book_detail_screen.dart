@@ -12,6 +12,7 @@ import '../../data/library_repository.dart';
 import '../reader/contents_sheet.dart';
 import '../reader/reader_screen.dart';
 import '../../widgets/book_cover.dart';
+import '../../widgets/edge_blur_band.dart';
 import '../../widgets/floating_button.dart';
 import '../../widgets/moli_action_row.dart';
 import '../../widgets/moli_dialog.dart';
@@ -107,6 +108,25 @@ class _BookDetailScreenState extends State<BookDetailScreen> {
   /// True while the 目录 chapter metas load, so a double tap (or a
   /// tap on 阅读 mid-load) cannot stack a sheet over the reader.
   bool _openingToc = false;
+
+  /// 滚动中关边缘模糊带 blur（只留 tint 渐变），与
+  /// MoliFloatingScaffold 同一门控，避免滚动逐帧 backdrop 重模糊。
+  final _scrolling = ValueNotifier<bool>(false);
+
+  @override
+  void dispose() {
+    _scrolling.dispose();
+    super.dispose();
+  }
+
+  bool _onScrollNotification(ScrollNotification n) {
+    if (n is ScrollUpdateNotification && n.metrics.axis == Axis.vertical) {
+      if (!_scrolling.value) _scrolling.value = true;
+    } else if (n is ScrollEndNotification) {
+      if (_scrolling.value) _scrolling.value = false;
+    }
+    return false;
+  }
 
   @override
   void initState() {
@@ -372,115 +392,159 @@ class _BookDetailScreenState extends State<BookDetailScreen> {
         ? '还未开始'
         : '已读 $percent%';
 
+    final insets = MediaQuery.paddingOf(context);
+    final isDark = Theme.of(context).brightness == Brightness.dark;
     return Scaffold(
       backgroundColor: scheme.surface,
       body: Stack(
         children: [
-          ListView(
-            padding: EdgeInsets.fromLTRB(
-              22,
-              MediaQuery.paddingOf(context).top + 70,
-              22,
-              // Clearance for the floating capsule row.
-              MediaQuery.paddingOf(context).bottom + 104,
-            ),
-            children: [
-              Center(
-                child: ConstrainedBox(
-                  constraints: const BoxConstraints(maxWidth: 640),
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.stretch,
-                    children: [
-                      RepaintBoundary(
-                        child: _DetailHero(
-                          title: book.title,
-                          author: book.author,
-                          overline: '本地藏书 · ${book.format.toUpperCase()}',
-                          coverSeed: book.id,
-                          coverBytes: controller.coverFor(item),
+          NotificationListener<ScrollNotification>(
+            onNotification: _onScrollNotification,
+            child: ListView(
+              padding: EdgeInsets.fromLTRB(
+                22,
+                insets.top + 70,
+                22,
+                // Clearance for the floating capsule row.
+                insets.bottom + 104,
+              ),
+              children: [
+                Center(
+                  child: ConstrainedBox(
+                    constraints: const BoxConstraints(maxWidth: 640),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        RepaintBoundary(
+                          child: _DetailHero(
+                            title: book.title,
+                            author: book.author,
+                            overline: '本地藏书 · ${book.format.toUpperCase()}',
+                            coverSeed: book.id,
+                            coverBytes: controller.coverFor(item),
+                          ),
                         ),
-                      ),
-                      const SizedBox(height: 26),
-                      Divider(
-                        height: 1,
-                        thickness: 0.8,
-                        color: semantic.hairline,
-                      ),
-                      const SizedBox(height: 18),
-                      RepaintBoundary(
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.stretch,
-                          children: [
-                            _ReadingProgress(
-                              item: item,
-                              status: status,
-                              chapterTitle: stats?.currentChapterTitle,
-                            ),
-                            const SizedBox(height: 22),
-                            _StatsStrip(
-                              tiles: [
-                                ('字数', formatWordCount(book.totalWords)),
-                                (
-                                  '章节',
-                                  stats != null
-                                      ? '${stats.chapterCount} 章'
-                                      : '…',
-                                ),
-                                ('进度', item.isUnread ? '未读' : '$percent%'),
-                                (
-                                  '划线',
-                                  stats == null
-                                      ? '…'
-                                      : '${stats.highlightCount} 条',
-                                ),
-                                (
-                                  '笔记',
-                                  stats == null ? '…' : '${stats.noteCount} 条',
-                                ),
-                                (
-                                  '书签',
-                                  stats == null
-                                      ? '…'
-                                      : '${stats.bookmarkCount} 个',
-                                ),
-                              ],
-                            ),
-                          ],
+                        const SizedBox(height: 26),
+                        Divider(
+                          height: 1,
+                          thickness: 0.8,
+                          color: semantic.hairline,
                         ),
-                      ),
-                      const SizedBox(height: 18),
-                      _DetailTextLink(
-                        key: const ValueKey('detail-bookmarks-link'),
-                        icon: Icons.bookmark_border_rounded,
-                        label: '查看书签',
-                        onTap: _busy
-                            ? null
-                            : () => _openToc(item, initialTab: 1),
-                      ),
-                      Divider(
-                        height: 1,
-                        thickness: 0.8,
-                        color: semantic.hairline,
-                      ),
-                      _DetailTextLink(
-                        key: const ValueKey('detail-edit-link'),
-                        icon: Icons.edit_outlined,
-                        label: '编辑书籍',
-                        onTap: _busy ? null : _edit,
-                      ),
-                      const SizedBox(height: 20),
-                      Divider(
-                        height: 1,
-                        thickness: 0.8,
-                        color: semantic.hairline,
-                      ),
-                      const SizedBox(height: 18),
-                      _DetailColophon(book: book),
-                    ],
+                        const SizedBox(height: 18),
+                        RepaintBoundary(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.stretch,
+                            children: [
+                              _ReadingProgress(
+                                item: item,
+                                status: status,
+                                chapterTitle: stats?.currentChapterTitle,
+                              ),
+                              const SizedBox(height: 22),
+                              _StatsStrip(
+                                tiles: [
+                                  ('字数', formatWordCount(book.totalWords)),
+                                  (
+                                    '章节',
+                                    stats != null
+                                        ? '${stats.chapterCount} 章'
+                                        : '…',
+                                  ),
+                                  ('进度', item.isUnread ? '未读' : '$percent%'),
+                                  (
+                                    '划线',
+                                    stats == null
+                                        ? '…'
+                                        : '${stats.highlightCount} 条',
+                                  ),
+                                  (
+                                    '笔记',
+                                    stats == null
+                                        ? '…'
+                                        : '${stats.noteCount} 条',
+                                  ),
+                                  (
+                                    '书签',
+                                    stats == null
+                                        ? '…'
+                                        : '${stats.bookmarkCount} 个',
+                                  ),
+                                ],
+                              ),
+                            ],
+                          ),
+                        ),
+                        const SizedBox(height: 18),
+                        _DetailTextLink(
+                          key: const ValueKey('detail-bookmarks-link'),
+                          icon: Icons.bookmark_border_rounded,
+                          label: '查看书签',
+                          onTap: _busy
+                              ? null
+                              : () => _openToc(item, initialTab: 1),
+                        ),
+                        Divider(
+                          height: 1,
+                          thickness: 0.8,
+                          color: semantic.hairline,
+                        ),
+                        _DetailTextLink(
+                          key: const ValueKey('detail-edit-link'),
+                          icon: Icons.edit_outlined,
+                          label: '编辑书籍',
+                          onTap: _busy ? null : _edit,
+                        ),
+                        const SizedBox(height: 20),
+                        Divider(
+                          height: 1,
+                          thickness: 0.8,
+                          color: semantic.hairline,
+                        ),
+                        const SizedBox(height: 18),
+                        _DetailColophon(book: book),
+                      ],
+                    ),
                   ),
                 ),
+              ],
+            ),
+          ),
+          // 上下边缘模糊带（与「我的」页/MoliFloatingScaffold 同高：
+          // top insets.top+150 / bottom insets.bottom+110），内容从
+          // 悬浮标题与底胶囊下滚过时渐隐；滚动中关 blur 只留 tint。
+          Positioned(
+            top: 0,
+            left: 0,
+            right: 0,
+            height: insets.top + 150,
+            child: IgnorePointer(
+              child: ValueListenableBuilder<bool>(
+                valueListenable: _scrolling,
+                builder: (context, scrolling, _) => EdgeBlurBand(
+                  fromTop: true,
+                  tint: scheme.surface,
+                  isDark: isDark,
+                  blurEnabled: !scrolling,
+                ),
               ),
-            ],
+            ),
+          ),
+          Positioned(
+            left: 0,
+            right: 0,
+            bottom: 0,
+            height: insets.bottom + 110,
+            child: IgnorePointer(
+              child: ValueListenableBuilder<bool>(
+                valueListenable: _scrolling,
+                builder: (context, scrolling, _) => EdgeBlurBand(
+                  fromTop: false,
+                  tint: scheme.surface,
+                  isDark: isDark,
+                  blurEnabled: !scrolling,
+                ),
+              ),
+            ),
           ),
           // Floating capsules: 目录 + 阅读， the local book row.
           Positioned(
@@ -514,40 +578,42 @@ class _BookDetailScreenState extends State<BookDetailScreen> {
               bottom: false,
               child: Padding(
                 padding: const EdgeInsets.fromLTRB(16, 8, 16, 0),
-                child: SizedBox(
-                  height: 48,
-                  child: Stack(
-                    alignment: Alignment.center,
-                    children: [
-                      // Centred overline between the two equal
-                      // 48dp buttons: the page name sits on the
-                      // screen's centre axis, never behind them.
-                      ExcludeSemantics(
-                        child: Text(
-                          '书籍详情',
-                          style: MoliType.overline.copyWith(
-                            color: scheme.onSurfaceVariant,
-                            letterSpacing: 2.4,
+                child: Row(
+                  children: [
+                    MoliFloatingButton(
+                      icon: Icons.arrow_back_rounded,
+                      tooltip: '返回书架',
+                      onPressed: () => Navigator.of(context).pop(),
+                    ),
+                    // 标题 hug 药丸居中：两侧 48 圆钮等宽，药丸在
+                    // 中间 Expanded 内居中，恒在屏幕中心轴上。
+                    Expanded(
+                      child: Center(
+                        child: MoliFloatingCapsule(
+                          hugWidth: true,
+                          alignment: Alignment.center,
+                          child: ExcludeSemantics(
+                            child: Text(
+                              '书籍详情',
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              textAlign: TextAlign.center,
+                              style: MoliType.serif(
+                                fontSize: 16,
+                                fontWeight: FontWeight.w700,
+                                color: scheme.onSurface,
+                              ),
+                            ),
                           ),
                         ),
                       ),
-                      Row(
-                        children: [
-                          MoliFloatingButton(
-                            icon: Icons.arrow_back_rounded,
-                            tooltip: '返回书架',
-                            onPressed: () => Navigator.of(context).pop(),
-                          ),
-                          const Spacer(),
-                          MoliFloatingButton(
-                            icon: Icons.more_horiz_rounded,
-                            tooltip: '书籍功能',
-                            onPressed: _busy ? null : () => _showActions(item),
-                          ),
-                        ],
-                      ),
-                    ],
-                  ),
+                    ),
+                    MoliFloatingButton(
+                      icon: Icons.more_horiz_rounded,
+                      tooltip: '书籍功能',
+                      onPressed: _busy ? null : () => _showActions(item),
+                    ),
+                  ],
                 ),
               ),
             ),

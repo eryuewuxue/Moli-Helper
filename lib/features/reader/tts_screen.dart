@@ -6,6 +6,9 @@ import '../../widgets/moli_spinner.dart';
 
 import '../../core/app_theme.dart';
 import '../../data/library_repository.dart';
+import '../../widgets/edge_blur_band.dart';
+import '../../widgets/floating_button.dart';
+import '../../widgets/moli_floating_page.dart';
 import '../../widgets/moli_sheet.dart';
 import 'tts_engine.dart';
 
@@ -35,6 +38,27 @@ class TtsScreen extends StatefulWidget {
 class _TtsScreenState extends State<TtsScreen> {
   final TtsReadingController _controller = TtsReadingController.instance;
   double? _dragValue;
+
+  /// True while the page scrolls under the floating header: the
+  /// top blur band drops to tint-only (scroll gate, same as
+  /// MoliFloatingScaffold).
+  final _scrolling = ValueNotifier<bool>(false);
+
+  bool _onScroll(ScrollNotification n) {
+    if (n.metrics.axis != Axis.vertical) return false;
+    if (n is ScrollUpdateNotification) {
+      if (!_scrolling.value) _scrolling.value = true;
+    } else if (n is ScrollEndNotification) {
+      if (_scrolling.value) _scrolling.value = false;
+    }
+    return false;
+  }
+
+  @override
+  void dispose() {
+    _scrolling.dispose();
+    super.dispose();
+  }
 
   @override
   void initState() {
@@ -102,116 +126,190 @@ class _TtsScreenState extends State<TtsScreen> {
     final colors = MoliSemanticColors.of(context);
     final scheme = Theme.of(context).colorScheme;
     final dark = Theme.of(context).brightness == Brightness.dark;
+    final insets = MediaQuery.paddingOf(context);
+    // Floating header (back circle + centred 朗读 capsule + stop
+    // capsule) over a top edge blur band; the gradient page scrolls
+    // underneath. Playback/speed/voice controls stay in flow.
+    final topPadding = MoliFloatingScaffold.topPadding(context);
+    final bottomPadding = insets.bottom + 24;
     return Scaffold(
       backgroundColor: colors.paper,
-      body: DecoratedBox(
-        decoration: BoxDecoration(
-          gradient: LinearGradient(
-            begin: Alignment.topLeft,
-            end: Alignment.bottomRight,
-            colors: [
-              colors.paper,
-              Color.alphaBlend(
-                (dark ? colors.accent : const Color(0xFF4F8EF7)).withValues(
-                  alpha: 0.10,
+      body: Stack(
+        children: [
+          Positioned.fill(
+            child: DecoratedBox(
+              decoration: BoxDecoration(
+                gradient: LinearGradient(
+                  begin: Alignment.topLeft,
+                  end: Alignment.bottomRight,
+                  colors: [
+                    colors.paper,
+                    Color.alphaBlend(
+                      (dark ? colors.accent : const Color(0xFF4F8EF7))
+                          .withValues(alpha: 0.10),
+                      colors.paper,
+                    ),
+                    colors.paper,
+                  ],
                 ),
-                colors.paper,
               ),
-              colors.paper,
-            ],
+            ),
           ),
-        ),
-        child: SafeArea(
-          child: ListenableBuilder(
-            listenable: _controller,
-            builder: (context, _) {
-              return LayoutBuilder(
-                builder: (context, constraints) {
-                  return SingleChildScrollView(
-                    padding: const EdgeInsets.fromLTRB(22, 10, 22, 24),
-                    child: ConstrainedBox(
-                      constraints: BoxConstraints(
-                        minHeight: constraints.maxHeight - 34,
-                      ),
-                      child: Center(
+          Positioned.fill(
+            child: NotificationListener<ScrollNotification>(
+              onNotification: _onScroll,
+              child: ListenableBuilder(
+                listenable: _controller,
+                builder: (context, _) {
+                  return LayoutBuilder(
+                    builder: (context, constraints) {
+                      final availableHeight = math.max(
+                        0.0,
+                        constraints.maxHeight - topPadding - bottomPadding,
+                      );
+                      // The reading card needs a finite height: its
+                      // inner Expanded (current text / spinner) sat
+                      // under the scroll view's unbounded height and
+                      // threw a RenderFlex assertion. Size it to the
+                      // space left by the title + controls, clamped
+                      // so short screens scroll the page instead.
+                      final cardHeight = (availableHeight - 365)
+                          .clamp(290.0, 460.0)
+                          .toDouble();
+                      return SingleChildScrollView(
+                        padding: EdgeInsets.fromLTRB(
+                          22,
+                          topPadding,
+                          22,
+                          bottomPadding,
+                        ),
                         child: ConstrainedBox(
-                          constraints: const BoxConstraints(maxWidth: 560),
-                          child: Column(
-                            crossAxisAlignment: CrossAxisAlignment.stretch,
-                            children: [
-                              _buildHeader(context, colors),
-                              const SizedBox(height: 12),
-                              Text(
-                                widget.book.title,
-                                maxLines: 2,
-                                overflow: TextOverflow.ellipsis,
-                                style: TextStyle(
-                                  color: colors.ink,
-                                  fontSize: 27,
-                                  height: 1.2,
-                                  fontWeight: FontWeight.w800,
-                                ),
+                          constraints: BoxConstraints(
+                            minHeight: availableHeight,
+                          ),
+                          child: Center(
+                            child: ConstrainedBox(
+                              constraints: const BoxConstraints(maxWidth: 560),
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.stretch,
+                                children: [
+                                  Text(
+                                    widget.book.title,
+                                    maxLines: 2,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: TextStyle(
+                                      color: colors.ink,
+                                      fontSize: 27,
+                                      height: 1.2,
+                                      fontWeight: FontWeight.w800,
+                                    ),
+                                  ),
+                                  const SizedBox(height: 18),
+                                  _buildReadingCard(colors, scheme, cardHeight),
+                                  const SizedBox(height: 22),
+                                  _buildPlaybackRow(colors, scheme),
+                                  const SizedBox(height: 20),
+                                  _buildSpeedRow(colors, scheme),
+                                  const SizedBox(height: 12),
+                                  _buildVoiceAndNext(colors),
+                                ],
                               ),
-                              const SizedBox(height: 18),
-                              _buildReadingCard(colors, scheme),
-                              const SizedBox(height: 22),
-                              _buildPlaybackRow(colors, scheme),
-                              const SizedBox(height: 20),
-                              _buildSpeedRow(colors, scheme),
-                              const SizedBox(height: 12),
-                              _buildVoiceAndNext(colors),
-                            ],
+                            ),
                           ),
                         ),
-                      ),
-                    ),
+                      );
+                    },
                   );
                 },
-              );
-            },
+              ),
+            ),
           ),
-        ),
+          Positioned(
+            top: 0,
+            left: 0,
+            right: 0,
+            height: insets.top + 150,
+            child: IgnorePointer(
+              child: ValueListenableBuilder<bool>(
+                valueListenable: _scrolling,
+                builder: (context, scrolling, _) => EdgeBlurBand(
+                  fromTop: true,
+                  tint: colors.paper,
+                  isDark: dark,
+                  blurEnabled: !scrolling,
+                ),
+              ),
+            ),
+          ),
+          Positioned(
+            top: insets.top + 8,
+            left: 14,
+            right: 14,
+            height: 48,
+            child: ListenableBuilder(
+              listenable: _controller,
+              builder: (context, _) => _buildHeader(context, colors),
+            ),
+          ),
+        ],
       ),
     );
   }
 
+  /// Floating header row: back circle on the left, the 朗读 capsule
+  /// centred on the screen axis (it does not shift when the stop
+  /// capsule appears), stop capsule on the right while active.
   Widget _buildHeader(BuildContext context, MoliSemanticColors colors) {
-    return Row(
+    return Stack(
       children: [
-        IconButton(
-          tooltip: '返回',
-          onPressed: () => Navigator.of(context).maybePop(),
-          style: IconButton.styleFrom(
-            backgroundColor: colors.card,
-            foregroundColor: colors.ink,
-            minimumSize: const Size(48, 48),
+        Align(
+          alignment: Alignment.centerLeft,
+          child: MoliFloatingButton(
+            icon: Icons.arrow_back_rounded,
+            tooltip: '返回',
+            onPressed: () => Navigator.of(context).maybePop(),
           ),
-          icon: const Icon(Icons.arrow_back_rounded),
         ),
-        const SizedBox(width: 12),
-        Expanded(
-          child: Text(
-            '朗读',
-            style: TextStyle(
-              color: colors.ink,
-              fontSize: 20,
-              fontWeight: FontWeight.w800,
+        Center(
+          child: MoliFloatingCapsule(
+            hugWidth: true,
+            alignment: Alignment.center,
+            padding: const EdgeInsets.symmetric(horizontal: 20),
+            child: Text(
+              '朗读',
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              textAlign: TextAlign.center,
+              style: MoliType.serif(
+                fontSize: 16,
+                fontWeight: FontWeight.w700,
+                color: colors.ink,
+              ),
             ),
           ),
         ),
         if (_controller.isActive ||
             _controller.state == 'loading' ||
             _controller.state == 'completed')
-          TextButton.icon(
-            onPressed: _controller.stop,
-            icon: const Icon(Icons.stop_circle_outlined),
-            label: const Text('停止'),
+          Align(
+            alignment: Alignment.centerRight,
+            child: MoliFloatingButton(
+              icon: Icons.stop_circle_outlined,
+              tooltip: '停止',
+              label: '停止',
+              foreground: colors.accent,
+              onPressed: _controller.stop,
+            ),
           ),
       ],
     );
   }
 
-  Widget _buildReadingCard(MoliSemanticColors colors, ColorScheme scheme) {
+  Widget _buildReadingCard(
+    MoliSemanticColors colors,
+    ColorScheme scheme,
+    double height,
+  ) {
     final controller = _controller;
     final count = controller.chunkCount;
     final current = (controller.chunkIndex + 1).clamp(1, math.max(1, count));
@@ -221,7 +319,7 @@ class _TtsScreenState extends State<TtsScreen> {
       sliderMax,
     );
     return Container(
-      constraints: const BoxConstraints(minHeight: 290),
+      height: height,
       decoration: BoxDecoration(
         borderRadius: BorderRadius.circular(30),
         gradient: LinearGradient(

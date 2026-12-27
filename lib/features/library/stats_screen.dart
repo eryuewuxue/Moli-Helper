@@ -238,7 +238,10 @@ class _StatsScreenState extends State<StatsScreen> with WidgetsBindingObserver {
                 margin,
                 insets.top + 74,
                 margin,
-                insets.bottom + MoliSpace.bottomBarClearance + MoliSpace.lg,
+                insets.bottom +
+                    MoliSpace.bottomBarClearance +
+                    64 +
+                    MoliSpace.lg,
               ),
               child: Align(
                 alignment: Alignment.topCenter,
@@ -281,6 +284,22 @@ class _StatsScreenState extends State<StatsScreen> with WidgetsBindingObserver {
               ),
             ),
           ),
+          // 页签悬浮底栏：长页滚到底也能直接切页签，不必回顶。
+          if (_snapshot != null)
+            Positioned(
+              left: margin,
+              right: margin,
+              bottom: insets.bottom + MoliSpace.bottomBarClearance + 8,
+              child: Center(
+                child: ConstrainedBox(
+                  constraints: const BoxConstraints(maxWidth: 720),
+                  child: _TabRow(
+                    tab: _tab,
+                    onChanged: (tab) => setState(() => _tab = tab),
+                  ),
+                ),
+              ),
+            ),
         ],
       ),
     );
@@ -323,8 +342,6 @@ class _StatsScreenState extends State<StatsScreen> with WidgetsBindingObserver {
             totalSeconds: snapshot.totalSeconds,
             onEdit: _editProfile,
           ),
-          const SizedBox(height: MoliSpace.md),
-          _TabRow(tab: _tab, onChanged: (tab) => setState(() => _tab = tab)),
           const SizedBox(height: MoliSpace.md),
           switch (_tab) {
             _StatsTab.overview => _overviewTab(context, snapshot),

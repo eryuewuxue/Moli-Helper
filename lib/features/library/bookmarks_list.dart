@@ -8,6 +8,7 @@ import '../../core/app_theme.dart';
 import '../../core/moli_date.dart';
 import '../../data/library_repository.dart';
 import '../../widgets/export_text.dart';
+import '../../widgets/floating_button.dart';
 import '../../widgets/moli_dialog.dart';
 import '../../widgets/moli_selection_bar.dart';
 import '../../widgets/moli_snackbar.dart';
@@ -66,6 +67,8 @@ class BookmarksList extends StatefulWidget {
     required this.repository,
     this.bookId,
     required this.onTap,
+    this.floatingInfoTop,
+    this.listBottomPadding = 24,
   });
 
   final LibraryRepository repository;
@@ -73,6 +76,16 @@ class BookmarksList extends StatefulWidget {
   /// Null = all books (shelf), otherwise only this book (reader).
   final String? bookId;
   final ValueChanged<Bookmark> onTap;
+
+  /// When set (划线/笔记/书签合集页), the count/selection row floats
+  /// as a capsule at this distance from the screen top and the list
+  /// runs full-height underneath it, padded below the capsule.
+  /// Null (reader 目录抽屉) keeps the in-flow header row.
+  final double? floatingInfoTop;
+
+  /// List bottom padding; the floating host passes enough to clear
+  /// its bottom blur band.
+  final double listBottomPadding;
 
   @override
   State<BookmarksList> createState() => _BookmarksListState();
@@ -285,6 +298,41 @@ class _BookmarksListState extends State<BookmarksList> {
         ),
       );
     }
+    final infoChildren = <Widget>[
+      // Total count only; while selecting the shared
+      // controls own the 已选 count (no duplicate).
+      if (!_selecting) ...[
+        Text(
+          '${_items.length} 枚书签',
+          style: MoliType.sans(fontSize: 12.5, color: scheme.onSurfaceVariant),
+        ),
+        const SizedBox(width: 24),
+      ],
+      MoliSelectionControls(
+        selecting: _selecting,
+        selectedCount: _selected.length,
+        unit: '枚',
+        onSelectAll: () => setState(() {
+          _selected
+            ..clear()
+            ..addAll(_items.map((b) => b.id));
+        }),
+        onInvert: () => setState(() {
+          final inverted = invertSelectionIds(
+            _items.map((b) => b.id).toSet(),
+            _selected,
+          );
+          _selected
+            ..clear()
+            ..addAll(inverted);
+        }),
+        onShare: _shareChosen,
+        onDelete: _deleteChosen,
+        onCancel: _clearSelection,
+        onStartSelect: () => setState(() => _selectMode = true),
+      ),
+    ];
+    final floatingTop = widget.floatingInfoTop;
     return PopScope(
       // System back leaves multi-select first instead of closing the
       // page/sheet (1.1.0); a plain back still pops at once.
@@ -293,173 +341,169 @@ class _BookmarksListState extends State<BookmarksList> {
         if (didPop) return;
         if (_selecting) _clearSelection();
       },
-      child: Column(
-        children: [
-          Padding(
-            padding: const EdgeInsets.fromLTRB(14, 2, 14, 2),
-            child: CollectionCenteredRow(
-              key: const ValueKey('bookmarks-info-row'),
+      child: floatingTop == null
+          ? Column(
               children: [
-                // Total count only; while selecting the shared
-                // controls own the 已选 count (no duplicate).
-                if (!_selecting) ...[
-                  Text(
-                    '${_items.length} 枚书签',
-                    style: MoliType.sans(
-                      fontSize: 12.5,
-                      color: scheme.onSurfaceVariant,
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(14, 2, 14, 2),
+                  child: CollectionCenteredRow(
+                    key: const ValueKey('bookmarks-info-row'),
+                    children: infoChildren,
+                  ),
+                ),
+                Expanded(
+                  child: _list(
+                    scheme,
+                    EdgeInsets.fromLTRB(14, 4, 14, widget.listBottomPadding),
+                  ),
+                ),
+              ],
+            )
+          : Stack(
+              children: [
+                Positioned.fill(
+                  child: _list(
+                    scheme,
+                    EdgeInsets.fromLTRB(
+                      14,
+                      // Clear the floating info capsule (48 high).
+                      floatingTop + 48 + 8,
+                      14,
+                      widget.listBottomPadding,
                     ),
                   ),
-                  const SizedBox(width: 24),
-                ],
-                MoliSelectionControls(
-                  selecting: _selecting,
-                  selectedCount: _selected.length,
-                  unit: '枚',
-                  onSelectAll: () => setState(() {
-                    _selected
-                      ..clear()
-                      ..addAll(_items.map((b) => b.id));
-                  }),
-                  onInvert: () => setState(() {
-                    final inverted = invertSelectionIds(
-                      _items.map((b) => b.id).toSet(),
-                      _selected,
-                    );
-                    _selected
-                      ..clear()
-                      ..addAll(inverted);
-                  }),
-                  onShare: _shareChosen,
-                  onDelete: _deleteChosen,
-                  onCancel: _clearSelection,
-                  onStartSelect: () => setState(() => _selectMode = true),
+                ),
+                Positioned(
+                  top: floatingTop,
+                  left: 14,
+                  right: 14,
+                  height: 48,
+                  child: MoliFloatingCapsule(
+                    padding: const EdgeInsets.symmetric(horizontal: 8),
+                    child: CollectionCenteredRow(
+                      key: const ValueKey('bookmarks-info-row'),
+                      children: infoChildren,
+                    ),
+                  ),
                 ),
               ],
             ),
-          ),
-          Expanded(
-            child: ListView.separated(
-              padding: const EdgeInsets.fromLTRB(14, 4, 14, 24),
-              itemCount: _items.length,
-              separatorBuilder: (_, _) => Divider(color: scheme.outlineVariant),
-              itemBuilder: (context, index) {
-                final b = _items[index];
-                final selected = _selected.contains(b.id);
-                return RepaintBoundary(
-                  child: Semantics(
-                    button: true,
-                    checked: _selecting ? selected : null,
-                    label:
-                        '书签：${widget.bookId == null ? '《${_books[b.bookId]?.title ?? ''}》' : ''}'
-                        '${b.chapterTitle}，${b.excerpt}，${moliDateLabelMs(b.createdAt)}',
-                    onTap: () => _selecting ? _toggle(b) : widget.onTap(b),
-                    child: InkWell(
-                      borderRadius: MoliRadius.smallBorder,
-                      onTap: () => _selecting ? _toggle(b) : widget.onTap(b),
-                      onLongPress: () => _toggle(b),
-                      child: Padding(
-                        padding: const EdgeInsets.fromLTRB(12, 14, 4, 14),
-                        child: Row(
+    );
+  }
+
+  Widget _list(ColorScheme scheme, EdgeInsets padding) {
+    return ListView.separated(
+      padding: padding,
+      itemCount: _items.length,
+      separatorBuilder: (_, _) => Divider(color: scheme.outlineVariant),
+      itemBuilder: (context, index) {
+        final b = _items[index];
+        final selected = _selected.contains(b.id);
+        return RepaintBoundary(
+          child: Semantics(
+            button: true,
+            checked: _selecting ? selected : null,
+            label:
+                '书签：${widget.bookId == null ? '《${_books[b.bookId]?.title ?? ''}》' : ''}'
+                '${b.chapterTitle}，${b.excerpt}，${moliDateLabelMs(b.createdAt)}',
+            onTap: () => _selecting ? _toggle(b) : widget.onTap(b),
+            child: InkWell(
+              borderRadius: MoliRadius.smallBorder,
+              onTap: () => _selecting ? _toggle(b) : widget.onTap(b),
+              onLongPress: () => _toggle(b),
+              child: Padding(
+                padding: const EdgeInsets.fromLTRB(12, 14, 4, 14),
+                child: Row(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    if (_selecting)
+                      ExcludeSemantics(
+                        child: Checkbox(
+                          value: selected,
+                          onChanged: (_) => _toggle(b),
+                        ),
+                      )
+                    else
+                      ExcludeSemantics(
+                        child: Padding(
+                          padding: const EdgeInsets.only(top: 4),
+                          child: Icon(
+                            Icons.bookmark_rounded,
+                            size: 16,
+                            color: scheme.onSurfaceVariant,
+                          ),
+                        ),
+                      ),
+                    const SizedBox(width: 12),
+                    Expanded(
+                      child: ExcludeSemantics(
+                        child: Column(
                           crossAxisAlignment: CrossAxisAlignment.start,
                           children: [
-                            if (_selecting)
-                              ExcludeSemantics(
-                                child: Checkbox(
-                                  value: selected,
-                                  onChanged: (_) => _toggle(b),
-                                ),
-                              )
-                            else
-                              ExcludeSemantics(
-                                child: Padding(
-                                  padding: const EdgeInsets.only(top: 4),
-                                  child: Icon(
-                                    Icons.bookmark_rounded,
-                                    size: 16,
-                                    color: scheme.onSurfaceVariant,
-                                  ),
-                                ),
-                              ),
-                            const SizedBox(width: 12),
-                            Expanded(
-                              child: ExcludeSemantics(
-                                child: Column(
-                                  crossAxisAlignment: CrossAxisAlignment.start,
-                                  children: [
-                                    Text(
-                                      widget.bookId == null
-                                          ? '《${_books[b.bookId]?.title ?? ''}》· ${b.chapterTitle}'
-                                          : b.chapterTitle,
-                                      style: MoliType.sans(
-                                        fontSize: 12,
-                                        color: scheme.onSurfaceVariant,
-                                      ),
-                                    ),
-                                    const SizedBox(height: 4),
-                                    Text(
-                                      b.excerpt,
-                                      maxLines: 2,
-                                      overflow: TextOverflow.ellipsis,
-                                      style: MoliType.serif(
-                                        fontSize: 15,
-                                        height: 1.6,
-                                        color: scheme.onSurface,
-                                      ),
-                                    ),
-                                    const SizedBox(height: 4),
-                                    Text(
-                                      moliDateLabelMs(b.createdAt),
-                                      style: MoliType.sans(
-                                        fontSize: 11,
-                                        color: scheme.onSurfaceVariant,
-                                      ),
-                                    ),
-                                  ],
-                                ),
+                            Text(
+                              widget.bookId == null
+                                  ? '《${_books[b.bookId]?.title ?? ''}》· ${b.chapterTitle}'
+                                  : b.chapterTitle,
+                              style: MoliType.sans(
+                                fontSize: 12,
+                                color: scheme.onSurfaceVariant,
                               ),
                             ),
-                            if (!_selecting)
-                              IconButton(
-                                tooltip: '删除书签：${b.chapterTitle}',
-                                icon: const Icon(
-                                  Icons.delete_outline_rounded,
-                                  size: 19,
-                                ),
-                                onPressed: () async {
-                                  try {
-                                    await widget.repository.deleteBookmark(
-                                      b.id,
-                                    );
-                                  } catch (error) {
-                                    if (context.mounted) {
-                                      showMoliSnackBar(
-                                        context,
-                                        userFacingErrorMessage(
-                                          error,
-                                          '删除书签失败，请重试。',
-                                        ),
-                                      );
-                                    }
-                                    return;
-                                  }
-                                  await _load();
-                                  if (context.mounted) {
-                                    showMoliSnackBar(context, '已删除书签');
-                                  }
-                                },
+                            const SizedBox(height: 4),
+                            Text(
+                              b.excerpt,
+                              maxLines: 2,
+                              overflow: TextOverflow.ellipsis,
+                              style: MoliType.serif(
+                                fontSize: 15,
+                                height: 1.6,
+                                color: scheme.onSurface,
                               ),
+                            ),
+                            const SizedBox(height: 4),
+                            Text(
+                              moliDateLabelMs(b.createdAt),
+                              style: MoliType.sans(
+                                fontSize: 11,
+                                color: scheme.onSurfaceVariant,
+                              ),
+                            ),
                           ],
                         ),
                       ),
                     ),
-                  ),
-                );
-              },
+                    if (!_selecting)
+                      IconButton(
+                        tooltip: '删除书签：${b.chapterTitle}',
+                        icon: const Icon(
+                          Icons.delete_outline_rounded,
+                          size: 19,
+                        ),
+                        onPressed: () async {
+                          try {
+                            await widget.repository.deleteBookmark(b.id);
+                          } catch (error) {
+                            if (context.mounted) {
+                              showMoliSnackBar(
+                                context,
+                                userFacingErrorMessage(error, '删除书签失败，请重试。'),
+                              );
+                            }
+                            return;
+                          }
+                          await _load();
+                          if (context.mounted) {
+                            showMoliSnackBar(context, '已删除书签');
+                          }
+                        },
+                      ),
+                  ],
+                ),
+              ),
             ),
           ),
-        ],
-      ),
+        );
+      },
     );
   }
 }

@@ -1,0 +1,184 @@
+import 'package:flutter/material.dart';
+
+import '../core/app_theme.dart';
+import 'edge_blur_band.dart';
+import 'floating_button.dart';
+
+/// 二级页悬浮脚手架：标题药丸与圆形按钮悬浮在内容之上，不占布局流，
+/// 内容从其下滚过，上下带与「我的」页同高的边缘模糊带
+/// （top insets.top+150 / bottom insets.bottom+110）。
+/// 正文需自行留白：顶部用 [MoliFloatingScaffold.topPadding]，
+/// 底部用 [MoliFloatingScaffold.bottomPadding]。
+class MoliFloatingScaffold extends StatefulWidget {
+  const MoliFloatingScaffold({
+    super.key,
+    required this.title,
+    required this.body,
+    this.trailing = const [],
+    this.bottomBar,
+    this.showBack = true,
+    this.onBack,
+    this.backgroundColor,
+    this.center,
+  });
+
+  final String title;
+  final Widget body;
+
+  /// 右上圆形悬浮按钮（无则留同宽占位保持标题药丸居中）。
+  final List<Widget> trailing;
+
+  /// 底部悬浮栏（悬浮于模糊带之上）。
+  final Widget? bottomBar;
+  final bool showBack;
+  final VoidCallback? onBack;
+  final Color? backgroundColor;
+
+  /// 自定义悬浮头中部（如搜索胶囊），替代标题药丸。
+  final Widget? center;
+
+  /// 正文顶部留白：状态栏 + 悬浮头高。
+  static double topPadding(BuildContext context) =>
+      MediaQuery.paddingOf(context).top + 68;
+
+  /// 正文底部留白：手势条 + 悬浮底栏/模糊带。
+  static double bottomPadding(BuildContext context, {bool hasBar = false}) =>
+      MediaQuery.paddingOf(context).bottom + (hasBar ? 96 : 40);
+
+  @override
+  State<MoliFloatingScaffold> createState() => _MoliFloatingScaffoldState();
+}
+
+class _MoliFloatingScaffoldState extends State<MoliFloatingScaffold> {
+  final _scrolling = ValueNotifier<bool>(false);
+
+  @override
+  void dispose() {
+    _scrolling.dispose();
+    super.dispose();
+  }
+
+  bool _onScroll(ScrollNotification n) {
+    if (n is ScrollUpdateNotification && n.metrics.axis == Axis.vertical) {
+      if (!_scrolling.value) _scrolling.value = true;
+    } else if (n is ScrollEndNotification) {
+      if (_scrolling.value) _scrolling.value = false;
+    }
+    return false;
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    final insets = MediaQuery.paddingOf(context);
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    final bg = widget.backgroundColor ?? scheme.surface;
+    final keyboardOpen = MediaQuery.viewInsetsOf(context).bottom > 0;
+    return Scaffold(
+      backgroundColor: bg,
+      body: Stack(
+        children: [
+          Positioned.fill(
+            child: NotificationListener<ScrollNotification>(
+              onNotification: _onScroll,
+              child: widget.body,
+            ),
+          ),
+          Positioned(
+            top: 0,
+            left: 0,
+            right: 0,
+            height: insets.top + 150,
+            child: IgnorePointer(
+              child: ValueListenableBuilder<bool>(
+                valueListenable: _scrolling,
+                builder: (context, scrolling, _) => EdgeBlurBand(
+                  fromTop: true,
+                  tint: bg,
+                  isDark: isDark,
+                  blurEnabled: !scrolling,
+                ),
+              ),
+            ),
+          ),
+          // 键盘弹起时隐藏底模糊带，避免糊住键盘上方内容。
+          if (!keyboardOpen)
+            Positioned(
+              left: 0,
+              right: 0,
+              bottom: 0,
+              height: insets.bottom + 110,
+              child: IgnorePointer(
+                child: ValueListenableBuilder<bool>(
+                  valueListenable: _scrolling,
+                  builder: (context, scrolling, _) => EdgeBlurBand(
+                    fromTop: false,
+                    tint: bg,
+                    isDark: isDark,
+                    blurEnabled: !scrolling,
+                  ),
+                ),
+              ),
+            ),
+          Positioned(
+            top: insets.top + 8,
+            left: 14,
+            right: 14,
+            child: Row(
+              children: [
+                if (widget.showBack)
+                  MoliFloatingButton(
+                    icon: Icons.arrow_back_rounded,
+                    tooltip: '返回',
+                    onPressed:
+                        widget.onBack ?? () => Navigator.of(context).maybePop(),
+                  )
+                else
+                  const SizedBox(width: 48),
+                const SizedBox(width: 10),
+                Expanded(
+                  child:
+                      widget.center ??
+                      MoliFloatingCapsule(
+                        alignment: Alignment.center,
+                        child: Text(
+                          widget.title,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          textAlign: TextAlign.center,
+                          style: MoliType.serif(
+                            fontSize: 16,
+                            fontWeight: FontWeight.w700,
+                            color: scheme.onSurface,
+                          ),
+                        ),
+                      ),
+                ),
+                const SizedBox(width: 10),
+                if (widget.trailing.isEmpty)
+                  const SizedBox(width: 48)
+                else
+                  Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      for (var i = 0; i < widget.trailing.length; i++) ...[
+                        if (i > 0) const SizedBox(width: 10),
+                        widget.trailing[i],
+                      ],
+                    ],
+                  ),
+              ],
+            ),
+          ),
+          if (widget.bottomBar != null)
+            Positioned(
+              left: 18,
+              right: 18,
+              bottom: insets.bottom + 14,
+              child: widget.bottomBar!,
+            ),
+        ],
+      ),
+    );
+  }
+}

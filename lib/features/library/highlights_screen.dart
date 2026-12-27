@@ -8,11 +8,13 @@ import '../../core/app_theme.dart';
 import '../../core/highlight_colors.dart';
 import '../../core/moli_date.dart';
 import '../../data/library_repository.dart';
+import '../../widgets/edge_blur_band.dart';
 import '../../widgets/export_text.dart';
 import '../../widgets/floating_button.dart';
 import '../../widgets/moli_selection_bar.dart';
 import '../../widgets/moli_sheet.dart';
 import '../../widgets/moli_dialog.dart';
+import '../../widgets/moli_floating_page.dart';
 import '../../widgets/moli_snackbar.dart';
 import 'bookmarks_list.dart';
 import 'user_error.dart';
@@ -56,9 +58,12 @@ String buildHighlightsExport(
 /// tap to jump back to the exact passage, recolour, edit the note,
 /// delete, or export everything as a text file.
 ///
-/// Top bar follows the standalone-floating-button rule: back button,
-/// centred title capsule and multi-select button are separate
-/// floating surfaces.
+/// The header (back button, centred title capsule, multi-select
+/// button), the tab row and the book-filter chips float above the
+/// full-height [PageView]; list content scrolls underneath them
+/// and under the top/bottom edge blur bands. While multi-selecting
+/// highlights/notes, the selection controls float in a bottom
+/// capsule bar instead of crowding the tab row.
 class HighlightsScreen extends StatefulWidget {
   const HighlightsScreen({super.key, required this.repository, this.bookId});
 
@@ -85,6 +90,22 @@ class _HighlightsScreenState extends State<HighlightsScreen> {
   int _tab = 0;
   final Set<int> _selected = {};
   bool _selectMode = false;
+
+  /// True while a page list scrolls vertically under the floating
+  /// layer: the edge blur bands drop to tint-only (scroll gate,
+  /// same as MoliFloatingScaffold).
+  final _scrolling = ValueNotifier<bool>(false);
+
+  bool _onScroll(ScrollNotification n) {
+    if (n.metrics.axis != Axis.vertical) return false;
+    if (n is ScrollUpdateNotification) {
+      if (!_scrolling.value) _scrolling.value = true;
+    } else if (n is ScrollEndNotification) {
+      if (_scrolling.value) _scrolling.value = false;
+    }
+    return false;
+  }
+
   bool get _selecting => _selectMode || _selected.isNotEmpty;
 
   void _clearSelection() {
@@ -104,6 +125,7 @@ class _HighlightsScreenState extends State<HighlightsScreen> {
   @override
   void dispose() {
     _pageController.dispose();
+    _scrolling.dispose();
     super.dispose();
   }
 
@@ -402,7 +424,11 @@ class _HighlightsScreenState extends State<HighlightsScreen> {
   /// controls and cleared whenever the page changes, exactly
   /// like the contents sheet's per-page state from the user's
   /// point of view.
-  Widget _highlightPage(bool notesOnly) {
+  Widget _highlightPage(
+    bool notesOnly, {
+    required double topPadding,
+    required double bottomPadding,
+  }) {
     final scheme = Theme.of(context).colorScheme;
     final visible = _visibleFor(notesOnly);
     return _loading
@@ -474,7 +500,7 @@ class _HighlightsScreenState extends State<HighlightsScreen> {
             ),
           )
         : ListView.builder(
-            padding: const EdgeInsets.fromLTRB(16, 8, 16, 28),
+            padding: EdgeInsets.fromLTRB(16, topPadding, 16, bottomPadding),
             itemCount: visible.length,
             itemBuilder: (context, index) {
               final h = visible[index];
@@ -625,8 +651,32 @@ class _HighlightsScreenState extends State<HighlightsScreen> {
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
+    final insets = MediaQuery.paddingOf(context);
+    final isDark = Theme.of(context).brightness == Brightness.dark;
     final bookIdsWithHighlights = <String>{for (final h in _all) h.bookId}
         .toList();
+    final hasFilter = bookIdsWithHighlights.length > 1;
+    final showFilter = _tab < 2 && hasFilter;
+    // Floating layer geometry: header row (48) + tab chip row +
+    // optional filter chip row. Chip rows keep the height the
+    // in-flow filter row used (20 + scaled 32) so chips never clip
+    // at large font scales. List top padding clears the whole
+    // layer plus an 8dp breathing gap; highlight pages reserve the
+    // filter row whenever it exists (even on the bookmarks tab) so
+    // their padding never jumps while paging.
+    final chipRowHeight = 20 + MediaQuery.textScalerOf(context).scale(32);
+    final headerTop = insets.top + 8;
+    final tabTop = headerTop + 48 + 6;
+    final filterTop = tabTop + chipRowHeight + 2;
+    final highlightTopPadding =
+        (hasFilter ? filterTop + chipRowHeight : tabTop + chipRowHeight) + 8;
+    // The bookmarks info capsule sits where the filter row would be.
+    final bookmarksInfoTop = tabTop + chipRowHeight + 6;
+    final selectingHighlights = _tab < 2 && _selecting;
+    final listBottomPadding = MoliFloatingScaffold.bottomPadding(
+      context,
+      hasBar: selectingHighlights,
+    );
     return PopScope(
       // System back leaves multi-select first instead of closing the page
       // (1.1.0); a plain back still pops at once.
@@ -637,65 +687,158 @@ class _HighlightsScreenState extends State<HighlightsScreen> {
       },
       child: Scaffold(
         backgroundColor: scheme.surface,
-        body: SafeArea(
-          child: Column(
-            children: [
-              // Standalone floating buttons row (no shared top bar).
-              Padding(
-                padding: const EdgeInsets.fromLTRB(14, 8, 14, 4),
-                child: Row(
+        body: Stack(
+          children: [
+            Positioned.fill(
+              child: NotificationListener<ScrollNotification>(
+                onNotification: _onScroll,
+                child: PageView(
+                  controller: _pageController,
+                  onPageChanged: (index) => setState(() {
+                    _tab = index;
+                    _selected.clear();
+                    _selectMode = false;
+                  }),
                   children: [
-                    MoliFloatingButton(
-                      icon: Icons.arrow_back_rounded,
-                      tooltip: '返回',
-                      onPressed: () => Navigator.of(context).maybePop(),
+                    _highlightPage(
+                      false,
+                      topPadding: highlightTopPadding,
+                      bottomPadding: listBottomPadding,
                     ),
-                    const SizedBox(width: 10),
-                    Expanded(
-                      child: MoliFloatingCapsule(
-                        alignment: Alignment.center,
-                        child: Text(
-                          '${_tab == 2
-                              ? '书签'
-                              : _notesOnly
-                              ? '笔记'
-                              : '划线'}${_tab == 2 || _visible.isEmpty ? '' : ' · ${_visible.length} 条'}',
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          textAlign: TextAlign.center,
-                          style: MoliType.serif(
-                            fontSize: 16,
-                            fontWeight: FontWeight.w700,
-                            color: scheme.onSurface,
-                          ),
-                        ),
+                    _highlightPage(
+                      true,
+                      topPadding: highlightTopPadding,
+                      bottomPadding: listBottomPadding,
+                    ),
+                    BookmarksList(
+                      repository: widget.repository,
+                      bookId: _filterBookId,
+                      floatingInfoTop: bookmarksInfoTop,
+                      listBottomPadding: MoliFloatingScaffold.bottomPadding(
+                        context,
                       ),
+                      onTap: (b) async {
+                        final book = _books[b.bookId];
+                        if (book == null) {
+                          _toast('这本书已不在书架上');
+                          return;
+                        }
+                        await Navigator.of(context).push(
+                          MoliPageRoute<void>(
+                            builder: (_) => ReaderScreen(
+                              book: book,
+                              repository: widget.repository,
+                              initialChapter: b.chapterIndex,
+                              initialBlock: b.blockIndex,
+                              initialOffset: b.charOffset,
+                            ),
+                          ),
+                        );
+                        if (mounted) await _load();
+                      },
                     ),
-                    const SizedBox(width: 10),
-                    // Multi-select entry (icon form) in the top-right
-                    // floating slot; the bookmarks tab keeps its own
-                    // selection controls inside BookmarksList, so the
-                    // slot stays as a same-width spacer there to keep
-                    // the title capsule centred.
-                    if (_tab < 2)
-                      MoliFloatingButton(
-                        icon: Icons.checklist_rounded,
-                        tooltip: _selecting ? '退出多选' : '多选',
-                        background: _selecting
-                            ? MoliSemanticColors.of(context).accentSoft
-                            : null,
-                        foreground: _selecting ? scheme.primary : null,
-                        onPressed: () => _selecting
-                            ? _clearSelection()
-                            : setState(() => _selectMode = true),
-                      )
-                    else
-                      const SizedBox(width: 48),
                   ],
                 ),
               ),
-              Padding(
-                padding: const EdgeInsets.fromLTRB(14, 6, 14, 2),
+            ),
+            // Edge blur bands at the shelf heights (top insets+150,
+            // bottom insets+110); blur suspends while a list scrolls.
+            Positioned(
+              top: 0,
+              left: 0,
+              right: 0,
+              height: insets.top + 150,
+              child: IgnorePointer(
+                child: ValueListenableBuilder<bool>(
+                  valueListenable: _scrolling,
+                  builder: (context, scrolling, _) => EdgeBlurBand(
+                    fromTop: true,
+                    tint: scheme.surface,
+                    isDark: isDark,
+                    blurEnabled: !scrolling,
+                  ),
+                ),
+              ),
+            ),
+            Positioned(
+              left: 0,
+              right: 0,
+              bottom: 0,
+              height: insets.bottom + 110,
+              child: IgnorePointer(
+                child: ValueListenableBuilder<bool>(
+                  valueListenable: _scrolling,
+                  builder: (context, scrolling, _) => EdgeBlurBand(
+                    fromTop: false,
+                    tint: scheme.surface,
+                    isDark: isDark,
+                    blurEnabled: !scrolling,
+                  ),
+                ),
+              ),
+            ),
+            // Floating header row: back button, centred title
+            // capsule, multi-select button (same-width spacer on
+            // the bookmarks tab, whose selection controls live in
+            // BookmarksList, so the title stays centred).
+            Positioned(
+              top: headerTop,
+              left: 14,
+              right: 14,
+              child: Row(
+                children: [
+                  MoliFloatingButton(
+                    icon: Icons.arrow_back_rounded,
+                    tooltip: '返回',
+                    onPressed: () => Navigator.of(context).maybePop(),
+                  ),
+                  const SizedBox(width: 10),
+                  Expanded(
+                    child: MoliFloatingCapsule(
+                      alignment: Alignment.center,
+                      child: Text(
+                        '${_tab == 2
+                            ? '书签'
+                            : _notesOnly
+                            ? '笔记'
+                            : '划线'}${_tab == 2 || _visible.isEmpty ? '' : ' · ${_visible.length} 条'}',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        textAlign: TextAlign.center,
+                        style: MoliType.serif(
+                          fontSize: 16,
+                          fontWeight: FontWeight.w700,
+                          color: scheme.onSurface,
+                        ),
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 10),
+                  if (_tab < 2)
+                    MoliFloatingButton(
+                      icon: Icons.checklist_rounded,
+                      tooltip: _selecting ? '退出多选' : '多选',
+                      background: _selecting
+                          ? MoliSemanticColors.of(context).accentSoft
+                          : null,
+                      foreground: _selecting ? scheme.primary : null,
+                      onPressed: () => _selecting
+                          ? _clearSelection()
+                          : setState(() => _selectMode = true),
+                    )
+                  else
+                    const SizedBox(width: 48),
+                ],
+              ),
+            ),
+            // Floating tab row, centred; chips carry their own card
+            // surface from the chip theme.
+            Positioned(
+              top: tabTop,
+              left: 14,
+              right: 14,
+              height: chipRowHeight,
+              child: Center(
                 child: LayoutBuilder(
                   builder: (context, constraints) => SingleChildScrollView(
                     scrollDirection: Axis.horizontal,
@@ -729,108 +872,87 @@ class _HighlightsScreenState extends State<HighlightsScreen> {
                             ),
                             if (index < 2) const SizedBox(width: 8),
                           ],
-                          if (_tab < 2 && _selecting) ...[
-                            const SizedBox(width: 24),
-                            MoliSelectionControls(
-                              selecting: _selecting,
-                              selectedCount: _selected.length,
-                              unit: '条',
-                              onSelectAll: () => setState(() {
-                                _selected
-                                  ..clear()
-                                  ..addAll(_visible.map((h) => h.id));
-                              }),
-                              onInvert: () => setState(() {
-                                final inverted = invertSelectionIds(
-                                  _visible.map((h) => h.id).toSet(),
-                                  _selected,
-                                );
-                                _selected
-                                  ..clear()
-                                  ..addAll(inverted);
-                              }),
-                              onShare: _shareChosen,
-                              onDelete: _deleteChosen,
-                              onCancel: _clearSelection,
-                              onStartSelect: () =>
-                                  setState(() => _selectMode = true),
-                            ),
-                          ],
                         ],
                       ),
                     ),
                   ),
                 ),
               ),
-              if (_tab < 2 && bookIdsWithHighlights.length > 1)
-                SizedBox(
-                  height: 20 + MediaQuery.textScalerOf(context).scale(32),
-                  child: ListView(
-                    scrollDirection: Axis.horizontal,
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 14,
-                      vertical: 6,
-                    ),
-                    children: [
-                      ChoiceChip(
-                        label: const Text('全部书籍'),
-                        selected: _filterBookId == null,
-                        onSelected: (_) => setState(() => _filterBookId = null),
-                      ),
-                      for (final id in bookIdsWithHighlights) ...[
-                        const SizedBox(width: 8),
-                        ChoiceChip(
-                          label: Text(
-                            _books[id]?.title ?? '未知书籍',
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                          ),
-                          selected: _filterBookId == id,
-                          onSelected: (_) => setState(() => _filterBookId = id),
-                        ),
-                      ],
-                    ],
+            ),
+            // Floating book-filter chips (highlights/notes only).
+            if (showFilter)
+              Positioned(
+                top: filterTop,
+                left: 0,
+                right: 0,
+                height: chipRowHeight,
+                child: ListView(
+                  scrollDirection: Axis.horizontal,
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 14,
+                    vertical: 6,
                   ),
-                ),
-              Expanded(
-                child: PageView(
-                  controller: _pageController,
-                  onPageChanged: (index) => setState(() {
-                    _tab = index;
-                    _selected.clear();
-                    _selectMode = false;
-                  }),
                   children: [
-                    _highlightPage(false),
-                    _highlightPage(true),
-                    BookmarksList(
-                      repository: widget.repository,
-                      bookId: _filterBookId,
-                      onTap: (b) async {
-                        final book = _books[b.bookId];
-                        if (book == null) {
-                          _toast('这本书已不在书架上');
-                          return;
-                        }
-                        await Navigator.of(context).push(
-                          MoliPageRoute<void>(
-                            builder: (_) => ReaderScreen(
-                              book: book,
-                              repository: widget.repository,
-                              initialChapter: b.chapterIndex,
-                              initialBlock: b.blockIndex,
-                              initialOffset: b.charOffset,
-                            ),
-                          ),
-                        );
-                        if (mounted) await _load();
-                      },
+                    ChoiceChip(
+                      label: const Text('全部书籍'),
+                      selected: _filterBookId == null,
+                      onSelected: (_) => setState(() => _filterBookId = null),
                     ),
+                    for (final id in bookIdsWithHighlights) ...[
+                      const SizedBox(width: 8),
+                      ChoiceChip(
+                        label: Text(
+                          _books[id]?.title ?? '未知书籍',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                        selected: _filterBookId == id,
+                        onSelected: (_) => setState(() => _filterBookId = id),
+                      ),
+                    ],
                   ],
                 ),
               ),
-            ],
-          ),
+            // Multi-select controls float in a bottom capsule bar
+            // above the bottom blur band; horizontally scrollable
+            // and centred so nothing clips on narrow phones.
+            if (selectingHighlights)
+              Positioned(
+                left: 14,
+                right: 14,
+                bottom: insets.bottom + 14,
+                child: MoliFloatingCapsule(
+                  padding: const EdgeInsets.symmetric(horizontal: 8),
+                  child: CollectionCenteredRow(
+                    children: [
+                      MoliSelectionControls(
+                        selecting: _selecting,
+                        selectedCount: _selected.length,
+                        unit: '条',
+                        onSelectAll: () => setState(() {
+                          _selected
+                            ..clear()
+                            ..addAll(_visible.map((h) => h.id));
+                        }),
+                        onInvert: () => setState(() {
+                          final inverted = invertSelectionIds(
+                            _visible.map((h) => h.id).toSet(),
+                            _selected,
+                          );
+                          _selected
+                            ..clear()
+                            ..addAll(inverted);
+                        }),
+                        onShare: _shareChosen,
+                        onDelete: _deleteChosen,
+                        onCancel: _clearSelection,
+                        onStartSelect: () => setState(() => _selectMode = true),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+          ],
         ),
       ),
     );

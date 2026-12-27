@@ -1,7 +1,7 @@
 import 'package:flutter/material.dart';
 
 import '../../core/app_theme.dart';
-import '../../widgets/floating_button.dart';
+import '../../widgets/moli_floating_page.dart';
 import '../../widgets/moli_page_route.dart';
 
 /// 协议与免责声明的正文，以及可复用页面。
@@ -93,9 +93,16 @@ const disclaimer = LegalDocument(
 
 /// 可滚动的协议正文。欢迎流程与独立协议页共用同一份排版。
 class LegalDocumentBody extends StatelessWidget {
-  const LegalDocumentBody({super.key, required this.document});
+  const LegalDocumentBody({
+    super.key,
+    required this.document,
+    this.topInset = 18,
+  });
 
   final LegalDocument document;
+
+  /// 正文顶部留白（独立协议页悬浮头下滚过时加大）。
+  final double topInset;
 
   @override
   Widget build(BuildContext context) {
@@ -104,7 +111,7 @@ class LegalDocumentBody extends StatelessWidget {
     return Scrollbar(
       thumbVisibility: true,
       child: SingleChildScrollView(
-        padding: const EdgeInsets.fromLTRB(20, 18, 20, 24),
+        padding: EdgeInsets.fromLTRB(20, topInset, 20, 48),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
@@ -158,42 +165,11 @@ class LegalDocumentPage extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final scheme = Theme.of(context).colorScheme;
-    return Scaffold(
-      backgroundColor: scheme.surface,
-      body: SafeArea(
-        child: Column(
-          children: [
-            Padding(
-              padding: const EdgeInsets.fromLTRB(14, 8, 14, 4),
-              child: Row(
-                children: [
-                  MoliFloatingButton(
-                    icon: Icons.arrow_back_rounded,
-                    tooltip: '返回',
-                    onPressed: () => Navigator.of(context).maybePop(),
-                  ),
-                  const SizedBox(width: 10),
-                  Expanded(
-                    child: MoliFloatingCapsule(
-                      child: Text(
-                        document.title,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: MoliType.serif(
-                          fontSize: 17,
-                          fontWeight: FontWeight.w700,
-                          color: scheme.onSurface,
-                        ),
-                      ),
-                    ),
-                  ),
-                ],
-              ),
-            ),
-            Expanded(child: LegalDocumentBody(document: document)),
-          ],
-        ),
+    return MoliFloatingScaffold(
+      title: document.title,
+      body: LegalDocumentBody(
+        document: document,
+        topInset: MoliFloatingScaffold.topPadding(context) + 10,
       ),
     );
   }

@@ -4,6 +4,8 @@ import 'package:provider/provider.dart';
 import '../../core/app_theme.dart';
 import '../../data/library_repository.dart';
 import '../../widgets/book_cover.dart';
+import '../../widgets/floating_button.dart';
+import '../../widgets/moli_floating_page.dart';
 import '../../widgets/moli_page_route.dart';
 import '../../widgets/moli_sheet.dart';
 import '../../widgets/moli_snackbar.dart';
@@ -538,7 +540,10 @@ class _ShelfSearchScreenState extends State<ShelfSearchScreen> {
       onNotification: _onScrollNotification,
       child: ListView(
         key: const ValueKey('shelf-search-results'),
-        padding: const EdgeInsets.only(top: 14, bottom: 32),
+        padding: EdgeInsets.only(
+          top: 14,
+          bottom: MoliFloatingScaffold.bottomPadding(context),
+        ),
         children: [
           if (showShelf) ...[
             _sectionHeader('书架', '${shelfMatches.length} 本'),
@@ -664,73 +669,54 @@ class _ShelfSearchScreenState extends State<ShelfSearchScreen> {
   @override
   Widget build(BuildContext context) {
     final controller = context.watch<LibraryController>();
-    final scheme = Theme.of(context).colorScheme;
-    return Scaffold(
-      backgroundColor: scheme.surface,
-      body: SafeArea(
-        child: Padding(
-          padding: const EdgeInsets.fromLTRB(18, 8, 18, 0),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Row(
-                children: [
-                  IconButton(
-                    tooltip: '返回',
-                    onPressed: () => Navigator.of(context).pop(),
-                    icon: const Icon(Icons.arrow_back_rounded),
+    // 悬浮头：返回圆钮 + 搜索胶囊 + 范围胶囊，不占布局流，
+    // 历史/结果从其下滚过（上下模糊带由脚手架提供）。
+    return MoliFloatingScaffold(
+      title: '搜索',
+      center: MoliFloatingCapsule(
+        padding: const EdgeInsets.symmetric(horizontal: 6),
+        child: TextField(
+          controller: _queryController,
+          focusNode: _focusNode,
+          textInputAction: TextInputAction.search,
+          onSubmitted: _submit,
+          onChanged: (value) => setState(() {
+            _query = value.trim();
+            if (_query.isNotEmpty) _exitHistorySelection();
+          }),
+          decoration: InputDecoration(
+            hintText: '搜索书名或作者',
+            filled: false,
+            prefixIcon: const Icon(Icons.search_rounded),
+            suffixIcon: _query.isEmpty
+                ? null
+                : IconButton(
+                    tooltip: '清除',
+                    onPressed: () {
+                      _queryController.clear();
+                      setState(() => _query = '');
+                    },
+                    icon: const Icon(Icons.close_rounded),
                   ),
-                  Expanded(
-                    child: TextField(
-                      controller: _queryController,
-                      focusNode: _focusNode,
-                      textInputAction: TextInputAction.search,
-                      onSubmitted: _submit,
-                      onChanged: (value) => setState(() {
-                        _query = value.trim();
-                        if (_query.isNotEmpty) _exitHistorySelection();
-                      }),
-                      decoration: InputDecoration(
-                        hintText: '搜索书名或作者',
-                        prefixIcon: const Icon(Icons.search_rounded),
-                        suffixIcon: _query.isEmpty
-                            ? null
-                            : IconButton(
-                                tooltip: '清除',
-                                onPressed: () {
-                                  _queryController.clear();
-                                  setState(() => _query = '');
-                                },
-                                icon: const Icon(Icons.close_rounded),
-                              ),
-                        filled: true,
-                        fillColor: scheme.surfaceContainerHighest.withValues(
-                          alpha: 0.66,
-                        ),
-                        contentPadding: const EdgeInsets.symmetric(
-                          horizontal: 10,
-                          vertical: 12,
-                        ),
-                        border: OutlineInputBorder(
-                          borderRadius: BorderRadius.circular(18),
-                          borderSide: BorderSide.none,
-                        ),
-                      ),
-                    ),
-                  ),
-                  const SizedBox(width: 8),
-                  _scopeButton(context),
-                ],
-              ),
-              const SizedBox(height: 16),
-              Expanded(
-                child: _query.isEmpty
-                    ? _history(context)
-                    : _results(context, controller),
-              ),
-            ],
+            border: InputBorder.none,
+            enabledBorder: InputBorder.none,
+            focusedBorder: InputBorder.none,
+            isDense: true,
+            contentPadding: const EdgeInsets.symmetric(vertical: 12),
           ),
         ),
+      ),
+      trailing: [_scopeButton(context)],
+      body: Padding(
+        padding: EdgeInsets.fromLTRB(
+          18,
+          MoliFloatingScaffold.topPadding(context),
+          18,
+          0,
+        ),
+        child: _query.isEmpty
+            ? _history(context)
+            : _results(context, controller),
       ),
     );
   }

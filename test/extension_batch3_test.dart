@@ -219,6 +219,7 @@ void main() {
         Provider<ExtensionStore>.value(value: store),
       ],
       child: MaterialApp(
+        key: UniqueKey(),
         theme: MoliTheme.light(),
         builder: (context, navigator) =>
             RepaintBoundary(key: ValueKey(key), child: navigator),
@@ -295,11 +296,23 @@ void main() {
     expect(find.byKey(const ValueKey('extension-selection-bar')), findsNothing);
     expect(find.text('我的扩展'), findsOneWidget);
 
-    // 终端页：默认词「我的」，跑全链，面板出结果，源码可编辑保存。
+    // 终端入口页：调试与编辑分开两个二级页。先进调试页跑全链。
     await tester.pumpWidget(
       wrap(ExtensionTerminalPage(extension: extA, store: store), 'term'),
     );
     await tester.pump(const Duration(milliseconds: 300));
+    expect(
+      find.byKey(const ValueKey('extension-terminal-open-debug')),
+      findsOneWidget,
+    );
+    expect(
+      find.byKey(const ValueKey('extension-terminal-open-edit')),
+      findsOneWidget,
+    );
+    await tester.tap(
+      find.byKey(const ValueKey('extension-terminal-open-debug')),
+    );
+    await tester.pumpAndSettle();
     final keyword = tester.widget<TextField>(
       find.byKey(const ValueKey('extension-terminal-keyword')),
     );
@@ -312,7 +325,13 @@ void main() {
     expect(find.textContaining('5/5 步通过'), findsOneWidget);
     expect(find.textContaining('✓ 搜索'), findsOneWidget);
     await _shoot(tester, 'term', 'batch3-terminal.png');
-    // 改源码保存生效；改坏保存报错不落库。
+    // 返回入口页，进编辑页改源码保存生效；改坏保存报错不落库。
+    await tester.binding.handlePopRoute();
+    await tester.pumpAndSettle();
+    await tester.tap(
+      find.byKey(const ValueKey('extension-terminal-open-edit')),
+    );
+    await tester.pumpAndSettle();
     final sourceField = find.byKey(const ValueKey('extension-terminal-source'));
     await tester.enterText(
       sourceField,
@@ -339,10 +358,11 @@ void main() {
 
     // 搜索范围多选抽屉截图（先重新启用扩展，书架+各扩展勾选态）。
     await tester.runAsync(
-      () => store.setEnabledMany(
-        {'com.demo.a', 'com.demo.b', 'com.demo.c'},
-        true,
-      ),
+      () => store.setEnabledMany({
+        'com.demo.a',
+        'com.demo.b',
+        'com.demo.c',
+      }, true),
     );
     await tester.pumpWidget(wrap(const ShelfSearchScreen(), 'shelf'));
     await tester.pump(const Duration(milliseconds: 400));

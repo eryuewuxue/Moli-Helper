@@ -93,39 +93,47 @@ class _ContentsSheetState extends State<ContentsSheet> {
             child: Row(
               children: [
                 Expanded(
-                  child: SingleChildScrollView(
-                    scrollDirection: Axis.horizontal,
-                    child: Row(
-                      children: [
-                        for (final (index, label) in const [
-                          (0, '目录'),
-                          (1, '书签'),
-                          (2, '划线'),
-                          (3, '笔记'),
-                        ]) ...[
-                          ChoiceChip(
-                            label: Text(
-                              label,
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                            ),
-                            labelPadding: const EdgeInsets.symmetric(
-                              horizontal: 4,
-                            ),
-                            visualDensity: VisualDensity.compact,
-                            selected: _tab == index,
-                            onSelected: (_) {
-                              setState(() => _tab = index);
-                              _pageController.animateToPage(
-                                index,
-                                duration: Durations.medium1,
-                                curve: Easing.emphasizedDecelerate,
-                              );
-                            },
-                          ),
-                          const SizedBox(width: 8),
-                        ],
-                      ],
+                  child: LayoutBuilder(
+                    builder: (context, constraints) => SingleChildScrollView(
+                      scrollDirection: Axis.horizontal,
+                      child: ConstrainedBox(
+                        constraints: BoxConstraints(
+                          minWidth: constraints.maxWidth,
+                        ),
+                        child: Row(
+                          mainAxisAlignment: MainAxisAlignment.center,
+                          children: [
+                            for (final (index, label) in const [
+                              (0, '目录'),
+                              (1, '书签'),
+                              (2, '划线'),
+                              (3, '笔记'),
+                            ]) ...[
+                              ChoiceChip(
+                                label: Text(
+                                  label,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                ),
+                                labelPadding: const EdgeInsets.symmetric(
+                                  horizontal: 4,
+                                ),
+                                visualDensity: VisualDensity.compact,
+                                selected: _tab == index,
+                                onSelected: (_) {
+                                  setState(() => _tab = index);
+                                  _pageController.animateToPage(
+                                    index,
+                                    duration: Durations.medium1,
+                                    curve: Easing.emphasizedDecelerate,
+                                  );
+                                },
+                              ),
+                              const SizedBox(width: 8),
+                            ],
+                          ],
+                        ),
+                      ),
                     ),
                   ),
                 ),

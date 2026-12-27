@@ -10,6 +10,7 @@ import '../library/shelf_search_screen.dart';
 import '../../widgets/edge_blur_band.dart';
 import '../../widgets/floating_button.dart';
 import '../../widgets/moli_dialog.dart';
+import '../../widgets/moli_floating_page.dart';
 import '../../widgets/moli_page_route.dart';
 import '../../widgets/moli_sheet.dart';
 import '../../widgets/moli_snackbar.dart';
@@ -349,6 +350,17 @@ class _ExtensionDiscoverPageState extends State<ExtensionDiscoverPage> {
     await _store.reorder([for (final e in next) e.config.id]);
   }
 
+  /// 多选整组移动：选中项保持相对顺序整组上移/下移一格，持久化。
+  Future<void> _moveSelected(int delta) async {
+    if (_selected.isEmpty) return;
+    final ids = [for (final e in _extensions) e.config.id];
+    final nextIds = moveSelectedIds(ids, _selected, delta);
+    if (nextIds.join() == ids.join()) return; // 已到边缘
+    final byId = {for (final e in _extensions) e.config.id: e};
+    setState(() => _extensions = [for (final id in nextIds) byId[id]!]);
+    await _store.reorder(nextIds);
+  }
+
   Future<void> _openTerminal(InstalledExtension ext) async {
     await Navigator.of(context).push(
       MoliPageRoute<void>(
@@ -411,27 +423,9 @@ class _ExtensionDiscoverPageState extends State<ExtensionDiscoverPage> {
                                     ),
                                   ),
                                 ),
-                                if (_extensions.isNotEmpty)
-                                  _selecting
-                                      ? TextButton(
-                                          key: const ValueKey(
-                                            'extension-multi-cancel',
-                                          ),
-                                          onPressed: _exitSelection,
-                                          child: const Text('取消'),
-                                        )
-                                      : TextButton.icon(
-                                          key: const ValueKey(
-                                            'extension-multi-select',
-                                          ),
-                                          onPressed: () =>
-                                              setState(() => _selecting = true),
-                                          icon: const Icon(
-                                            Icons.check_circle_outline_rounded,
-                                            size: 19,
-                                          ),
-                                          label: const Text('多选'),
-                                        ),
+                                // 右侧留空：多选入口为右上悬浮钮（见下），
+                                // 标题随滚走时入口仍常驻。
+                                const SizedBox(width: 104),
                               ],
                             ),
                           ),
@@ -473,6 +467,26 @@ class _ExtensionDiscoverPageState extends State<ExtensionDiscoverPage> {
                 ),
               ),
             ),
+            if (_extensions.isNotEmpty)
+              Positioned(
+                top: insets.top + 72,
+                right: 18,
+                child: MoliFloatingButton(
+                  key: ValueKey(
+                    _selecting
+                        ? 'extension-multi-cancel'
+                        : 'extension-multi-select',
+                  ),
+                  icon: _selecting
+                      ? Icons.close_rounded
+                      : Icons.check_circle_outline_rounded,
+                  tooltip: _selecting ? '取消多选' : '多选',
+                  label: _selecting ? '取消' : '多选',
+                  onPressed: _selecting
+                      ? _exitSelection
+                      : () => setState(() => _selecting = true),
+                ),
+              ),
             if (_selecting)
               Positioned(
                 left: 18,
@@ -529,7 +543,7 @@ class _ExtensionDiscoverPageState extends State<ExtensionDiscoverPage> {
     );
   }
 
-  /// 多选底部悬浮栏：选择全部 / 删除 / 启用 / 停用。
+  /// 多选底部悬浮栏：选择全部 / 删除 / 启用 / 停用 / 整组上移下移。
   Widget _selectionBar(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
     final hasSelection = _selected.isNotEmpty;
@@ -560,35 +574,57 @@ class _ExtensionDiscoverPageState extends State<ExtensionDiscoverPage> {
       elevation: 8,
       shadowColor: scheme.shadow.withValues(alpha: 0.25),
       shape: RoundedRectangleBorder(
-        borderRadius: BorderRadius.circular(999),
+        borderRadius: BorderRadius.circular(28),
         side: BorderSide(color: scheme.outlineVariant.withValues(alpha: 0.6)),
       ),
-      child: Row(
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
         children: [
-          action(
-            key: const ValueKey('extension-multi-select-all'),
-            icon: Icons.select_all_rounded,
-            label: '选择全部',
-            onPressed: _selectAll,
+          Row(
+            children: [
+              action(
+                key: const ValueKey('extension-multi-select-all'),
+                icon: Icons.select_all_rounded,
+                label: '选择全部',
+                onPressed: _selectAll,
+              ),
+              action(
+                key: const ValueKey('extension-multi-delete'),
+                icon: Icons.delete_outline_rounded,
+                label: '删除',
+                color: scheme.error,
+                onPressed: hasSelection ? _deleteSelected : null,
+              ),
+              action(
+                key: const ValueKey('extension-multi-enable'),
+                icon: Icons.play_circle_outline_rounded,
+                label: '启用',
+                onPressed: hasSelection ? () => _applyEnabled(true) : null,
+              ),
+              action(
+                key: const ValueKey('extension-multi-disable'),
+                icon: Icons.pause_circle_outline_rounded,
+                label: '停用',
+                onPressed: hasSelection ? () => _applyEnabled(false) : null,
+              ),
+            ],
           ),
-          action(
-            key: const ValueKey('extension-multi-delete'),
-            icon: Icons.delete_outline_rounded,
-            label: '删除',
-            color: scheme.error,
-            onPressed: hasSelection ? _deleteSelected : null,
-          ),
-          action(
-            key: const ValueKey('extension-multi-enable'),
-            icon: Icons.play_circle_outline_rounded,
-            label: '启用',
-            onPressed: hasSelection ? () => _applyEnabled(true) : null,
-          ),
-          action(
-            key: const ValueKey('extension-multi-disable'),
-            icon: Icons.pause_circle_outline_rounded,
-            label: '停用',
-            onPressed: hasSelection ? () => _applyEnabled(false) : null,
+          // 整组排序移动：选中多个后整组上移/下移，相对顺序不变。
+          Row(
+            children: [
+              action(
+                key: const ValueKey('extension-multi-move-up'),
+                icon: Icons.arrow_upward_rounded,
+                label: '整组上移',
+                onPressed: hasSelection ? () => _moveSelected(-1) : null,
+              ),
+              action(
+                key: const ValueKey('extension-multi-move-down'),
+                icon: Icons.arrow_downward_rounded,
+                label: '整组下移',
+                onPressed: hasSelection ? () => _moveSelected(1) : null,
+              ),
+            ],
           ),
         ],
       ),
@@ -824,14 +860,19 @@ class _ExtensionManagePageState extends State<ExtensionManagePage> {
 
   @override
   Widget build(BuildContext context) {
-    return Scaffold(
-      appBar: AppBar(title: const Text('扩展管理'), centerTitle: true),
+    return MoliFloatingScaffold(
+      title: '扩展管理',
       body: _loading
           ? const Center(child: CircularProgressIndicator())
           : _extensions.isEmpty
           ? const Center(child: Text('还没有扩展'))
           : ListView.builder(
-              padding: const EdgeInsets.fromLTRB(16, 8, 16, 32),
+              padding: EdgeInsets.fromLTRB(
+                16,
+                MoliFloatingScaffold.topPadding(context),
+                16,
+                MoliFloatingScaffold.bottomPadding(context),
+              ),
               itemCount: _extensions.length,
               itemBuilder: (context, i) {
                 final ext = _extensions[i];
@@ -920,12 +961,15 @@ class _ExtensionImportPageState extends State<ExtensionImportPage> {
 
   @override
   Widget build(BuildContext context) {
-    final scheme = Theme.of(context).colorScheme;
-    return Scaffold(
-      backgroundColor: scheme.surface,
-      appBar: AppBar(title: const Text('导入 JS 扩展'), centerTitle: true),
+    return MoliFloatingScaffold(
+      title: '导入 JS 扩展',
       body: ListView(
-        padding: const EdgeInsets.fromLTRB(18, 12, 18, 40),
+        padding: EdgeInsets.fromLTRB(
+          18,
+          MoliFloatingScaffold.topPadding(context),
+          18,
+          MoliFloatingScaffold.bottomPadding(context),
+        ),
         children: [
           Card(
             child: ListTile(
@@ -1088,26 +1132,31 @@ class _ExtensionAggregateSearchPageState
 
   @override
   Widget build(BuildContext context) {
-    return Scaffold(
-      appBar: AppBar(
-        title: TextField(
+    return MoliFloatingScaffold(
+      title: '聚合搜索',
+      center: MoliFloatingCapsule(
+        child: TextField(
           controller: _controller,
           autofocus: widget.initialQuery.isEmpty,
           textInputAction: TextInputAction.search,
           decoration: const InputDecoration(
             hintText: '聚合搜索所有扩展',
+            filled: false,
             border: InputBorder.none,
+            enabledBorder: InputBorder.none,
+            focusedBorder: InputBorder.none,
+            isDense: true,
           ),
           onSubmitted: (_) => _search(reset: true),
         ),
-        actions: [
-          IconButton(
-            icon: const Icon(Icons.search_rounded),
-            tooltip: '聚合搜索',
-            onPressed: () => _search(reset: true),
-          ),
-        ],
       ),
+      trailing: [
+        MoliFloatingButton(
+          icon: Icons.search_rounded,
+          tooltip: '聚合搜索',
+          onPressed: () => _search(reset: true),
+        ),
+      ],
       body: _buildBody(),
     );
   }
@@ -1121,7 +1170,12 @@ class _ExtensionAggregateSearchPageState
     }
     return ListView.builder(
       controller: _scrollController,
-      padding: const EdgeInsets.fromLTRB(16, 8, 16, 32),
+      padding: EdgeInsets.fromLTRB(
+        16,
+        MoliFloatingScaffold.topPadding(context),
+        16,
+        MoliFloatingScaffold.bottomPadding(context),
+      ),
       itemCount: _entries.length + 1,
       itemBuilder: (context, i) {
         if (i == _entries.length) {
@@ -1360,6 +1414,10 @@ class _ExtensionHomePageState extends State<ExtensionHomePage> {
   final _scrollController = ScrollController();
   ({ExtensionCategory category, String path})? _selected;
 
+  /// 滚动中关边缘模糊带 blur（只留 tint），与 MoliFloatingScaffold
+  /// 同一门控。
+  final _scrolling = ValueNotifier<bool>(false);
+
   ExtensionStore get _store => _storeOf(context);
   InstalledExtension get ext => widget.extension;
 
@@ -1380,6 +1438,7 @@ class _ExtensionHomePageState extends State<ExtensionHomePage> {
   void dispose() {
     _scrollController.removeListener(_onScroll);
     _scrollController.dispose();
+    _scrolling.dispose();
     super.dispose();
   }
 
@@ -1389,6 +1448,15 @@ class _ExtensionHomePageState extends State<ExtensionHomePage> {
       _page++;
       _load(reset: false);
     }
+  }
+
+  bool _onScrollNotification(ScrollNotification n) {
+    if (n is ScrollUpdateNotification && n.metrics.axis == Axis.vertical) {
+      if (!_scrolling.value) _scrolling.value = true;
+    } else if (n is ScrollEndNotification) {
+      if (_scrolling.value) _scrolling.value = false;
+    }
+    return false;
   }
 
   Future<void> _load({required bool reset}) async {
@@ -1462,14 +1530,53 @@ class _ExtensionHomePageState extends State<ExtensionHomePage> {
     // (+ 间隔 10 + 分类条 40) + 内容间隔 16。
     final topOffset =
         insets.top + 8 + 48 + 10 + 48 + (hasCategories ? 10 + 40 : 0) + 16;
+    final isDark = Theme.of(context).brightness == Brightness.dark;
     return Scaffold(
       backgroundColor: scheme.surface,
       body: Stack(
         children: [
+          // 真悬浮：列表全幅，内容靠自身 padding 避开悬浮层，
+          // 滚动时从悬浮层与模糊带下穿过（不再被 topOffset 裁切）。
           Positioned.fill(
-            child: Padding(
-              padding: EdgeInsets.only(top: topOffset),
-              child: _buildList(),
+            child: NotificationListener<ScrollNotification>(
+              onNotification: _onScrollNotification,
+              child: _buildList(topOffset),
+            ),
+          ),
+          // 上模糊带盖满悬浮层高度（约 topOffset），下带与
+          // MoliFloatingScaffold 同高；滚动中关 blur 只留 tint。
+          Positioned(
+            top: 0,
+            left: 0,
+            right: 0,
+            height: topOffset,
+            child: IgnorePointer(
+              child: ValueListenableBuilder<bool>(
+                valueListenable: _scrolling,
+                builder: (context, scrolling, _) => EdgeBlurBand(
+                  fromTop: true,
+                  tint: scheme.surface,
+                  isDark: isDark,
+                  blurEnabled: !scrolling,
+                ),
+              ),
+            ),
+          ),
+          Positioned(
+            left: 0,
+            right: 0,
+            bottom: 0,
+            height: insets.bottom + 110,
+            child: IgnorePointer(
+              child: ValueListenableBuilder<bool>(
+                valueListenable: _scrolling,
+                builder: (context, scrolling, _) => EdgeBlurBand(
+                  fromTop: false,
+                  tint: scheme.surface,
+                  isDark: isDark,
+                  blurEnabled: !scrolling,
+                ),
+              ),
             ),
           ),
           Positioned(
@@ -1682,21 +1789,39 @@ class _ExtensionHomePageState extends State<ExtensionHomePage> {
     }
   }
 
-  Widget _buildList() {
+  Widget _buildList(double topOffset) {
+    // 非列表态仍在悬浮层下方居中（全幅后靠 top padding 定位）。
     if (_loading && _items.isEmpty) {
-      return const Center(child: CircularProgressIndicator());
+      return Padding(
+        padding: EdgeInsets.only(top: topOffset),
+        child: const Center(child: CircularProgressIndicator()),
+      );
     }
     if (_error != null && _items.isEmpty) {
-      return _ErrorState(message: _error!, onRetry: () => _load(reset: true));
+      return Padding(
+        padding: EdgeInsets.only(top: topOffset),
+        child: _ErrorState(message: _error!, onRetry: () => _load(reset: true)),
+      );
     }
     if (_items.isEmpty) {
-      return const Center(child: Text('该分类暂无内容'));
+      return Padding(
+        padding: EdgeInsets.only(top: topOffset),
+        child: const Center(child: Text('该分类暂无内容')),
+      );
     }
     return RefreshIndicator(
       onRefresh: () => _load(reset: true),
+      // 列表全幅后刷新指示器默认停在顶部 40 处会被悬浮层盖住，
+      // 下移到悬浮层下方停靠。
+      displacement: topOffset + 8,
       child: ListView.builder(
         controller: _scrollController,
-        padding: const EdgeInsets.fromLTRB(16, 8, 16, 32),
+        padding: EdgeInsets.fromLTRB(
+          16,
+          topOffset,
+          16,
+          MediaQuery.paddingOf(context).bottom + 40,
+        ),
         itemCount: _items.length + 1,
         itemBuilder: (context, i) {
           if (i == _items.length) {
@@ -2015,25 +2140,31 @@ class _ExtensionSearchPageState extends State<ExtensionSearchPage> {
 
   @override
   Widget build(BuildContext context) {
-    return Scaffold(
-      appBar: AppBar(
-        title: TextField(
+    return MoliFloatingScaffold(
+      title: ext.config.name,
+      center: MoliFloatingCapsule(
+        child: TextField(
           controller: _controller,
           autofocus: true,
           textInputAction: TextInputAction.search,
           decoration: InputDecoration(
             hintText: ext.config.searchPlaceholder ?? '搜书名或作者',
+            filled: false,
             border: InputBorder.none,
+            enabledBorder: InputBorder.none,
+            focusedBorder: InputBorder.none,
+            isDense: true,
           ),
           onSubmitted: (_) => _search(reset: true),
         ),
-        actions: [
-          IconButton(
-            icon: const Icon(Icons.search_rounded),
-            onPressed: () => _search(reset: true),
-          ),
-        ],
       ),
+      trailing: [
+        MoliFloatingButton(
+          icon: Icons.search_rounded,
+          tooltip: '搜索',
+          onPressed: () => _search(reset: true),
+        ),
+      ],
       body: _buildBody(),
     );
   }
@@ -2073,7 +2204,12 @@ class _ExtensionSearchPageState extends State<ExtensionSearchPage> {
     }
     return ListView.builder(
       controller: _scrollController,
-      padding: const EdgeInsets.fromLTRB(16, 8, 16, 32),
+      padding: EdgeInsets.fromLTRB(
+        16,
+        MoliFloatingScaffold.topPadding(context),
+        16,
+        MoliFloatingScaffold.bottomPadding(context),
+      ),
       itemCount: _items.length + 1,
       itemBuilder: (context, i) {
         if (i == _items.length) {
@@ -2195,6 +2331,13 @@ class _ExtensionDetailPageState extends State<ExtensionDetailPage> {
     }
   }
 
+  Future<void> _addToShelf() async {
+    final id = await _ensureShelf();
+    if (id != null && mounted) {
+      showMoliSnackBar(context, '已加入书架');
+    }
+  }
+
   Future<void> _openReader({int chapterIndex = 0}) async {
     final bookId = await _ensureShelf();
     if (bookId == null || !mounted) return;
@@ -2234,11 +2377,48 @@ class _ExtensionDetailPageState extends State<ExtensionDetailPage> {
         .buttons
         .where((b) => b.place == 'detail.actions')
         .toList();
-    return Scaffold(
-      backgroundColor: scheme.surface,
-      appBar: AppBar(title: const Text('详情'), centerTitle: true),
+    return MoliFloatingScaffold(
+      title: '详情',
+      // 加入书架/开始阅读悬浮底栏（照书籍详情底胶囊行：中性胶囊
+      // + Expanded primary 胶囊），不再随正文滚动。扩展自定义
+      // detail.actions 数量不定，保留在正文流内原位，避免挤爆
+      // 底栏。busy 时整行变淡（MoliFloatingButton 本身不 dim）。
+      bottomBar: Opacity(
+        opacity: _busy ? 0.55 : 1,
+        child: Row(
+          children: [
+            MoliFloatingButton(
+              key: const ValueKey('extension-detail-add-shelf'),
+              icon: _onShelf
+                  ? Icons.bookmark_rounded
+                  : Icons.bookmark_add_outlined,
+              label: _onShelf ? '已在书架' : '加入书架',
+              tooltip: _onShelf ? '已在书架' : '加入书架',
+              onPressed: _busy ? null : _addToShelf,
+            ),
+            const SizedBox(width: 12),
+            Expanded(
+              child: MoliFloatingButton(
+                key: const ValueKey('extension-detail-read'),
+                icon: Icons.chrome_reader_mode_outlined,
+                label: '开始阅读',
+                tooltip: '开始阅读',
+                background: scheme.primary,
+                foreground: scheme.onPrimary,
+                borderColor: scheme.primary,
+                onPressed: _busy ? null : () => _openReader(),
+              ),
+            ),
+          ],
+        ),
+      ),
       body: ListView(
-        padding: const EdgeInsets.fromLTRB(16, 8, 16, 40),
+        padding: EdgeInsets.fromLTRB(
+          16,
+          MoliFloatingScaffold.topPadding(context),
+          16,
+          MoliFloatingScaffold.bottomPadding(context, hasBar: true),
+        ),
         children: [
           Row(
             crossAxisAlignment: CrossAxisAlignment.start,
@@ -2308,33 +2488,8 @@ class _ExtensionDetailPageState extends State<ExtensionDetailPage> {
             const SizedBox(height: 16),
             Text(_item.intro!, style: const TextStyle(height: 1.6)),
           ],
-          const SizedBox(height: 20),
-          Row(
-            children: [
-              Expanded(
-                child: FilledButton.tonal(
-                  onPressed: _busy
-                      ? null
-                      : () async {
-                          final id = await _ensureShelf();
-                          if (id != null && mounted) {
-                            showMoliSnackBar(context, '已加入书架');
-                          }
-                        },
-                  child: Text(_onShelf ? '已在书架' : '加入书架'),
-                ),
-              ),
-              const SizedBox(width: 12),
-              Expanded(
-                child: FilledButton(
-                  onPressed: _busy ? null : () => _openReader(),
-                  child: const Text('开始阅读'),
-                ),
-              ),
-            ],
-          ),
           if (buttons.isNotEmpty) ...[
-            const SizedBox(height: 12),
+            const SizedBox(height: 20),
             Wrap(
               spacing: 8,
               children: [
