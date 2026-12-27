@@ -77,7 +77,7 @@ class _Probe implements SourceCheckProbe {
   Future<List<SourceChapterItem>> chapters(
     BookSource s,
     SourceBookInfo i,
-  ) async => const <SourceChapterItem>[
+  ) async => <SourceChapterItem>[
     SourceChapterItem(
       title: '第一章 陨落的天才',
       locator: 'https://demo.example.com/1',

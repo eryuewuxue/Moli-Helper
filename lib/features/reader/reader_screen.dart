@@ -886,14 +886,48 @@ class _ReaderScreenState extends State<ReaderScreen>
     final bookUrl = widget.previewBookUrl ?? widget.book.sourcePath ?? '';
     // The source TOC is cached persistently per (source, book), so reopening
     // the preview reader reuses the chapter list instead of fetching the
-    // whole table of contents again.
-    final toc = await service.chaptersWithCache(
-      source,
-      bookUrl,
-      info: widget.previewInfo,
+    // whole table of contents again. On a cache miss the first TOC
+    // page returns immediately so reading can start; later pages
+    // append in the background and refresh the chapter list.
+    final firstPage = Completer<List<ChapterMeta>>();
+    unawaited(
+      service
+          .chaptersWithCache(
+            source,
+            bookUrl,
+            info: widget.previewInfo,
+            onPartial: (partial, complete) {
+              _previewToc = partial;
+              final metas = SourceService.chapterMetasFromToc(partial);
+              if (!firstPage.isCompleted && partial.isNotEmpty) {
+                firstPage.complete(metas);
+              } else if (mounted) {
+                setState(() => _metas = metas);
+              }
+            },
+          )
+          .then(
+            (toc) {
+              _previewToc = toc;
+              final metas = SourceService.chapterMetasFromToc(toc);
+              if (!firstPage.isCompleted) {
+                firstPage.complete(metas);
+              } else if (mounted) {
+                setState(() => _metas = metas);
+              }
+            },
+            onError: (Object error) {
+              if (!firstPage.isCompleted) {
+                firstPage.completeError(error);
+              } else if (mounted) {
+                // Partial TOC already readable; surface the
+                // background failure instead of stopping silently.
+                _toast('目录补齐失败（已加载 ${_previewToc.length} 章）：$error');
+              }
+            },
+          ),
     );
-    _previewToc = toc;
-    return SourceService.chapterMetasFromToc(toc);
+    return firstPage.future;
   }
 
   Future<Chapter?> _chapterRowFor(int index) async {

@@ -340,14 +340,6 @@ class BookSourceStore extends ChangeNotifier {
     await _persist();
   }
 
-  /// 聚合搜索权重（Legado `weight`，越大越靠前，批次5）。
-  Future<void> setWeight(BookSource source, int weight) async {
-    final idx = _sources.indexWhere((s) => s.key == source.key);
-    if (idx < 0) return;
-    _sources[idx] = _sources[idx].copyWith({'weight': weight});
-    await _persist();
-  }
-
   Future<void> setExploreEnabled(BookSource source, bool enabled) async {
     final idx = _sources.indexWhere((s) => s.key == source.key);
     if (idx < 0) return;

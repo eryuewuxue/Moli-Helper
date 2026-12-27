@@ -71,7 +71,7 @@ const _book = Book(
   sourceBytes: 0,
 );
 
-const _chapters = <ChapterMeta>[
+final _chapters = <ChapterMeta>[
   ChapterMeta(index: 0, title: '第一章', wordCount: 0),
   ChapterMeta(index: 1, title: '第二章', wordCount: 0),
 ];

@@ -470,7 +470,7 @@ void main() {
     expect(loading, findsOneWidget);
     expect(find.text('共 2 章'), findsNothing);
 
-    toc.complete(const [
+    toc.complete([
       SourceChapterItem(title: '第一章 开始', locator: '/read/1'),
       SourceChapterItem(title: '第二章 继续', locator: '/read/2'),
     ]);

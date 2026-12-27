@@ -59,7 +59,8 @@ class BookSource {
 
   bool get hasSearch => searchUrl.isNotEmpty;
 
-  /// Legado `weight`: aggregate-search priority, larger first.
+  /// Legado `weight`: parsed for import/export compatibility only.
+  /// Aggregate search no longer uses it (fastest source first).
   /// Missing/malformed values are 0 (Legado's int default).
   int get weight {
     final value = raw['weight'];

@@ -34,12 +34,12 @@ import 'source_verification.dart' show moliNavigatorKey;
 ///   are injected before the load, WebView cookies (HttpOnly
 ///   included, via the native CookieManager) are harvested after.
 
-const int sourceWebViewDefaultTimeoutMs = 30000;
-const int sourceWebViewMaxTimeoutMs = 60000;
+const int sourceWebViewDefaultTimeoutMs = 120000;
+const int sourceWebViewMaxTimeoutMs = 300000;
 const int sourceWebViewMaxBodyBytes = 8 * 1024 * 1024;
 
-/// Clamps a requested WebView load budget: default 30 s, hard cap
-/// 60 s, and always room for the post-load [delayMs] plus extraction.
+/// Clamps a requested WebView load budget: default 120 s, hard cap
+/// 300 s (anti-hang only; slow sources get ample time), and always room for the post-load [delayMs] plus extraction.
 int clampSourceWebViewTimeoutMs(int? requestedMs, {int? delayMs}) {
   var timeout = requestedMs ?? sourceWebViewDefaultTimeoutMs;
   if (timeout < 5000) timeout = 5000;

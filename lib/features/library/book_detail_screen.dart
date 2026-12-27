@@ -622,7 +622,9 @@ class _BookDetailScreenState extends State<BookDetailScreen> {
       widget.item?.bookUrl,
       _onlineInfo?.bookUrl,
     ], '');
-    Future<List<SourceChapterItem>> loadChapters() async {
+    Future<List<SourceChapterItem>> loadChapters(
+      void Function(List<SourceChapterItem> partial, bool complete) onPartial,
+    ) async {
       var info = _onlineInfo;
       info ??= widget.onlineInfoLoader != null
           ? await widget.onlineInfoLoader!(source, seed.bookUrl)
@@ -635,12 +637,15 @@ class _BookDetailScreenState extends State<BookDetailScreen> {
         setState(() => _onlineInfo = resolved);
       }
       if (widget.onlineTocLoader != null) {
-        return widget.onlineTocLoader!(source, resolved);
+        final toc = await widget.onlineTocLoader!(source, resolved);
+        onPartial(toc, true);
+        return toc;
       }
       return service.chaptersWithCache(
         source,
         bookUrl.isEmpty ? resolved.bookUrl : bookUrl,
         info: resolved,
+        onPartial: onPartial,
       );
     }
 
@@ -2118,7 +2123,10 @@ class _OnlineTocSheet extends StatefulWidget {
     required this.fallbackTitle,
   });
 
-  final Future<List<SourceChapterItem>> Function() load;
+  final Future<List<SourceChapterItem>> Function(
+    void Function(List<SourceChapterItem> partial, bool complete) onPartial,
+  )
+  load;
   final LibraryRepository repository;
   final String fallbackTitle;
 
@@ -2128,6 +2136,7 @@ class _OnlineTocSheet extends StatefulWidget {
 
 class _OnlineTocSheetState extends State<_OnlineTocSheet> {
   List<ChapterMeta>? _metas;
+  bool _tocComplete = false;
   Object? _error;
   int _loadToken = 0;
   bool _descending = false;
@@ -2169,21 +2178,38 @@ class _OnlineTocSheetState extends State<_OnlineTocSheet> {
 
   void _load() {
     final token = ++_loadToken;
-    widget.load().then(
-      (chapters) {
-        if (!mounted || token != _loadToken) return;
-        setState(() => _metas = SourceService.chapterMetasFromToc(chapters));
-      },
-      onError: (Object error) {
-        if (!mounted || token != _loadToken) return;
-        setState(() => _error = error);
-      },
-    );
+    // First page renders (and chapters open) immediately; later
+    // pages append in the background. A failure after a partial
+    // list keeps the loaded chapters and reports the loaded
+    // range plus the error instead of silently stopping.
+    widget
+        .load((partial, complete) {
+          if (!mounted || token != _loadToken) return;
+          setState(() {
+            _metas = SourceService.chapterMetasFromToc(partial);
+            _tocComplete = complete;
+          });
+        })
+        .then(
+          (chapters) {
+            if (!mounted || token != _loadToken) return;
+            setState(() {
+              _metas = SourceService.chapterMetasFromToc(chapters);
+              _tocComplete = true;
+              _error = null;
+            });
+          },
+          onError: (Object error) {
+            if (!mounted || token != _loadToken) return;
+            setState(() => _error = error);
+          },
+        );
   }
 
   void _retry() {
     setState(() {
       _metas = null;
+      _tocComplete = false;
       _error = null;
     });
     _load();
@@ -2196,20 +2222,66 @@ class _OnlineTocSheetState extends State<_OnlineTocSheet> {
     final metas = _metas;
     final error = _error;
     final loading = metas == null && error == null;
-    if (!loading && error == null && metas!.isNotEmpty) {
+    if (!loading && metas != null && metas.isNotEmpty) {
       return SizedBox(
         key: const ValueKey('online-toc-sheet'),
         height: math.min(
           680,
           MediaQuery.sizeOf(context).height * MoliDrawerSpec.maxHeightFactor,
         ),
-        child: TocChaptersView(
-          metas: metas,
-          currentIndex: -1,
-          descending: _descending,
-          onToggleOrder: () => _setDescending(!_descending),
-          fallbackTitle: widget.fallbackTitle,
-          onSelect: (index) => Navigator.of(context).pop(index),
+        child: Column(
+          children: [
+            if (error != null)
+              Padding(
+                padding: const EdgeInsets.fromLTRB(20, 8, 20, 4),
+                child: Row(
+                  children: [
+                    Expanded(
+                      child: Text(
+                        '已加载 ${metas.length} 章，后续补齐失败：'
+                        '${sourceDetailErrorMessage(error)}',
+                        style: MoliType.sans(
+                          fontSize: 12.5,
+                          color: scheme.error,
+                        ),
+                      ),
+                    ),
+                    TextButton(onPressed: _retry, child: const Text('重试')),
+                  ],
+                ),
+              )
+            else if (!_tocComplete)
+              Padding(
+                padding: const EdgeInsets.fromLTRB(20, 8, 20, 4),
+                child: Row(
+                  children: [
+                    const SizedBox(
+                      width: 13,
+                      height: 13,
+                      child: MoliSpinner(strokeWidth: 2),
+                    ),
+                    const SizedBox(width: 8),
+                    Text(
+                      '已加载 ${metas.length} 章，正在后台补齐…',
+                      style: MoliType.sans(
+                        fontSize: 12.5,
+                        color: scheme.onSurfaceVariant,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            Expanded(
+              child: TocChaptersView(
+                metas: metas,
+                currentIndex: -1,
+                descending: _descending,
+                onToggleOrder: () => _setDescending(!_descending),
+                fallbackTitle: widget.fallbackTitle,
+                onSelect: (index) => Navigator.of(context).pop(index),
+              ),
+            ),
+          ],
         ),
       );
     }

@@ -227,8 +227,8 @@ void main() {
     });
 
     test('pure helpers: timeout clamp, js result decode, regex match', () {
-      expect(clampSourceWebViewTimeoutMs(null), 30000);
-      expect(clampSourceWebViewTimeoutMs(999999), 60000);
+      expect(clampSourceWebViewTimeoutMs(null), 120000);
+      expect(clampSourceWebViewTimeoutMs(999999), 300000);
       expect(clampSourceWebViewTimeoutMs(1000), 5000);
       expect(clampSourceWebViewTimeoutMs(10000, delayMs: 20000), 25000);
 

@@ -284,8 +284,8 @@ class SourceHttp {
   }
 
   static HttpClient _newClient() => HttpClient()
-    ..connectionTimeout = const Duration(seconds: 30)
-    ..idleTimeout = const Duration(seconds: 20)
+    ..connectionTimeout = const Duration(seconds: 60)
+    ..idleTimeout = const Duration(seconds: 180)
     ..autoUncompress = true
     ..findProxy = _findProxy
     ..connectionFactory = _openConnection;
@@ -297,8 +297,8 @@ class SourceHttp {
   /// public address at connect time (untrusted input, anti-SSRF).
   static HttpClient _newSourceProxyClient(SourceProxySpec proxy) {
     final client = HttpClient()
-      ..connectionTimeout = const Duration(seconds: 30)
-      ..idleTimeout = const Duration(seconds: 20)
+      ..connectionTimeout = const Duration(seconds: 60)
+      ..idleTimeout = const Duration(seconds: 180)
       ..autoUncompress = true;
     client.findProxy = (_) => 'PROXY ${proxy.authority}';
     client.connectionFactory = (uri, proxyHost, proxyPort) {
@@ -638,7 +638,7 @@ class SourceHttp {
     Map<String, String> headers = const <String, String>{},
     String? charset,
     String? responseType,
-    Duration timeout = const Duration(seconds: 60),
+    Duration timeout = const Duration(seconds: 300),
     int maxBytes = defaultMaxResponseBytes,
     bool allowErrorStatus = false,
     bool useCookieJar = true,

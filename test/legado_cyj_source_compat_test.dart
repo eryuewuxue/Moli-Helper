@@ -699,9 +699,13 @@ result = JSON.stringify(main)
       '${base()}/console/login?id=testdeviceid1234',
     ]);
     expect(variables, <String>[token]);
-    expect(requests, hasLength(2));
+    // Three requests: the initial 403, SourceHttp's one-shot 403
+    // recovery retry (okhttp UA, for WAF challenge sites), then the
+    // loginCheckJs re-issue carrying the new token.
+    expect(requests, hasLength(3));
     expect(requests[0], contains('auth= body='));
-    expect(requests[1], contains('auth=Bearer $token'));
+    expect(requests[1], contains('auth= body='));
+    expect(requests[2], contains('auth=Bearer $token'));
   });
 
   test('plain-text online chapter splits newline paragraphs', () async {

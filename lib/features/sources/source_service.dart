@@ -444,14 +444,17 @@ class SourceService {
 
   Future<List<SourceChapterItem>> chapters(
     BookSource source,
-    SourceBookInfo info,
-  ) => _join('chapters|${source.key}|${info.bookUrl}|${info.tocUrl}', () async {
-    final toc = await engineFor(source).chapters(info);
-    if (toc.isNotEmpty) {
-      await _storeCachedChapters(source, info.bookUrl, toc);
-    }
-    return toc;
-  });
+    SourceBookInfo info, {
+    void Function(List<SourceChapterItem> partial, bool complete)? onPartial,
+  }) =>
+      _join('chapters|${source.key}|${info.bookUrl}|${info.tocUrl}', () async {
+        final toc = await engineFor(source)
+            .chapters(info, onPartial: onPartial);
+        if (toc.isNotEmpty) {
+          await _storeCachedChapters(source, info.bookUrl, toc);
+        }
+        return toc;
+      });
 
   /// Converts a source TOC into the [ChapterMeta] rows the reader's
   /// 目录 lists: index = position in the TOC, volume rows carry `kind:
@@ -460,16 +463,17 @@ class SourceService {
   /// always show identical rows and indices.
   static List<ChapterMeta> chapterMetasFromToc(List<SourceChapterItem> toc) => [
     for (var i = 0; i < toc.length; i++)
-      ChapterMeta(
+      // Locator/VIP stay lazy: building metas for a 1500-chapter
+      // TOC must not evaluate every chapterUrl rule up front.
+      ChapterMeta.lazy(
         index: i,
         title: toc[i].title,
         wordCount: 0,
-        locator: toc[i].isVolume && toc[i].locator.isEmpty
-            ? null
-            : toc[i].locator,
+        resolveLocator: () =>
+            toc[i].isVolume && toc[i].locator.isEmpty ? null : toc[i].locator,
         kind: toc[i].isVolume ? 'volume' : 'chapter',
-        isVip: toc[i].isVip,
-        isPay: toc[i].isPay,
+        resolveIsVip: () => toc[i].isVip,
+        resolveIsPay: () => toc[i].isPay,
       ),
   ];
 
@@ -511,14 +515,20 @@ class SourceService {
     String bookUrl, {
     SourceBookInfo? info,
     bool forceRefresh = false,
+    void Function(List<SourceChapterItem> partial, bool complete)? onPartial,
   }) async {
     final requestedUrl = bookUrl.trim();
     if (!forceRefresh) {
       final cached = await cachedChapters(source, requestedUrl);
-      if (cached != null && cached.isNotEmpty) return cached;
+      if (cached != null && cached.isNotEmpty) {
+        onPartial?.call(cached, true);
+        return cached;
+      }
     }
     final resolved = info ?? await bookInfo(source, requestedUrl);
-    final toc = await chapters(source, resolved);
+    // Only the complete TOC is cached (below); partial pages are
+    // for display/reading while the rest loads in the background.
+    final toc = await chapters(source, resolved, onPartial: onPartial);
     if (toc.isNotEmpty &&
         requestedUrl.isNotEmpty &&
         requestedUrl != resolved.bookUrl) {

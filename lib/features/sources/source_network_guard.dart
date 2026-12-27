@@ -174,7 +174,7 @@ class SourceNetworkGuard {
   /// Replace the resolver (used by tests that need a loopback test server).
   set resolver(SourceHostResolver value) => _resolver = value;
 
-  static const Duration _resolveTimeout = Duration(seconds: 15);
+  static const Duration _resolveTimeout = Duration(seconds: 30);
 
   /// Validates the destination of a proxied request. With an HTTP proxy the
   /// socket is opened to the proxy (see [connectProxy]), so literal private

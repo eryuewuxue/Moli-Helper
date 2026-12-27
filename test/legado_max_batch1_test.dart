@@ -311,9 +311,11 @@ void main() {
             name: '测试书',
           ),
         );
+        // chapter.url is the absolute locator (Legado BookChapter.url
+        // semantics), not the raw relative rule value.
         expect(chapters.map((c) => c.title), [
-          '1/1 初入江湖 初入江湖 初入江湖/c/1',
-          '2/2 风起云涌 风起云涌 风起云涌/c/2',
+          '1/1 初入江湖 初入江湖 初入江湖http://fixture.test:$port/c/1',
+          '2/2 风起云涌 风起云涌 风起云涌http://fixture.test:$port/c/2',
         ]);
         // Locators are untouched by the title hook.
         expect(chapters.first.locator, contains('/c/1'));
@@ -783,7 +785,7 @@ class _RecordingProbe implements SourceCheckProbe {
   Future<List<SourceChapterItem>> chapters(
     BookSource source,
     SourceBookInfo info,
-  ) async => const <SourceChapterItem>[
+  ) async => <SourceChapterItem>[
     SourceChapterItem(title: '第一章', locator: 'https://fixture.test/c/1'),
   ];
 

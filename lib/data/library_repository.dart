@@ -28,15 +28,39 @@ export 'database.dart'
 typedef ReadingProgress = ReadingProgressesData;
 
 class ChapterMeta {
-  const ChapterMeta({
+  ChapterMeta({
     required this.index,
     required this.title,
     required this.wordCount,
-    this.locator,
+    String? locator,
     this.kind = 'chapter',
-    this.isVip = false,
-    this.isPay = false,
-  });
+    bool isVip = false,
+    bool isPay = false,
+  }) : _locator = locator,
+       _locatorResolved = true,
+       _isVip = isVip,
+       _isPay = isPay,
+       _resolveLocator = null,
+       _resolveIsVip = null,
+       _resolveIsPay = null;
+
+  /// Online TOC rows: locator/VIP markers resolve on first access
+  /// (opening the chapter), not for the whole list up front.
+  ChapterMeta.lazy({
+    required this.index,
+    required this.title,
+    required this.wordCount,
+    required String? Function() resolveLocator,
+    this.kind = 'chapter',
+    bool Function()? resolveIsVip,
+    bool Function()? resolveIsPay,
+  }) : _locator = null,
+       _locatorResolved = false,
+       _isVip = null,
+       _isPay = null,
+       _resolveLocator = resolveLocator,
+       _resolveIsVip = resolveIsVip,
+       _resolveIsPay = resolveIsPay;
 
   bool get isVolume => kind == 'volume';
 
@@ -46,14 +70,30 @@ class ChapterMeta {
 
   /// EPUB container path of the chapter document, used to resolve
   /// internal link targets (`OEBPS/ch2.xhtml#note1`) to a chapter.
-  final String? locator;
+  /// For online books this is the source chapter locator, resolved
+  /// lazily on first access.
+  String? get locator {
+    if (!_locatorResolved) {
+      _locator = _resolveLocator?.call();
+      _locatorResolved = true;
+    }
+    return _locator;
+  }
 
   /// 'chapter' or 'volume' （卷扉页， not counted as a chapter).
   final String kind;
 
   /// Online TOC `isVip`/`isPay` markers (paid / already bought).
-  final bool isVip;
-  final bool isPay;
+  bool get isVip => _isVip ??= _resolveIsVip?.call() ?? false;
+  bool get isPay => _isPay ??= _resolveIsPay?.call() ?? false;
+
+  String? _locator;
+  bool _locatorResolved;
+  bool? _isVip;
+  bool? _isPay;
+  final String? Function()? _resolveLocator;
+  final bool Function()? _resolveIsVip;
+  final bool Function()? _resolveIsPay;
 }
 
 class BookShelfItem {

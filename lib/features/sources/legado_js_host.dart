@@ -24,30 +24,36 @@ import 'package:crypto/crypto.dart' as crypto;
 class LegadoJsBudget {
   LegadoJsBudget._();
 
-  /// Budget when the source declares no `respondTime`.
-  static const int defaultOperationMs = 60000;
+  /// Budget when the source declares no `respondTime`. Deliberately
+  /// generous (user requirement: no timeouts unless something is
+  /// actually wrong); the caps below only stop a permanently hung
+  /// script, they are not a responsiveness budget.
+  static const int defaultOperationMs = 300000;
 
   /// Floor: a small `respondTime` (fast source) never shrinks the
   /// budget below this, it only widens it.
-  static const int minOperationMs = 30000;
+  static const int minOperationMs = 60000;
 
   /// Hard cap for one operation's cumulative JS CPU.
-  static const int maxOperationMs = 120000;
+  static const int maxOperationMs = 600000;
 
   /// Hard cap for one single evaluation, however much operation
   /// budget remains.
-  static const int maxSingleEvalMs = 90000;
+  static const int maxSingleEvalMs = 300000;
 
   /// jsLib (plus prelude) loading budget bounds. Loading is charged
   /// separately from the operation budget; the runtime is then kept
   /// alive by the engine, so a loaded jsLib is not re-evaluated per
   /// operation (that persistence is the compile cache available
   /// without a QuickJS bytecode API).
-  static const int minJsLibMs = 15000;
-  static const int maxJsLibMs = 60000;
+  static const int minJsLibMs = 30000;
+  static const int maxJsLibMs = 120000;
 
   static int operationMs(int respondTimeMs) {
     if (respondTimeMs <= 0) return defaultOperationMs;
+    // A declared respondTime is honoured when it asks for more
+    // time; a small value never shrinks the budget below the floor
+    // (respondTime is an expected latency in Legado, not a cap).
     return respondTimeMs.clamp(minOperationMs, maxOperationMs);
   }
 

@@ -242,10 +242,10 @@ class _TocChaptersViewState extends State<TocChaptersView> {
   /// Precomputed once (1.0.6 ②): the old itemBuilder ran
   /// metas.any(...) per item — O(n^2) on a 1107-chapter book, paid
   /// again on every scrub frame.
-  late final List<bool> _isVolume;
-  late final bool _hasVolumes;
-  late final int _chapterCount;
-  late final int _volumeCount;
+  late List<bool> _isVolume;
+  late bool _hasVolumes;
+  late int _chapterCount;
+  late int _volumeCount;
   bool _scrubbing = false;
 
   /// Whether the current chapter row is outside the list's
@@ -288,12 +288,7 @@ class _TocChaptersViewState extends State<TocChaptersView> {
   @override
   void initState() {
     super.initState();
-    _isVolume = [
-      for (final m in widget.metas) m.isVolume || isVolumeTitle(m.title),
-    ];
-    _volumeCount = _isVolume.where((v) => v).length;
-    _chapterCount = widget.metas.length - _volumeCount;
-    _hasVolumes = _volumeCount > 0;
+    _recomputeCounts();
     final initial = widget.currentIndex < 0 ? 0.0 : _offsetForCurrent();
     _controller = ScrollController(initialScrollOffset: initial);
     _controller.addListener(_updateCurrentVisibility);
@@ -302,9 +297,23 @@ class _TocChaptersViewState extends State<TocChaptersView> {
     });
   }
 
+  void _recomputeCounts() {
+    _isVolume = [
+      for (final m in widget.metas) m.isVolume || isVolumeTitle(m.title),
+    ];
+    _volumeCount = _isVolume.where((v) => v).length;
+    _chapterCount = widget.metas.length - _volumeCount;
+    _hasVolumes = _volumeCount > 0;
+  }
+
   @override
   void didUpdateWidget(covariant TocChaptersView oldWidget) {
     super.didUpdateWidget(oldWidget);
+    // Lazy TOC: later pages append in the background; counts and
+    // volume flags must follow the growing list.
+    if (oldWidget.metas.length != widget.metas.length) {
+      _recomputeCounts();
+    }
     if (oldWidget.descending != widget.descending && widget.currentIndex >= 0) {
       // Keep the current chapter in view across the flip.
       WidgetsBinding.instance.addPostFrameCallback((_) {

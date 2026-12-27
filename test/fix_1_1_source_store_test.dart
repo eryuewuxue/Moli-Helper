@@ -246,7 +246,11 @@ void main() {
     addTearDown(tester.view.resetPhysicalSize);
     addTearDown(tester.view.resetDevicePixelRatio);
 
-    await BookSourceStore.instance.importText(jsonEncode(_source()));
+    // weight 字段只做导入兼容：不显示标签、不提供编辑入口。
+    await BookSourceStore.instance.importText(
+      jsonEncode(_source()..['weight'] = 99),
+    );
+    expect(BookSourceStore.instance.all.single.weight, 99);
     await tester.pumpWidget(
       MaterialApp(theme: MoliTheme.light(), home: const BookSourceManageScreen()),
     );
@@ -260,6 +264,7 @@ void main() {
     expect(find.byKey(const ValueKey('source-manage-export')), findsNothing);
     expect(find.byKey(const ValueKey('source-delete-$key')), findsNothing);
     expect(find.byKey(const ValueKey('source-more-$key')), findsOneWidget);
+    expect(find.text('权重 99'), findsNothing);
 
     await tester.tap(find.byKey(const ValueKey('source-enable-$key')));
     await tester.pump();
@@ -270,6 +275,8 @@ void main() {
     for (final label in ['置顶', '置底', '单源搜索', '登录', '导出', '禁用发现', '删除']) {
       expect(find.text(label), findsOneWidget, reason: label);
     }
+    expect(find.textContaining('聚合权重'), findsNothing);
+    expect(find.byKey(const ValueKey('source-action-weight-$key')), findsNothing);
     await tester.tap(find.byKey(const ValueKey('source-action-delete-$key')));
     await tester.pumpAndSettle();
     expect(find.text('删除书源'), findsOneWidget);

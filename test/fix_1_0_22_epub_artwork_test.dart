@@ -572,7 +572,7 @@ void main() {
         theme: MoliTheme.light(),
         home: Scaffold(
           body: ContentsSheet(
-            metas: const [ChapterMeta(index: 0, title: '第一章', wordCount: 2)],
+            metas: [ChapterMeta(index: 0, title: '第一章', wordCount: 2)],
             currentIndex: 0,
             repository: repo,
             book: book!,

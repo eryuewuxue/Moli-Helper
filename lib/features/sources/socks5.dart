@@ -31,7 +31,7 @@ Future<Socket> socks5Connect({
   required int targetPort,
   String username = '',
   String password = '',
-  Duration timeout = const Duration(seconds: 20),
+  Duration timeout = const Duration(seconds: 60),
   Future<Socket> Function(String host, int port)? connector,
 }) async {
   final connect =

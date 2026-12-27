@@ -66,8 +66,8 @@ class _ShelfSearchScreenState extends State<ShelfSearchScreen> {
   final Map<String, Set<String>> _onlineSeen = <String, Set<String>>{};
   final Set<String> _loadingMoreSources = <String>{};
 
-  /// 跨源去重已展示键（聚合搜索，批次5）：同名同作者只留权重最高源。
-  final Set<String> _aggregateSeen = <String>{};
+  /// 各源结果到达顺序（聚合搜索：谁快谁先出，weight 不参与）。
+  final List<String> _onlineOrder = <String>[];
   final Map<String, String> _moreErrors = <String, String>{};
 
   static String _bookKey(SourceBookItem item) =>
@@ -126,7 +126,7 @@ class _ShelfSearchScreenState extends State<ShelfSearchScreen> {
   }
 
   void _resetOnlinePaging() {
-    _aggregateSeen.clear();
+    _onlineOrder.clear();
     _onlinePages.clear();
     _onlineHasMore.clear();
     _onlineSeen.clear();
@@ -136,7 +136,7 @@ class _ShelfSearchScreenState extends State<ShelfSearchScreen> {
 
   String _friendlyError(Object error) {
     if (error.toString().startsWith('TimeoutException')) {
-      return '搜索超时（该书源响应太慢）';
+      return '搜索超时（聚合等待超过 60 秒，该书源响应太慢）';
     }
     final message = error.toString();
     for (final prefix in const [
@@ -177,11 +177,9 @@ class _ShelfSearchScreenState extends State<ShelfSearchScreen> {
       _resetOnlinePaging();
     });
     final service = SourceService.instanceFor(library.repository);
-    final results = <String, List<SourceBookItem>>{};
-    final errors = <String, String>{};
-    // 聚合搜索（批次5）：weight 排序 + 并发上限 + 单源超时；
-    // 多源时跨源去重，同名同作者只保留权重最高书源的结果。
-    final outcomes = await runAggregateSearch(
+    // 聚合搜索：并发上限 + 单源等待上限，结果按到达顺序流式
+    // 进入合并列表（谁快谁先出，weight 不参与排序/去重）。
+    await runAggregateSearch(
       sources: sources,
       load: (source) {
         final loader = widget.searchLoader;
@@ -189,40 +187,28 @@ class _ShelfSearchScreenState extends State<ShelfSearchScreen> {
             ? loader(source, term, 1)
             : service.search(source, term, page: 1);
       },
+      onOutcome: (outcome) {
+        if (!mounted || generation != _generation) return;
+        setState(() {
+          _onlineOrder.add(outcome.source.key);
+          if (outcome.ok) {
+            _onlineResults[outcome.source.key] = outcome.items;
+            _onlineSeen[outcome.source.key] = <String>{
+              for (final item in outcome.items) _bookKey(item),
+            };
+            _onlinePages[outcome.source.key] = 1;
+            // Legado keeps paging until a page comes back empty or
+            // repeats: page sizes vary per source, so a non-empty
+            // page means "maybe more".
+            _onlineHasMore[outcome.source.key] = outcome.items.isNotEmpty;
+          } else {
+            _onlineErrors[outcome.source.key] = _friendlyError(outcome.error!);
+          }
+        });
+      },
     );
-    final deduped = sources.length > 1
-        ? dedupeAggregateResults(outcomes)
-        : null;
-    for (final outcome in outcomes) {
-      if (outcome.ok) {
-        results[outcome.source.key] =
-            deduped?[outcome.source.key] ?? outcome.items;
-      } else {
-        errors[outcome.source.key] = _friendlyError(outcome.error!);
-      }
-    }
-    _aggregateSeen
-      ..clear()
-      ..addAll(<String>{
-        for (final list in results.values)
-          for (final item in list) aggregateDedupeKey(item),
-      });
     if (!mounted || generation != _generation) return;
-    setState(() {
-      _onlineLoading = false;
-      _onlineResults.addAll(results);
-      _onlineErrors.addAll(errors);
-      for (final entry in results.entries) {
-        _onlineSeen[entry.key] = <String>{
-          for (final item in entry.value) _bookKey(item),
-        };
-        _onlinePages[entry.key] = 1;
-        // Legado keeps paging until a page comes back empty or repeats:
-        // page sizes vary per source, so a non-empty page means "maybe more"
-        // and the next page's dedupe result decides.
-        _onlineHasMore[entry.key] = entry.value.isNotEmpty;
-      }
-    });
+    setState(() => _onlineLoading = false);
   }
 
   void _onResultsScroll(ScrollNotification notification) {
@@ -288,11 +274,8 @@ class _ShelfSearchScreenState extends State<ShelfSearchScreen> {
         final fresh = <SourceBookItem>[];
         for (final item in outcome.items) {
           if (!seen.add(_bookKey(item))) continue;
-          // 跨源去重同样适用于后续页（单源搜索不启用）。
-          if (sources.length > 1 &&
-              !_aggregateSeen.add(aggregateDedupeKey(item))) {
-            continue;
-          }
+          // 跨源同书由合并列表去重（保留先到源），这里保留原始
+          // 条目以便统计来源数。
           fresh.add(item);
         }
         _onlineResults[source.key] = <SourceBookItem>[
@@ -760,13 +743,16 @@ class _ShelfSearchScreenState extends State<ShelfSearchScreen> {
   Widget _sourceTile(
     BookSource source,
     SourceBookItem item,
-    LibraryController controller,
-  ) {
+    LibraryController controller, {
+    int sourceCount = 1,
+  }) {
     final scheme = Theme.of(context).colorScheme;
     final meta = [
       if (item.author.trim().isNotEmpty) item.author.trim(),
       if (item.kind.trim().isNotEmpty) item.kind.trim(),
       if (item.wordCount.trim().isNotEmpty) item.wordCount.trim(),
+      source.bookSourceName.isEmpty ? '书源' : source.bookSourceName,
+      if (sourceCount > 1) '$sourceCount 个来源',
     ].join(' · ');
     return Padding(
       padding: const EdgeInsets.only(bottom: 10),
@@ -840,54 +826,63 @@ class _ShelfSearchScreenState extends State<ShelfSearchScreen> {
     );
   }
 
-  Widget _sourceMoreFooter(BookSource source) {
+  /// 合并列表尾部：任一源还有下一页就给一个「加载更多」
+  /// （滚动到底也会自动加载）；单源加载失败逐个写明并可重试。
+  Widget _mergedMoreFooter(List<BookSource> sources) {
     final scheme = Theme.of(context).colorScheme;
-    final key = source.key;
-    if (_loadingMoreSources.contains(key)) {
-      return const Padding(
-        padding: EdgeInsets.symmetric(vertical: 14),
-        child: Center(
-          child: SizedBox(
-            width: 16,
-            height: 16,
-            child: MoliSpinner(strokeWidth: 2),
+    final children = <Widget>[];
+    for (final source in sources) {
+      final error = _moreErrors[source.key];
+      if (error == null) continue;
+      children.add(
+        Padding(
+          padding: const EdgeInsets.symmetric(vertical: 6),
+          child: Column(
+            children: [
+              Text(
+                '${source.bookSourceName.isEmpty ? '书源' : source.bookSourceName}：$error',
+                textAlign: TextAlign.center,
+                style: MoliType.sans(fontSize: 12.5, color: scheme.error),
+              ),
+              TextButton(
+                key: ValueKey('shelf-search-more-retry-${source.key}'),
+                onPressed: () => _loadMoreOnline(onlySourceKey: source.key),
+                child: const Text('重试'),
+              ),
+            ],
           ),
         ),
       );
     }
-    final error = _moreErrors[key];
-    if (error != null) {
-      return Padding(
-        padding: const EdgeInsets.symmetric(vertical: 6),
-        child: Column(
-          children: [
-            Text(
-              error,
-              textAlign: TextAlign.center,
-              style: MoliType.sans(fontSize: 12.5, color: scheme.error),
+    if (_loadingMoreSources.isNotEmpty) {
+      children.add(
+        const Padding(
+          padding: EdgeInsets.symmetric(vertical: 14),
+          child: Center(
+            child: SizedBox(
+              width: 16,
+              height: 16,
+              child: MoliSpinner(strokeWidth: 2),
             ),
-            TextButton(
-              key: ValueKey('shelf-search-more-retry-$key'),
-              onPressed: () => _loadMoreOnline(onlySourceKey: key),
-              child: const Text('重试'),
-            ),
-          ],
+          ),
         ),
       );
-    }
-    if (_onlineHasMore[key] ?? false) {
-      return Padding(
-        padding: const EdgeInsets.symmetric(vertical: 4),
-        child: Center(
-          child: TextButton(
-            key: ValueKey('shelf-search-more-$key'),
-            onPressed: () => _loadMoreOnline(onlySourceKey: key),
-            child: const Text('加载更多'),
+    } else if (sources.any((s) => _onlineHasMore[s.key] ?? false)) {
+      children.add(
+        Padding(
+          padding: const EdgeInsets.symmetric(vertical: 4),
+          child: Center(
+            child: TextButton(
+              key: const ValueKey('shelf-search-more-all'),
+              onPressed: () => _loadMoreOnline(),
+              child: const Text('加载更多'),
+            ),
           ),
         ),
       );
     }
-    return const SizedBox.shrink();
+    if (children.isEmpty) return const SizedBox.shrink();
+    return Column(children: children);
   }
 
   Widget _results(BuildContext context, LibraryController controller) {
@@ -896,11 +891,20 @@ class _ShelfSearchScreenState extends State<ShelfSearchScreen> {
     final single = widget.onlySource;
     final sources = single != null
         ? <BookSource>[single]
-        : sortSourcesByWeight(
-            BookSourceStore.instance.searchableSources
-                .where((s) => _selectedSourceKeys.contains(s.key))
-                .toList(growable: false),
-          );
+        : BookSourceStore.instance.searchableSources
+              .where((s) => _selectedSourceKeys.contains(s.key))
+              .toList(growable: false);
+    final sourceByKey = <String, BookSource>{for (final s in sources) s.key: s};
+    // 单一合并列表：按到达顺序喂入合并器，匹配度分档排序、
+    // 同档先到靠前、同书去重保留先到源并计来源数。
+    final merged = mergeAggregateResults(<AggregateSourceOutcome>[
+      for (final key in _onlineOrder)
+        if (sourceByKey[key] != null && _onlineResults[key] != null)
+          AggregateSourceOutcome(
+            source: sourceByKey[key]!,
+            items: _onlineResults[key]!,
+          ),
+    ], _submittedQuery);
     final shelfMatches = _searchShelf
         ? controller.allItems
               .where(
@@ -911,9 +915,7 @@ class _ShelfSearchScreenState extends State<ShelfSearchScreen> {
               .toList()
         : <BookShelfItem>[];
     final onlineShown = sources.isNotEmpty && _submittedQuery == _query;
-    final onlineCount = onlineShown
-        ? _onlineResults.values.fold<int>(0, (n, list) => n + list.length)
-        : 0;
+    final onlineCount = onlineShown ? merged.length : 0;
     final hasAny = shelfMatches.isNotEmpty || onlineCount > 0;
     if (!hasAny && !_onlineLoading && !onlineShown) {
       return Padding(
@@ -958,31 +960,36 @@ class _ShelfSearchScreenState extends State<ShelfSearchScreen> {
           ),
         );
       }
-      for (final source in sources) {
-        final list = _onlineResults[source.key];
-        final error = _onlineErrors[source.key];
-        if (error != null) {
+      if (merged.isNotEmpty) {
+        children.add(_sectionHeader('在线', '${merged.length} 本 · 最佳匹配'));
+        for (final entry in merged) {
           children.add(
-            Padding(
-              padding: const EdgeInsets.only(top: 8, bottom: 8),
-              child: Text(
-                '${source.bookSourceName.isEmpty ? '书源' : source.bookSourceName}：$error',
-                style: MoliType.sans(fontSize: 13, color: scheme.error),
-              ),
+            _sourceTile(
+              entry.source,
+              entry.item,
+              controller,
+              sourceCount: entry.sourceCount,
             ),
           );
-        } else if (list != null && list.isNotEmpty) {
-          children.add(
-            _sectionHeader(
-              source.bookSourceName.isEmpty ? '书源' : source.bookSourceName,
-              '${list.length} 本 · 在线',
-            ),
-          );
-          for (final item in list) {
-            children.add(_sourceTile(source, item, controller));
-          }
-          children.add(_sourceMoreFooter(source));
         }
+      }
+      // 失败源逐个写明原因（错误码/超时时长），不静默。
+      for (final key in _onlineOrder) {
+        final error = _onlineErrors[key];
+        final source = sourceByKey[key];
+        if (error == null || source == null) continue;
+        children.add(
+          Padding(
+            padding: const EdgeInsets.only(top: 8, bottom: 8),
+            child: Text(
+              '${source.bookSourceName.isEmpty ? '书源' : source.bookSourceName}：$error',
+              style: MoliType.sans(fontSize: 13, color: scheme.error),
+            ),
+          ),
+        );
+      }
+      if (!_onlineLoading && merged.isNotEmpty) {
+        children.add(_mergedMoreFooter(sources));
       }
     }
     if (children.isEmpty) {

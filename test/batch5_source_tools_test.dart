@@ -172,25 +172,35 @@ void main() {
   });
 
   group('聚合搜索', () {
-    test('weight 解析与稳定排序', () {
-      final a = _source('a', weight: 1);
-      final b = _source('b', weight: 10);
-      final c = _source('c', weight: 10);
+    test('weight 只解析兼容，不影响顺序', () async {
       final d = BookSource(<String, dynamic>{
         'bookSourceName': 'd',
         'bookSourceUrl': 'https://d.example.com',
         'weight': '7',
       });
       expect(d.weight, 7);
-      expect(sortSourcesByWeight([a, b, c, d]).map((s) => s.bookSourceName), [
-        'b',
-        'c',
-        'd',
-        'a',
+      // 快源先出；weight 高但慢的源不插队。
+      final slowHigh = _source('slowHigh', weight: 99);
+      final fastLow = _source('fastLow', weight: 0);
+      final streamed = <String>[];
+      final outcomes = await runAggregateSearch(
+        sources: [slowHigh, fastLow],
+        load: (source) async {
+          await Future<void>.delayed(
+            Duration(milliseconds: source == slowHigh ? 120 : 10),
+          );
+          return const <SourceBookItem>[];
+        },
+        onOutcome: (o) => streamed.add(o.source.bookSourceName),
+      );
+      expect(outcomes.map((o) => o.source.bookSourceName), [
+        'fastLow',
+        'slowHigh',
       ]);
+      expect(streamed, ['fastLow', 'slowHigh']);
     });
 
-    test('跨源去重保留权重高者', () {
+    test('跨源去重保留先到者；合并列表分档与来源数', () {
       SourceBookItem item(String title, String author, String url) =>
           SourceBookItem(
             sourceUrl: 'https://x.example.com',
@@ -198,23 +208,40 @@ void main() {
             author: author,
             bookUrl: url,
           );
-      final high = _source('high', weight: 10);
-      final low = _source('low', weight: 1);
-      final deduped = dedupeAggregateResults(<AggregateSourceOutcome>[
+      final first = _source('first', weight: 1);
+      final second = _source('second', weight: 10);
+      final outcomes = <AggregateSourceOutcome>[
         AggregateSourceOutcome(
-          source: high,
-          items: [item('斗破 苍穹', '天蚕土豆', 'https://h/1')],
-        ),
-        AggregateSourceOutcome(
-          source: low,
+          source: first,
           items: [
-            item('斗破苍穹', '天蚕 土豆', 'https://l/1'),
-            item('另一本', '作者', 'https://l/2'),
+            item('斗破 苍穹', '天蚕土豆', 'https://f/1'),
+            item('斗破苍穹外传', '别人', 'https://f/2'),
           ],
         ),
+        AggregateSourceOutcome(
+          source: second,
+          items: [
+            item('斗破苍穹', '天蚕 土豆', 'https://s/1'),
+            item('另一本', '斗破苍穹迷', 'https://s/2'),
+            item('无关书', '路人', 'https://s/3'),
+          ],
+        ),
+      ];
+      final deduped = dedupeAggregateResults(outcomes);
+      expect(deduped[first.key]!.length, 2);
+      expect(deduped[second.key]!.map((i) => i.title), ['另一本', '无关书']);
+      // 单一合并列表：完全一致(合并2来源,保留先到) > 书名包含
+      // > 作者匹配 > 其他。
+      final merged = mergeAggregateResults(outcomes, '斗破苍穹');
+      expect(merged.map((m) => m.item.title), [
+        '斗破 苍穹',
+        '斗破苍穹外传',
+        '另一本',
+        '无关书',
       ]);
-      expect(deduped[high.key]!.length, 1);
-      expect(deduped[low.key]!.map((i) => i.title), ['另一本']);
+      expect(merged.first.sourceCount, 2);
+      expect(merged.first.source.bookSourceName, 'first');
+      expect(merged.map((m) => m.matchTier), [0, 1, 2, 3]);
     });
 
     test('并发上限与单源超时', () async {
@@ -641,7 +668,7 @@ class _FakeProbe implements SourceCheckProbe {
   Future<List<SourceChapterItem>> chapters(
     BookSource source,
     SourceBookInfo info,
-  ) async => const <SourceChapterItem>[
+  ) async => <SourceChapterItem>[
     SourceChapterItem(title: '第一章', locator: 'https://ok.example.com/book/1/1'),
   ];
 

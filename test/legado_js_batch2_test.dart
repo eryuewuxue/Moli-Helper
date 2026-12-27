@@ -41,19 +41,19 @@ const _rsaOpenSslCipher =
 void main() {
   group('JS budget', () {
     test('respondTime widens the operation budget within hard caps', () {
-      expect(LegadoJsBudget.operationMs(0), 60000);
-      expect(LegadoJsBudget.operationMs(5000), 30000);
+      expect(LegadoJsBudget.operationMs(0), 300000);
+      expect(LegadoJsBudget.operationMs(5000), 60000);
       expect(LegadoJsBudget.operationMs(90000), 90000);
-      expect(LegadoJsBudget.operationMs(999999), 120000);
-      expect(LegadoJsBudget.singleEvalMs(999999), 90000);
+      expect(LegadoJsBudget.operationMs(999999), 600000);
+      expect(LegadoJsBudget.singleEvalMs(999999), 300000);
       expect(LegadoJsBudget.singleEvalMs(1000), 1000);
     });
 
     test('jsLib loading has its own size-scaled budget', () {
-      expect(LegadoJsBudget.jsLibMs(0), 15000);
+      expect(LegadoJsBudget.jsLibMs(0), 30000);
       // 番茄-scale 46 KB jsLib.
-      expect(LegadoJsBudget.jsLibMs(46 * 1024), greaterThan(15000));
-      expect(LegadoJsBudget.jsLibMs(10 * 1024 * 1024), 60000);
+      expect(LegadoJsBudget.jsLibMs(46 * 1024), greaterThan(30000));
+      expect(LegadoJsBudget.jsLibMs(10 * 1024 * 1024), 120000);
     });
 
     test('LegadoJs exposes respondTime-derived budgets', () {
@@ -65,7 +65,7 @@ void main() {
         respondTimeMs: 90000,
       );
       expect(js.operationTimeoutMs, 90000);
-      expect(js.jsLibTimeoutMs, greaterThan(15000));
+      expect(js.jsLibTimeoutMs, greaterThan(30000));
       expect(js.jsLibLoaded, isFalse);
     });
   });

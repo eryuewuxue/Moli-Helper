@@ -134,12 +134,17 @@ String _friendly(Object error) {
       break;
     }
   }
-  if (error is TimeoutException) return '超时未返回';
+  if (error is TimeoutException) {
+    final limit = error.duration;
+    return limit == null ? '超时未返回' : '超时未返回（超过 ${limit.inSeconds} 秒）';
+  }
   return message.isEmpty ? '失败，请看调试日志' : message;
 }
 
 class SourceChecker {
-  SourceChecker(this.probe, {this.stepTimeout = const Duration(seconds: 35)});
+  // Generous per-step ceiling (user requirement: slow sources
+  // get ample time); only a hung step is cut off.
+  SourceChecker(this.probe, {this.stepTimeout = const Duration(seconds: 300)});
 
   final SourceCheckProbe probe;
   final Duration stepTimeout;
@@ -217,12 +222,30 @@ class SourceChecker {
       set(SourceCheckStep.search, SourceCheckStatus.running, '搜索「$keyword」…');
       final watch = Stopwatch()..start();
       try {
-        final items = await timed(() => probe.search(source, keyword));
+        var items = await timed(() => probe.search(source, keyword));
+        var usedKeyword = keyword;
+        if (items.isEmpty) {
+          // Some sources answer an exact hot title with a topic/
+          //专题 page instead of a book list （塔读「斗破苍穹」),
+          // which would false-fail the check. Retry once with a
+          // fallback keyword and say so in the log. A source
+          // checkKeyWord still wins as the first keyword (above).
+          final fallback = keyword.trim() == '斗破' ? '斗破苍穹' : '斗破';
+          SourceDebugLog.instance.add(
+            sourceKey: source.key,
+            sourceName: source.bookSourceName,
+            stage: '校验·搜索',
+            message: '关键词「$keyword」无结果，换备用词「$fallback」重试一次',
+          );
+          items = await timed(() => probe.search(source, fallback));
+          usedKeyword = fallback;
+        }
         if (items.isEmpty) {
           set(
             SourceCheckStep.search,
             SourceCheckStatus.fail,
-            '搜索无结果（换个关键词或检查搜索规则）',
+            '搜索无结果（关键词「$keyword」与备用词都为空，'
+            '响应诊断见调试日志「搜索」）',
             watch.elapsed,
           );
         } else {
@@ -230,7 +253,8 @@ class SourceChecker {
           set(
             SourceCheckStep.search,
             SourceCheckStatus.pass,
-            '返回 ${items.length} 本，首本《${items.first.title}》',
+            '返回 ${items.length} 本，首本《${items.first.title}》'
+            '${usedKeyword == keyword ? '' : '（备用词「$usedKeyword」）'}',
             watch.elapsed,
           );
         }
@@ -257,7 +281,7 @@ class SourceChecker {
           set(
             SourceCheckStep.explore,
             SourceCheckStatus.fail,
-            '发现分类为空',
+            '发现分类为空（exploreUrl 解析出 0 个分类，见调试日志「发现」）',
             watch.elapsed,
           );
         } else if (tappable.isEmpty) {
@@ -275,7 +299,8 @@ class SourceChecker {
             set(
               SourceCheckStep.explore,
               SourceCheckStatus.fail,
-              '分类「${tappable.first.title}」书单为空',
+              '分类「${tappable.first.title}」书单为空'
+              '（响应 code/大小见调试日志「发现」）',
               watch.elapsed,
             );
           } else {
@@ -317,7 +342,7 @@ class SourceChecker {
           set(
             SourceCheckStep.detail,
             SourceCheckStatus.fail,
-            '详情为空（书名与目录地址都未取到）',
+            '详情为空（书名与目录地址都未取到，响应诊断见调试日志「详情」）',
             watch.elapsed,
           );
         } else {
@@ -355,7 +380,7 @@ class SourceChecker {
           set(
             SourceCheckStep.toc,
             SourceCheckStatus.fail,
-            '目录为空',
+            '目录为空（chapterList 命中/响应 code 见调试日志「目录」）',
             watch.elapsed,
           );
           toc = const <SourceChapterItem>[];
@@ -403,7 +428,8 @@ class SourceChecker {
           set(
             SourceCheckStep.content,
             SourceCheckStatus.fail,
-            '正文为空（可能需要登录或购买）',
+            '正文为空（提取字符数/响应 code 见调试日志「正文」，'
+            '可能需要登录或购买）',
             watch.elapsed,
           );
         } else {

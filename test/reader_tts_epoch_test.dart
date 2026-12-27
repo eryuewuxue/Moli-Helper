@@ -38,41 +38,44 @@ const _book = Book(
   sourceBytes: 12,
 );
 
-const _chapters = [
+final _chapters = [
   ChapterMeta(index: 0, title: '第一章', wordCount: 6),
   ChapterMeta(index: 1, title: '第二章', wordCount: 6),
 ];
 
-TtsReadingController _controller(_StallingTtsBridge bridge,
-        _RecordingRepository repository) =>
-    TtsReadingController.testing(
-      bridge: bridge,
-      repository: repository,
-      book: _book,
-      chapters: _chapters,
-      chunks: const ['第一句。', '第二句。'],
-      initialState: 'speaking',
-    );
+TtsReadingController _controller(
+  _StallingTtsBridge bridge,
+  _RecordingRepository repository,
+) => TtsReadingController.testing(
+  bridge: bridge,
+  repository: repository,
+  book: _book,
+  chapters: _chapters,
+  chunks: const ['第一句。', '第二句。'],
+  initialState: 'speaking',
+);
 
 void main() {
-  test('stop invalidates an in-flight completed status and suppresses auto-next',
-      () async {
-    final bridge = _StallingTtsBridge();
-    final repository = _RecordingRepository();
-    final controller = _controller(bridge, repository);
+  test(
+    'stop invalidates an in-flight completed status and suppresses auto-next',
+    () async {
+      final bridge = _StallingTtsBridge();
+      final repository = _RecordingRepository();
+      final controller = _controller(bridge, repository);
 
-    final inFlight = controller.debugRefreshStatus();
-    await controller.stop();
-    bridge.statusCompleter.complete(
-      const SystemTtsStatus(state: 'completed', chunkIndex: 0, chunkCount: 2),
-    );
-    await inFlight;
+      final inFlight = controller.debugRefreshStatus();
+      await controller.stop();
+      bridge.statusCompleter.complete(
+        const SystemTtsStatus(state: 'completed', chunkIndex: 0, chunkCount: 2),
+      );
+      await inFlight;
 
-    expect(controller.state, 'idle');
-    expect(controller.chunkIndex, 0);
-    expect(repository.reads, isEmpty);
-    controller.dispose();
-  });
+      expect(controller.state, 'idle');
+      expect(controller.chunkIndex, 0);
+      expect(repository.reads, isEmpty);
+      controller.dispose();
+    },
+  );
 
   test('dispose invalidates an in-flight status without notifying', () async {
     final bridge = _StallingTtsBridge();

@@ -1,6 +1,5 @@
 import 'dart:async';
 import 'dart:convert';
-import 'dart:math' show min;
 import 'dart:typed_data';
 
 import '../../core/reader_settings.dart' show ChineseConversion;
@@ -129,36 +128,91 @@ class SourceBookInfo {
   final bool canReName;
 }
 
+/// One TOC row. Title/volume are known up front (the list can
+/// render immediately); locator/updateTime/isVip/isPay may be
+/// lazy: declarative field rules are only evaluated on first
+/// access and then cached, so a 1500-chapter TOC does not pay
+/// 1500 chapterUrl evaluations before first paint. JS field
+/// rules are evaluated eagerly by the engine (they may depend
+/// on operation state), so a lazy resolver is pure rule eval.
 class SourceChapterItem {
-  const SourceChapterItem({
+  SourceChapterItem({
     required this.title,
-    required this.locator,
-    this.updateTime = '',
+    required String locator,
+    String updateTime = '',
     this.isVolume = false,
-    this.isVip = false,
-    this.isPay = false,
-  });
+    bool isVip = false,
+    bool isPay = false,
+  }) : _locator = locator,
+       _updateTime = updateTime,
+       _isVip = isVip,
+       _isPay = isPay,
+       _resolveLocator = null,
+       _resolveUpdateTime = null,
+       _resolveIsVip = null,
+       _resolveIsPay = null;
+
+  SourceChapterItem.lazy({
+    required this.title,
+    required String Function() resolveLocator,
+    String Function()? resolveUpdateTime,
+    this.isVolume = false,
+    bool Function()? resolveIsVip,
+    bool Function()? resolveIsPay,
+  }) : _locator = null,
+       _updateTime = null,
+       _isVip = null,
+       _isPay = null,
+       _resolveLocator = resolveLocator,
+       _resolveUpdateTime = resolveUpdateTime,
+       _resolveIsVip = resolveIsVip,
+       _resolveIsPay = resolveIsPay;
 
   final String title;
-  final String locator;
-  final String updateTime;
 
   /// `toc.isVolume` rule: a volume heading row, not a readable chapter
   /// (Legado BookChapter.isVolume).
   final bool isVolume;
 
-  /// `toc.isVip` / `toc.isPay` rules: paid chapter / already bought.
-  final bool isVip;
-  final bool isPay;
+  String? _locator;
+  String? _updateTime;
+  bool? _isVip;
+  bool? _isPay;
+  final String Function()? _resolveLocator;
+  final String Function()? _resolveUpdateTime;
+  final bool Function()? _resolveIsVip;
+  final bool Function()? _resolveIsPay;
 
-  SourceChapterItem copyWith({String? title}) => SourceChapterItem(
-    title: title ?? this.title,
-    locator: locator,
-    updateTime: updateTime,
-    isVolume: isVolume,
-    isVip: isVip,
-    isPay: isPay,
-  );
+  String get locator => _locator ??= _resolveLocator?.call() ?? '';
+  String get updateTime => _updateTime ??= _resolveUpdateTime?.call() ?? '';
+
+  /// `toc.isVip` / `toc.isPay` rules: paid chapter / already bought.
+  bool get isVip => _isVip ??= _resolveIsVip?.call() ?? false;
+  bool get isPay => _isPay ??= _resolveIsPay?.call() ?? false;
+
+  /// Whether the locator has been resolved yet (diagnostics/tests).
+  bool get locatorResolved => _locator != null;
+
+  SourceChapterItem copyWith({String? title}) {
+    if (_resolveLocator == null) {
+      return SourceChapterItem(
+        title: title ?? this.title,
+        locator: locator,
+        updateTime: updateTime,
+        isVolume: isVolume,
+        isVip: isVip,
+        isPay: isPay,
+      );
+    }
+    return SourceChapterItem.lazy(
+      title: title ?? this.title,
+      resolveLocator: () => locator,
+      resolveUpdateTime: () => updateTime,
+      isVolume: isVolume,
+      resolveIsVip: () => isVip,
+      resolveIsPay: () => isPay,
+    );
+  }
 }
 
 /// Legado String?.isTrue(): blank / "null" / false-like values are false.
@@ -408,6 +462,57 @@ class LegadoEngine {
     return clean.length > max ? '${clean.substring(0, max)}…' : clean;
   }
 
+  /// One-line response diagnosis for the debug log: HTTP status,
+  /// body size, JSON `code`/`message` when present (else a short
+  /// preview), and the request header *names* that went out.
+  /// Header values are never logged (tokens/cookies stay secret).
+  /// Every empty/failed stage logs this so a failure is locatable
+  /// from the log alone (user requirement: explicit error codes).
+  static String _responseDiagnosis(
+    String body, {
+    int? statusCode,
+    Map<String, String> requestHeaders = const <String, String>{},
+  }) {
+    final parts = <String>[
+      if (statusCode != null) 'HTTP $statusCode',
+      '响应 ${body.length} 字符',
+    ];
+    final trimmed = body.trimLeft();
+    var codeLogged = false;
+    if (trimmed.startsWith('{')) {
+      try {
+        final decoded = jsonDecode(body);
+        if (decoded is Map &&
+            (decoded.containsKey('code') || decoded.containsKey('message'))) {
+          parts.add(
+            '响应 code=${decoded['code']} '
+            'message=${_preview('${decoded['message'] ?? ''}')}',
+          );
+          codeLogged = true;
+        }
+      } catch (_) {}
+    }
+    if (!codeLogged && trimmed.isNotEmpty) {
+      parts.add('响应预览「${_preview(trimmed)}」');
+    }
+    if (trimmed.isEmpty) parts.add('响应体为空');
+    if (requestHeaders.isNotEmpty) {
+      final names = requestHeaders.keys.toList()..sort();
+      parts.add('请求头 ${names.join('/')}');
+      for (final entry in requestHeaders.entries) {
+        if (entry.key.toLowerCase() == 'x-khronos') {
+          final khronos = int.tryParse(entry.value.trim());
+          if (khronos != null) {
+            final skew =
+                khronos - DateTime.now().millisecondsSinceEpoch ~/ 1000;
+            parts.add('X-Khronos 时差 ${skew}s');
+          }
+        }
+      }
+    }
+    return parts.join('，');
+  }
+
   // ------------------------------------------- java.getString family
 
   dynamic _jsRuleContent(dynamic content) => content ?? _jsContent;
@@ -418,7 +523,14 @@ class LegadoEngine {
   String _jsGetString(String rule, dynamic content, bool isUrl) {
     final value = evalString(rule, result: _jsRuleContent(content));
     if (!isUrl || value.isEmpty) return value;
-    return _resolvePageUrl(value, _jsContentBaseUrl ?? _ruleBaseUrl);
+    // Legado's AnalyzeRule baseUrl defaults to the source URL when no
+    // page has been fetched yet, so isUrl still absolutizes.
+    final base = (_jsContentBaseUrl?.trim().isNotEmpty ?? false)
+        ? _jsContentBaseUrl!
+        : _ruleBaseUrl.isNotEmpty
+        ? _ruleBaseUrl
+        : source.bookSourceUrl;
+    return _resolvePageUrl(value, base);
   }
 
   /// `java.getStringList(rule, content)`.
@@ -1437,15 +1549,39 @@ class LegadoEngine {
 
   // ---------------------------------------------------------------- network
 
-  Duration _requestTimeout() {
-    const cap = Duration(seconds: 60);
+  /// Per-request ceiling when the source declares no timeout.
+  /// Deliberately generous (user requirement: slow sources get
+  /// ample time; only a permanently hung request is cut off).
+  static const Duration defaultRequestTimeout = Duration(seconds: 300);
+
+  /// Whole-operation wall-clock budget when the source declares no
+  /// `respondTime`; a declared value is honoured up to
+  /// [maxOperationTimeout]. Both are anti-hang ceilings only.
+  static const Duration defaultOperationTimeout = Duration(seconds: 600);
+  static const Duration maxOperationTimeout = Duration(seconds: 1800);
+
+  Duration _requestTimeout({int? explicitMs}) {
     final deadline = _operationDeadline;
-    if (deadline == null) return cap;
+    if (deadline == null) {
+      return explicitMs == null
+          ? defaultRequestTimeout
+          : Duration(milliseconds: explicitMs);
+    }
     final left = deadline.difference(DateTime.now());
     if (left <= Duration.zero) {
-      throw SourceRuleException('书源操作超时，请稍后重试');
+      throw SourceRuleException(
+        '书源操作超时（已超过 ${defaultOperationTimeout.inSeconds} 秒上限，'
+        '源站或脚本无响应）',
+      );
     }
-    return left < cap ? left : cap;
+    // An explicit URL-option/java.ajax timeout is protocol
+    // semantics: honour it as written, bounded only by the
+    // remaining operation budget.
+    if (explicitMs != null) {
+      final explicit = Duration(milliseconds: explicitMs);
+      return explicit < left ? explicit : left;
+    }
+    return left < defaultRequestTimeout ? left : defaultRequestTimeout;
   }
 
   /// Fetches [request] through the guarded HTTP stack, then runs
@@ -1490,9 +1626,23 @@ class LegadoEngine {
     // that still fails after the check surfaces as an HTTP error.
     final checked = await _applyLoginCheck(effective, transformed);
     js.currentResponse = checked;
-    if (!allowErrorStatus &&
-        (checked.statusCode < 200 || checked.statusCode >= 300)) {
-      throw SourceHttpException('书源接口返回 ${checked.statusCode}');
+    if (checked.statusCode < 200 || checked.statusCode >= 300) {
+      // Never surface a bare status: log and report the host, body
+      // size and the JSON code/message when the source sent one.
+      final diagnosis = _responseDiagnosis(
+        checked.body,
+        statusCode: checked.statusCode,
+        requestHeaders: effective.headers,
+      );
+      final host = Uri.tryParse(checked.url)?.host ?? '';
+      _debug(
+        allowErrorStatus ? 'java.ajax' : '网络',
+        '请求失败：$host $diagnosis',
+        error: true,
+      );
+      if (!allowErrorStatus) {
+        throw SourceHttpException('书源接口返回错误：$host $diagnosis');
+      }
     }
     return checked;
   }
@@ -1508,15 +1658,7 @@ class LegadoEngine {
     // Legado concurrentRate: every real request of this source
     // (page, ajax, WebView load, retry attempt) takes a slot.
     await SourceRateLimiters.forSource(source.key).acquire(_effectiveRate);
-    final operationTimeout = _requestTimeout();
-    final timeout = request.timeoutMs == null
-        ? operationTimeout
-        : Duration(
-            milliseconds: min(
-              request.timeoutMs!,
-              operationTimeout.inMilliseconds,
-            ),
-          );
+    final timeout = _requestTimeout(explicitMs: request.timeoutMs);
     if (request.webView) {
       // Like Legado's BackstageWebView this is a GET page load:
       // method/body/charset do not apply to the WebView channel.
@@ -1812,7 +1954,16 @@ class LegadoEngine {
     JsAjaxResponse response,
   ) async {
     final checkJs = source.loginCheckJs;
-    if (checkJs.isEmpty || _loginCheckDepth >= 3) return response;
+    if (checkJs.isEmpty) return response;
+    if (_loginCheckDepth >= 3) {
+      _debug(
+        'loginCheckJs',
+        '嵌套超过 3 层，跳过本次检查（HTTP ${response.statusCode}，'
+            '响应 ${response.body.length} 字符）',
+        error: true,
+      );
+      return response;
+    }
     _loginCheckDepth++;
     final previousRequest = js.currentRequest;
     js.currentRequest = request;
@@ -1832,9 +1983,16 @@ class LegadoEngine {
       rethrow;
     } on NeedJsVerification {
       rethrow;
-    } catch (_) {
+    } catch (e) {
       // Broken check JS (or a missing QuickJS bridge) must never
-      // break an otherwise-working page.
+      // break an otherwise-working page, but it must not fail
+      // silently either: log the original JS error.
+      _debug(
+        'loginCheckJs',
+        '执行失败，沿用原响应（HTTP ${response.statusCode}，'
+            '响应 ${response.body.length} 字符）：$e',
+        error: true,
+      );
       return response;
     } finally {
       js.currentRequest = previousRequest;
@@ -1878,11 +2036,6 @@ class LegadoEngine {
     );
   }
 
-  Future<JsAjaxResponse> _fetchPage(String rawUrl) async {
-    final page = await _fetchPageWithHeaders(rawUrl);
-    return page.response;
-  }
-
   // ------------------------------------------------------------- operations
 
   /// One public source operation gets one cumulative JavaScript CPU
@@ -1892,7 +2045,9 @@ class LegadoEngine {
   /// loginCheckJs re-requests via getStrResponse), the request is
   /// fetched asynchronously and the operation re-runs with the
   /// response cached. Total wall time is bounded by the source's
-  /// respondTime when set (clamped), else 90 seconds.
+  /// respondTime when set (honoured up to a 30-minute anti-hang
+  /// ceiling), else 10 minutes. Slow sources are given ample
+  /// time; these bounds only stop a permanently hung operation.
   /// The engine owns one QuickJS runtime and one replay cache, so
   /// independent public operations on this source are serialised. A
   /// second bookInfo/chapters call arriving while the first is awaiting
@@ -1901,7 +2056,7 @@ class LegadoEngine {
   static final Object _operationZoneKey = Object();
   Future<void> _operationTail = Future<void>.value();
 
-  Future<T> _withBudget<T>(Future<T> Function() action) {
+  Future<T> _withBudget<T>(String? stage, Future<T> Function() action) {
     if (identical(Zone.current[_operationZoneKey], this)) {
       return _runNestedBudget(action);
     }
@@ -1911,7 +2066,7 @@ class LegadoEngine {
     return previous
         .then(
           (_) => runZoned(
-            () => _runBudgeted(action),
+            () => _runBudgeted(stage, action),
             zoneValues: {_operationZoneKey: this},
           ),
         )
@@ -1928,7 +2083,7 @@ class LegadoEngine {
     }
   }
 
-  Future<T> _runBudgeted<T>(Future<T> Function() action) async {
+  Future<T> _runBudgeted<T>(String? stage, Future<T> Function() action) async {
     final js = this.js;
     _ajaxCache.clear();
     _verificationCache.clear();
@@ -1940,7 +2095,11 @@ class LegadoEngine {
     _jsContent = null;
     _jsContentBaseUrl = null;
     final respondMs = source.respondTimeMs;
-    final wallMs = respondMs > 0 ? respondMs.clamp(30000, 180000) : 90000;
+    // Declared respondTime honoured up to the anti-hang ceiling; a
+    // small value never shrinks the budget below a minute.
+    final wallMs = respondMs > 0
+        ? respondMs.clamp(60000, maxOperationTimeout.inMilliseconds)
+        : defaultOperationTimeout.inMilliseconds;
     _operationDeadline = DateTime.now().add(Duration(milliseconds: wallMs));
     js.beginOperation();
     try {
@@ -1952,7 +2111,9 @@ class LegadoEngine {
         cache: _ajaxCache,
         fetcher: _fetchAjax,
         deadline: _operationDeadline,
-        limitMessage: () => '书源 JS 请求次数过多或操作超时，请稍后重试',
+        limitMessage: () =>
+            '书源 JS 请求次数过多或操作超时（上限 '
+            '${maxOperationTimeout.inSeconds} 秒），请看调试日志',
         verificationCache: _verificationCache,
         verificationHandler: (request) => promptSourceVerification(
           request,
@@ -1980,7 +2141,14 @@ class LegadoEngine {
         },
       );
     } on StateError catch (e) {
+      if (stage != null) _debug(stage, '失败：${e.message}', error: true);
       throw SourceRuleException(e.message);
+    } catch (e) {
+      // No stage fails silently: the original error (JS exception
+      // text, HTTP status, timeout) lands in the debug log under
+      // its stage before propagating to the caller.
+      if (stage != null) _debug(stage, '失败：$e', error: true);
+      rethrow;
     } finally {
       js.endOperation();
       _operationDeadline = null;
@@ -2005,7 +2173,7 @@ class LegadoEngine {
     bool throwOnError = false,
     Map<String, dynamic> bindings = const <String, dynamic>{},
   }) {
-    return _withBudget(() async {
+    return _withBudget('登录', () async {
       _writeLoginInfo?.call(jsonEncode(loginInfo));
       js.toastMessages.clear();
       final script = source.loginUrl.trim();
@@ -2041,7 +2209,8 @@ class LegadoEngine {
       }
       try {
         js.eval(body.toString(), bindings: actionBindings);
-      } on LegadoJsException {
+      } on LegadoJsException catch (e) {
+        _debug('登录', '登录脚本执行失败：${e.message}', error: true);
         if (throwOnError) rethrow;
       }
       return List<String>.of(js.toastMessages);
@@ -2140,7 +2309,7 @@ class LegadoEngine {
   }) {
     final script = unwrapJsScript(source.coverDecodeJs);
     if (script.isEmpty || bytes.isEmpty) return Future<Uint8List>.value(bytes);
-    return _withBudget(() async {
+    return _withBudget('封面', () async {
       try {
         final value = js.eval(
           script,
@@ -2231,7 +2400,7 @@ class LegadoEngine {
     String buttonTitle = '',
     String action = '',
   }) {
-    return _withBudget(() async {
+    return _withBudget('事件', () async {
       js.toastMessages.clear();
       final bindings = <String, dynamic>{
         'baseUrl': (book['bookUrl'] ?? source.bookSourceUrl).toString(),
@@ -2282,7 +2451,7 @@ class LegadoEngine {
   }
 
   Future<List<SourceBookItem>> search(String keyword, {int page = 1}) {
-    return _withBudget(() async {
+    return _withBudget('搜索', () async {
       if (source.searchUrl.trim().isEmpty) {
         throw SourceRuleException('这个书源没有配置搜索规则');
       }
@@ -2290,13 +2459,30 @@ class LegadoEngine {
         source.searchUrl,
         extra: {'key': keyword, 'page': page},
       );
-      if (rawUrl.isEmpty) throw SourceRuleException('搜索链接生成失败');
+      if (rawUrl.isEmpty) {
+        throw SourceRuleException(
+          '搜索链接生成失败：searchUrl 规则对关键词「$keyword」第 $page 页返回空',
+        );
+      }
       final fetchedPage = await _fetchPageWithHeaders(rawUrl);
       final fetched = fetchedPage.response;
       final finalUrl = fetched.url;
       if (_searchMatchesBookUrlPattern(finalUrl)) {
-        final info = _evaluateBookInfo(fetched.body, finalUrl);
-        if (info.name.isEmpty) return const <SourceBookItem>[];
+        final info = _evaluateBookInfo(
+          fetched.body,
+          finalUrl,
+          statusCode: fetched.statusCode,
+          requestHeaders: fetchedPage.requestHeaders,
+        );
+        if (info.name.isEmpty) {
+          _debug(
+            '搜索',
+            '列表为空：搜索直达详情页但书名未取到，'
+                '${_responseDiagnosis(fetched.body, statusCode: fetched.statusCode, requestHeaders: fetchedPage.requestHeaders)}',
+            error: true,
+          );
+          return const <SourceBookItem>[];
+        }
         return <SourceBookItem>[
           SourceBookItem(
             sourceUrl: source.bookSourceUrl,
@@ -2349,7 +2535,15 @@ class LegadoEngine {
     Map<String, String> requestHeaders = const <String, String>{},
   }) {
     final listRule = source.rule(group, 'bookList');
-    if (listRule.trim().isEmpty) return const <SourceBookItem>[];
+    if (listRule.trim().isEmpty) {
+      _debug(
+        group == 'search' ? '搜索' : '发现',
+        '列表为空：书源未配置 bookList 规则，'
+        '${_responseDiagnosis(body, statusCode: statusCode, requestHeaders: requestHeaders)}',
+        error: true,
+      );
+      return const <SourceBookItem>[];
+    }
     final list = evalList(listRule, result: body);
     final out = <SourceBookItem>[];
     var droppedNoTitle = 0;
@@ -2394,55 +2588,20 @@ class LegadoEngine {
       if (droppedNoTitle > 0 || droppedNoUrl > 0) {
         detail += '，丢弃：无书名 $droppedNoTitle、无链接 $droppedNoUrl';
       }
-      // Signed APIs (e.g. fqnovel) answer a rejected signature with
-      // HTTP 200 and an empty or error-JSON body, which looks exactly
-      // like a rule that matched nothing. Record enough to tell the
-      // cases apart from the debug log alone: status, body size and
-      // a short preview, plus which request headers actually went
-      // out (names only, never values) and the signing timestamp's
-      // skew when the source sends one (X-Khronos).
-      if (statusCode != null) detail += '，HTTP $statusCode';
-      detail += '，响应 ${body.length} 字符';
-      final trimmed = body.trimLeft();
-      var codeLogged = false;
-      if (trimmed.startsWith('{')) {
-        try {
-          final decoded = jsonDecode(body);
-          if (decoded is Map &&
-              (decoded.containsKey('code') || decoded.containsKey('message'))) {
-            detail +=
-                '，响应 code=${decoded['code']} '
-                'message=${_preview('${decoded['message'] ?? ''}')}';
-            codeLogged = true;
-          }
-        } catch (_) {}
-      }
-      if (!codeLogged && trimmed.isNotEmpty) {
-        detail += '，响应预览「${_preview(trimmed)}」';
-      }
-      if (requestHeaders.isNotEmpty) {
-        final names = requestHeaders.keys.toList()..sort();
-        detail += '，请求头 ${names.join('/')}';
-        for (final entry in requestHeaders.entries) {
-          if (entry.key.toLowerCase() == 'x-khronos') {
-            final khronos = int.tryParse(entry.value.trim());
-            if (khronos != null) {
-              final skew =
-                  khronos - DateTime.now().millisecondsSinceEpoch ~/ 1000;
-              detail += '，X-Khronos 时差 ${skew}s';
-            }
-          }
-        }
-      }
+      detail +=
+          '，${_responseDiagnosis(body, statusCode: statusCode, requestHeaders: requestHeaders)}';
       _debug(group == 'search' ? '搜索' : '发现', '列表为空：$detail', error: true);
     }
     return out;
   }
 
   Future<List<SourceCategory>> exploreCategories() {
-    return _withBudget(() async {
+    return _withBudget('发现', () async {
       final rule = source.exploreUrl;
-      if (rule.trim().isEmpty) return const <SourceCategory>[];
+      if (rule.trim().isEmpty) {
+        _debug('发现', '分类为空：书源未配置 exploreUrl 规则', error: true);
+        return const <SourceCategory>[];
+      }
       final value = evaluate(rule);
       try {
         final kinds = parseExploreUrlValue(value);
@@ -2469,12 +2628,15 @@ class LegadoEngine {
         _debug(
           '发现',
           '分类 ${categories.length} 个'
-              '${categories.isEmpty ? '' : '：${categories.take(6).map((c) => c.title).join('、')}'}',
+              '${categories.isEmpty ? '（exploreUrl 解析出 0 个分类，规则返回值：${_preview('$value')}）' : '：${categories.take(6).map((c) => c.title).join('、')}'}',
+          error: categories.isEmpty,
         );
         return categories;
-      } on FormatException {
+      } on FormatException catch (e) {
         // A source-authoring mistake in exploreUrl should leave discovery
-        // empty, not take down the whole source screen.
+        // empty, not take down the whole source screen — but log the
+        // exact parse error instead of swallowing it.
+        _debug('发现', '分类解析失败：$e，规则返回值：${_preview('$value')}', error: true);
         return const <SourceCategory>[];
       }
     });
@@ -2490,7 +2652,7 @@ class LegadoEngine {
     String value, {
     Map<String, String> selectedValues = const <String, String>{},
   }) {
-    return _withBudget(() async {
+    return _withBudget('发现', () async {
       if (category.action.trim().isNotEmpty) {
         js.refreshExploreRequested = false;
         js.eval(
@@ -2512,8 +2674,11 @@ class LegadoEngine {
     int page, {
     String key = '',
   }) {
-    return _withBudget(() async {
-      if (category.url.trim().isEmpty) return const <SourceBookItem>[];
+    return _withBudget('发现', () async {
+      if (category.url.trim().isEmpty) {
+        _debug('发现', '分类「${category.title}」无链接（分组/筛选行），未请求', error: true);
+        return const <SourceBookItem>[];
+      }
       var raw = category.url.trim();
       if (_hasTemplate(raw) ||
           raw.startsWith('@js:') ||
@@ -2524,7 +2689,14 @@ class LegadoEngine {
         raw = stringify(evaluate(raw, extra: {'page': page, 'key': key}))
             .trim();
       }
-      if (raw.isEmpty) return const <SourceBookItem>[];
+      if (raw.isEmpty) {
+        _debug(
+          '发现',
+          '分类「${category.title}」第 $page 页链接生成失败：分类 url 规则返回空',
+          error: true,
+        );
+        return const <SourceBookItem>[];
+      }
       final fetchedPage = await _fetchPageWithHeaders(raw);
       final fetched = fetchedPage.response;
       final items = _parseBookList(
@@ -2540,9 +2712,15 @@ class LegadoEngine {
   }
 
   Future<SourceBookInfo> bookInfo(String bookUrl) {
-    return _withBudget(() async {
-      final page = await _fetchPage(bookUrl);
-      final info = _evaluateBookInfo(page.body, page.url);
+    return _withBudget('详情', () async {
+      final fetchedPage = await _fetchPageWithHeaders(bookUrl);
+      final page = fetchedPage.response;
+      final info = _evaluateBookInfo(
+        page.body,
+        page.url,
+        statusCode: page.statusCode,
+        requestHeaders: fetchedPage.requestHeaders,
+      );
       _debug(
         '详情',
         '《${info.name}》${info.author.isEmpty ? '' : ' · ${info.author}'}'
@@ -2557,7 +2735,12 @@ class LegadoEngine {
   /// uses this too when the redirect target matches [bookUrlPattern], without
   /// fetching the same detail response twice. Relative fields belong to that
   /// final response URL, not necessarily the original request URL.
-  SourceBookInfo _evaluateBookInfo(String body, String bookUrl) {
+  SourceBookInfo _evaluateBookInfo(
+    String body,
+    String bookUrl, {
+    int? statusCode,
+    Map<String, String> requestHeaders = const <String, String>{},
+  }) {
     dynamic data = body;
     // When init returns a JSON string, declarative rules below work
     // on the decoded value, but a pure @js:/<js> field rule must see
@@ -2639,10 +2822,23 @@ class LegadoEngine {
     final canReName = canReNameRule.trim().isEmpty
         ? true
         : _legadoRuleIsTrue(f('canReName'));
+    final name = f('name');
+    final missing = <String>[
+      if (name.isEmpty) '书名(name)',
+      if (tocRaw.isEmpty) '目录地址(tocUrl)',
+    ];
+    if (missing.isNotEmpty) {
+      _debug(
+        '详情',
+        '详情字段为空：${missing.join('、')}未取到，'
+            '${_responseDiagnosis(body, statusCode: statusCode, requestHeaders: requestHeaders)}',
+        error: true,
+      );
+    }
     return SourceBookInfo(
       bookUrl: bookUrl,
       tocUrl: _resolvePageUrl(tocRaw.isEmpty ? bookUrl : tocRaw, bookUrl),
-      name: f('name'),
+      name: name,
       author: f('author'),
       coverUrl: _resolvePageUrl(f('coverUrl'), bookUrl),
       intro: f('intro'),
@@ -2654,8 +2850,18 @@ class LegadoEngine {
     );
   }
 
-  Future<List<SourceChapterItem>> chapters(SourceBookInfo info) {
-    return _withBudget(() async {
+  /// Loads the TOC page by page. [onPartial] fires after each
+  /// page with the chapters so far (`complete: false`) and once
+  /// at the end (`complete: true`), so the first page can render
+  /// and open while later pages keep loading in the background.
+  /// Declarative chapterUrl/updateTime/isVip/isPay rules are
+  /// evaluated lazily per chapter on first access; JS field rules
+  /// stay eager (operation-state dependent).
+  Future<List<SourceChapterItem>> chapters(
+    SourceBookInfo info, {
+    void Function(List<SourceChapterItem> partial, bool complete)? onPartial,
+  }) {
+    return _withBudget('目录', () async {
       final out = <SourceChapterItem>[];
       final visited = <String>{};
       final extra = <String, dynamic>{
@@ -2665,12 +2871,22 @@ class LegadoEngine {
         },
       };
       var pagesRead = 0;
+      // Empty-TOC diagnosis accumulators (see the log at the end).
+      var listHits = 0;
+      var droppedNoUrl = 0;
+      var lastDiagnosis = '';
 
       Future<List<String>> readPage(String requested) async {
         if (pagesRead >= _maxTocPages) return const <String>[];
         final requestKey = _urlHistoryKey(requested);
         if (visited.contains(requestKey)) return const <String>[];
-        final page = await _fetchPage(requested);
+        final fetchedPage = await _fetchPageWithHeaders(requested);
+        final page = fetchedPage.response;
+        lastDiagnosis = _responseDiagnosis(
+          page.body,
+          statusCode: page.statusCode,
+          requestHeaders: fetchedPage.requestHeaders,
+        );
         final finalUrl = page.url;
         if (!visited.add(_urlHistoryKey(finalUrl))) return const <String>[];
         pagesRead++;
@@ -2680,17 +2896,23 @@ class LegadoEngine {
           result: body,
           extra: extra,
         );
+        listHits += list.length;
+        bool ruleIsJs(String field) {
+          final rule = source.rule('toc', field).toLowerCase();
+          return rule.contains('@js:') || rule.contains('<js>');
+        }
+
+        final lazyFields =
+            !ruleIsJs('chapterUrl') &&
+            !ruleIsJs('updateTime') &&
+            !ruleIsJs('isVip') &&
+            !ruleIsJs('isPay');
         for (final raw in list) {
           final dynamic item = raw is Map
               ? Map<String, dynamic>.from(raw)
               : raw;
           final title = evalString(
             source.rule('toc', 'chapterName'),
-            result: item,
-            extra: extra,
-          );
-          final rawUrl = evalString(
-            source.rule('toc', 'chapterUrl'),
             result: item,
             extra: extra,
           );
@@ -2701,37 +2923,58 @@ class LegadoEngine {
               evalString(volumeRule, result: item, extra: extra),
             );
           }
-          // A volume heading carries no chapter link; Legado keeps it as a
-          // non-readable divider (BookChapterList fills a placeholder URL).
-          if (rawUrl.isEmpty && !isVolume) continue;
-          final spec = rawUrl.isEmpty
-              ? null
-              : parseUrlSpec(rawUrl, baseUrl: finalUrl);
-          if (spec != null && spec.url.isEmpty && !isVolume) continue;
-          final updateRule = source.rule('toc', 'updateTime');
-          var updateTime = '';
-          if (updateRule.trim().isNotEmpty) {
-            updateTime = evalString(updateRule, result: item, extra: extra);
-          }
-          bool tocFlag(String field) {
-            final rule = source.rule('toc', field);
-            if (rule.trim().isEmpty) return false;
-            return _legadoRuleIsTrue(
-              evalString(rule, result: item, extra: extra),
+          String resolveLocator() {
+            final rawUrl = evalString(
+              source.rule('toc', 'chapterUrl'),
+              result: item,
+              extra: extra,
             );
+            if (rawUrl.isEmpty) return '';
+            final spec = parseUrlSpec(rawUrl, baseUrl: finalUrl);
+            return spec.url.isEmpty ? '' : spec.encode();
           }
 
+          String resolveField(String field) {
+            final rule = source.rule('toc', field);
+            if (rule.trim().isEmpty) return '';
+            return evalString(rule, result: item, extra: extra);
+          }
+
+          bool resolveFlag(String field) =>
+              _legadoRuleIsTrue(resolveField(field));
+
+          if (lazyFields) {
+            out.add(
+              SourceChapterItem.lazy(
+                title: title.isEmpty ? '第 ${out.length + 1} 章' : title,
+                resolveLocator: resolveLocator,
+                resolveUpdateTime: () => resolveField('updateTime'),
+                isVolume: isVolume,
+                resolveIsVip: () => resolveFlag('isVip'),
+                resolveIsPay: () => resolveFlag('isPay'),
+              ),
+            );
+            continue;
+          }
+          final locator = resolveLocator();
+          // A volume heading carries no chapter link; Legado keeps it as a
+          // non-readable divider (BookChapterList fills a placeholder URL).
+          if (locator.isEmpty && !isVolume) {
+            droppedNoUrl++;
+            continue;
+          }
           out.add(
             SourceChapterItem(
               title: title.isEmpty ? '第 ${out.length + 1} 章' : title,
-              locator: spec?.encode() ?? '',
-              updateTime: updateTime,
+              locator: locator,
+              updateTime: resolveField('updateTime'),
               isVolume: isVolume,
-              isVip: tocFlag('isVip'),
-              isPay: tocFlag('isPay'),
+              isVip: resolveFlag('isVip'),
+              isPay: resolveFlag('isPay'),
             ),
           );
         }
+        onPartial?.call(List<SourceChapterItem>.of(out), false);
         return _nextPageUrls(
           source.rule('toc', 'nextTocUrl'),
           result: body,
@@ -2805,11 +3048,24 @@ class LegadoEngine {
           }
         }
       }
-      _debug(
-        '目录',
-        '共 ${out.length} 章（$pagesRead 页）'
-            '${out.isEmpty ? '' : '，首章「${out.first.title}」末章「${out.last.title}」'}',
-      );
+      if (out.isEmpty) {
+        _debug(
+          '目录',
+          '目录为空：chapterList 命中 $listHits 条'
+              '${droppedNoUrl > 0 ? '，丢弃无章节链接 $droppedNoUrl 条' : ''}'
+              '，读了 $pagesRead 页，目录地址主机 '
+              '${Uri.tryParse(info.tocUrl)?.host ?? '（无）'}'
+              '${lastDiagnosis.isEmpty ? '' : '，$lastDiagnosis'}',
+          error: true,
+        );
+      } else {
+        _debug(
+          '目录',
+          '共 ${out.length} 章（$pagesRead 页），'
+              '首章「${out.first.title}」末章「${out.last.title}」',
+        );
+      }
+      onPartial?.call(List<SourceChapterItem>.of(out), true);
       return out;
     });
   }
@@ -2900,11 +3156,13 @@ class LegadoEngine {
     String? bookName,
     String? chapterTitle,
   }) {
-    return _withBudget(() async {
+    return _withBudget('正文', () async {
       final initialSpec = parseUrlSpec(locator);
       if (initialSpec.url.isEmpty) throw SourceRuleException('章节地址为空');
       final visited = <String>{};
       final pages = <String>[];
+      var lastDiagnosis = '';
+      var lastExtractedChars = 0;
       final ruleExtra = <String, dynamic>{
         'book': <String, dynamic>{
           'bookUrl': bookUrl ?? '',
@@ -2928,10 +3186,16 @@ class LegadoEngine {
         final imageBase = isHttp
             ? pageUri
             : (Uri.tryParse(source.bookSourceUrl) ?? pageUri);
+        lastDiagnosis = _responseDiagnosis(
+          page.response.body,
+          statusCode: page.response.statusCode,
+          requestHeaders: page.requestHeaders,
+        );
         final rawHtml = _extractChapterHtml(
           page.response.body,
           extra: ruleExtra,
         );
+        lastExtractedChars = rawHtml.trim().length;
         final html = inlineChapterImages
             ? await inlineLegadoChapterImages(
                 rawHtml,
@@ -3013,8 +3277,12 @@ class LegadoEngine {
         }
       }
       if (text.trim().isEmpty) {
-        _debug('正文', '正文为空（${pages.length} 页）', error: true);
-        throw SourceRuleException('这个书源没有返回正文，可能需要登录或购买该章节');
+        final detail =
+            '正文为空：读了 ${pages.length} 页，content 规则提取 '
+            '$lastExtractedChars 字符'
+            '${lastDiagnosis.isEmpty ? '' : '，$lastDiagnosis'}';
+        _debug('正文', detail, error: true);
+        throw SourceRuleException('$detail（可能需要登录或购买该章节）');
       }
       _debug(
         '正文',

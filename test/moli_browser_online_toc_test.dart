@@ -71,7 +71,7 @@ void main() {
               intro: '简介',
             ),
             onlineCoverLoader: (_, _) async => null,
-            onlineTocLoader: (_, _) async => const [
+            onlineTocLoader: (_, _) async => [
               SourceChapterItem(title: '第一章 开始', locator: 'https://x/1'),
               SourceChapterItem(title: '第二章 继续', locator: 'https://x/2'),
             ],
