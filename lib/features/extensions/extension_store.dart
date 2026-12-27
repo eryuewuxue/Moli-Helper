@@ -6,6 +6,7 @@ import '../../core/content_block.dart';
 import '../../data/chapter_codec.dart';
 import '../../data/database.dart';
 import '../../data/library_repository.dart';
+import 'extension_aggregate.dart';
 import 'extension_http.dart';
 import 'extension_models.dart';
 import 'extension_runtime.dart';
@@ -202,6 +203,63 @@ class ExtensionStore {
     String key,
     int page,
   ) => _items(ext, 'search', [key, page]);
+
+  // ---- 扩展页偏好（布局/分类，持久化） ----
+
+  static const layoutKey = 'ext_layout_v1';
+  static const groupKey = 'ext_group_v1';
+
+  /// 'list' | 'grid'
+  Future<String> layout() async =>
+      (await repository.getSetting(layoutKey)) == 'grid' ? 'grid' : 'list';
+
+  Future<void> setLayout(String value) =>
+      repository.setSetting(layoutKey, value == 'grid' ? 'grid' : 'list');
+
+  /// 是否按类型分组显示。
+  Future<bool> groupByType() async =>
+      (await repository.getSetting(groupKey)) == '1';
+
+  Future<void> setGroupByType(bool value) =>
+      repository.setSetting(groupKey, value ? '1' : '0');
+
+  // ---- 聚合搜索 ----
+
+  /// 跨已启用书籍扩展同时搜，谁先返回谁先合并进快照回调；
+  /// 单个扩展失败不拖垮整体，错误按扩展名收集回传。
+  /// 返回全部完成后的合并列表。
+  Future<List<AggregateEntry>> aggregateSearch(
+    String key,
+    int page, {
+    AggregateMerger? merger,
+    void Function(List<AggregateEntry> entries, int pending)? onUpdate,
+    void Function(String extensionName, Object error)? onError,
+    Future<List<ExtensionItem>> Function(InstalledExtension ext)? searchFn,
+  }) async {
+    final merge = merger ?? AggregateMerger(key);
+    final exts = (await list())
+        .where((e) => e.enabled && e.config.type == 'book')
+        .toList();
+    var pending = exts.length;
+    onUpdate?.call(merge.entries, pending);
+    await Future.wait([
+      for (final ext in exts)
+        () async {
+          try {
+            final items = searchFn != null
+                ? await searchFn(ext)
+                : await search(ext, key, page);
+            merge.addAll(ext, items);
+          } catch (e) {
+            onError?.call(ext.config.name, e);
+          } finally {
+            pending--;
+            onUpdate?.call(merge.entries, pending);
+          }
+        }(),
+    ]);
+    return merge.entries;
+  }
 
   Future<List<ExtensionItem>> explore(
     InstalledExtension ext,

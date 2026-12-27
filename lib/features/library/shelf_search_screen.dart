@@ -6,13 +6,14 @@ import '../../data/library_repository.dart';
 import '../../widgets/book_cover.dart';
 import '../../widgets/moli_page_route.dart';
 import '../../widgets/moli_snackbar.dart';
+import '../extensions/extension_aggregate.dart';
+import '../extensions/extension_screens.dart';
 import '../reader/reader_screen.dart';
 import 'library_controller.dart';
 import 'search_history.dart';
 
-/// A standalone search page over the local shelf only: matches book
-/// titles and authors as you type, with the shared search history
-/// shown while the query is empty.
+/// 首页搜索：本地书架即时匹配 + 提交后跨扩展聚合搜索
+/// （谁快谁先出、最佳匹配合并列表），两段同页显示。
 class ShelfSearchScreen extends StatefulWidget {
   const ShelfSearchScreen({super.key});
 
@@ -23,7 +24,17 @@ class ShelfSearchScreen extends StatefulWidget {
 class _ShelfSearchScreenState extends State<ShelfSearchScreen> {
   final _queryController = TextEditingController();
   final _focusNode = FocusNode();
+  final _scrollController = ScrollController();
   String _query = '';
+  List<AggregateEntry> _extEntries = const [];
+  final List<String> _extErrors = [];
+  bool _extSearching = false;
+  int _extPending = 0;
+  String _extKey = '';
+  int _extPage = 1;
+  bool _extHasMore = false;
+  AggregateMerger? _merger;
+  int _runId = 0;
 
   @override
   void initState() {
@@ -37,6 +48,7 @@ class _ShelfSearchScreenState extends State<ShelfSearchScreen> {
   void dispose() {
     _queryController.dispose();
     _focusNode.dispose();
+    _scrollController.dispose();
     super.dispose();
   }
 
@@ -45,6 +57,55 @@ class _ShelfSearchScreenState extends State<ShelfSearchScreen> {
     if (term.isEmpty) return;
     SearchHistoryStore.instance.add(term);
     setState(() => _query = term);
+    _searchExtensions(reset: true);
+  }
+
+  Future<void> _searchExtensions({required bool reset}) async {
+    if (reset) {
+      _extKey = _query;
+      _extPage = 1;
+      _merger = AggregateMerger(_extKey);
+      _extErrors.clear();
+      _extEntries = const [];
+    }
+    if (_extKey.isEmpty) return;
+    final run = ++_runId;
+    final before = _merger!.length;
+    setState(() {
+      _extSearching = true;
+      _extHasMore = true;
+    });
+    await extensionStoreOf(context).aggregateSearch(
+      _extKey,
+      _extPage,
+      merger: _merger,
+      onUpdate: (entries, pending) {
+        if (!mounted || run != _runId) return;
+        setState(() {
+          _extEntries = entries;
+          _extPending = pending;
+        });
+      },
+      onError: (name, error) {
+        if (!mounted || run != _runId) return;
+        setState(() => _extErrors.add('$name：$error'));
+      },
+    );
+    if (!mounted || run != _runId) return;
+    setState(() {
+      _extSearching = false;
+      _extPending = 0;
+      _extHasMore = _merger!.length > before;
+    });
+  }
+
+  bool _onScrollNotification(ScrollNotification n) {
+    if (_extSearching || !_extHasMore || _extEntries.isEmpty) return false;
+    if (n.metrics.pixels >= n.metrics.maxScrollExtent - 320) {
+      _extPage++;
+      _searchExtensions(reset: false);
+    }
+    return false;
   }
 
   Future<void> _removeHistoryTerm(BuildContext context, String term) async {
@@ -251,24 +312,83 @@ class _ShelfSearchScreenState extends State<ShelfSearchScreen> {
               item.book.author.toLowerCase().contains(q),
         )
         .toList();
-    if (shelfMatches.isEmpty) {
-      return Padding(
-        padding: const EdgeInsets.only(top: 64),
-        child: Center(
-          child: Text(
-            '没有找到「$_query」',
-            style: MoliType.sans(fontSize: 15, color: scheme.onSurfaceVariant),
+    final searchedExtensions = _extKey == _query && _extKey.isNotEmpty;
+    return NotificationListener<ScrollNotification>(
+      onNotification: _onScrollNotification,
+      child: ListView(
+        key: const ValueKey('shelf-search-results'),
+        padding: const EdgeInsets.only(top: 14, bottom: 32),
+        children: [
+          _sectionHeader('书架', '${shelfMatches.length} 本'),
+          if (shelfMatches.isEmpty)
+            Padding(
+              padding: const EdgeInsets.only(bottom: 16),
+              child: Text(
+                '书架里没有「$_query」',
+                style: MoliType.sans(
+                  fontSize: 14,
+                  color: scheme.onSurfaceVariant,
+                ),
+              ),
+            )
+          else
+            for (final item in shelfMatches) _shelfTile(item, controller),
+          const SizedBox(height: 12),
+          _sectionHeader(
+            '扩展',
+            _extSearching
+                ? '聚合搜索中…还剩 $_extPending 个'
+                : '${_extEntries.length} 本',
           ),
-        ),
-      );
-    }
-    return ListView(
-      key: const ValueKey('shelf-search-results'),
-      padding: const EdgeInsets.only(top: 14, bottom: 32),
-      children: [
-        _sectionHeader('书架', '${shelfMatches.length} 本'),
-        for (final item in shelfMatches) _shelfTile(item, controller),
-      ],
+          if (!searchedExtensions)
+            Padding(
+              padding: const EdgeInsets.only(bottom: 16),
+              child: FilledButton.tonal(
+                onPressed: () => _submit(_query),
+                child: Text('在扩展中聚合搜索「$_query」'),
+              ),
+            )
+          else if (_extSearching && _extEntries.isEmpty)
+            const Padding(
+              padding: EdgeInsets.symmetric(vertical: 24),
+              child: Center(child: CircularProgressIndicator()),
+            )
+          else if (_extEntries.isEmpty)
+            Padding(
+              padding: const EdgeInsets.only(bottom: 16),
+              child: Text(
+                '扩展里没有找到「$_query」',
+                style: MoliType.sans(
+                  fontSize: 14,
+                  color: scheme.onSurfaceVariant,
+                ),
+              ),
+            )
+          else
+            for (final entry in _extEntries)
+              AggregateEntryTile(
+                entry: entry,
+                onTapSource: (source) => Navigator.of(context).push(
+                  MoliPageRoute<void>(
+                    builder: (_) => ExtensionDetailPage(
+                      extension: source.extension,
+                      item: source.item,
+                    ),
+                  ),
+                ),
+              ),
+          if (searchedExtensions && _extEntries.isNotEmpty)
+            AutoLoadFooter(loading: _extSearching, hasMore: _extHasMore),
+          for (final e in _extErrors)
+            Padding(
+              padding: const EdgeInsets.only(top: 6),
+              child: Text(
+                e,
+                style: TextStyle(fontSize: 12, color: scheme.error),
+              ),
+            ),
+        ],
+      ),
     );
   }
 

@@ -369,7 +369,7 @@ void main() {
       await seedReading();
       await pumpStats(tester);
 
-      expect(find.text('阅读统计'), findsOneWidget);
+      expect(find.text('我的统计'), findsOneWidget);
       // Default profile + level card (600 分钟 = Lv.2, 距下一级 2小时…
       // level span is 6h, in-level 4小时 → 距下一级 2小时).
       expect(find.text('用户'), findsOneWidget);
@@ -663,7 +663,7 @@ void main() {
 
       await tapTab(tester, '设置');
       expect(find.byType(SettingsScreen), findsOneWidget);
-      expect(find.text('阅读统计'), findsNothing);
+      expect(find.text('我的统计'), findsNothing);
       expect(find.byType(StatsScreen), findsNothing);
 
       await tapTab(tester, '统计');

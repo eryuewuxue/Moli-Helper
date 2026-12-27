@@ -17,6 +17,7 @@ import '../../widgets/edge_blur_band.dart';
 import '../../widgets/floating_button.dart';
 import '../../widgets/moli_bottom_bar.dart';
 import '../../widgets/moli_mark.dart';
+import '../../widgets/moli_sheet.dart';
 import '../../widgets/moli_snackbar.dart';
 import '../extensions/extension_screens.dart';
 import '../reader/reader_screen.dart';
@@ -255,6 +256,41 @@ class _LibraryScreenState extends State<LibraryScreen> {
     _announceOutcomes(outcomes);
   }
 
+  /// 书架 +：导入本地书籍 / 导入 JS 扩展。
+  Future<void> _openImportSheet() async {
+    final action = await showMoliSheet<String>(
+      context: context,
+      builder: (ctx) => SafeArea(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            const ListTile(title: Text('导入')),
+            ListTile(
+              leading: const Icon(Icons.menu_book_outlined),
+              title: const Text('导入本地书籍'),
+              subtitle: const Text('TXT / EPUB / Markdown / MOBI / AZW3'),
+              onTap: () => Navigator.pop(ctx, 'book'),
+            ),
+            ListTile(
+              leading: const Icon(Icons.extension_outlined),
+              title: const Text('导入 JS 扩展'),
+              subtitle: const Text('文件 / 链接 / 粘贴代码'),
+              onTap: () => Navigator.pop(ctx, 'extension'),
+            ),
+          ],
+        ),
+      ),
+    );
+    if (!mounted || action == null) return;
+    if (action == 'book') {
+      await _importLocal();
+    } else {
+      await Navigator.of(
+        context,
+      ).push(MoliPageRoute<bool>(builder: (_) => const ExtensionImportPage()));
+    }
+  }
+
   Future<void> _importSample() async {
     final controller = context.read<LibraryController>();
     final outcomes = await controller.importSample();
@@ -394,9 +430,9 @@ class _LibraryScreenState extends State<LibraryScreen> {
                   ),
                   MoliBottomBarItem(
                     icon: _tab == 1
-                        ? Icons.explore_rounded
-                        : Icons.explore_outlined,
-                    label: '发现',
+                        ? Icons.extension_rounded
+                        : Icons.extension_outlined,
+                    label: '扩展',
                     selected: _tab == 1,
                     onTap: () => _switchTab(1),
                   ),
@@ -805,7 +841,7 @@ class _LibraryScreenState extends State<LibraryScreen> {
                   child: Semantics(
                     key: const ValueKey('shelf-import-button'),
                     button: true,
-                    label: '导入书籍',
+                    label: '导入',
                     child: Material(
                       color: scheme.primary,
                       shape: const CircleBorder(),
@@ -813,7 +849,7 @@ class _LibraryScreenState extends State<LibraryScreen> {
                       shadowColor: scheme.primary.withValues(alpha: 0.38),
                       child: InkWell(
                         customBorder: const CircleBorder(),
-                        onTap: _importLocal,
+                        onTap: _openImportSheet,
                         child: SizedBox(
                           width: 56,
                           height: 56,

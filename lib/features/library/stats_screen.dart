@@ -301,7 +301,7 @@ class _StatsScreenState extends State<StatsScreen> with WidgetsBindingObserver {
           child: Semantics(
             header: true,
             child: Text(
-              '阅读统计',
+              '我的统计',
               style: MoliType.serif(
                 fontSize: width < 560 ? 31 : 36,
                 fontWeight: FontWeight.w700,

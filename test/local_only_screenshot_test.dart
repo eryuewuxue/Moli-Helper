@@ -62,7 +62,7 @@ void main() {
     );
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 500));
-    expect(find.text('发现'), findsWidgets);
+    expect(find.text('扩展'), findsWidgets);
     expect(tester.takeException(), isNull);
     await _shoot(tester, 'shelf-shot', 'local-only-shelf.png');
 
