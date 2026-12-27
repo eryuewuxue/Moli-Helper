@@ -2,6 +2,7 @@ import 'dart:io';
 
 import 'package:file_selector/file_selector.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 
@@ -31,6 +32,90 @@ const backupRestoreExplanation =
 /// picked file into RAM just to sniff its type — one of the ways a
 /// large backup froze/killed the app).
 const _legacyBackupMaxBytes = 96 * 1024 * 1024;
+
+/// Suggested name / MIME for the complete-backup document.
+const backupSaveSuggestedName = '茉莉-完整备份.zip';
+const backupSaveMimeType = 'application/zip';
+
+/// Native SAF bridge (MainActivity). `file_selector`'s Android
+/// implementation (file_selector_android 0.5.2+13) does not override
+/// `getSaveLocation`/`getSavePath` at all, so the platform-interface
+/// base throws `UnimplementedError: getSavePath() has not been
+/// implemented` on every Android device — the save picker could
+/// never open. Android therefore goes through our own
+/// ACTION_CREATE_DOCUMENT channel; other platforms keep
+/// [getSaveLocation], which is implemented there.
+@visibleForTesting
+const backupSaveChannel = MethodChannel('com.moli.reader/native_files');
+
+/// Opens the system "create document" picker and returns the chosen
+/// content URI, or null when the user cancels. [PlatformException]s
+/// from the native side propagate so the caller can show the real
+/// reason instead of a generic message.
+@visibleForTesting
+Future<String?> pickBackupSaveUri({MethodChannel channel = backupSaveChannel}) {
+  return channel.invokeMethod<String>('createDocument', <String, Object?>{
+    'suggestedName': backupSaveSuggestedName,
+    'mimeType': backupSaveMimeType,
+  });
+}
+
+/// Streams the finished temp ZIP at [sourcePath] into the document
+/// at [uri] (native side copies in chunks, never via RAM bytes).
+@visibleForTesting
+Future<void> copyBackupToSaveUri(
+  String sourcePath,
+  String uri, {
+  MethodChannel channel = backupSaveChannel,
+}) async {
+  await channel.invokeMethod<void>('copyFileToUri', <String, Object?>{
+    'sourcePath': sourcePath,
+    'uri': uri,
+  });
+}
+
+/// Best-effort removal of the (empty or partial) document the system
+/// created at pick time when the export then fails, so no corrupt
+/// "backup" is left behind. Never throws.
+@visibleForTesting
+Future<void> deleteBackupSaveUri(
+  String uri, {
+  MethodChannel channel = backupSaveChannel,
+}) async {
+  try {
+    await channel.invokeMethod<void>('deleteDocument', <String, Object?>{
+      'uri': uri,
+    });
+  } catch (_) {
+    // Cleanup only; the original export error is what gets shown.
+  }
+}
+
+/// Real failure reason (exception code/message), cleaned of local
+/// file paths and length-capped, so a device failure is diagnosable
+/// from the toast alone instead of one vague line for everything.
+@visibleForTesting
+String backupErrorReason(Object error) {
+  final String reason;
+  if (error is PlatformException) {
+    final message = (error.message ?? '').trim();
+    reason = message.isEmpty ? error.code : '${error.code}：$message';
+  } else if (error is UnimplementedError) {
+    reason = (error.message ?? '保存位置选择器未实现').trim();
+  } else {
+    reason = error.toString().trim();
+  }
+  var cleaned = reason.replaceAll(RegExp(r'/data/user/\S+'), '…');
+  if (cleaned.length > 160) cleaned = '${cleaned.substring(0, 160)}…';
+  return cleaned;
+}
+
+/// Picker failure wording carrying [backupErrorReason].
+@visibleForTesting
+String backupPickerErrorMessage(Object error) {
+  final reason = backupErrorReason(error);
+  return reason.isEmpty ? '无法打开保存位置选择器。' : '无法打开保存位置选择器：$reason';
+}
 
 /// Runs [task] behind a progress dialog fed by the backup service's
 /// progress callbacks. The heavy work itself happens off the UI
@@ -126,9 +211,21 @@ Future<void> showBackupSheet(
         // full library compression, and the ZIP is built into a
         // temp file (streamed, off the UI isolate) then copied to
         // the destination by the OS — never held in RAM as bytes.
-        FileSaveLocation? location;
+        // Android: native ACTION_CREATE_DOCUMENT (see
+        // [backupSaveChannel] — file_selector cannot save there).
+        // Elsewhere: file_selector's save dialog, which returns a
+        // plain file path. Exactly one of the two is set.
+        String? saveUri;
+        String? savePath;
         try {
-          location = await getSaveLocation(suggestedName: '茉莉-完整备份.zip');
+          if (Platform.isAndroid) {
+            saveUri = await pickBackupSaveUri();
+          } else {
+            final location = await getSaveLocation(
+              suggestedName: backupSaveSuggestedName,
+            );
+            savePath = location?.path;
+          }
         } catch (error, stack) {
           logMoliDegradation(
             'full backup save picker failed',
@@ -136,11 +233,12 @@ Future<void> showBackupSheet(
             name: 'moli.data',
             stackTrace: stack,
           );
-          toast(userFacingErrorMessage(error, '无法打开保存位置选择器。'));
+          toast(backupPickerErrorMessage(error));
           return;
         }
-        if (location == null || !context.mounted) return;
-        final savePath = location.path;
+        if ((saveUri == null && savePath == null) || !context.mounted) {
+          return;
+        }
         File? tempFile;
         try {
           final tempDir = await getTemporaryDirectory();
@@ -158,11 +256,15 @@ Future<void> showBackupSheet(
               onProgress: onProgress,
             );
             onProgress(const FullBackupProgress('正在保存备份文件', 0, 0));
-            await XFile(
-              backupFile.path,
-              mimeType: 'application/zip',
-              name: '茉莉-完整备份.zip',
-            ).saveTo(savePath);
+            if (saveUri != null) {
+              await copyBackupToSaveUri(backupFile.path, saveUri);
+            } else {
+              await XFile(
+                backupFile.path,
+                mimeType: backupSaveMimeType,
+                name: backupSaveSuggestedName,
+              ).saveTo(savePath!);
+            }
           });
           toast('完整备份已保存');
         } catch (error, stack) {
@@ -172,7 +274,15 @@ Future<void> showBackupSheet(
             name: 'moli.data',
             stackTrace: stack,
           );
-          toast(userFacingErrorMessage(error, '备份导出失败，未生成文件。'));
+          // The system created the destination document at pick
+          // time; remove the empty/partial file so it is not
+          // mistaken for a usable backup.
+          if (saveUri != null) await deleteBackupSaveUri(saveUri);
+          toast(
+            error is PlatformException
+                ? '备份导出失败：${backupErrorReason(error)}'
+                : userFacingErrorMessage(error, '备份导出失败，未生成文件。'),
+          );
         } finally {
           if (tempFile != null) await _deleteQuietly(tempFile);
         }

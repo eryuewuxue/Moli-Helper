@@ -6,8 +6,12 @@ import 'package:flutter/services.dart';
 import 'package:provider/provider.dart';
 
 import '../../core/app_theme.dart';
+import '../../core/reader_settings.dart';
+import '../../data/library_repository.dart' show Book;
+import '../library/book_detail_screen.dart';
 import '../library/library_controller.dart';
 import '../library/shelf_search_screen.dart';
+import '../../widgets/book_cover.dart';
 import '../../widgets/edge_blur_band.dart';
 import '../../widgets/floating_button.dart';
 import '../../widgets/moli_dialog.dart';
@@ -15,6 +19,7 @@ import '../../widgets/moli_floating_page.dart';
 import '../../widgets/moli_page_route.dart';
 import '../../widgets/moli_sheet.dart';
 import '../../widgets/moli_snackbar.dart';
+import '../reader/contents_sheet.dart';
 import '../reader/reader_screen.dart';
 import 'extension_aggregate.dart';
 import 'extension_models.dart';
@@ -424,7 +429,7 @@ class _ExtensionDiscoverPageState extends State<ExtensionDiscoverPage> {
                                     ),
                                   ),
                                 ),
-                                if (_selecting) const SizedBox(width: 104),
+                                SizedBox(width: _selecting ? 104 : 56),
                               ],
                             ),
                           ),
@@ -466,7 +471,10 @@ class _ExtensionDiscoverPageState extends State<ExtensionDiscoverPage> {
                 ),
               ),
             ),
-            // 多选非常驻：长按卡片菜单进多选；仅多选态右上出现取消。
+            // 右上多选入口常驻可见（图标与划线/书签合集页多选
+            // 按钮一致：checklist_rounded；书签列表本身的多选是
+            // 文字按钮、无图标）；多选态同位换成取消。长按卡片
+            // 菜单进多选保留。
             if (_selecting)
               Positioned(
                 top: insets.top + 72,
@@ -477,6 +485,19 @@ class _ExtensionDiscoverPageState extends State<ExtensionDiscoverPage> {
                   tooltip: '取消多选',
                   label: '取消',
                   onPressed: _exitSelection,
+                ),
+              )
+            else
+              Positioned(
+                top: insets.top + 72,
+                right: 18,
+                child: MoliFloatingButton(
+                  key: const ValueKey('extension-multi-select'),
+                  icon: Icons.checklist_rounded,
+                  tooltip: '多选',
+                  onPressed: _extensions.isEmpty
+                      ? null
+                      : () => setState(() => _selecting = true),
                 ),
               ),
             if (_selecting)
@@ -2360,16 +2381,119 @@ class _ExtensionDetailPageState extends State<ExtensionDetailPage> {
     }
   }
 
-  final _tocKey = GlobalKey();
+  bool _openingToc = false;
 
-  void _scrollToToc() {
-    final ctx = _tocKey.currentContext;
-    if (ctx != null) {
-      Scrollable.ensureVisible(
-        ctx,
-        duration: const Duration(milliseconds: 350),
-        alignment: 0.08,
+  /// 目录：不再在详情页平铺章节列表，打开阅读器内的目录抽屉
+  /// （ContentsSheet：目录|书签|划线|笔记，与阅读器/书架详情
+  /// 同一组件）。未入架时先按现有入架逻辑加入书架再开目录，
+  /// 选章直接进阅读器对应章。
+  Future<void> _openToc() async {
+    if (_busy || _openingToc) return;
+    if (_loadingChapters) {
+      showMoliSnackBar(context, '目录加载中…');
+      return;
+    }
+    if (_chapters.isEmpty) {
+      showMoliSnackBar(context, _chaptersError ?? '目录还没加载出来');
+      if (_chaptersError != null) await _loadChapters();
+      return;
+    }
+    _openingToc = true;
+    try {
+      final bookId = await _ensureShelf();
+      if (bookId == null || !mounted) return;
+      final repository = context.read<LibraryController>().repository;
+      final book = await repository.getBook(bookId);
+      if (book == null || !mounted) return;
+      final metas = await repository.getChapterMetas(bookId);
+      final progress = await repository.getProgress(bookId);
+      if (!mounted || ModalRoute.of(context)?.isCurrent != true) return;
+      if (metas.isEmpty) {
+        showMoliSnackBar(context, '这本书暂无目录');
+        return;
+      }
+      String titleAt(int index) {
+        if (index < 0 || index >= metas.length) return book.title;
+        final title = metas[index].title.trim();
+        return title.isEmpty ? book.title : title;
+      }
+
+      final readerSettings = ReaderSettings.decode(
+        await repository.getSetting('reader_settings'),
       );
+      if (!mounted || ModalRoute.of(context)?.isCurrent != true) return;
+      await showMoliSheet<void>(
+        context: context,
+        builder: (_) => ContentsSheet(
+          tocDescending: readerSettings.tocDescending,
+          onTocOrderChanged: (descending) {
+            () async {
+              final current = ReaderSettings.decode(
+                await repository.getSetting('reader_settings'),
+              );
+              await repository.setSetting(
+                'reader_settings',
+                current.copyWith(tocDescending: descending).encode(),
+              );
+            }();
+          },
+          metas: metas,
+          currentIndex: progress?.chapterIndex ?? -1,
+          repository: repository,
+          book: book,
+          chapterTitleAt: titleAt,
+          onSelectChapter: (chapter) {
+            if (mounted) _openReaderAt(book, chapter);
+          },
+          onSelectBookmark: (b) {
+            if (mounted) {
+              _openReaderAt(
+                book,
+                b.chapterIndex,
+                block: b.blockIndex,
+                offset: b.charOffset,
+              );
+            }
+          },
+          onSelectHighlight: (h) {
+            if (mounted) {
+              _openReaderAt(
+                book,
+                h.chapterIndex,
+                block: h.blockIndex,
+                offset: h.startOffset,
+              );
+            }
+          },
+        ),
+      );
+    } finally {
+      _openingToc = false;
+    }
+  }
+
+  Future<void> _openReaderAt(
+    Book book,
+    int chapterIndex, {
+    int? block,
+    int? offset,
+  }) async {
+    final controller = context.read<LibraryController>();
+    await Navigator.of(context).push(
+      MoliPageRoute<void>(
+        builder: (_) => ReaderScreen(
+          book: book,
+          repository: controller.repository,
+          initialChapter: chapterIndex,
+          initialBlock: block,
+          initialOffset: offset,
+        ),
+      ),
+    );
+    try {
+      await controller.reload();
+    } catch (_) {
+      // 书架刷新是尽力而为，阅读器已关闭不影响详情页。
     }
   }
 
@@ -2419,15 +2543,7 @@ class _ExtensionDetailPageState extends State<ExtensionDetailPage> {
     final repository = context.read<LibraryController>().repository;
     final book = await repository.getBook(bookId);
     if (book == null || !mounted) return;
-    await Navigator.of(context).push(
-      MoliPageRoute<void>(
-        builder: (_) => ReaderScreen(
-          book: book,
-          repository: repository,
-          initialChapter: chapterIndex,
-        ),
-      ),
-    );
+    await _openReaderAt(book, chapterIndex);
   }
 
   Future<void> _tapButton(ExtensionButton button) async {
@@ -2452,277 +2568,131 @@ class _ExtensionDetailPageState extends State<ExtensionDetailPage> {
         .buttons
         .where((b) => b.place == 'detail.actions')
         .toList();
-    return MoliFloatingScaffold(
-      title: '详情',
-      trailing: [
-        MoliFloatingButton(
-          key: const ValueKey('extension-detail-more'),
-          icon: Icons.more_horiz_rounded,
-          tooltip: '更多功能',
-          onPressed: _busy ? null : _showMore,
-        ),
+    // 与书架详情同一共享骨架（MoliBookDetailScaffold）：只注入
+    // 扩展数据/动作与正文分区；目录不在详情页平铺，底栏目录
+    // 按钮打开阅读器目录抽屉（见 _openToc）。
+    return MoliBookDetailScaffold(
+      cover: _item.cover == null
+          ? BookCover(
+              title: _item.title,
+              author: _item.author ?? '',
+              seed: _item.id,
+              borderRadius: BorderRadius.circular(10),
+            )
+          : Image.network(
+              _item.cover!,
+              fit: BoxFit.cover,
+              errorBuilder: (_, _, _) => BookCover(
+                title: _item.title,
+                author: _item.author ?? '',
+                seed: _item.id,
+                borderRadius: BorderRadius.circular(10),
+              ),
+            ),
+      title: _item.title,
+      metaLines: [
+        [
+          if (_item.author != null) _item.author!,
+          if (_item.kind != null) _item.kind!,
+          if (_item.wordCount != null)
+            '${(_item.wordCount! / 10000).toStringAsFixed(1)}万字',
+          if (_item.score != null) '${_item.score}分',
+        ].join(' · '),
+        [
+          if (_item.latest != null) '最新：${_item.latest}',
+          if (!_loadingChapters && _chapters.isNotEmpty)
+            '共 ${_chapters.where((c) => !c.isVolume).length} 章',
+        ].join(' · '),
       ],
-      // 底栏：目录胶囊（原加入书架位）+ 开始阅读；加入书架为
-      // 开始阅读上方右侧圆形图标键，已加入点按可移除。
-      bottomBar: Opacity(
-        opacity: _busy ? 0.55 : 1,
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.end,
-          children: [
-            Semantics(
-              button: true,
-              label: _onShelf ? '已在书架，点击移除' : '加入书架',
-              child: Material(
-                color: _onShelf ? scheme.primary : scheme.surface,
-                shape: CircleBorder(
-                  side: BorderSide(
-                    color: _onShelf ? scheme.primary : scheme.outlineVariant,
-                  ),
+      sourceLine: '来源：${ext.config.name}',
+      busy: _busy,
+      onShelf: _onShelf,
+      shelfKey: const ValueKey('extension-detail-add-shelf'),
+      onShelfTap: _toggleShelf,
+      tocKey: const ValueKey('extension-detail-toc'),
+      onToc: _openToc,
+      readKey: const ValueKey('extension-detail-read'),
+      readLabel: '开始阅读',
+      onRead: () => _openReader(),
+      moreKey: const ValueKey('extension-detail-more'),
+      onMore: _showMore,
+      children: [
+        if (_loadingDetail) ...[
+          const SizedBox(height: 16),
+          const LinearProgressIndicator(),
+        ],
+        if (_detailError != null) ...[
+          const SizedBox(height: 16),
+          Text('详情补全失败：$_detailError', style: TextStyle(color: scheme.error)),
+        ],
+        if (_item.intro != null && _item.intro!.isNotEmpty) ...[
+          const SizedBox(height: 16),
+          Text(_item.intro!, style: const TextStyle(height: 1.6)),
+        ],
+        if (buttons.isNotEmpty) ...[
+          const SizedBox(height: 20),
+          Wrap(
+            spacing: 8,
+            runSpacing: 8,
+            children: [
+              for (final b in buttons)
+                OutlinedButton(
+                  onPressed: () => _tapButton(b),
+                  child: Text(b.label),
                 ),
-                elevation: 6,
-                shadowColor: scheme.shadow.withValues(alpha: 0.25),
-                child: InkWell(
-                  key: const ValueKey('extension-detail-add-shelf'),
-                  customBorder: const CircleBorder(),
-                  onTap: _busy ? null : _toggleShelf,
-                  child: SizedBox(
-                    width: 52,
-                    height: 52,
-                    child: Icon(
-                      _onShelf
-                          ? Icons.bookmark_rounded
-                          : Icons.bookmark_add_outlined,
-                      size: 24,
-                      color: _onShelf ? scheme.onPrimary : scheme.onSurface,
-                    ),
-                  ),
-                ),
-              ),
-            ),
-            const SizedBox(height: 10),
-            Row(
-              children: [
-                MoliFloatingButton(
-                  key: const ValueKey('extension-detail-toc'),
-                  icon: Icons.list_rounded,
-                  label: '目录',
-                  tooltip: '目录',
-                  onPressed: _scrollToToc,
-                ),
-                const SizedBox(width: 12),
-                Expanded(
-                  child: MoliFloatingButton(
-                    key: const ValueKey('extension-detail-read'),
-                    icon: Icons.chrome_reader_mode_outlined,
-                    label: '开始阅读',
-                    tooltip: '开始阅读',
-                    background: scheme.primary,
-                    foreground: scheme.onPrimary,
-                    borderColor: scheme.primary,
-                    onPressed: _busy ? null : () => _openReader(),
-                  ),
-                ),
-              ],
-            ),
-          ],
-        ),
-      ),
-      // CustomScrollView + SliverList：目录真虚拟化。旧实现
-      // ListView(shrinkWrap) 嵌 ListView 会全量构建上千章行，
-      // 内容多时首帧与滚动都卡（详情卡顿根因）。
-      body: CustomScrollView(
-        slivers: [
-          SliverPadding(
-            padding: EdgeInsets.fromLTRB(
-              16,
-              MoliFloatingScaffold.topPadding(context),
-              16,
-              0,
-            ),
-            sliver: SliverList.list(
-              children: [
-                Row(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    SizedBox(
-                      width: 96,
-                      height: 132,
-                      child: _item.cover == null
-                          ? const ColoredBox(
-                              color: Color(0xFFE8E2D5),
-                              child: Icon(Icons.menu_book_outlined, size: 40),
-                            )
-                          : Image.network(
-                              _item.cover!,
-                              fit: BoxFit.cover,
-                              errorBuilder: (_, _, _) => const ColoredBox(
-                                color: Color(0xFFE8E2D5),
-                                child: Icon(Icons.menu_book_outlined, size: 40),
-                              ),
-                            ),
-                    ),
-                    const SizedBox(width: 16),
-                    Expanded(
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Text(
-                            _item.title,
-                            style: MoliType.serif(
-                              fontSize: 21,
-                              fontWeight: FontWeight.w700,
-                            ),
-                          ),
-                          const SizedBox(height: 6),
-                          Text(
-                            [
-                              if (_item.author != null) _item.author!,
-                              if (_item.kind != null) _item.kind!,
-                              if (_item.wordCount != null)
-                                '${(_item.wordCount! / 10000).toStringAsFixed(1)}万字',
-                              if (_item.score != null) '${_item.score}分',
-                            ].join(' · '),
-                          ),
-                          if (_item.latest != null) ...[
-                            const SizedBox(height: 6),
-                            Text('最新：${_item.latest}'),
-                          ],
-                          const SizedBox(height: 6),
-                          Text(
-                            '来源：${ext.config.name}',
-                            style: TextStyle(color: scheme.outline),
-                          ),
-                        ],
-                      ),
-                    ),
-                  ],
-                ),
-                if (_loadingDetail) ...[
-                  const SizedBox(height: 16),
-                  const LinearProgressIndicator(),
-                ],
-                if (_detailError != null) ...[
-                  const SizedBox(height: 16),
-                  Text(
-                    '详情补全失败：$_detailError',
-                    style: TextStyle(color: scheme.error),
-                  ),
-                ],
-                if (_item.intro != null && _item.intro!.isNotEmpty) ...[
-                  const SizedBox(height: 16),
-                  Text(_item.intro!, style: const TextStyle(height: 1.6)),
-                ],
-                if (buttons.isNotEmpty) ...[
-                  const SizedBox(height: 20),
-                  Wrap(
-                    spacing: 8,
-                    children: [
-                      for (final b in buttons)
-                        OutlinedButton(
-                          onPressed: () => _tapButton(b),
-                          child: Text(b.label),
-                        ),
-                    ],
-                  ),
-                ],
-                for (final section in _item.sections) ...[
-                  const SizedBox(height: 24),
-                  Text(
-                    section.title,
-                    style: MoliType.serif(
-                      fontSize: 16,
-                      fontWeight: FontWeight.w700,
-                    ),
-                  ),
-                  const SizedBox(height: 8),
-                  for (final item in section.items)
-                    ExtensionItemTile(
-                      item: item,
-                      onTap: () => Navigator.of(context).push(
-                        MoliPageRoute<void>(
-                          builder: (_) =>
-                              ExtensionDetailPage(extension: ext, item: item),
-                        ),
-                      ),
-                    ),
-                ],
-                const SizedBox(height: 24),
-                Row(
-                  key: _tocKey,
-                  children: [
-                    Text(
-                      '目录${_chapters.isEmpty ? '' : ' · 共 ${_chapters.length} 章'}',
-                      style: MoliType.serif(
-                        fontSize: 16,
-                        fontWeight: FontWeight.w700,
-                      ),
-                    ),
-                    const Spacer(),
-                    IconButton(
-                      icon: const Icon(Icons.refresh_rounded),
-                      tooltip: '刷新目录',
-                      onPressed: _loadingChapters ? null : _loadChapters,
-                    ),
-                  ],
-                ),
-                if (_loadingChapters)
-                  const Padding(
-                    padding: EdgeInsets.symmetric(vertical: 24),
-                    child: Center(child: CircularProgressIndicator()),
-                  )
-                else if (_chaptersError != null)
-                  _ErrorState(message: _chaptersError!, onRetry: _loadChapters)
-                else if (_chapters.isEmpty)
-                  const Padding(
-                    padding: EdgeInsets.symmetric(vertical: 24),
-                    child: Center(child: Text('暂无目录')),
-                  ),
-              ],
-            ),
-          ),
-          if (!_loadingChapters &&
-              _chaptersError == null &&
-              _chapters.isNotEmpty)
-            SliverPadding(
-              padding: const EdgeInsets.symmetric(horizontal: 16),
-              sliver: SliverList.builder(
-                itemCount: _chapters.length,
-                itemBuilder: (context, i) {
-                  final chapter = _chapters[i];
-                  if (chapter.isVolume) {
-                    return ListTile(
-                      title: Text(
-                        chapter.title,
-                        style: const TextStyle(fontWeight: FontWeight.w700),
-                      ),
-                    );
-                  }
-                  return ListTile(
-                    dense: true,
-                    title: Text(
-                      chapter.title,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                    ),
-                    trailing: chapter.isVip
-                        ? const Chip(
-                            label: Text('VIP'),
-                            visualDensity: VisualDensity.compact,
-                          )
-                        : null,
-                    onTap: () => _openReader(chapterIndex: i),
-                  );
-                },
-              ),
-            ),
-          SliverToBoxAdapter(
-            child: SizedBox(
-              height: MoliFloatingScaffold.bottomPadding(context, hasBar: true),
-            ),
+            ],
           ),
         ],
-      ),
+        for (final section in _item.sections)
+          MoliBookDetailSection(
+            title: section.title,
+            child: Column(
+              children: [
+                for (final item in section.items)
+                  ExtensionItemTile(
+                    item: item,
+                    onTap: () => Navigator.of(context).push(
+                      MoliPageRoute<void>(
+                        builder: (_) =>
+                            ExtensionDetailPage(extension: ext, item: item),
+                      ),
+                    ),
+                  ),
+              ],
+            ),
+          ),
+        // 目录状态一行（不平铺章节）：加载中/失败可重试/为空提示；
+        // 章节选择走底栏目录按钮打开的阅读器目录抽屉。
+        if (_loadingChapters) ...[
+          const SizedBox(height: 24),
+          const Row(
+            children: [
+              SizedBox(
+                width: 18,
+                height: 18,
+                child: CircularProgressIndicator(strokeWidth: 2),
+              ),
+              SizedBox(width: 10),
+              Text('目录加载中…'),
+            ],
+          ),
+        ] else if (_chaptersError != null) ...[
+          const SizedBox(height: 24),
+          _ErrorState(message: _chaptersError!, onRetry: _loadChapters),
+        ] else if (_chapters.isEmpty) ...[
+          const SizedBox(height: 24),
+          Row(
+            children: [
+              const Expanded(child: Text('暂无目录')),
+              IconButton(
+                icon: const Icon(Icons.refresh_rounded),
+                tooltip: '刷新目录',
+                onPressed: _loadChapters,
+              ),
+            ],
+          ),
+        ],
+      ],
     );
   }
 }

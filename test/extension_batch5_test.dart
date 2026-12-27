@@ -88,9 +88,7 @@ void main() {
     ),
   );
 
-  testWidgets('详情统一骨架+圆形书架切换+多功能+3000章虚拟化+首页搜索右上+多选非常驻+欢迎页截图', (
-    tester,
-  ) async {
+  testWidgets('详情统一骨架+圆形书架切换+多功能+3000章虚拟化+首页搜索右上+多选入口常驻+欢迎页截图', (tester) async {
     tester.view.physicalSize = const Size(412, 915);
     tester.view.devicePixelRatio = 1;
     addTearDown(tester.view.resetPhysicalSize);
@@ -107,10 +105,13 @@ void main() {
       latest: '第3000章',
     );
 
-    // 扩展页：多选非常驻。
+    // 扩展页：多选入口右上常驻（batch6 恢复）。
     await tester.pumpWidget(wrap(const ExtensionDiscoverPage()));
     await tester.pump(const Duration(milliseconds: 300));
-    expect(find.byKey(const ValueKey('extension-multi-select')), findsNothing);
+    expect(
+      find.byKey(const ValueKey('extension-multi-select')),
+      findsOneWidget,
+    );
     expect(find.byKey(const ValueKey('extension-multi-cancel')), findsNothing);
 
     // 扩展首页：搜索右上圆钮，无输入框行。

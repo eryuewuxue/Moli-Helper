@@ -361,8 +361,8 @@ void main() {
 
       // Detail page: book information on show, no drawer yet.
       expect(find.byType(BookDetailScreen), findsOneWidget);
-      expect(find.text('约 12.3 万字'), findsOneWidget);
-      expect(find.text('3 章'), findsOneWidget);
+      expect(find.textContaining('约 12.3 万字'), findsOneWidget);
+      expect(find.textContaining('3 章'), findsWidgets);
       expect(find.byTooltip('书籍功能'), findsOneWidget);
       expect(find.text('编辑书名 / 作者 / 封面'), findsNothing);
 

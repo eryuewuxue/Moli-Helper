@@ -371,11 +371,11 @@ void main() {
 
       expect(find.text('茉莉与旧书页'), findsWidgets);
       expect(find.text('沈知白'), findsWidgets);
-      expect(find.text('约 12.3 万字'), findsOneWidget);
-      expect(find.text('3 章'), findsOneWidget);
-      expect(find.text('42%'), findsOneWidget);
-      expect(find.text('1 条'), findsWidgets); // 划线 + 笔记
-      expect(find.text('0 个'), findsOneWidget); // 书签
+      expect(find.textContaining('约 12.3 万字'), findsOneWidget);
+      expect(find.textContaining('3 章'), findsWidgets);
+      expect(find.textContaining('42%'), findsWidgets);
+      expect(find.textContaining('1 条'), findsWidgets); // 划线 + 笔记
+      expect(find.textContaining('书签 0 个'), findsOneWidget);
       expect(find.text('继续阅读'), findsOneWidget);
       expect(tester.takeException(), isNull);
 
@@ -447,7 +447,7 @@ void main() {
       );
       await controller.reload();
       await pumpDetail(tester, size: const Size(320, 640), textScale: 2);
-      expect(find.byTooltip('返回书架'), findsOneWidget);
+      expect(find.byTooltip('返回'), findsOneWidget);
       expect(tester.takeException(), isNull);
     });
 

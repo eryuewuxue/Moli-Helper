@@ -5,19 +5,20 @@ import 'package:flutter/services.dart';
 import 'package:webview_flutter/webview_flutter.dart';
 
 import '../../core/app_theme.dart';
+import '../../widgets/edge_blur_band.dart';
 import '../../widgets/floating_button.dart';
-import '../../widgets/moli_floating_page.dart';
 import '../../widgets/moli_snackbar.dart';
 import 'browser_url.dart';
 
-/// 内置浏览器：微软 Edge 形态——必应搜索首页落地，地址栏是顶部
-/// 悬浮胶囊（输入网址直达、输入词走必应搜索），前进/后退/主页
-/// 在底部悬浮胶囊，加载进度是地址栏下的一条细线。
+/// 内置浏览器：微软 Edge 形态——必应搜索首页落地，地址栏输入网址
+/// 直达、输入词走必应搜索；加载进度是顶部块底边的一条细线。
 ///
-/// 悬浮形态与软件一致：复用 [MoliFloatingScaffold] 的标题位
-/// （此处放地址胶囊）、圆形按钮与上下模糊带；网页本体在悬浮层
-/// 之间留白，不被地址栏和底栏压住。系统返回先退网页历史，
-/// 退无可退才离开本页；左上圆形返回键始终直接离开本页。
+/// 全部操作收进顶部一个悬浮块（[BrowserTopBar]）：第一行离开本页 /
+/// 地址 / 刷新，第二行网页后退 / 前进 / 必应主页 / 页标题 / 复制
+/// 链接，不再有顶部多块与底部胶囊。上下边缘模糊带与「我的」页同高
+/// （top insets.top+150 / bottom insets.bottom+110），网页本体在
+/// 悬浮块与底模糊带之间留白，不被压住。系统返回先退网页历史，
+/// 退无可退才离开本页；块内左上返回键始终直接离开本页。
 class BrowserScreen extends StatefulWidget {
   const BrowserScreen({super.key, this.initialUrl});
 
@@ -178,8 +179,9 @@ class _BrowserScreenState extends State<BrowserScreen> {
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
     final semantic = MoliSemanticColors.of(context);
-    final isSecure = _currentUrl.startsWith('https://');
-    final loading = _progress > 0 && _progress < 100;
+    final insets = MediaQuery.paddingOf(context);
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    final keyboardOpen = MediaQuery.viewInsetsOf(context).bottom > 0;
 
     return PopScope(
       // 系统返回先退网页历史；无历史时才放行离开本页。
@@ -187,151 +189,131 @@ class _BrowserScreenState extends State<BrowserScreen> {
       onPopInvokedWithResult: (didPop, _) {
         if (!didPop && _canGoBack) unawaited(_controller.goBack());
       },
-      child: MoliFloatingScaffold(
-        title: '内置浏览器',
-        // 左上返回键始终离开本页（网页后退在底部胶囊），故绕开
-        // PopScope 的历史拦截直接 pop。
-        onBack: () => Navigator.of(context).pop(),
-        center: MoliFloatingCapsule(
-          padding: const EdgeInsets.only(left: 14, right: 6),
-          child: Row(
-            children: [
-              Icon(
-                _addressFocus.hasFocus
-                    ? Icons.search_rounded
-                    : isSecure
-                    ? Icons.lock_outline_rounded
-                    : Icons.language_outlined,
-                size: 17,
-                color: semantic.secondary,
-              ),
-              const SizedBox(width: 8),
-              Expanded(
-                child: TextField(
-                  controller: _addressController,
-                  focusNode: _addressFocus,
-                  keyboardType: TextInputType.url,
-                  textInputAction: TextInputAction.go,
-                  autocorrect: false,
-                  enableSuggestions: false,
-                  maxLines: 1,
-                  style: MoliType.sans(fontSize: 14, color: scheme.onSurface),
-                  decoration: InputDecoration(
-                    isDense: true,
-                    border: InputBorder.none,
-                    hintText: '搜索或输入网址',
-                    hintStyle: MoliType.sans(
-                      fontSize: 14,
-                      color: semantic.secondary,
-                    ),
-                    contentPadding: const EdgeInsets.symmetric(vertical: 12),
-                  ),
-                  onSubmitted: _submitAddress,
-                ),
-              ),
-              if (_addressFocus.hasFocus && _addressController.text.isNotEmpty)
-                IconButton(
-                  tooltip: '清除',
-                  visualDensity: VisualDensity.compact,
-                  icon: Icon(
-                    Icons.close_rounded,
-                    size: 18,
-                    color: semantic.secondary,
-                  ),
-                  onPressed: () => setState(_addressController.clear),
-                ),
-            ],
-          ),
-        ),
-        trailing: [
-          MoliFloatingButton(
-            icon: Icons.refresh_rounded,
-            tooltip: '刷新',
-            onPressed: () => unawaited(_controller.reload()),
-          ),
-        ],
-        bottomBar: _BrowserBottomBar(
-          canGoBack: _canGoBack,
-          canGoForward: _canGoForward,
-          title: _pageTitle,
-          onBack: () => unawaited(_controller.goBack()),
-          onForward: () => unawaited(_controller.goForward()),
-          onHome: () => _submitAddress(MoliBrowserUrl.home),
-          onCopyLink: () => unawaited(_copyLink()),
-        ),
-        body: Column(
+      child: Scaffold(
+        backgroundColor: scheme.surface,
+        body: Stack(
           children: [
-            SizedBox(height: MoliFloatingScaffold.topPadding(context)),
-            // 加载进度细线：贴在地址胶囊下方，加载完淡出。
-            AnimatedOpacity(
-              opacity: loading ? 1 : 0,
-              duration: const Duration(milliseconds: 200),
-              child: LinearProgressIndicator(
-                value: loading ? _progress / 100 : 1,
-                minHeight: 2.5,
-                color: semantic.accent,
-                backgroundColor: semantic.accentSoft,
-              ),
-            ),
-            Expanded(
-              child: Stack(
+            Positioned.fill(
+              child: Column(
                 children: [
-                  Positioned.fill(
-                    child: WebViewWidget(controller: _controller),
-                  ),
-                  if (_loadError != null)
-                    Positioned.fill(
-                      child: ColoredBox(
-                        color: scheme.surface,
-                        child: Center(
-                          child: Padding(
-                            padding: const EdgeInsets.all(MoliSpace.xl),
-                            child: Column(
-                              mainAxisSize: MainAxisSize.min,
-                              children: [
-                                Icon(
-                                  Icons.cloud_off_outlined,
-                                  size: 40,
-                                  color: semantic.secondary,
-                                ),
-                                const SizedBox(height: MoliSpace.md),
-                                Text(
-                                  '页面加载失败',
-                                  style: MoliType.serif(
-                                    fontSize: 17,
-                                    fontWeight: FontWeight.w700,
-                                    color: scheme.onSurface,
+                  // 网页顶部让开单个悬浮块（块高固定，见
+                  // BrowserTopBar.height）：状态栏 + 块顶距 8 +
+                  // 块高 + 间距 10。
+                  SizedBox(height: insets.top + 8 + BrowserTopBar.height + 10),
+                  Expanded(
+                    child: Stack(
+                      children: [
+                        Positioned.fill(
+                          child: WebViewWidget(controller: _controller),
+                        ),
+                        if (_loadError != null)
+                          Positioned.fill(
+                            child: ColoredBox(
+                              color: scheme.surface,
+                              child: Center(
+                                child: Padding(
+                                  padding: const EdgeInsets.all(MoliSpace.xl),
+                                  child: Column(
+                                    mainAxisSize: MainAxisSize.min,
+                                    children: [
+                                      Icon(
+                                        Icons.cloud_off_outlined,
+                                        size: 40,
+                                        color: semantic.secondary,
+                                      ),
+                                      const SizedBox(height: MoliSpace.md),
+                                      Text(
+                                        '页面加载失败',
+                                        style: MoliType.serif(
+                                          fontSize: 17,
+                                          fontWeight: FontWeight.w700,
+                                          color: scheme.onSurface,
+                                        ),
+                                      ),
+                                      const SizedBox(height: MoliSpace.sm),
+                                      Text(
+                                        _loadError!,
+                                        textAlign: TextAlign.center,
+                                        style: MoliType.sans(
+                                          fontSize: 12.5,
+                                          height: 1.5,
+                                          color: semantic.secondary,
+                                        ),
+                                      ),
+                                      const SizedBox(height: MoliSpace.lg),
+                                      MoliFloatingButton(
+                                        icon: Icons.refresh_rounded,
+                                        tooltip: '重试',
+                                        label: '重试',
+                                        onPressed: () =>
+                                            unawaited(_controller.reload()),
+                                      ),
+                                    ],
                                   ),
                                 ),
-                                const SizedBox(height: MoliSpace.sm),
-                                Text(
-                                  _loadError!,
-                                  textAlign: TextAlign.center,
-                                  style: MoliType.sans(
-                                    fontSize: 12.5,
-                                    height: 1.5,
-                                    color: semantic.secondary,
-                                  ),
-                                ),
-                                const SizedBox(height: MoliSpace.lg),
-                                MoliFloatingButton(
-                                  icon: Icons.refresh_rounded,
-                                  tooltip: '重试',
-                                  label: '重试',
-                                  onPressed: () =>
-                                      unawaited(_controller.reload()),
-                                ),
-                              ],
+                              ),
                             ),
                           ),
-                        ),
-                      ),
+                      ],
                     ),
+                  ),
+                  // 底部留白沿用原底部胶囊占位：网页末行不被底
+                  // 模糊带糊住（模糊带高 insets.bottom+110）。
+                  SizedBox(height: insets.bottom + 96),
                 ],
               ),
             ),
-            SizedBox(
-              height: MoliFloatingScaffold.bottomPadding(context, hasBar: true),
+            Positioned(
+              top: 0,
+              left: 0,
+              right: 0,
+              height: insets.top + 150,
+              child: IgnorePointer(
+                child: EdgeBlurBand(
+                  fromTop: true,
+                  tint: scheme.surface,
+                  isDark: isDark,
+                ),
+              ),
+            ),
+            // 键盘弹起时隐藏底模糊带，避免糊住键盘上方内容。
+            if (!keyboardOpen)
+              Positioned(
+                left: 0,
+                right: 0,
+                bottom: 0,
+                height: insets.bottom + 110,
+                child: IgnorePointer(
+                  child: EdgeBlurBand(
+                    fromTop: false,
+                    tint: scheme.surface,
+                    isDark: isDark,
+                  ),
+                ),
+              ),
+            Positioned(
+              top: insets.top + 8,
+              left: 14,
+              right: 14,
+              child: BrowserTopBar(
+                addressController: _addressController,
+                addressFocus: _addressFocus,
+                isSecure: _currentUrl.startsWith('https://'),
+                progress: _progress,
+                canGoBack: _canGoBack,
+                canGoForward: _canGoForward,
+                title: _pageTitle,
+                // 左上返回键始终离开本页（网页后退在块内第二行），
+                // 故绕开 PopScope 的历史拦截直接 pop。
+                onExit: () => Navigator.of(context).pop(),
+                onRefresh: () => unawaited(_controller.reload()),
+                onWebBack: () => unawaited(_controller.goBack()),
+                onWebForward: () => unawaited(_controller.goForward()),
+                onHome: () => _submitAddress(MoliBrowserUrl.home),
+                onCopyLink: () => unawaited(_copyLink()),
+                onSubmitAddress: _submitAddress,
+                onClearAddress: () => setState(_addressController.clear),
+              ),
             ),
           ],
         ),
@@ -340,93 +322,237 @@ class _BrowserScreenState extends State<BrowserScreen> {
   }
 }
 
-/// 底部悬浮胶囊：后退 / 前进 / 必应主页 / 复制链接，中间是当前
-/// 页标题（无标题时留空）。与软件其它底部胶囊同一材质。
-class _BrowserBottomBar extends StatelessWidget {
-  const _BrowserBottomBar({
+/// 浏览器顶部单个悬浮块：全部操作都在这一块内，块内按钮不再各自
+/// 悬浮（无独立阴影/描边），材质与软件悬浮元素一致——card 面、
+/// hairline 描边、冷蓝浮影、大圆角。
+///
+/// 第一行：离开本页 / 地址（锁或搜索图标 + 输入框，编辑中带清除）/
+/// 刷新；细分隔线下第二行：网页后退 / 前进 / 必应主页 / 当前页
+/// 标题 / 复制链接。加载进度贴块底边，加载完淡出。
+class BrowserTopBar extends StatelessWidget {
+  const BrowserTopBar({
+    super.key,
+    required this.addressController,
+    required this.addressFocus,
+    required this.isSecure,
+    required this.progress,
     required this.canGoBack,
     required this.canGoForward,
     required this.title,
-    required this.onBack,
-    required this.onForward,
+    required this.onExit,
+    required this.onRefresh,
+    required this.onWebBack,
+    required this.onWebForward,
     required this.onHome,
     required this.onCopyLink,
+    required this.onSubmitAddress,
+    required this.onClearAddress,
   });
 
+  /// 块高：两行各 48 + 分隔线 0.8。网页顶部留白按此计算。
+  static const height = 96.8;
+
+  final TextEditingController addressController;
+  final FocusNode addressFocus;
+  final bool isSecure;
+
+  /// 加载进度 0–100；0 与 100 时进度细线隐藏。
+  final int progress;
   final bool canGoBack;
   final bool canGoForward;
+
+  /// 当前页标题，无标题时第二行中部留空。
   final String? title;
-  final VoidCallback onBack;
-  final VoidCallback onForward;
+
+  /// 离开浏览器页（区别于网页后退 [onWebBack]）。
+  final VoidCallback onExit;
+  final VoidCallback onRefresh;
+  final VoidCallback onWebBack;
+  final VoidCallback onWebForward;
   final VoidCallback onHome;
   final VoidCallback onCopyLink;
+  final ValueChanged<String> onSubmitAddress;
+  final VoidCallback onClearAddress;
 
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
     final semantic = MoliSemanticColors.of(context);
+    final editing = addressFocus.hasFocus;
+    final loading = progress > 0 && progress < 100;
 
     Widget button({
       required IconData icon,
       required String tooltip,
       required VoidCallback? onPressed,
+      double iconSize = 22,
     }) {
       return IconButton(
         tooltip: tooltip,
         onPressed: onPressed,
-        icon: Icon(icon, size: 22),
+        icon: Icon(icon, size: iconSize),
         color: scheme.onSurface,
         disabledColor: semantic.secondary.withValues(alpha: 0.4),
         constraints: const BoxConstraints(minWidth: 48, minHeight: 48),
+        padding: EdgeInsets.zero,
       );
     }
 
     return DecoratedBox(
+      key: const ValueKey('browser-top-bar'),
       decoration: BoxDecoration(
-        borderRadius: MoliRadius.pillBorder,
+        borderRadius: MoliRadius.largeBorder,
         boxShadow: MoliShadow.floating(Theme.of(context).brightness),
       ),
       child: DecoratedBox(
         decoration: BoxDecoration(
           color: semantic.card,
-          borderRadius: MoliRadius.pillBorder,
+          borderRadius: MoliRadius.largeBorder,
           border: Border.all(color: semantic.hairline, width: 0.8),
         ),
-        child: Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 6),
-          child: Row(
+        child: ClipRRect(
+          borderRadius: MoliRadius.largeBorder,
+          child: Stack(
             children: [
-              button(
-                icon: Icons.arrow_back_ios_new_rounded,
-                tooltip: '后退',
-                onPressed: canGoBack ? onBack : null,
+              Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  SizedBox(
+                    height: 48,
+                    child: Row(
+                      children: [
+                        button(
+                          icon: Icons.arrow_back_rounded,
+                          tooltip: '返回',
+                          onPressed: onExit,
+                        ),
+                        Icon(
+                          editing
+                              ? Icons.search_rounded
+                              : isSecure
+                              ? Icons.lock_outline_rounded
+                              : Icons.language_outlined,
+                          size: 17,
+                          color: semantic.secondary,
+                        ),
+                        const SizedBox(width: 8),
+                        Expanded(
+                          child: TextField(
+                            controller: addressController,
+                            focusNode: addressFocus,
+                            keyboardType: TextInputType.url,
+                            textInputAction: TextInputAction.go,
+                            autocorrect: false,
+                            enableSuggestions: false,
+                            maxLines: 1,
+                            style: MoliType.sans(
+                              fontSize: 14,
+                              color: scheme.onSurface,
+                            ),
+                            decoration: InputDecoration(
+                              isDense: true,
+                              // 主题的 enabled/focused 描边会盖过
+                              // border:none，在块内再套一个框；
+                              // 全部关掉，地址只是一行字。
+                              filled: false,
+                              border: InputBorder.none,
+                              enabledBorder: InputBorder.none,
+                              focusedBorder: InputBorder.none,
+                              disabledBorder: InputBorder.none,
+                              hintText: '搜索或输入网址',
+                              hintStyle: MoliType.sans(
+                                fontSize: 14,
+                                color: semantic.secondary,
+                              ),
+                              contentPadding: const EdgeInsets.symmetric(
+                                vertical: 12,
+                              ),
+                            ),
+                            onSubmitted: onSubmitAddress,
+                          ),
+                        ),
+                        if (editing && addressController.text.isNotEmpty)
+                          button(
+                            icon: Icons.close_rounded,
+                            tooltip: '清除',
+                            iconSize: 18,
+                            onPressed: onClearAddress,
+                          ),
+                        button(
+                          icon: Icons.refresh_rounded,
+                          tooltip: '刷新',
+                          iconSize: 21,
+                          onPressed: onRefresh,
+                        ),
+                      ],
+                    ),
+                  ),
+                  Divider(
+                    height: 0.8,
+                    thickness: 0.8,
+                    indent: 14,
+                    endIndent: 14,
+                    color: semantic.hairline,
+                  ),
+                  SizedBox(
+                    height: 48,
+                    child: Row(
+                      children: [
+                        button(
+                          icon: Icons.arrow_back_ios_new_rounded,
+                          tooltip: '后退',
+                          iconSize: 20,
+                          onPressed: canGoBack ? onWebBack : null,
+                        ),
+                        button(
+                          icon: Icons.arrow_forward_ios_rounded,
+                          tooltip: '前进',
+                          iconSize: 20,
+                          onPressed: canGoForward ? onWebForward : null,
+                        ),
+                        button(
+                          icon: Icons.home_outlined,
+                          tooltip: '必应主页',
+                          onPressed: onHome,
+                        ),
+                        Expanded(
+                          child: Text(
+                            title ?? '',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            textAlign: TextAlign.center,
+                            style: MoliType.sans(
+                              fontSize: 12.5,
+                              color: semantic.secondary,
+                            ),
+                          ),
+                        ),
+                        button(
+                          icon: Icons.link_rounded,
+                          tooltip: '复制链接',
+                          iconSize: 21,
+                          onPressed: onCopyLink,
+                        ),
+                      ],
+                    ),
+                  ),
+                ],
               ),
-              button(
-                icon: Icons.arrow_forward_ios_rounded,
-                tooltip: '前进',
-                onPressed: canGoForward ? onForward : null,
-              ),
-              button(
-                icon: Icons.home_outlined,
-                tooltip: '必应主页',
-                onPressed: onHome,
-              ),
-              Expanded(
-                child: Text(
-                  title ?? '',
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  textAlign: TextAlign.center,
-                  style: MoliType.sans(
-                    fontSize: 12.5,
-                    color: semantic.secondary,
+              // 加载进度细线：贴块底边（圆角裁切内），加载完淡出。
+              Positioned(
+                left: 0,
+                right: 0,
+                bottom: 0,
+                child: AnimatedOpacity(
+                  opacity: loading ? 1 : 0,
+                  duration: const Duration(milliseconds: 200),
+                  child: LinearProgressIndicator(
+                    value: loading ? progress / 100 : 1,
+                    minHeight: 2.5,
+                    color: semantic.accent,
+                    backgroundColor: semantic.accentSoft,
                   ),
                 ),
-              ),
-              button(
-                icon: Icons.link_rounded,
-                tooltip: '复制链接',
-                onPressed: onCopyLink,
               ),
             ],
           ),

@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'dart:io';
 import 'dart:math' as math;
 import 'dart:ui' as ui;
 
@@ -11,6 +12,55 @@ import '../core/app_theme.dart';
 import 'book_cover.dart';
 import 'moli_sheet.dart';
 import 'moli_snackbar.dart';
+
+/// Native SAF bridge (MainActivity), shared with backup export.
+/// `file_selector`'s Android implementation does not override
+/// `getSaveLocation`, so it throws `UnimplementedError` on every
+/// Android device; Android saves go through ACTION_CREATE_DOCUMENT
+/// instead, other platforms keep [getSaveLocation].
+@visibleForTesting
+const exportSaveChannel = MethodChannel('com.moli.reader/native_files');
+
+/// Picks a save location natively and streams [bytes] into it via
+/// a temp file (native side copies in chunks). Returns false when
+/// the user cancels; on copy failure the empty document the system
+/// created at pick time is removed before rethrowing.
+@visibleForTesting
+Future<bool> saveBytesViaNativeSavePicker({
+  required Uint8List bytes,
+  required String fileName,
+  required String mimeType,
+  MethodChannel channel = exportSaveChannel,
+}) async {
+  final uri = await channel.invokeMethod<String>('createDocument', {
+    'suggestedName': fileName,
+    'mimeType': mimeType,
+  });
+  if (uri == null) return false;
+  final temp = File(
+    '${Directory.systemTemp.path}/moli_export_'
+    '${DateTime.now().microsecondsSinceEpoch}.tmp',
+  );
+  try {
+    await temp.writeAsBytes(bytes, flush: true);
+    await channel.invokeMethod<void>('copyFileToUri', {
+      'sourcePath': temp.path,
+      'uri': uri,
+    });
+    return true;
+  } catch (_) {
+    try {
+      await channel.invokeMethod<void>('deleteDocument', {'uri': uri});
+    } catch (_) {
+      // Cleanup only; the original error is what propagates.
+    }
+    rethrow;
+  } finally {
+    try {
+      if (await temp.exists()) await temp.delete();
+    } catch (_) {}
+  }
+}
 
 /// Saves [text] as a file through the platform save dialog (Android
 /// SAF / desktop save panel). Where no save dialog exists (iOS in this
@@ -29,13 +79,18 @@ Future<String?> saveTextFile(
   String mimeType = 'text/plain',
 }) async {
   try {
+    final bytes = Uint8List.fromList(utf8.encode(text));
+    if (Platform.isAndroid) {
+      final saved = await saveBytesViaNativeSavePicker(
+        bytes: bytes,
+        fileName: fileName,
+        mimeType: mimeType,
+      );
+      return saved ? '已保存 $fileName' : null; // null = user cancelled
+    }
     final location = await getSaveLocation(suggestedName: fileName);
     if (location == null) return null; // user cancelled
-    final file = XFile.fromData(
-      Uint8List.fromList(utf8.encode(text)),
-      mimeType: mimeType,
-      name: fileName,
-    );
+    final file = XFile.fromData(bytes, mimeType: mimeType, name: fileName);
     await file.saveTo(location.path);
     return '已保存到 ${location.path}';
   } catch (_) {
@@ -384,7 +439,18 @@ class _SharePreviewSheetState extends State<_SharePreviewSheet> {
         case 'failed':
           showMoliSnackBar(context, '存图失败，可点「复制」分享文本');
         default:
-          // No gallery channel (non-Android): save dialog fallback.
+          // No gallery channel: save dialog fallback. Android goes
+          // through the native SAF picker (file_selector cannot
+          // save there); elsewhere the platform save dialog.
+          if (Platform.isAndroid) {
+            final saved = await saveBytesViaNativeSavePicker(
+              bytes: bytes,
+              fileName: '茉莉-分享卡.png',
+              mimeType: 'image/png',
+            );
+            if (saved && mounted) showMoliSnackBar(context, '分享卡图片已保存');
+            return;
+          }
           final location = await getSaveLocation(suggestedName: '茉莉-分享卡.png');
           if (location == null) return; // user cancelled
           await XFile.fromData(

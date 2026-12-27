@@ -395,23 +395,23 @@ void main() {
       await seedDetail();
       await pumpDetail(tester);
       await tester.pumpAndSettle();
-      expect(find.text('书籍详情'), findsOneWidget);
-      expect(tester.getCenter(find.text('书籍详情')).dx, closeTo(195, 0.6));
-      expect(find.text('本地藏书 · TXT'), findsOneWidget);
+      expect(find.text('详情'), findsOneWidget);
+      expect(tester.getCenter(find.text('详情')).dx, closeTo(195, 0.6));
+      expect(find.textContaining('本地藏书 · TXT'), findsOneWidget);
       expect(find.text('茉莉与旧书页'), findsWidgets);
       expect(find.text('沈知白'), findsWidgets);
       expect(find.text('阅读进度'), findsOneWidget);
-      expect(find.text('42%'), findsOneWidget);
+      expect(find.textContaining('42%'), findsWidgets);
       expect(find.text('书籍档案'), findsOneWidget);
       expect(find.text('查看书签'), findsOneWidget);
       expect(find.text('编辑书籍'), findsOneWidget);
-      expect(find.text('约 12.3 万字'), findsOneWidget);
-      expect(find.text('2 章'), findsOneWidget);
-      expect(find.text('1 个'), findsOneWidget);
+      expect(find.textContaining('约 12.3 万字'), findsOneWidget);
+      expect(find.textContaining('2 章'), findsWidgets);
+      expect(find.textContaining('书签 1 个'), findsOneWidget);
       expect(find.text('目录'), findsOneWidget);
       expect(find.text('继续阅读'), findsOneWidget);
       expect(find.byType(Card), findsNothing);
-      expect(find.byTooltip('返回书架'), findsOneWidget);
+      expect(find.byTooltip('返回'), findsOneWidget);
       expect(find.byTooltip('书籍功能'), findsOneWidget);
       expect(tester.takeException(), isNull);
     });
@@ -454,9 +454,14 @@ void main() {
       await seedDetail();
       await pumpDetail(tester, size: const Size(320, 640), textScale: 2);
       expect(tester.takeException(), isNull);
-      expect(find.text('书籍详情'), findsOneWidget);
+      expect(find.text('详情'), findsOneWidget);
       final link = find.byKey(const ValueKey('detail-bookmarks-link'));
-      await tester.ensureVisible(link);
+      // ensureVisible 默认把入口滚到视口顶端、悬浮标题之下；
+      // 用 alignment 滚到中部再点（真实用户同样会多滚一点）。
+      await Scrollable.ensureVisible(
+        tester.element(link),
+        alignment: 0.3,
+      );
       await tester.pumpAndSettle();
       await tester.tap(link);
       await tester.pumpAndSettle();

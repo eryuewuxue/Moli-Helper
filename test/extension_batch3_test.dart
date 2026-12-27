@@ -230,8 +230,11 @@ void main() {
     // 扩展页：卡片终端图标 + 拖动手柄 + 右上多选。
     await tester.pumpWidget(wrap(const ExtensionDiscoverPage(), 'disc'));
     await tester.pump(const Duration(milliseconds: 400));
-    // 多选非常驻：右上无固定多选钮，长按卡片菜单进入。
-    expect(find.byKey(const ValueKey('extension-multi-select')), findsNothing);
+    // 多选入口右上常驻可见（batch6 恢复），长按菜单也可进入。
+    expect(
+      find.byKey(const ValueKey('extension-multi-select')),
+      findsOneWidget,
+    );
     expect(
       find.byKey(const ValueKey('extension-terminal-com.demo.a')),
       findsOneWidget,

@@ -65,6 +65,7 @@ class MainActivity : FlutterActivity() {
     private val channelName = "com.moli.reader/native_files"
     private val pickRequest = 41371
     private val importDirRequest = 41376
+    private val createDocumentRequest = 41379
     // Same prefs/key the old folder-access gate used, so a folder the
     // user already granted becomes the third-party import default.
     private val importDirPrefs = "moli_folder_access"
@@ -124,6 +125,9 @@ class MainActivity : FlutterActivity() {
         // result and writes the batch (once, however many files).
         private var pendingImportDirResult: MethodChannel.Result? = null
         private var pendingIncomingBatch: MutableList<IncomingSource>? = null
+        // Backup save picker (ACTION_CREATE_DOCUMENT): same
+        // process-static rationale as pendingResult above.
+        private var pendingCreateDocumentResult: MethodChannel.Result? = null
 
         private const val TAG = "MoliImport"
         private const val maxPickCount = 50
@@ -833,6 +837,96 @@ class MainActivity : FlutterActivity() {
                             }
                         }
                     }
+                    // Backup export save picker. file_selector's
+                    // Android implementation has no getSaveLocation,
+                    // so Dart asks us to run ACTION_CREATE_DOCUMENT
+                    // and later stream the finished ZIP into the
+                    // chosen document. Answers the content URI
+                    // string, or null when the user cancels.
+                    "createDocument" -> {
+                        if (pendingCreateDocumentResult != null) {
+                            result.error("busy", "保存位置选择器正在打开", null)
+                            return@setMethodCallHandler
+                        }
+                        val suggestedName =
+                            call.argument<String>("suggestedName")
+                                ?.takeIf { it.isNotBlank() } ?: "茉莉-完整备份.zip"
+                        val mimeType =
+                            call.argument<String>("mimeType")
+                                ?.takeIf { it.isNotBlank() }
+                                ?: "application/octet-stream"
+                        val intent = Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
+                            addCategory(Intent.CATEGORY_OPENABLE)
+                            type = mimeType
+                            putExtra(Intent.EXTRA_TITLE, suggestedName)
+                            addFlags(
+                                Intent.FLAG_GRANT_READ_URI_PERMISSION or
+                                    Intent.FLAG_GRANT_WRITE_URI_PERMISSION or
+                                    Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION
+                            )
+                        }
+                        pendingCreateDocumentResult = result
+                        try {
+                            startActivityForResult(intent, createDocumentRequest)
+                        } catch (error: Exception) {
+                            Log.w(TAG, "createDocument: picker launch failed", error)
+                            pendingCreateDocumentResult = null
+                            result.error(
+                                "create_document_unavailable",
+                                error.message ?: error.javaClass.simpleName,
+                                null
+                            )
+                        }
+                    }
+                    "copyFileToUri" -> {
+                        val sourcePath = call.argument<String>("sourcePath")
+                        val uri = call.argument<String>("uri")?.let { Uri.parse(it) }
+                        if (sourcePath.isNullOrBlank() || uri == null) {
+                            result.error(
+                                "copy_failed",
+                                "缺少源文件或保存位置",
+                                null
+                            )
+                        } else {
+                            io.execute {
+                                try {
+                                    copyFileToUri(File(sourcePath), uri)
+                                    runOnUiThread { result.success(true) }
+                                } catch (error: Exception) {
+                                    Log.w(TAG, "copyFileToUri failed", error)
+                                    runOnUiThread {
+                                        result.error(
+                                            "copy_failed",
+                                            error.message
+                                                ?: error.javaClass.simpleName,
+                                            null
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    // Removes the empty/partial document created at
+                    // pick time when the export then fails.
+                    "deleteDocument" -> {
+                        val uri = call.argument<String>("uri")?.let { Uri.parse(it) }
+                        if (uri == null) {
+                            result.success(false)
+                        } else {
+                            io.execute {
+                                val deleted = try {
+                                    DocumentsContract.deleteDocument(
+                                        contentResolver,
+                                        uri
+                                    )
+                                } catch (error: Exception) {
+                                    Log.w(TAG, "deleteDocument failed", error)
+                                    false
+                                }
+                                runOnUiThread { result.success(deleted) }
+                            }
+                        }
+                    }
                     else -> result.notImplemented()
                 }
             }
@@ -1036,6 +1130,7 @@ class MainActivity : FlutterActivity() {
         when (requestCode) {
             pickRequest -> onPickResult(resultCode, data)
             importDirRequest -> onImportDirResult(resultCode, data)
+            createDocumentRequest -> onCreateDocumentResult(resultCode, data)
             else -> super.onActivityResult(requestCode, resultCode, data)
         }
     }
@@ -1469,6 +1564,72 @@ class MainActivity : FlutterActivity() {
         // keeps its grant but stops answering, so probe the root.
         if (queryDocumentDisplayName(treeDocumentUri(uri)) == null) return null
         return uri
+    }
+
+    /**
+     * Backup save picker result: cancel answers null, success
+     * answers the created document's content URI. The document
+     * already exists (empty) at this point; Dart streams the ZIP
+     * into it via copyFileToUri, or deletes it if export fails.
+     */
+    private fun onCreateDocumentResult(resultCode: Int, data: Intent?) {
+        val result = pendingCreateDocumentResult
+        pendingCreateDocumentResult = null
+        if (resultCode != Activity.RESULT_OK) {
+            result?.success(null)
+            return
+        }
+        val uri = data?.data
+        if (uri == null) {
+            result?.error(
+                "create_document_no_uri",
+                "系统未返回保存位置",
+                null
+            )
+            return
+        }
+        // Keep the grant across an Activity recreation during the
+        // (possibly long) compression; not every provider offers a
+        // persistable grant, and the transient one still covers
+        // this session, so refusal is not fatal.
+        try {
+            contentResolver.takePersistableUriPermission(
+                uri,
+                Intent.FLAG_GRANT_READ_URI_PERMISSION or
+                    Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+            )
+        } catch (error: Exception) {
+            Log.w(TAG, "createDocument persistable grant refused", error)
+        }
+        result?.success(uri.toString())
+    }
+
+    /** Streams [source] into [uri] in chunks; throws on short copy. */
+    private fun copyFileToUri(source: File, uri: Uri) {
+        if (!source.isFile) {
+            throw IllegalStateException("备份临时文件不存在")
+        }
+        val expected = source.length()
+        val output = contentResolver.openOutputStream(uri, "wt")
+            ?: throw IllegalStateException("无法打开保存位置写入")
+        var copied = 0L
+        source.inputStream().use { input ->
+            output.use { out ->
+                val buffer = ByteArray(256 * 1024)
+                while (true) {
+                    val read = input.read(buffer)
+                    if (read < 0) break
+                    out.write(buffer, 0, read)
+                    copied += read
+                }
+                out.flush()
+            }
+        }
+        if (copied != expected) {
+            throw IllegalStateException(
+                "写入不完整（$copied/$expected 字节）"
+            )
+        }
     }
 
     /**

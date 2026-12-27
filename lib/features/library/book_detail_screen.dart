@@ -12,7 +12,7 @@ import '../../data/library_repository.dart';
 import '../reader/contents_sheet.dart';
 import '../reader/reader_screen.dart';
 import '../../widgets/book_cover.dart';
-import '../../widgets/edge_blur_band.dart';
+import '../../widgets/moli_floating_page.dart';
 import '../../widgets/floating_button.dart';
 import '../../widgets/moli_action_row.dart';
 import '../../widgets/moli_dialog.dart';
@@ -108,25 +108,6 @@ class _BookDetailScreenState extends State<BookDetailScreen> {
   /// True while the 目录 chapter metas load, so a double tap (or a
   /// tap on 阅读 mid-load) cannot stack a sheet over the reader.
   bool _openingToc = false;
-
-  /// 滚动中关边缘模糊带 blur（只留 tint 渐变），与
-  /// MoliFloatingScaffold 同一门控，避免滚动逐帧 backdrop 重模糊。
-  final _scrolling = ValueNotifier<bool>(false);
-
-  @override
-  void dispose() {
-    _scrolling.dispose();
-    super.dispose();
-  }
-
-  bool _onScrollNotification(ScrollNotification n) {
-    if (n is ScrollUpdateNotification && n.metrics.axis == Axis.vertical) {
-      if (!_scrolling.value) _scrolling.value = true;
-    } else if (n is ScrollEndNotification) {
-      if (_scrolling.value) _scrolling.value = false;
-    }
-    return false;
-  }
 
   @override
   void initState() {
@@ -372,7 +353,6 @@ class _BookDetailScreenState extends State<BookDetailScreen> {
   Widget build(BuildContext context) {
     final controller = context.watch<LibraryController>();
     final scheme = Theme.of(context).colorScheme;
-    final semantic = MoliSemanticColors.of(context);
     final item = _itemOf(controller);
     if (item == null) {
       // Deleted elsewhere while open: leave quietly.
@@ -391,304 +371,325 @@ class _BookDetailScreenState extends State<BookDetailScreen> {
         : item.isUnread
         ? '还未开始'
         : '已读 $percent%';
+    final caption = item.isFinished
+        ? '已读至最后一页，随时可以重温。'
+        : item.isUnread
+        ? '尚未翻开。从第一页开始，慢慢读。'
+        : stats?.currentChapterTitle == null
+        ? '从上次停下的地方继续。'
+        : '读到 · ${stats!.currentChapterTitle}';
 
-    final insets = MediaQuery.paddingOf(context);
-    final isDark = Theme.of(context).brightness == Brightness.dark;
-    return Scaffold(
-      backgroundColor: scheme.surface,
-      body: Stack(
-        children: [
-          NotificationListener<ScrollNotification>(
-            onNotification: _onScrollNotification,
-            child: ListView(
-              padding: EdgeInsets.fromLTRB(
-                22,
-                insets.top + 70,
-                22,
-                // Clearance for the floating capsule row.
-                insets.bottom + 166,
-              ),
-              children: [
-                Center(
-                  child: ConstrainedBox(
-                    constraints: const BoxConstraints(maxWidth: 640),
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.stretch,
-                      children: [
-                        RepaintBoundary(
-                          child: _DetailHero(
-                            title: book.title,
-                            author: book.author,
-                            overline: book.format == 'extension'
-                                ? '扩展书籍'
-                                : '本地藏书 · ${book.format.toUpperCase()}',
-                            coverSeed: book.id,
-                            coverBytes: controller.coverFor(item),
-                          ),
-                        ),
-                        const SizedBox(height: 26),
-                        Divider(
-                          height: 1,
-                          thickness: 0.8,
-                          color: semantic.hairline,
-                        ),
-                        const SizedBox(height: 18),
-                        RepaintBoundary(
-                          child: Column(
-                            crossAxisAlignment: CrossAxisAlignment.stretch,
-                            children: [
-                              _ReadingProgress(
-                                item: item,
-                                status: status,
-                                chapterTitle: stats?.currentChapterTitle,
-                              ),
-                              const SizedBox(height: 22),
-                              _StatsStrip(
-                                tiles: [
-                                  ('字数', formatWordCount(book.totalWords)),
-                                  (
-                                    '章节',
-                                    stats != null
-                                        ? '${stats.chapterCount} 章'
-                                        : '…',
-                                  ),
-                                  ('进度', item.isUnread ? '未读' : '$percent%'),
-                                  (
-                                    '划线',
-                                    stats == null
-                                        ? '…'
-                                        : '${stats.highlightCount} 条',
-                                  ),
-                                  (
-                                    '笔记',
-                                    stats == null
-                                        ? '…'
-                                        : '${stats.noteCount} 条',
-                                  ),
-                                  (
-                                    '书签',
-                                    stats == null
-                                        ? '…'
-                                        : '${stats.bookmarkCount} 个',
-                                  ),
-                                ],
-                              ),
-                            ],
-                          ),
-                        ),
-                        const SizedBox(height: 18),
-                        _DetailTextLink(
-                          key: const ValueKey('detail-bookmarks-link'),
-                          icon: Icons.bookmark_border_rounded,
-                          label: '查看书签',
-                          onTap: _busy
-                              ? null
-                              : () => _openToc(item, initialTab: 1),
-                        ),
-                        Divider(
-                          height: 1,
-                          thickness: 0.8,
-                          color: semantic.hairline,
-                        ),
-                        _DetailTextLink(
-                          key: const ValueKey('detail-edit-link'),
-                          icon: Icons.edit_outlined,
-                          label: '编辑书籍',
-                          onTap: _busy ? null : _edit,
-                        ),
-                        const SizedBox(height: 20),
-                        Divider(
-                          height: 1,
-                          thickness: 0.8,
-                          color: semantic.hairline,
-                        ),
-                        const SizedBox(height: 18),
-                        _DetailColophon(book: book),
-                      ],
-                    ),
-                  ),
-                ),
-              ],
-            ),
-          ),
-          // 上下边缘模糊带（与「我的」页/MoliFloatingScaffold 同高：
-          // top insets.top+150 / bottom insets.bottom+110），内容从
-          // 悬浮标题与底胶囊下滚过时渐隐；滚动中关 blur 只留 tint。
-          Positioned(
-            top: 0,
-            left: 0,
-            right: 0,
-            height: insets.top + 150,
-            child: IgnorePointer(
-              child: ValueListenableBuilder<bool>(
-                valueListenable: _scrolling,
-                builder: (context, scrolling, _) => EdgeBlurBand(
-                  fromTop: true,
-                  tint: scheme.surface,
-                  isDark: isDark,
-                  blurEnabled: !scrolling,
-                ),
-              ),
-            ),
-          ),
-          Positioned(
-            left: 0,
-            right: 0,
-            bottom: 0,
-            height: insets.bottom + 110,
-            child: IgnorePointer(
-              child: ValueListenableBuilder<bool>(
-                valueListenable: _scrolling,
-                builder: (context, scrolling, _) => EdgeBlurBand(
-                  fromTop: false,
-                  tint: scheme.surface,
-                  isDark: isDark,
-                  blurEnabled: !scrolling,
-                ),
-              ),
-            ),
-          ),
-          // Floating capsules: 目录 + 阅读， the local book row.
-          Positioned(
-            left: 0,
-            right: 0,
-            bottom: 0,
-            child: SafeArea(
-              top: false,
-              child: Padding(
-                padding: const EdgeInsets.fromLTRB(16, 0, 16, 12),
-                child: Center(
-                  child: ConstrainedBox(
-                    constraints: const BoxConstraints(maxWidth: 640),
-                    child: Column(
-                      mainAxisSize: MainAxisSize.min,
-                      crossAxisAlignment: CrossAxisAlignment.end,
-                      children: [
-                        Semantics(
-                          button: true,
-                          label: '已在书架，点击移除',
-                          child: Material(
-                            color: scheme.primary,
-                            shape: const CircleBorder(),
-                            elevation: 6,
-                            shadowColor: scheme.shadow.withValues(alpha: 0.25),
-                            child: InkWell(
-                              key: const ValueKey('detail-shelf-circle'),
-                              customBorder: const CircleBorder(),
-                              onTap: _busy ? null : () => _delete(item),
-                              child: SizedBox(
-                                width: 52,
-                                height: 52,
-                                child: Icon(
-                                  Icons.bookmark_rounded,
-                                  size: 24,
-                                  color: scheme.onPrimary,
-                                ),
-                              ),
-                            ),
-                          ),
-                        ),
-                        const SizedBox(height: 10),
-                        Row(
-                          children: [
-                            _buildTocCapsule(item),
-                            const SizedBox(width: 12),
-                            Expanded(child: _buildReadCapsule(item)),
-                          ],
-                        ),
-                      ],
-                    ),
-                  ),
-                ),
-              ),
-            ),
-          ),
-          Positioned(
-            top: 0,
-            left: 0,
-            right: 0,
-            child: SafeArea(
-              bottom: false,
-              child: Padding(
-                padding: const EdgeInsets.fromLTRB(16, 8, 16, 0),
-                child: Row(
-                  children: [
-                    MoliFloatingButton(
-                      icon: Icons.arrow_back_rounded,
-                      tooltip: '返回书架',
-                      onPressed: () => Navigator.of(context).pop(),
-                    ),
-                    // 标题 hug 药丸居中：两侧 48 圆钮等宽，药丸在
-                    // 中间 Expanded 内居中，恒在屏幕中心轴上。
-                    Expanded(
-                      child: Center(
-                        child: MoliFloatingCapsule(
-                          hugWidth: true,
-                          alignment: Alignment.center,
-                          child: ExcludeSemantics(
-                            child: Text(
-                              '书籍详情',
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              textAlign: TextAlign.center,
-                              style: MoliType.serif(
-                                fontSize: 16,
-                                fontWeight: FontWeight.w700,
-                                color: scheme.onSurface,
-                              ),
-                            ),
-                          ),
-                        ),
-                      ),
-                    ),
-                    MoliFloatingButton(
-                      icon: Icons.more_horiz_rounded,
-                      tooltip: '书籍功能',
-                      onPressed: _busy ? null : () => _showActions(item),
-                    ),
-                  ],
-                ),
-              ),
-            ),
-          ),
-        ],
+    // 与扩展详情同一共享骨架（MoliBookDetailScaffold）：封面+书名+
+    // 元信息行、底栏目录/阅读+圆形书架键完全一致；本地特有的
+    // 阅读进度/统计/书签/编辑/档案以扩展页的分区形态注入。
+    return MoliBookDetailScaffold(
+      cover: BookCover(
+        title: book.title,
+        author: book.author,
+        seed: book.id,
+        imageBytes: controller.coverFor(item),
+        borderRadius: BorderRadius.circular(10),
       ),
-    );
-  }
-
-  Widget _buildTocCapsule(BookShelfItem item) {
-    return ConstrainedBox(
-      // Bounds the capsule so its label can ellipsise instead of
-      // overflowing on a narrow screen at large font scales.
-      constraints: const BoxConstraints(maxWidth: 180),
-      child: _DetailCapsuleButton(
-        key: const ValueKey('detail-toc-button'),
-        icon: Icons.list_rounded,
-        label: '目录',
-        onPressed: _busy ? null : () => _openToc(item),
-      ),
-    );
-  }
-
-  Widget _buildReadCapsule(BookShelfItem item) {
-    return _DetailCapsuleButton(
-      key: const ValueKey('detail-read-button'),
-      icon: Icons.chrome_reader_mode_outlined,
-      label: item.isUnread ? '开始阅读' : '继续阅读',
-      filled: true,
-      onPressed: _busy ? null : () => _readItem(item),
+      title: book.title,
+      metaLines: [
+        [
+          book.author,
+          book.format == 'extension'
+              ? '扩展书籍'
+              : '本地藏书 · ${book.format.toUpperCase()}',
+          formatWordCount(book.totalWords),
+        ].join(' · '),
+        [if (stats != null) '共 ${stats.chapterCount} 章', status].join(' · '),
+      ],
+      sourceLine: '来源：本地书架',
+      busy: _busy,
+      onShelf: true,
+      shelfKey: const ValueKey('detail-shelf-circle'),
+      onShelfTap: () => _delete(item),
+      tocKey: const ValueKey('detail-toc-button'),
+      onToc: () => _openToc(item),
+      readKey: const ValueKey('detail-read-button'),
+      readLabel: item.isUnread ? '开始阅读' : '继续阅读',
+      onRead: () => _readItem(item),
+      moreKey: const ValueKey('detail-more-button'),
+      moreTooltip: '书籍功能',
+      onMore: () => _showActions(item),
+      children: [
+        const SizedBox(height: 16),
+        Text(caption, style: const TextStyle(height: 1.6)),
+        const SizedBox(height: 20),
+        Wrap(
+          spacing: 8,
+          runSpacing: 8,
+          children: [
+            OutlinedButton.icon(
+              key: const ValueKey('detail-bookmarks-link'),
+              onPressed: _busy ? null : () => _openToc(item, initialTab: 1),
+              icon: const Icon(Icons.bookmark_border_rounded, size: 18),
+              label: const Text('查看书签'),
+            ),
+            OutlinedButton.icon(
+              key: const ValueKey('detail-edit-link'),
+              onPressed: _busy ? null : _edit,
+              icon: const Icon(Icons.edit_outlined, size: 18),
+              label: const Text('编辑书籍'),
+            ),
+          ],
+        ),
+        MoliBookDetailSection(
+          title: '阅读进度',
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              ClipRRect(
+                borderRadius: BorderRadius.circular(4),
+                child: LinearProgressIndicator(
+                  value: item.isUnread ? 0 : item.fraction,
+                  minHeight: 4,
+                  backgroundColor: scheme.outlineVariant.withValues(
+                    alpha: 0.55,
+                  ),
+                  valueColor: AlwaysStoppedAnimation(scheme.primary),
+                ),
+              ),
+              const SizedBox(height: 10),
+              Text(
+                [
+                  '进度 ${item.isUnread ? '未读' : '$percent%'}',
+                  '章节 ${stats != null ? '${stats.chapterCount} 章' : '…'}',
+                  '划线 ${stats != null ? '${stats.highlightCount} 条' : '…'}',
+                  '笔记 ${stats != null ? '${stats.noteCount} 条' : '…'}',
+                  '书签 ${stats != null ? '${stats.bookmarkCount} 个' : '…'}',
+                ].join(' · '),
+                style: const TextStyle(height: 1.6),
+              ),
+            ],
+          ),
+        ),
+        MoliBookDetailSection(
+          title: '书籍档案',
+          child: _DetailColophon(book: book),
+        ),
+      ],
     );
   }
 }
 
-/// One standalone floating capsule for the detail page's bottom
-/// row (1.0.16): solid fill, own [MoliShadow.floating] shadow,
-/// hairline border on the neutral 目录 capsule, primary fill on
-/// 阅读. The label is [Flexible] with ellipsis so a 320dp screen
-/// at large font scales shrinks text instead of overflowing;
-/// the touch target stays 52 tall (>= 48dp) either way.
-class _DetailCapsuleButton extends StatelessWidget {
-  const _DetailCapsuleButton({
+/// 共享书籍详情骨架：书架详情（[BookDetailScreen]）与扩展详情
+/// （ExtensionDetailPage）共用同一组件、同一形态——悬浮标题
+/// 「详情」+ 右上多功能圆钮、左封面（96×132）右书名/元信息行/
+/// 来源行、底栏圆形书架键 + 目录胶囊 + 主色阅读胶囊。两页只
+/// 注入各自数据、动作与正文分区，不再各画一套。
+class MoliBookDetailScaffold extends StatelessWidget {
+  const MoliBookDetailScaffold({
+    super.key,
+    required this.cover,
+    required this.title,
+    required this.metaLines,
+    this.sourceLine,
+    required this.children,
+    required this.busy,
+    required this.onShelf,
+    required this.shelfKey,
+    required this.onShelfTap,
+    required this.tocKey,
+    required this.onToc,
+    required this.readKey,
+    required this.readLabel,
+    required this.onRead,
+    required this.moreKey,
+    required this.onMore,
+    this.moreTooltip = '更多功能',
+  });
+
+  /// 封面（骨架统一裁成 96×132、圆角 10）。
+  final Widget cover;
+  final String title;
+
+  /// 书名下的元信息行（作者/类型/字数、最新章节/进度等）。
+  final List<String> metaLines;
+
+  /// 灰色来源行（如「来源：某扩展」「来源：本地书架」）。
+  final String? sourceLine;
+
+  /// 头部以下的正文分区（简介/按钮/分区/进度/档案等）。
+  final List<Widget> children;
+
+  final bool busy;
+
+  /// 圆形书架键状态：已在书架（主色实心）/ 未加入（描边）。
+  final bool onShelf;
+  final Key shelfKey;
+  final VoidCallback onShelfTap;
+
+  final Key tocKey;
+  final VoidCallback onToc;
+  final Key readKey;
+  final String readLabel;
+  final VoidCallback onRead;
+  final Key moreKey;
+  final VoidCallback onMore;
+  final String moreTooltip;
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    return MoliFloatingScaffold(
+      title: '详情',
+      trailing: [
+        MoliFloatingButton(
+          key: moreKey,
+          icon: Icons.more_horiz_rounded,
+          tooltip: moreTooltip,
+          onPressed: busy ? null : onMore,
+        ),
+      ],
+      // 底栏：圆形书架键（阅读胶囊上方右侧）+ 目录胶囊 + 阅读胶囊。
+      bottomBar: Opacity(
+        opacity: busy ? 0.55 : 1,
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.end,
+          children: [
+            Semantics(
+              button: true,
+              label: onShelf ? '已在书架，点击移除' : '加入书架',
+              child: Material(
+                color: onShelf ? scheme.primary : scheme.surface,
+                shape: CircleBorder(
+                  side: BorderSide(
+                    color: onShelf ? scheme.primary : scheme.outlineVariant,
+                  ),
+                ),
+                elevation: 6,
+                shadowColor: scheme.shadow.withValues(alpha: 0.25),
+                child: InkWell(
+                  key: shelfKey,
+                  customBorder: const CircleBorder(),
+                  onTap: busy ? null : onShelfTap,
+                  child: SizedBox(
+                    width: 52,
+                    height: 52,
+                    child: Icon(
+                      onShelf
+                          ? Icons.bookmark_rounded
+                          : Icons.bookmark_add_outlined,
+                      size: 24,
+                      color: onShelf ? scheme.onPrimary : scheme.onSurface,
+                    ),
+                  ),
+                ),
+              ),
+            ),
+            const SizedBox(height: 10),
+            Row(
+              children: [
+                // 目录胶囊限宽、阅读胶囊占余宽；标签 Flexible 省略，
+                // 320dp 大字号不溢出（MoliFloatingButton 内 Row
+                // 非 Flexible，大字号会撑爆底栏）。
+                ConstrainedBox(
+                  constraints: const BoxConstraints(maxWidth: 150),
+                  child: _DetailBottomCapsule(
+                    key: tocKey,
+                    icon: Icons.list_rounded,
+                    label: '目录',
+                    onPressed: busy ? null : onToc,
+                  ),
+                ),
+                const SizedBox(width: 12),
+                Expanded(
+                  child: _DetailBottomCapsule(
+                    key: readKey,
+                    icon: Icons.chrome_reader_mode_outlined,
+                    label: readLabel,
+                    filled: true,
+                    onPressed: busy ? null : onRead,
+                  ),
+                ),
+              ],
+            ),
+          ],
+        ),
+      ),
+      // SingleChildScrollView 全构建：详情正文量级小（目录已走
+      // 阅读器抽屉、无平铺章节），大字号下入口不因懒构建缺失。
+      body: SingleChildScrollView(
+        padding: EdgeInsets.fromLTRB(
+          16,
+          MoliFloatingScaffold.topPadding(context),
+          16,
+          MoliFloatingScaffold.bottomPadding(context, hasBar: true) + 30,
+        ),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            // 头部：常规尺寸左封面右书名/元信息（扩展详情原样）；
+            // 窄屏或大字号时上下堆叠，两页同此规则，避免元信息
+            // 被挤成多行。
+            LayoutBuilder(
+              builder: (context, constraints) {
+                final scale = MediaQuery.textScalerOf(context).scale(1);
+                final stacked = constraints.maxWidth < 330 || scale >= 1.4;
+                final coverBox = SizedBox(
+                  width: 96,
+                  height: 132,
+                  child: ClipRRect(
+                    borderRadius: BorderRadius.circular(10),
+                    child: cover,
+                  ),
+                );
+                final words = Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      title,
+                      style: MoliType.serif(
+                        fontSize: 21,
+                        fontWeight: FontWeight.w700,
+                      ),
+                    ),
+                    for (final line in metaLines)
+                      if (line.isNotEmpty) ...[
+                        const SizedBox(height: 6),
+                        Text(line),
+                      ],
+                    if (sourceLine != null) ...[
+                      const SizedBox(height: 6),
+                      Text(
+                        sourceLine!,
+                        style: TextStyle(color: scheme.outline),
+                      ),
+                    ],
+                  ],
+                );
+                if (stacked) {
+                  return Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [coverBox, const SizedBox(height: 16), words],
+                  );
+                }
+                return Row(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    coverBox,
+                    const SizedBox(width: 16),
+                    Expanded(child: words),
+                  ],
+                );
+              },
+            ),
+            ...children,
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+/// 底栏胶囊（目录/阅读）：与 MoliFloatingButton 同一悬浮外观
+/// （卡面/主色、发丝边、悬浮阴影、48 高），标签可省略收缩。
+class _DetailBottomCapsule extends StatelessWidget {
+  const _DetailBottomCapsule({
     super.key,
     required this.icon,
     required this.label,
@@ -720,50 +721,50 @@ class _DetailCapsuleButton extends StatelessWidget {
       button: true,
       enabled: enabled,
       label: label,
-      child: DecoratedBox(
-        decoration: BoxDecoration(
-          borderRadius: MoliRadius.pillBorder,
-          boxShadow: MoliShadow.floating(Theme.of(context).brightness),
-        ),
-        child: Material(
-          color: background,
-          shape: RoundedRectangleBorder(
+      child: Tooltip(
+        message: label,
+        child: DecoratedBox(
+          decoration: BoxDecoration(
             borderRadius: MoliRadius.pillBorder,
-            side: BorderSide(
-              color: filled ? background : semantic.hairline,
-              width: 0.8,
-            ),
+            boxShadow: MoliShadow.floating(Theme.of(context).brightness),
           ),
-          clipBehavior: Clip.antiAlias,
-          child: InkWell(
-            onTap: onPressed,
-            child: ConstrainedBox(
-              constraints: const BoxConstraints(
-                minWidth: MoliSpace.touchTarget,
-                minHeight: 52,
+          child: Material(
+            color: background,
+            shape: RoundedRectangleBorder(
+              borderRadius: MoliRadius.pillBorder,
+              side: BorderSide(
+                color: filled ? background : semantic.hairline,
+                width: 0.8,
               ),
-              child: Padding(
-                padding: const EdgeInsets.symmetric(horizontal: 16),
-                child: Row(
-                  mainAxisSize: MainAxisSize.min,
-                  mainAxisAlignment: MainAxisAlignment.center,
-                  children: [
-                    Icon(icon, size: 20, color: foreground),
-                    const SizedBox(width: 8),
-                    Flexible(
-                      child: Text(
-                        label,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: MoliType.sans(
-                          fontSize: 15,
-                          fontWeight: FontWeight.w600,
-                          color: foreground,
-                          height: 1.1,
+            ),
+            clipBehavior: Clip.antiAlias,
+            child: InkWell(
+              onTap: onPressed,
+              child: ConstrainedBox(
+                constraints: const BoxConstraints(minWidth: 48, minHeight: 48),
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 16),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    mainAxisAlignment: MainAxisAlignment.center,
+                    children: [
+                      Icon(icon, size: 21, color: foreground),
+                      const SizedBox(width: 7),
+                      Flexible(
+                        child: Text(
+                          label,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            fontSize: 13.5,
+                            fontWeight: FontWeight.w600,
+                            color: foreground,
+                            height: 1.1,
+                          ),
                         ),
                       ),
-                    ),
-                  ],
+                    ],
+                  ),
                 ),
               ),
             ),
@@ -774,402 +775,31 @@ class _DetailCapsuleButton extends StatelessWidget {
   }
 }
 
-/// Editorial masthead for the detail page (1.1.0): a large
-/// clothbound cover beside an overline / serif title / author
-/// stack. The cover sits above the words at narrow widths or
-/// large text scales (320dp @ 2x) so neither column is squeezed.
-class _DetailHero extends StatelessWidget {
-  const _DetailHero({
+/// 详情正文分区（两页共用）：serif 16 分区标题 + 内容，
+/// 与扩展详情的 sections 同一形态。
+class MoliBookDetailSection extends StatelessWidget {
+  const MoliBookDetailSection({
+    super.key,
     required this.title,
-    required this.author,
-    required this.overline,
-    required this.coverSeed,
-    required this.coverBytes,
+    required this.child,
   });
 
   final String title;
-  final String author;
-  final String overline;
-  final String coverSeed;
-  final Uint8List? coverBytes;
-
-  Widget _cover(BuildContext context, double width, double height) {
-    return DecoratedBox(
-      decoration: BoxDecoration(
-        borderRadius: BorderRadius.circular(10),
-        boxShadow: MoliShadow.floating(Theme.of(context).brightness),
-      ),
-      child: SizedBox(
-        width: width,
-        height: height,
-        child: BookCover(
-          title: title,
-          author: author,
-          seed: coverSeed,
-          imageBytes: coverBytes,
-          borderRadius: BorderRadius.circular(10),
-        ),
-      ),
-    );
-  }
-
-  Widget _words(BuildContext context, {required bool centered}) {
-    final scheme = Theme.of(context).colorScheme;
-    final semantic = MoliSemanticColors.of(context);
-    final align = centered ? TextAlign.center : TextAlign.start;
-    return Column(
-      mainAxisSize: MainAxisSize.min,
-      crossAxisAlignment: centered
-          ? CrossAxisAlignment.center
-          : CrossAxisAlignment.start,
-      children: [
-        Text(
-          overline,
-          textAlign: align,
-          maxLines: 1,
-          overflow: TextOverflow.ellipsis,
-          style: MoliType.sans(
-            fontSize: 10.5,
-            fontWeight: FontWeight.w600,
-            letterSpacing: 2,
-            height: 1.4,
-            color: semantic.accent,
-          ),
-        ),
-        const SizedBox(height: 12),
-        Semantics(
-          header: true,
-          child: Text(
-            title,
-            textAlign: align,
-            maxLines: 4,
-            overflow: TextOverflow.ellipsis,
-            style: MoliType.serif(
-              fontSize: 21,
-              fontWeight: FontWeight.w700,
-              height: 1.32,
-              color: scheme.onSurface,
-            ),
-          ),
-        ),
-        const SizedBox(height: 12),
-        Text(
-          author,
-          textAlign: align,
-          maxLines: 1,
-          overflow: TextOverflow.ellipsis,
-          style: MoliType.sans(
-            fontSize: 13.5,
-            height: 1.5,
-            letterSpacing: 0.3,
-            color: scheme.onSurfaceVariant,
-          ),
-        ),
-        const SizedBox(height: 16),
-        Container(
-          width: 28,
-          height: 2,
-          decoration: BoxDecoration(
-            color: semantic.accent,
-            borderRadius: BorderRadius.circular(1),
-          ),
-        ),
-      ],
-    );
-  }
+  final Widget child;
 
   @override
   Widget build(BuildContext context) {
-    return LayoutBuilder(
-      builder: (context, constraints) {
-        final scale = MediaQuery.textScalerOf(context).scale(1);
-        final stacked = constraints.maxWidth < 330 || scale >= 1.4;
-        if (stacked) {
-          return Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              Center(child: _cover(context, 96, 132)),
-              const SizedBox(height: 24),
-              _words(context, centered: true),
-            ],
-          );
-        }
-        return Row(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            _cover(context, 96, 132),
-            const SizedBox(width: 16),
-            Expanded(
-              child: Padding(
-                padding: const EdgeInsets.only(top: 2),
-                child: _words(context, centered: false),
-              ),
-            ),
-          ],
-        );
-      },
-    );
-  }
-}
-
-/// Reading-progress band: overline label, a serif status on the
-/// right, the same thin progress track as before, then one quiet
-/// line about where the reader stopped (1.1.0).
-class _ReadingProgress extends StatelessWidget {
-  const _ReadingProgress({
-    required this.item,
-    required this.status,
-    required this.chapterTitle,
-  });
-
-  final BookShelfItem item;
-  final String status;
-  final String? chapterTitle;
-
-  @override
-  Widget build(BuildContext context) {
-    final scheme = Theme.of(context).colorScheme;
-    final finished = item.isFinished;
-    final unread = item.isUnread;
-    final reading = item.isReading;
-    final fraction = item.fraction;
-    final caption = finished
-        ? '已读至最后一页，随时可以重温。'
-        : unread
-        ? '尚未翻开。从第一页开始，慢慢读。'
-        : chapterTitle == null
-        ? '从上次停下的地方继续。'
-        : '读到 · $chapterTitle';
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        Row(
-          crossAxisAlignment: CrossAxisAlignment.baseline,
-          textBaseline: TextBaseline.alphabetic,
-          children: [
-            Expanded(
-              child: Text(
-                '阅读进度',
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: MoliType.sans(
-                  fontSize: 11.5,
-                  fontWeight: FontWeight.w600,
-                  letterSpacing: 1.6,
-                  height: 1.3,
-                  color: scheme.onSurfaceVariant,
-                ),
-              ),
-            ),
-            const SizedBox(width: 12),
-            Text(
-              status,
-              style: MoliType.sans(
-                fontSize: 14,
-                fontWeight: FontWeight.w600,
-                color: reading ? scheme.primary : scheme.onSurfaceVariant,
-              ),
-            ),
-          ],
-        ),
-        const SizedBox(height: 12),
-        ClipRRect(
-          borderRadius: BorderRadius.circular(4),
-          child: LinearProgressIndicator(
-            value: unread ? 0 : fraction,
-            minHeight: 4,
-            backgroundColor: scheme.outlineVariant.withValues(alpha: 0.55),
-            valueColor: AlwaysStoppedAnimation(scheme.primary),
-          ),
-        ),
-        const SizedBox(height: 10),
+        const SizedBox(height: 24),
         Text(
-          caption,
-          maxLines: 2,
-          overflow: TextOverflow.ellipsis,
-          style: MoliType.serif(
-            fontSize: 13.5,
-            height: 1.6,
-            color: scheme.onSurfaceVariant,
-          ),
+          title,
+          style: MoliType.serif(fontSize: 16, fontWeight: FontWeight.w700),
         ),
+        const SizedBox(height: 8),
+        child,
       ],
-    );
-  }
-}
-
-/// Six numbers as an open editorial grid: hairlines instead of
-/// tiles, serif figures over small tracked labels. Still 3 columns
-/// on a phone and 2 at very large text scales (same count as the
-/// old card grid, no boxes).
-class _StatsStrip extends StatelessWidget {
-  const _StatsStrip({required this.tiles});
-
-  final List<(String, String)> tiles;
-
-  @override
-  Widget build(BuildContext context) {
-    final semantic = MoliSemanticColors.of(context);
-    final scale = MediaQuery.textScalerOf(context).scale(1);
-    final columns = scale > 1.6 ? 2 : 3;
-    final rows = <List<(String, String)>>[];
-    for (var i = 0; i < tiles.length; i += columns) {
-      final end = i + columns < tiles.length ? i + columns : tiles.length;
-      rows.add(tiles.sublist(i, end));
-    }
-    // Fixed row height instead of IntrinsicHeight: intrinsic passes
-    // re-layout every cell while the page scrolls or the sync notice
-    // rebuilds. 74dp covers the 14/14 padding plus two text lines at
-    // scale 1.0 and grows with the text scale.
-    final rowHeight = 30.0 + 44.0 * scale;
-    return Column(
-      children: [
-        for (var r = 0; r < rows.length; r++) ...[
-          if (r > 0)
-            Divider(height: 1, thickness: 0.8, color: semantic.hairline),
-          SizedBox(
-            height: rowHeight,
-            child: Row(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                for (var c = 0; c < columns; c++) ...[
-                  if (c > 0)
-                    VerticalDivider(
-                      width: 1,
-                      thickness: 0.8,
-                      color: semantic.hairline,
-                    ),
-                  Expanded(
-                    child: c < rows[r].length
-                        ? _StatCell(
-                            label: rows[r][c].$1,
-                            value: rows[r][c].$2,
-                            firstInRow: c == 0,
-                          )
-                        : const SizedBox.shrink(),
-                  ),
-                ],
-              ],
-            ),
-          ),
-        ],
-      ],
-    );
-  }
-}
-
-class _StatCell extends StatelessWidget {
-  const _StatCell({
-    required this.label,
-    required this.value,
-    required this.firstInRow,
-  });
-
-  final String label;
-  final String value;
-  final bool firstInRow;
-
-  @override
-  Widget build(BuildContext context) {
-    final scheme = Theme.of(context).colorScheme;
-    return Padding(
-      padding: EdgeInsets.fromLTRB(firstInRow ? 0 : 14, 14, 8, 14),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        mainAxisAlignment: MainAxisAlignment.center,
-        children: [
-          Text(
-            value,
-            maxLines: 1,
-            overflow: TextOverflow.ellipsis,
-            style: MoliType.serif(
-              fontSize: 20,
-              fontWeight: FontWeight.w700,
-              height: 1.25,
-              color: scheme.onSurface,
-            ),
-          ),
-          const SizedBox(height: 3),
-          Text(
-            label,
-            maxLines: 1,
-            overflow: TextOverflow.ellipsis,
-            style: MoliType.sans(
-              fontSize: 11.5,
-              letterSpacing: 0.8,
-              color: scheme.onSurfaceVariant,
-            ),
-          ),
-        ],
-      ),
-    );
-  }
-}
-
-/// Open text action row for the detail page (1.1.0): a hairline
-/// separates the entries, no boxed cards. Whole row is the tap
-/// target (minimum 48dp) and carries a button semantic label.
-class _DetailTextLink extends StatelessWidget {
-  const _DetailTextLink({
-    super.key,
-    required this.icon,
-    required this.label,
-    required this.onTap,
-  });
-
-  final IconData icon;
-  final String label;
-  final VoidCallback? onTap;
-
-  @override
-  Widget build(BuildContext context) {
-    final scheme = Theme.of(context).colorScheme;
-    final semantic = MoliSemanticColors.of(context);
-    final enabled = onTap != null;
-    final foreground = enabled
-        ? scheme.onSurface
-        : scheme.onSurface.withValues(alpha: 0.38);
-    return Semantics(
-      button: true,
-      enabled: enabled,
-      label: label,
-      child: InkWell(
-        borderRadius: MoliRadius.smallBorder,
-        onTap: onTap,
-        child: ConstrainedBox(
-          constraints: const BoxConstraints(minHeight: MoliSpace.touchTarget),
-          child: Padding(
-            padding: const EdgeInsets.symmetric(vertical: 12),
-            child: Row(
-              children: [
-                Icon(
-                  icon,
-                  size: 18,
-                  color: enabled ? semantic.accent : foreground,
-                ),
-                const SizedBox(width: 10),
-                Expanded(
-                  child: Text(
-                    label,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: MoliType.sans(
-                      fontSize: 14,
-                      fontWeight: FontWeight.w600,
-                      color: foreground,
-                    ),
-                  ),
-                ),
-                Icon(
-                  Icons.arrow_forward_rounded,
-                  size: 16,
-                  color: scheme.onSurfaceVariant,
-                ),
-              ],
-            ),
-          ),
-        ),
-      ),
     );
   }
 }
@@ -1207,11 +837,6 @@ class _DetailColophon extends StatelessWidget {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        Text(
-          '书籍档案',
-          style: MoliType.overline.copyWith(color: scheme.onSurfaceVariant),
-        ),
-        const SizedBox(height: 10),
         for (final (label, value) in items)
           Padding(
             padding: const EdgeInsets.only(bottom: 4),
