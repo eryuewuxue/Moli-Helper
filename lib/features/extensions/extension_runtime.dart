@@ -1,6 +1,5 @@
 import 'dart:async';
 import 'dart:convert';
-import 'dart:io';
 import 'dart:math';
 
 import 'package:archive/archive.dart' as archive_pkg;
@@ -9,6 +8,7 @@ import 'package:fast_gbk/fast_gbk.dart';
 
 import '../../third_party/quickjs/quickjs_runtime2.dart';
 import 'extension_crypto.dart';
+import 'extension_http.dart';
 import 'extension_models.dart';
 import 'extension_prelude.dart';
 import 'system_proxy.dart';
@@ -442,130 +442,161 @@ class ExtensionRuntime {
         (payload['options'] as Map?)?.cast<String, dynamic>() ??
         const <String, dynamic>{};
     final timeoutMs = (options['timeout'] as num?)?.toInt() ?? 300000;
-    // 系统代理：请求前节流刷新，findProxy 跟随 Android 系统代理
-    // （Clash 系统代理模式等），不再只读环境变量直连。
+    // 系统代理：请求前节流刷新（Clash 系统代理模式等），路由同时
+    // 给原生通道（proxyHost/proxyPort）与 Dart 回退（findProxy）。
     await SystemProxy.ensureFresh();
     final route = SystemProxy.routeFor(url);
-    final client = HttpClient()
-      ..connectionTimeout = const Duration(seconds: 60)
-      // HttpClient 默认 UA 是 Dart/x.y (dart:io)，请求头里预置了
-      // 它，旧代码「UA 为空才设浏览器 UA」永远不触发，扩展请求
-      // 实际带着 Dart UA 出去（站点按 UA 拦 403）。把 client 级
-      // 默认 UA 换成浏览器 UA，扩展显式 UA 头仍可覆盖。
-      ..userAgent = defaultUserAgent
-      ..findProxy = SystemProxy.findProxy;
+    final proxy = proxyFromDirective(route.directive);
     final sw = Stopwatch()..start();
-    var userAgent = defaultUserAgent;
+
+    // 组装请求头：扩展显式头优先；UA 缺省补浏览器 UA（Dart
+    // HttpClient 预置 Dart/x.y UA，站点按 UA 拦 403，旧代码
+    // 「UA 为空才设」永不触发）。Cookie jar 按扩展隔离、host
+    // 维度，显式 Cookie 头按名优先，jar 补齐不覆盖。
+    final headers = <String, String>{};
+    ((options['headers'] as Map?) ?? const {}).forEach((k, v) {
+      headers['$k'] = '$v';
+    });
+    String? headerValue(String name) {
+      for (final entry in headers.entries) {
+        if (entry.key.toLowerCase() == name) return entry.value;
+      }
+      return null;
+    }
+
+    final userAgent = headerValue('user-agent') ?? defaultUserAgent;
+    if (headerValue('user-agent') == null) {
+      headers['User-Agent'] = userAgent;
+    }
+    final store = await _storage();
+    final jar = (store['__cookies'] as Map?) ?? const {};
+    final mergedCookie = mergeCookies(
+      cookieForHost(jar, url.host),
+      headerValue('cookie') ?? '',
+    );
     var cookieNames = const <String>[];
+    if (mergedCookie.isNotEmpty) {
+      headers.removeWhere((k, _) => k.toLowerCase() == 'cookie');
+      headers['Cookie'] = mergedCookie;
+      cookieNames = [
+        for (final part in mergedCookie.split(';'))
+          part.trim().split('=').first.trim(),
+      ];
+    }
+
+    // 请求体：form / bodyBase64 / body 三选一，与旧实现一致。
+    List<int>? bodyBytes;
+    final form = options['form'];
+    final bodyBase64 = options['bodyBase64'];
+    final body = options['body'];
+    if (form is Map) {
+      final encoded = form.entries
+          .map(
+            (e) =>
+                '${Uri.encodeQueryComponent('${e.key}')}=${Uri.encodeQueryComponent('${e.value}')}',
+          )
+          .join('&');
+      headers.removeWhere((k, _) => k.toLowerCase() == 'content-type');
+      headers['Content-Type'] =
+          'application/x-www-form-urlencoded; charset=utf-8';
+      bodyBytes = utf8.encode(encoded);
+    } else if (bodyBase64 is String && bodyBase64.isNotEmpty) {
+      bodyBytes = base64Decode(bodyBase64);
+    } else if (body != null) {
+      bodyBytes = utf8.encode('$body');
+    }
+
+    final request = ExtensionHttpRequest(
+      method: method,
+      url: url,
+      headers: headers,
+      bodyBytes: bodyBytes,
+      timeoutMs: timeoutMs,
+      followRedirects: options['followRedirects'] != false,
+      proxyHost: proxy?.host,
+      proxyPort: proxy?.port,
+      proxyType: proxy == null ? null : 'http',
+    );
     try {
-      final request = await client
-          .openUrl(method, url)
-          .timeout(Duration(milliseconds: timeoutMs));
-      request.followRedirects = options['followRedirects'] != false;
-      request.maxRedirects = 10;
-      final headers = (options['headers'] as Map?) ?? const {};
-      headers.forEach((k, v) => request.headers.set('$k', '$v'));
-      userAgent =
-          request.headers.value(HttpHeaders.userAgentHeader) ??
-          defaultUserAgent;
-      request.headers.set(HttpHeaders.userAgentHeader, userAgent);
-      // Cookie jar（按扩展隔离，host 维度，兼容旧完整 URL key）；
-      // 扩展显式 Cookie 头优先，jar 按名补齐不覆盖。
-      final store = await _storage();
-      final jar = (store['__cookies'] as Map?) ?? const {};
-      final jarCookie = cookieForHost(jar, url.host);
-      final explicitCookie = request.headers.value(HttpHeaders.cookieHeader);
-      final mergedCookie = mergeCookies(jarCookie, explicitCookie ?? '');
-      if (mergedCookie.isNotEmpty) {
-        request.headers.set(HttpHeaders.cookieHeader, mergedCookie);
-        cookieNames = [
-          for (final part in mergedCookie.split(';'))
-            part.trim().split('=').first.trim(),
-        ];
-      }
-      final body = options['body'];
-      final bodyBase64 = options['bodyBase64'];
-      final form = options['form'];
-      if (form is Map) {
-        final encoded = form.entries
-            .map(
-              (e) =>
-                  '${Uri.encodeQueryComponent('${e.key}')}=${Uri.encodeQueryComponent('${e.value}')}',
-            )
-            .join('&');
-        request.headers.contentType = ContentType(
-          'application',
-          'x-www-form-urlencoded',
-          charset: 'utf-8',
+      // Android 优先原生 OkHttp（TLS 指纹与 Legado 一致；Dart
+      // HttpClient 指纹被爱下等站点 WAF 拦 403，真机实测）。
+      // 通道不可用（云端/桌面）回退 Dart；原生网络错误不回退，
+      // 避免重复请求掩盖真实失败。
+      ExtensionHttpResponse response;
+      try {
+        response = await ExtensionHttp.requestViaNative(request);
+      } on ExtensionHttpUnavailable {
+        response = await ExtensionHttp.requestViaDart(
+          request,
+          defaultUserAgent: defaultUserAgent,
         );
-        request.write(encoded);
-      } else if (bodyBase64 is String && bodyBase64.isNotEmpty) {
-        request.add(base64Decode(bodyBase64));
-      } else if (body != null) {
-        request.write('$body');
       }
-      final response = await request.close().timeout(
-        Duration(milliseconds: timeoutMs),
-      );
-      final bytes = await response
-          .fold<List<int>>(<int>[], (a, b) => a..addAll(b))
-          .timeout(Duration(milliseconds: timeoutMs));
-      // 重定向后的最终 URL（fetch Response.url）。
-      var finalUrl = url;
-      for (final redirect in response.redirects) {
-        finalUrl = finalUrl.resolveUri(redirect.location);
-      }
+      final bytes = response.bodyBytes;
+      final finalUrl = response.url.host.isEmpty ? url : response.url;
       // 收 Set-Cookie 进 jar（按名合并，不冲掉预置 cookie）
-      final setCookies = response.headers[HttpHeaders.setCookieHeader];
-      if (setCookies != null && setCookies.isNotEmpty) {
-        final pairs = setCookies
-            .map((c) => c.split(';').first.trim())
-            .where((c) => c.contains('='))
-            .toList();
-        if (pairs.isNotEmpty) {
-          final mutableJar =
-              (store['__cookies'] as Map?)?.cast<String, dynamic>() ??
-              <String, dynamic>{};
-          final host = finalUrl.host.toLowerCase();
-          mutableJar[host] = mergeCookies(
-            cookieForHost(mutableJar, host),
-            pairs.join('; '),
-          );
-          mutableJar.removeWhere(
-            (key, _) => key.contains('://') && cookieHostKey(key) == host,
-          );
-          store['__cookies'] = mutableJar;
-          await _persistStorage();
-        }
+      final pairs = response.setCookies
+          .map((c) => c.split(';').first.trim())
+          .where((c) => c.contains('='))
+          .toList();
+      if (pairs.isNotEmpty) {
+        final mutableJar =
+            (store['__cookies'] as Map?)?.cast<String, dynamic>() ??
+            <String, dynamic>{};
+        final host = finalUrl.host.toLowerCase();
+        mutableJar[host] = mergeCookies(
+          cookieForHost(mutableJar, host),
+          pairs.join('; '),
+        );
+        mutableJar.removeWhere(
+          (key, _) => key.contains('://') && cookieHostKey(key) == host,
+        );
+        store['__cookies'] = mutableJar;
+        await _persistStorage();
       }
-      final charset =
-          response.headers.contentType?.charset?.toLowerCase() ?? 'utf-8';
+      final contentType = response.header('content-type') ?? '';
+      final charsetMatch = RegExp(
+        r'charset=([\w-]+)',
+        caseSensitive: false,
+      ).firstMatch(contentType);
+      final charset = (charsetMatch?.group(1) ?? 'utf-8').toLowerCase();
       final text = (charset.contains('gbk') || charset.contains('gb2312'))
           ? gbk.decode(bytes)
           : utf8.decode(bytes, allowMalformed: true);
       _log(
-        'HTTP $method ${url.host}${url.path} → ${response.statusCode} '
+        'HTTP $method ${url.host}${url.path} → ${response.status} '
         '（${bytes.length} 字节，${sw.elapsedMilliseconds}ms，'
-        '${route.description}，UA: $userAgent'
+        '${response.engine}，${route.description}，UA: $userAgent'
         '${cookieNames.isEmpty ? '' : '，cookie: ${cookieNames.join(',')}'}）',
       );
-      final responseHeaders = <String, String>{};
-      response.headers.forEach((name, values) {
-        responseHeaders[name.toLowerCase()] = values.join(', ');
-      });
+      if (response.status >= 400) {
+        // 错误响应体完整入诊断日志（上限 8000 字符）：403 挑战页
+        // （如 __cn_v）要看原文才能定位，旧日志只记状态码不够。
+        final excerpt = text.length > 8000
+            ? '${text.substring(0, 8000)}…（共 ${text.length} 字符，已截断）'
+            : text;
+        _log('HTTP ${response.status} 响应体：$excerpt');
+      }
       return {
-        'status': response.statusCode,
-        'statusText': response.reasonPhrase,
-        'headers': responseHeaders,
+        'status': response.status,
+        'statusText': response.statusText,
+        'headers': {
+          for (final entry in response.headers.entries)
+            entry.key: entry.value.join(', '),
+        },
         'body': text,
         if (options['wantBytes'] == true) 'bodyBase64': base64Encode(bytes),
         'url': finalUrl.toString(),
-        'redirected': response.redirects.isNotEmpty,
+        'redirected': response.redirected,
       };
     } on TimeoutException {
       throw ExtensionException(
         'HTTP $method ${url.host}${url.path} 超时（${timeoutMs}ms，'
         '${route.description}，UA: $userAgent）',
+      );
+    } on ExtensionHttpException catch (e) {
+      throw ExtensionException(
+        'HTTP $method ${url.host}${url.path} 网络失败'
+        '（${route.description}，UA: $userAgent）：${e.message}',
       );
     } catch (e) {
       if (e is ExtensionException) rethrow;
@@ -573,8 +604,6 @@ class ExtensionRuntime {
         'HTTP $method ${url.host}${url.path} 网络失败'
         '（${route.description}，UA: $userAgent）：$e',
       );
-    } finally {
-      client.close(force: true);
     }
   }
 

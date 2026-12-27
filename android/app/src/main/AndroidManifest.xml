@@ -20,11 +20,14 @@
          sheets/dialogs claim no gesture and pop through the
          framework. On older Android it is ignored and back
          stays a plain pop. -->
+    <!-- usesCleartextTraffic: 扩展站点有 http 与 https→http 重定向，
+         原生 OkHttp 通道需要明文放行（书源删除时曾一并去掉）。 -->
     <application
         android:label="茉莉"
         android:name="${applicationName}"
         android:icon="@mipmap/ic_launcher"
         android:enableOnBackInvokedCallback="true"
+        android:usesCleartextTraffic="true"
         android:allowBackup="false"
         android:largeHeap="true">
         <!-- allowBackup=false: books/progress are local-only; cloud

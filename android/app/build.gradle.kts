@@ -114,6 +114,13 @@ kotlin {
     }
 }
 
+dependencies {
+    // Extension HTTP native channel (ExtensionHttpChannel): OkHttp's
+    // TLS fingerprint matches the Android/Legado stack; Dart
+    // HttpClient is WAF-blocked by some extension sites (ixdzs 403).
+    implementation("com.squareup.okhttp3:okhttp:4.12.0")
+}
+
 flutter {
     source = "../.."
 }

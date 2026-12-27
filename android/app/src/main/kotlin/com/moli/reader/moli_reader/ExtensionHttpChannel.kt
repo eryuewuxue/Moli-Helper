@@ -1,0 +1,227 @@
+package com.moli.reader.moli_reader
+
+import android.os.Handler
+import android.os.Looper
+import android.util.Base64
+import io.flutter.plugin.common.MethodCall
+import io.flutter.plugin.common.MethodChannel
+import java.io.IOException
+import java.net.InetSocketAddress
+import java.net.Proxy
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import okhttp3.MediaType.Companion.toMediaTypeOrNull
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+
+/**
+ * 扩展 HTTP 原生通道（OkHttp）。
+ *
+ * 为什么不用 Dart HttpClient：爱下 ixdzs.tw 真机实测经系统代理、
+ * UA 为 okhttp/4.12.0 仍 403，云端 Node 同 UA 301/200，旧 Legado
+ * 用 OkHttp 能通——差异是 Dart HttpClient 的 TLS 指纹与请求头
+ * 形态被站点 WAF 拦。OkHttp 指纹与 Legado 一致。
+ *
+ * 协议（Dart 侧 extension_http.dart）：
+ * 入参 method/url/headers/bodyBase64?/timeoutMs/followRedirects/
+ * proxyHost?/proxyPort?/proxyType?(http|socks，手动或系统代理
+ * 解析结果；缺省直连，TUN 型 VPN 仍在 IP 层接管)。
+ * 返回 status/statusText/headers(name→全部取值)/bodyBase64/
+ * url(重定向后)/redirected/engine。
+ * Cookie 由 Dart jar 管理（请求头透传、set-cookie 原样返回），
+ * 原生侧不做 cookie 存储。重定向含 https→http 跨协议
+ * （followSslRedirects），明文由 Manifest usesCleartextTraffic 放行。
+ */
+object ExtensionHttpChannel {
+    const val CHANNEL_NAME = "com.moli.reader/extension_http"
+
+    private const val MAX_BODY_BYTES = 64L * 1024 * 1024
+    private val io = Executors.newCachedThreadPool()
+    private val mainHandler = Handler(Looper.getMainLooper())
+
+    // 按代理配置缓存 client：连接池/TLS 会话复用，切换代理不串。
+    private val clients = ConcurrentHashMap<String, OkHttpClient>()
+
+    fun register(messenger: io.flutter.plugin.common.BinaryMessenger) {
+        MethodChannel(messenger, CHANNEL_NAME).setMethodCallHandler { call, result ->
+            when (call.method) {
+                "request" -> io.execute {
+                    try {
+                        val response = execute(call)
+                        mainHandler.post { result.success(response) }
+                    } catch (error: ExtensionHttpError) {
+                        mainHandler.post {
+                            result.error(error.code, error.message, null)
+                        }
+                    } catch (error: Throwable) {
+                        mainHandler.post {
+                            result.error(
+                                "http_error",
+                                error.message ?: error.javaClass.simpleName,
+                                null
+                            )
+                        }
+                    }
+                }
+                else -> result.notImplemented()
+            }
+        }
+    }
+
+    private class ExtensionHttpError(val code: String, message: String) :
+        Exception(message)
+
+    private fun clientFor(
+        proxyHost: String?,
+        proxyPort: Int,
+        proxyType: String?,
+        timeoutMs: Long,
+        followRedirects: Boolean
+    ): OkHttpClient {
+        val key = "${proxyType ?: "direct"}://${proxyHost ?: ""}:$proxyPort" +
+            "|t=$timeoutMs|r=$followRedirects"
+        return clients.getOrPut(key) {
+            val builder = OkHttpClient.Builder()
+                .connectTimeout(timeoutMs, TimeUnit.MILLISECONDS)
+                .readTimeout(timeoutMs, TimeUnit.MILLISECONDS)
+                .writeTimeout(timeoutMs, TimeUnit.MILLISECONDS)
+                .callTimeout(timeoutMs, TimeUnit.MILLISECONDS)
+                .followRedirects(followRedirects)
+                .followSslRedirects(followRedirects)
+                .retryOnConnectionFailure(true)
+            if (!proxyHost.isNullOrBlank() && proxyPort in 1..65535) {
+                val type = if (proxyType.equals("socks", ignoreCase = true)) {
+                    Proxy.Type.SOCKS
+                } else {
+                    Proxy.Type.HTTP
+                }
+                builder.proxy(
+                    Proxy(type, InetSocketAddress(proxyHost, proxyPort))
+                )
+            } else {
+                // Dart 已解析路由并决定直连：显式 NO_PROXY，避免
+                // OkHttp 默认 ProxySelector 读到另一份系统代理，
+                // 与 Dart 日志的路由说明不一致。
+                builder.proxy(Proxy.NO_PROXY)
+            }
+            builder.build()
+        }
+    }
+
+    private fun execute(call: MethodCall): Map<String, Any?> {
+        val method = (call.argument<String>("method") ?: "GET").uppercase()
+        val url = call.argument<String>("url")?.takeIf { it.isNotBlank() }
+            ?: throw ExtensionHttpError("bad_args", "原生 HTTP 请求缺少 url")
+        val timeoutMs = (call.argument<Number>("timeoutMs")?.toLong()
+            ?: 300_000L).coerceIn(1_000L, 900_000L)
+        val followRedirects = call.argument<Boolean>("followRedirects") ?: true
+        val proxyHost = call.argument<String>("proxyHost")
+        val proxyPort = call.argument<Number>("proxyPort")?.toInt() ?: 0
+        val proxyType = call.argument<String>("proxyType")
+
+        val builder = Request.Builder().url(url)
+        var contentType: String? = null
+        val headers = call.argument<Map<*, *>>("headers") ?: emptyMap<Any, Any>()
+        for ((rawName, rawValue) in headers) {
+            val name = rawName?.toString()?.trim().orEmpty()
+            val value = rawValue?.toString() ?: continue
+            if (name.isEmpty()) continue
+            // Host/Content-Length 由 OkHttp 按 URL 与请求体生成，
+            // 透传会重复或与实际不一致。
+            if (name.equals("host", true) ||
+                name.equals("content-length", true)
+            ) {
+                continue
+            }
+            if (name.equals("content-type", true)) contentType = value
+            try {
+                builder.header(name, value)
+            } catch (error: IllegalArgumentException) {
+                throw ExtensionHttpError(
+                    "bad_header",
+                    "请求头不合法 $name：${error.message}"
+                )
+            }
+        }
+
+        val bodyBase64 = call.argument<String>("bodyBase64")
+        val bodyBytes = if (bodyBase64.isNullOrEmpty()) {
+            null
+        } else {
+            try {
+                Base64.decode(bodyBase64, Base64.DEFAULT)
+            } catch (error: IllegalArgumentException) {
+                throw ExtensionHttpError("bad_args", "请求体 base64 解码失败")
+            }
+        }
+        val needsBody = method == "POST" || method == "PUT" ||
+            method == "PATCH" || method == "PROPFIND" || method == "REPORT"
+        when {
+            bodyBytes != null -> builder.method(
+                method,
+                bodyBytes.toRequestBody(contentType?.toMediaTypeOrNull())
+            )
+            needsBody -> builder.method(
+                method,
+                ByteArray(0).toRequestBody(contentType?.toMediaTypeOrNull())
+            )
+            else -> builder.method(method, null)
+        }
+
+        val client = clientFor(
+            proxyHost, proxyPort, proxyType, timeoutMs, followRedirects
+        )
+        try {
+            client.newCall(builder.build()).execute().use { response ->
+                val body = response.body
+                val bytes = if (body == null) {
+                    ByteArray(0)
+                } else {
+                    val declared = body.contentLength()
+                    if (declared > MAX_BODY_BYTES) {
+                        throw ExtensionHttpError(
+                            "too_large",
+                            "响应体过大（$declared 字节，上限 $MAX_BODY_BYTES）"
+                        )
+                    }
+                    val read = body.bytes()
+                    if (read.size > MAX_BODY_BYTES) {
+                        throw ExtensionHttpError(
+                            "too_large",
+                            "响应体过大（${read.size} 字节，上限 $MAX_BODY_BYTES）"
+                        )
+                    }
+                    read
+                }
+                val responseHeaders = LinkedHashMap<String, List<String>>()
+                for (name in response.headers.names()) {
+                    responseHeaders[name.lowercase()] = response.headers(name)
+                }
+                val finalUrl = response.request.url.toString()
+                return mapOf(
+                    "status" to response.code,
+                    "statusText" to response.message,
+                    "headers" to responseHeaders,
+                    "bodyBase64" to if (bytes.isEmpty()) {
+                        ""
+                    } else {
+                        Base64.encodeToString(bytes, Base64.NO_WRAP)
+                    },
+                    "url" to finalUrl,
+                    "redirected" to (finalUrl != url),
+                    "engine" to "okhttp"
+                )
+            }
+        } catch (error: ExtensionHttpError) {
+            throw error
+        } catch (error: IOException) {
+            // 超时/连接失败等：错误原文透传 Dart 诊断日志，不静默。
+            throw ExtensionHttpError(
+                "network",
+                "${error.javaClass.simpleName}：${error.message ?: "网络失败"}"
+            )
+        }
+    }
+}

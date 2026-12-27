@@ -1,5 +1,4 @@
 import 'dart:convert';
-import 'dart:io';
 
 import 'package:drift/drift.dart' show Value;
 
@@ -7,6 +6,7 @@ import '../../core/content_block.dart';
 import '../../data/chapter_codec.dart';
 import '../../data/database.dart';
 import '../../data/library_repository.dart';
+import 'extension_http.dart';
 import 'extension_models.dart';
 import 'extension_runtime.dart';
 import 'system_proxy.dart';
@@ -79,26 +79,33 @@ class ExtensionStore {
   }
 
   Future<InstalledExtension> importFromUrl(String url) async {
-    // 与扩展请求一致走系统代理，避免代理模式下导入拉取直连失败。
+    // 与扩展请求一致：原生 OkHttp 优先（TLS 指纹）、走系统代理，
+    // 通道不可用回退 Dart，避免代理模式/WAF 下导入拉取失败。
     await SystemProxy.ensureFresh();
-    final client = HttpClient()
-      ..connectionTimeout = const Duration(seconds: 30)
-      ..findProxy = SystemProxy.findProxy;
+    final uri = Uri.parse(url);
+    final proxy = proxyFromDirective(SystemProxy.routeFor(uri).directive);
+    final request = ExtensionHttpRequest(
+      method: 'GET',
+      url: uri,
+      headers: const {'User-Agent': ExtensionRuntime.defaultUserAgent},
+      timeoutMs: 60000,
+      proxyHost: proxy?.host,
+      proxyPort: proxy?.port,
+      proxyType: proxy == null ? null : 'http',
+    );
+    ExtensionHttpResponse response;
     try {
-      final request = await client.getUrl(Uri.parse(url));
-      request.headers.set(
-        HttpHeaders.userAgentHeader,
-        ExtensionRuntime.defaultUserAgent,
+      response = await ExtensionHttp.requestViaNative(request);
+    } on ExtensionHttpUnavailable {
+      response = await ExtensionHttp.requestViaDart(
+        request,
+        defaultUserAgent: ExtensionRuntime.defaultUserAgent,
       );
-      final response = await request.close();
-      final body = await response.transform(utf8.decoder).join();
-      if (response.statusCode != 200) {
-        throw FormatException('下载扩展失败：HTTP ${response.statusCode}（$url）');
-      }
-      return await importScript(body);
-    } finally {
-      client.close(force: true);
     }
+    if (response.status != 200) {
+      throw FormatException('下载扩展失败：HTTP ${response.status}（$url）');
+    }
+    return importScript(utf8.decode(response.bodyBytes));
   }
 
   Future<void> setEnabled(String id, bool enabled) async {

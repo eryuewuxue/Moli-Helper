@@ -346,6 +346,11 @@ class MainActivity : FlutterActivity() {
                 else -> result.notImplemented()
             }
         }
+        // Extension HTTP via native OkHttp: Dart HttpClient's TLS
+        // fingerprint is blocked by some sites' WAF (ixdzs.tw 403
+        // on device even via proxy with an okhttp UA). Dart side:
+        // extension_http.dart.
+        ExtensionHttpChannel.register(flutterEngine.dartExecutor.binaryMessenger)
         // System TTS bridge: playback and lock-screen controls live in a
         // foreground service, so audio keeps going with the screen off.
         MethodChannel(
