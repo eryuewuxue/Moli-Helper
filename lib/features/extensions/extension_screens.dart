@@ -2,6 +2,7 @@ import 'dart:convert';
 
 import 'package:file_selector/file_selector.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:provider/provider.dart';
 
 import '../../core/app_theme.dart';
@@ -423,9 +424,7 @@ class _ExtensionDiscoverPageState extends State<ExtensionDiscoverPage> {
                                     ),
                                   ),
                                 ),
-                                // 右侧留空：多选入口为右上悬浮钮（见下），
-                                // 标题随滚走时入口仍常驻。
-                                const SizedBox(width: 104),
+                                if (_selecting) const SizedBox(width: 104),
                               ],
                             ),
                           ),
@@ -467,24 +466,17 @@ class _ExtensionDiscoverPageState extends State<ExtensionDiscoverPage> {
                 ),
               ),
             ),
-            if (_extensions.isNotEmpty)
+            // 多选非常驻：长按卡片菜单进多选；仅多选态右上出现取消。
+            if (_selecting)
               Positioned(
                 top: insets.top + 72,
                 right: 18,
                 child: MoliFloatingButton(
-                  key: ValueKey(
-                    _selecting
-                        ? 'extension-multi-cancel'
-                        : 'extension-multi-select',
-                  ),
-                  icon: _selecting
-                      ? Icons.close_rounded
-                      : Icons.check_circle_outline_rounded,
-                  tooltip: _selecting ? '取消多选' : '多选',
-                  label: _selecting ? '取消' : '多选',
-                  onPressed: _selecting
-                      ? _exitSelection
-                      : () => setState(() => _selecting = true),
+                  key: const ValueKey('extension-multi-cancel'),
+                  icon: Icons.close_rounded,
+                  tooltip: '取消多选',
+                  label: '取消',
+                  onPressed: _exitSelection,
                 ),
               ),
             if (_selecting)
@@ -769,7 +761,16 @@ class _ExtensionDiscoverPageState extends State<ExtensionDiscoverPage> {
             : null,
         onLongPress: _selecting
             ? null
-            : () => showExtensionMenu(context, _store, ext, _reload),
+            : () => showExtensionMenu(
+                context,
+                _store,
+                ext,
+                _reload,
+                onMultiSelect: () => setState(() {
+                  _selecting = true;
+                  _selected.add(config.id);
+                }),
+              ),
       ),
     );
   }
@@ -780,13 +781,20 @@ Future<void> showExtensionMenu(
   BuildContext context,
   ExtensionStore store,
   InstalledExtension ext,
-  Future<void> Function() onChanged,
-) async {
+  Future<void> Function() onChanged, {
+  VoidCallback? onMultiSelect,
+}) async {
   final action = await showMoliSheet<String>(
     context: context,
     builder: (ctx) => MoliMenuSheet(
       title: ext.config.name,
       items: [
+        if (onMultiSelect != null)
+          MoliMenuItem(
+            icon: Icons.check_circle_outline_rounded,
+            label: '多选',
+            onTap: () => Navigator.pop(ctx, 'multi'),
+          ),
         MoliMenuItem(
           icon: Icons.terminal_outlined,
           label: '调试日志',
@@ -801,7 +809,9 @@ Future<void> showExtensionMenu(
     ),
   );
   if (!context.mounted) return;
-  if (action == 'delete') {
+  if (action == 'multi') {
+    onMultiSelect?.call();
+  } else if (action == 'delete') {
     await store.remove(ext.config.id);
     await onChanged();
   } else if (action == 'log') {
@@ -1526,10 +1536,10 @@ class _ExtensionHomePageState extends State<ExtensionHomePage> {
     final scheme = Theme.of(context).colorScheme;
     final insets = MediaQuery.paddingOf(context);
     final hasCategories = _leaves.isNotEmpty;
-    // 悬浮层高度：顶距 8 + 返回/标题行 48 + 间隔 10 + 搜索行 48
-    // (+ 间隔 10 + 分类条 40) + 内容间隔 16。
-    final topOffset =
-        insets.top + 8 + 48 + 10 + 48 + (hasCategories ? 10 + 40 : 0) + 16;
+    // 悬浮层高度：顶距 8 + 返回/标题/搜索行 48
+    // (+ 间隔 10 + 分类条 40) + 内容间隔 16。搜索为右上圆钮，
+    // 不再占一整行输入框。
+    final topOffset = insets.top + 8 + 48 + (hasCategories ? 10 + 40 : 0) + 16;
     final isDark = Theme.of(context).brightness == Brightness.dark;
     return Scaffold(
       backgroundColor: scheme.surface,
@@ -1634,87 +1644,64 @@ class _ExtensionHomePageState extends State<ExtensionHomePage> {
                               ),
                             ),
                           ),
-                        ],
-                      ),
-                    ),
-                    const SizedBox(height: 10),
-                    Row(
-                      children: [
-                        Expanded(
-                          child: Material(
-                            color: Colors.transparent,
-                            child: InkWell(
-                              key: const ValueKey('extension-home-search'),
-                              borderRadius: MoliRadius.pillBorder,
-                              onTap: _openSearch,
-                              child: Container(
-                                height: 48,
-                                alignment: Alignment.center,
-                                padding: const EdgeInsets.symmetric(
-                                  horizontal: 16,
-                                ),
-                                decoration: _pillDecoration(context),
-                                child: Row(
-                                  mainAxisAlignment: MainAxisAlignment.center,
-                                  children: [
-                                    Icon(
-                                      Icons.search_rounded,
-                                      size: 20,
-                                      color: scheme.onSurfaceVariant,
-                                    ),
-                                    const SizedBox(width: 7),
-                                    Flexible(
-                                      child: Text(
-                                        ext.config.searchPlaceholder ??
-                                            '搜书名或作者',
-                                        maxLines: 1,
-                                        overflow: TextOverflow.ellipsis,
-                                        textAlign: TextAlign.center,
-                                        style: TextStyle(
-                                          fontSize: 14,
-                                          color: scheme.onSurfaceVariant,
+                          Positioned(
+                            right: 0,
+                            top: 0,
+                            bottom: 0,
+                            child: Center(
+                              child: Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  if (_hasLogin) ...[
+                                    Material(
+                                      color: scheme.primary,
+                                      borderRadius: MoliRadius.pillBorder,
+                                      elevation: 6,
+                                      shadowColor: scheme.primary.withValues(
+                                        alpha: 0.38,
+                                      ),
+                                      child: InkWell(
+                                        key: const ValueKey(
+                                          'extension-home-login',
+                                        ),
+                                        borderRadius: MoliRadius.pillBorder,
+                                        onTap: _openLogin,
+                                        child: SizedBox(
+                                          height: 48,
+                                          child: Padding(
+                                            padding: const EdgeInsets.symmetric(
+                                              horizontal: 18,
+                                            ),
+                                            child: Center(
+                                              child: Text(
+                                                '登录',
+                                                style: TextStyle(
+                                                  fontSize: 15,
+                                                  fontWeight: FontWeight.w700,
+                                                  color: scheme.onPrimary,
+                                                ),
+                                              ),
+                                            ),
+                                          ),
                                         ),
                                       ),
                                     ),
+                                    const SizedBox(width: 10),
                                   ],
-                                ),
-                              ),
-                            ),
-                          ),
-                        ),
-                        if (_hasLogin) ...[
-                          const SizedBox(width: 10),
-                          Material(
-                            color: scheme.primary,
-                            borderRadius: MoliRadius.pillBorder,
-                            elevation: 6,
-                            shadowColor: scheme.primary.withValues(alpha: 0.38),
-                            child: InkWell(
-                              key: const ValueKey('extension-home-login'),
-                              borderRadius: MoliRadius.pillBorder,
-                              onTap: _openLogin,
-                              child: SizedBox(
-                                height: 48,
-                                child: Padding(
-                                  padding: const EdgeInsets.symmetric(
-                                    horizontal: 22,
-                                  ),
-                                  child: Center(
-                                    child: Text(
-                                      '登录',
-                                      style: TextStyle(
-                                        fontSize: 15,
-                                        fontWeight: FontWeight.w700,
-                                        color: scheme.onPrimary,
-                                      ),
+                                  MoliFloatingButton(
+                                    key: const ValueKey(
+                                      'extension-home-search',
                                     ),
+                                    icon: Icons.search_rounded,
+                                    tooltip: '搜索',
+                                    onPressed: _openSearch,
                                   ),
-                                ),
+                                ],
                               ),
                             ),
                           ),
                         ],
-                      ],
+                      ),
                     ),
                     if (hasCategories) ...[
                       const SizedBox(height: 10),
@@ -2284,7 +2271,8 @@ class _ExtensionDetailPageState extends State<ExtensionDetailPage> {
     }
     await _loadChapters();
     final onShelf = await _store.isOnShelf(ext.config.id, _item.id);
-    if (mounted) setState(() => _onShelf = onShelf);
+    // 防竞态：加载期间用户已加入书架时，旧查询结果不得覆盖。
+    if (mounted) setState(() => _onShelf = _onShelf || onShelf);
   }
 
   Future<void> _loadChapters() async {
@@ -2331,10 +2319,97 @@ class _ExtensionDetailPageState extends State<ExtensionDetailPage> {
     }
   }
 
-  Future<void> _addToShelf() async {
-    final id = await _ensureShelf();
-    if (id != null && mounted) {
-      showMoliSnackBar(context, '已加入书架');
+  /// 圆形书架键切换：未加入→加入，已加入→移除（二次确认）。
+  Future<void> _toggleShelf() async {
+    if (_busy) return;
+    if (!_onShelf) {
+      final id = await _ensureShelf();
+      if (id != null && mounted) showMoliSnackBar(context, '已加入书架');
+      return;
+    }
+    final confirmed = await showMoliDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('移除书架？'),
+        content: Text('《${_item.title}》将从书架移除，阅读进度一并清除。'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            key: const ValueKey('extension-detail-remove-confirm'),
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text('移除'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true || !mounted) return;
+    setState(() => _busy = true);
+    try {
+      await _store.removeFromShelf(ext.config.id, _item.id);
+      if (mounted) {
+        setState(() => _onShelf = false);
+        showMoliSnackBar(context, '已移除书架');
+      }
+    } catch (e) {
+      if (mounted) showMoliSnackBar(context, '移除失败：$e');
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  final _tocKey = GlobalKey();
+
+  void _scrollToToc() {
+    final ctx = _tocKey.currentContext;
+    if (ctx != null) {
+      Scrollable.ensureVisible(
+        ctx,
+        duration: const Duration(milliseconds: 350),
+        alignment: 0.08,
+      );
+    }
+  }
+
+  /// 右上多功能抽屉：刷新详情/目录、复制链接、加入或移除书架。
+  Future<void> _showMore() async {
+    final link = _item.extra['url'] ?? _item.id;
+    final action = await showMoliSheet<String>(
+      context: context,
+      builder: (ctx) => MoliMenuSheet(
+        title: _item.title,
+        items: [
+          MoliMenuItem(
+            icon: Icons.refresh_rounded,
+            label: '刷新详情与目录',
+            onTap: () => Navigator.pop(ctx, 'refresh'),
+          ),
+          MoliMenuItem(
+            icon: Icons.link_rounded,
+            label: '复制链接',
+            onTap: () => Navigator.pop(ctx, 'copy'),
+          ),
+          MoliMenuItem(
+            icon: _onShelf
+                ? Icons.bookmark_remove_outlined
+                : Icons.bookmark_add_outlined,
+            label: _onShelf ? '移除书架' : '加入书架',
+            onTap: () => Navigator.pop(ctx, 'shelf'),
+          ),
+        ],
+      ),
+    );
+    if (!mounted || action == null) return;
+    switch (action) {
+      case 'refresh':
+        await _load();
+      case 'copy':
+        await Clipboard.setData(ClipboardData(text: '$link'));
+        if (mounted) showMoliSnackBar(context, '链接已复制');
+      case 'shelf':
+        await _toggleShelf();
     }
   }
 
@@ -2379,209 +2454,273 @@ class _ExtensionDetailPageState extends State<ExtensionDetailPage> {
         .toList();
     return MoliFloatingScaffold(
       title: '详情',
-      // 加入书架/开始阅读悬浮底栏（照书籍详情底胶囊行：中性胶囊
-      // + Expanded primary 胶囊），不再随正文滚动。扩展自定义
-      // detail.actions 数量不定，保留在正文流内原位，避免挤爆
-      // 底栏。busy 时整行变淡（MoliFloatingButton 本身不 dim）。
+      trailing: [
+        MoliFloatingButton(
+          key: const ValueKey('extension-detail-more'),
+          icon: Icons.more_horiz_rounded,
+          tooltip: '更多功能',
+          onPressed: _busy ? null : _showMore,
+        ),
+      ],
+      // 底栏：目录胶囊（原加入书架位）+ 开始阅读；加入书架为
+      // 开始阅读上方右侧圆形图标键，已加入点按可移除。
       bottomBar: Opacity(
         opacity: _busy ? 0.55 : 1,
-        child: Row(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.end,
           children: [
-            MoliFloatingButton(
-              key: const ValueKey('extension-detail-add-shelf'),
-              icon: _onShelf
-                  ? Icons.bookmark_rounded
-                  : Icons.bookmark_add_outlined,
-              label: _onShelf ? '已在书架' : '加入书架',
-              tooltip: _onShelf ? '已在书架' : '加入书架',
-              onPressed: _busy ? null : _addToShelf,
-            ),
-            const SizedBox(width: 12),
-            Expanded(
-              child: MoliFloatingButton(
-                key: const ValueKey('extension-detail-read'),
-                icon: Icons.chrome_reader_mode_outlined,
-                label: '开始阅读',
-                tooltip: '开始阅读',
-                background: scheme.primary,
-                foreground: scheme.onPrimary,
-                borderColor: scheme.primary,
-                onPressed: _busy ? null : () => _openReader(),
+            Semantics(
+              button: true,
+              label: _onShelf ? '已在书架，点击移除' : '加入书架',
+              child: Material(
+                color: _onShelf ? scheme.primary : scheme.surface,
+                shape: CircleBorder(
+                  side: BorderSide(
+                    color: _onShelf ? scheme.primary : scheme.outlineVariant,
+                  ),
+                ),
+                elevation: 6,
+                shadowColor: scheme.shadow.withValues(alpha: 0.25),
+                child: InkWell(
+                  key: const ValueKey('extension-detail-add-shelf'),
+                  customBorder: const CircleBorder(),
+                  onTap: _busy ? null : _toggleShelf,
+                  child: SizedBox(
+                    width: 52,
+                    height: 52,
+                    child: Icon(
+                      _onShelf
+                          ? Icons.bookmark_rounded
+                          : Icons.bookmark_add_outlined,
+                      size: 24,
+                      color: _onShelf ? scheme.onPrimary : scheme.onSurface,
+                    ),
+                  ),
+                ),
               ),
+            ),
+            const SizedBox(height: 10),
+            Row(
+              children: [
+                MoliFloatingButton(
+                  key: const ValueKey('extension-detail-toc'),
+                  icon: Icons.list_rounded,
+                  label: '目录',
+                  tooltip: '目录',
+                  onPressed: _scrollToToc,
+                ),
+                const SizedBox(width: 12),
+                Expanded(
+                  child: MoliFloatingButton(
+                    key: const ValueKey('extension-detail-read'),
+                    icon: Icons.chrome_reader_mode_outlined,
+                    label: '开始阅读',
+                    tooltip: '开始阅读',
+                    background: scheme.primary,
+                    foreground: scheme.onPrimary,
+                    borderColor: scheme.primary,
+                    onPressed: _busy ? null : () => _openReader(),
+                  ),
+                ),
+              ],
             ),
           ],
         ),
       ),
-      body: ListView(
-        padding: EdgeInsets.fromLTRB(
-          16,
-          MoliFloatingScaffold.topPadding(context),
-          16,
-          MoliFloatingScaffold.bottomPadding(context, hasBar: true),
-        ),
-        children: [
-          Row(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              SizedBox(
-                width: 96,
-                height: 132,
-                child: _item.cover == null
-                    ? const ColoredBox(
-                        color: Color(0xFFE8E2D5),
-                        child: Icon(Icons.menu_book_outlined, size: 40),
-                      )
-                    : Image.network(
-                        _item.cover!,
-                        fit: BoxFit.cover,
-                        errorBuilder: (_, _, _) => const ColoredBox(
-                          color: Color(0xFFE8E2D5),
-                          child: Icon(Icons.menu_book_outlined, size: 40),
-                        ),
-                      ),
-              ),
-              const SizedBox(width: 16),
-              Expanded(
-                child: Column(
+      // CustomScrollView + SliverList：目录真虚拟化。旧实现
+      // ListView(shrinkWrap) 嵌 ListView 会全量构建上千章行，
+      // 内容多时首帧与滚动都卡（详情卡顿根因）。
+      body: CustomScrollView(
+        slivers: [
+          SliverPadding(
+            padding: EdgeInsets.fromLTRB(
+              16,
+              MoliFloatingScaffold.topPadding(context),
+              16,
+              0,
+            ),
+            sliver: SliverList.list(
+              children: [
+                Row(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    Text(
-                      _item.title,
-                      style: MoliType.serif(
-                        fontSize: 21,
-                        fontWeight: FontWeight.w700,
+                    SizedBox(
+                      width: 96,
+                      height: 132,
+                      child: _item.cover == null
+                          ? const ColoredBox(
+                              color: Color(0xFFE8E2D5),
+                              child: Icon(Icons.menu_book_outlined, size: 40),
+                            )
+                          : Image.network(
+                              _item.cover!,
+                              fit: BoxFit.cover,
+                              errorBuilder: (_, _, _) => const ColoredBox(
+                                color: Color(0xFFE8E2D5),
+                                child: Icon(Icons.menu_book_outlined, size: 40),
+                              ),
+                            ),
+                    ),
+                    const SizedBox(width: 16),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            _item.title,
+                            style: MoliType.serif(
+                              fontSize: 21,
+                              fontWeight: FontWeight.w700,
+                            ),
+                          ),
+                          const SizedBox(height: 6),
+                          Text(
+                            [
+                              if (_item.author != null) _item.author!,
+                              if (_item.kind != null) _item.kind!,
+                              if (_item.wordCount != null)
+                                '${(_item.wordCount! / 10000).toStringAsFixed(1)}万字',
+                              if (_item.score != null) '${_item.score}分',
+                            ].join(' · '),
+                          ),
+                          if (_item.latest != null) ...[
+                            const SizedBox(height: 6),
+                            Text('最新：${_item.latest}'),
+                          ],
+                          const SizedBox(height: 6),
+                          Text(
+                            '来源：${ext.config.name}',
+                            style: TextStyle(color: scheme.outline),
+                          ),
+                        ],
                       ),
-                    ),
-                    const SizedBox(height: 6),
-                    Text(
-                      [
-                        if (_item.author != null) _item.author!,
-                        if (_item.kind != null) _item.kind!,
-                        if (_item.wordCount != null)
-                          '${(_item.wordCount! / 10000).toStringAsFixed(1)}万字',
-                        if (_item.score != null) '${_item.score}分',
-                      ].join(' · '),
-                    ),
-                    if (_item.latest != null) ...[
-                      const SizedBox(height: 6),
-                      Text('最新：${_item.latest}'),
-                    ],
-                    const SizedBox(height: 6),
-                    Text(
-                      '来源：${ext.config.name}',
-                      style: TextStyle(color: scheme.outline),
                     ),
                   ],
                 ),
-              ),
-            ],
-          ),
-          if (_loadingDetail) ...[
-            const SizedBox(height: 16),
-            const LinearProgressIndicator(),
-          ],
-          if (_detailError != null) ...[
-            const SizedBox(height: 16),
-            Text('详情补全失败：$_detailError', style: TextStyle(color: scheme.error)),
-          ],
-          if (_item.intro != null && _item.intro!.isNotEmpty) ...[
-            const SizedBox(height: 16),
-            Text(_item.intro!, style: const TextStyle(height: 1.6)),
-          ],
-          if (buttons.isNotEmpty) ...[
-            const SizedBox(height: 20),
-            Wrap(
-              spacing: 8,
-              children: [
-                for (final b in buttons)
-                  OutlinedButton(
-                    onPressed: () => _tapButton(b),
-                    child: Text(b.label),
+                if (_loadingDetail) ...[
+                  const SizedBox(height: 16),
+                  const LinearProgressIndicator(),
+                ],
+                if (_detailError != null) ...[
+                  const SizedBox(height: 16),
+                  Text(
+                    '详情补全失败：$_detailError',
+                    style: TextStyle(color: scheme.error),
+                  ),
+                ],
+                if (_item.intro != null && _item.intro!.isNotEmpty) ...[
+                  const SizedBox(height: 16),
+                  Text(_item.intro!, style: const TextStyle(height: 1.6)),
+                ],
+                if (buttons.isNotEmpty) ...[
+                  const SizedBox(height: 20),
+                  Wrap(
+                    spacing: 8,
+                    children: [
+                      for (final b in buttons)
+                        OutlinedButton(
+                          onPressed: () => _tapButton(b),
+                          child: Text(b.label),
+                        ),
+                    ],
+                  ),
+                ],
+                for (final section in _item.sections) ...[
+                  const SizedBox(height: 24),
+                  Text(
+                    section.title,
+                    style: MoliType.serif(
+                      fontSize: 16,
+                      fontWeight: FontWeight.w700,
+                    ),
+                  ),
+                  const SizedBox(height: 8),
+                  for (final item in section.items)
+                    ExtensionItemTile(
+                      item: item,
+                      onTap: () => Navigator.of(context).push(
+                        MoliPageRoute<void>(
+                          builder: (_) =>
+                              ExtensionDetailPage(extension: ext, item: item),
+                        ),
+                      ),
+                    ),
+                ],
+                const SizedBox(height: 24),
+                Row(
+                  key: _tocKey,
+                  children: [
+                    Text(
+                      '目录${_chapters.isEmpty ? '' : ' · 共 ${_chapters.length} 章'}',
+                      style: MoliType.serif(
+                        fontSize: 16,
+                        fontWeight: FontWeight.w700,
+                      ),
+                    ),
+                    const Spacer(),
+                    IconButton(
+                      icon: const Icon(Icons.refresh_rounded),
+                      tooltip: '刷新目录',
+                      onPressed: _loadingChapters ? null : _loadChapters,
+                    ),
+                  ],
+                ),
+                if (_loadingChapters)
+                  const Padding(
+                    padding: EdgeInsets.symmetric(vertical: 24),
+                    child: Center(child: CircularProgressIndicator()),
+                  )
+                else if (_chaptersError != null)
+                  _ErrorState(message: _chaptersError!, onRetry: _loadChapters)
+                else if (_chapters.isEmpty)
+                  const Padding(
+                    padding: EdgeInsets.symmetric(vertical: 24),
+                    child: Center(child: Text('暂无目录')),
                   ),
               ],
             ),
-          ],
-          for (final section in _item.sections) ...[
-            const SizedBox(height: 24),
-            Text(
-              section.title,
-              style: MoliType.serif(fontSize: 16, fontWeight: FontWeight.w700),
-            ),
-            const SizedBox(height: 8),
-            for (final item in section.items)
-              ExtensionItemTile(
-                item: item,
-                onTap: () => Navigator.of(context).push(
-                  MoliPageRoute<void>(
-                    builder: (_) =>
-                        ExtensionDetailPage(extension: ext, item: item),
-                  ),
-                ),
-              ),
-          ],
-          const SizedBox(height: 24),
-          Row(
-            children: [
-              Text(
-                '目录${_chapters.isEmpty ? '' : ' · 共 ${_chapters.length} 章'}',
-                style: MoliType.serif(
-                  fontSize: 16,
-                  fontWeight: FontWeight.w700,
-                ),
-              ),
-              const Spacer(),
-              IconButton(
-                icon: const Icon(Icons.refresh_rounded),
-                tooltip: '刷新目录',
-                onPressed: _loadingChapters ? null : _loadChapters,
-              ),
-            ],
           ),
-          if (_loadingChapters)
-            const Padding(
-              padding: EdgeInsets.symmetric(vertical: 24),
-              child: Center(child: CircularProgressIndicator()),
-            )
-          else if (_chaptersError != null)
-            _ErrorState(message: _chaptersError!, onRetry: _loadChapters)
-          else if (_chapters.isEmpty)
-            const Padding(
-              padding: EdgeInsets.symmetric(vertical: 24),
-              child: Center(child: Text('暂无目录')),
-            )
-          else
-            // 虚拟化渲染：大目录只构建可见行（懒加载呈现）
-            ListView.builder(
-              shrinkWrap: true,
-              physics: const NeverScrollableScrollPhysics(),
-              itemCount: _chapters.length,
-              itemBuilder: (context, i) {
-                final chapter = _chapters[i];
-                if (chapter.isVolume) {
+          if (!_loadingChapters &&
+              _chaptersError == null &&
+              _chapters.isNotEmpty)
+            SliverPadding(
+              padding: const EdgeInsets.symmetric(horizontal: 16),
+              sliver: SliverList.builder(
+                itemCount: _chapters.length,
+                itemBuilder: (context, i) {
+                  final chapter = _chapters[i];
+                  if (chapter.isVolume) {
+                    return ListTile(
+                      title: Text(
+                        chapter.title,
+                        style: const TextStyle(fontWeight: FontWeight.w700),
+                      ),
+                    );
+                  }
                   return ListTile(
+                    dense: true,
                     title: Text(
                       chapter.title,
-                      style: const TextStyle(fontWeight: FontWeight.w700),
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
                     ),
+                    trailing: chapter.isVip
+                        ? const Chip(
+                            label: Text('VIP'),
+                            visualDensity: VisualDensity.compact,
+                          )
+                        : null,
+                    onTap: () => _openReader(chapterIndex: i),
                   );
-                }
-                return ListTile(
-                  dense: true,
-                  title: Text(
-                    chapter.title,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                  ),
-                  trailing: chapter.isVip
-                      ? const Chip(
-                          label: Text('VIP'),
-                          visualDensity: VisualDensity.compact,
-                        )
-                      : null,
-                  onTap: () => _openReader(chapterIndex: i),
-                );
-              },
+                },
+              ),
             ),
+          SliverToBoxAdapter(
+            child: SizedBox(
+              height: MoliFloatingScaffold.bottomPadding(context, hasBar: true),
+            ),
+          ),
         ],
       ),
     );

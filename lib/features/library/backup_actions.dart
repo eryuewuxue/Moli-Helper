@@ -1,8 +1,9 @@
-import 'dart:convert';
-import 'dart:typed_data';
+import 'dart:io';
 
 import 'package:file_selector/file_selector.dart';
 import 'package:flutter/material.dart';
+import 'package:path/path.dart' as p;
+import 'package:path_provider/path_provider.dart';
 
 import '../../core/app_theme.dart';
 import '../../data/full_backup.dart';
@@ -24,6 +25,87 @@ const backupRestoreExplanation =
     '并丢弃此前待恢复的记录（书籍本身不会被删除）。此操作不可撤销，'
     '建议先导出一份当前备份。';
 
+/// Legacy JSON backups carry no book files, so even a huge library
+/// stays far below this. Anything bigger is rejected by size before
+/// a single byte is read into memory (the old flow read the whole
+/// picked file into RAM just to sniff its type — one of the ways a
+/// large backup froze/killed the app).
+const _legacyBackupMaxBytes = 96 * 1024 * 1024;
+
+/// Runs [task] behind a progress dialog fed by the backup service's
+/// progress callbacks. The heavy work itself happens off the UI
+/// isolate (see full_backup.dart), so the indicator keeps animating
+/// instead of the app looking hung. The dialog is always closed,
+/// success or failure; if the user dismisses it via the scrim the
+/// task keeps running and its result is still reported by toast.
+Future<T> _withBackupProgress<T>(
+  BuildContext context,
+  String title,
+  Future<T> Function(FullBackupProgressCallback onProgress) task,
+) async {
+  final progress = ValueNotifier<FullBackupProgress>(
+    const FullBackupProgress('准备中', 0, 0),
+  );
+  BuildContext? dialogContext;
+  var dialogOpen = true;
+  final dialogFuture = showMoliDialog<void>(
+    context: context,
+    builder: (ctx) {
+      dialogContext = ctx;
+      return PopScope(
+        canPop: false,
+        child: AlertDialog(
+          title: Text(title),
+          content: ValueListenableBuilder<FullBackupProgress>(
+            valueListenable: progress,
+            builder: (context, value, _) {
+              final fraction = value.fraction;
+              return Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  LinearProgressIndicator(value: fraction),
+                  const SizedBox(height: 14),
+                  Text(
+                    fraction == null
+                        ? value.stage
+                        : '${value.stage} · ${(fraction * 100).round()}%',
+                    style: const TextStyle(height: 1.5),
+                  ),
+                ],
+              );
+            },
+          ),
+        ),
+      );
+    },
+  );
+  // ignore: unawaited_futures
+  dialogFuture.whenComplete(() {
+    dialogOpen = false;
+    progress.dispose();
+  });
+  // Let the dialog build before starting, so the finally below can
+  // always close it even if the task finishes almost immediately.
+  await WidgetsBinding.instance.endOfFrame;
+  try {
+    return await task((value) {
+      if (dialogOpen) progress.value = value;
+    });
+  } finally {
+    final ctx = dialogContext;
+    if (dialogOpen && ctx != null && ctx.mounted) {
+      Navigator.of(ctx).pop();
+    }
+  }
+}
+
+Future<void> _deleteQuietly(File file) async {
+  try {
+    if (await file.exists()) await file.delete();
+  } catch (_) {}
+}
+
 Future<void> showBackupSheet(
   BuildContext context, {
   required LibraryRepository repository,
@@ -40,17 +122,48 @@ Future<void> showBackupSheet(
 
       Future<void> exportZip() async {
         Navigator.of(sheetContext).pop();
-        toast('正在生成完整备份…');
+        // Pick the destination first: cancelling must not waste a
+        // full library compression, and the ZIP is built into a
+        // temp file (streamed, off the UI isolate) then copied to
+        // the destination by the OS — never held in RAM as bytes.
+        FileSaveLocation? location;
         try {
-          final bytes = await service.exportZip();
+          location = await getSaveLocation(suggestedName: '茉莉-完整备份.zip');
+        } catch (error, stack) {
+          logMoliDegradation(
+            'full backup save picker failed',
+            error,
+            name: 'moli.data',
+            stackTrace: stack,
+          );
+          toast(userFacingErrorMessage(error, '无法打开保存位置选择器。'));
+          return;
+        }
+        if (location == null || !context.mounted) return;
+        final savePath = location.path;
+        File? tempFile;
+        try {
+          final tempDir = await getTemporaryDirectory();
+          tempFile = File(
+            p.join(
+              tempDir.path,
+              'moli_backup_${DateTime.now().microsecondsSinceEpoch}.zip',
+            ),
+          );
+          final backupFile = tempFile;
           if (!context.mounted) return;
-          final location = await getSaveLocation(suggestedName: '茉莉-完整备份.zip');
-          if (location == null) return;
-          await XFile.fromData(
-            bytes,
-            mimeType: 'application/zip',
-            name: '茉莉-完整备份.zip',
-          ).saveTo(location.path);
+          await _withBackupProgress(context, '正在导出完整备份', (onProgress) async {
+            await service.exportZipToFile(
+              destination: backupFile,
+              onProgress: onProgress,
+            );
+            onProgress(const FullBackupProgress('正在保存备份文件', 0, 0));
+            await XFile(
+              backupFile.path,
+              mimeType: 'application/zip',
+              name: '茉莉-完整备份.zip',
+            ).saveTo(savePath);
+          });
           toast('完整备份已保存');
         } catch (error, stack) {
           logMoliDegradation(
@@ -60,6 +173,8 @@ Future<void> showBackupSheet(
             stackTrace: stack,
           );
           toast(userFacingErrorMessage(error, '备份导出失败，未生成文件。'));
+        } finally {
+          if (tempFile != null) await _deleteQuietly(tempFile);
         }
       }
 
@@ -87,9 +202,18 @@ Future<void> showBackupSheet(
           return;
         }
         if (file == null || !context.mounted) return;
-        Uint8List bytes;
+        final picked = file;
+        // Sniff the type from the first bytes only; the whole file
+        // is never read into memory to decide what it is.
+        int length;
+        List<int> head;
         try {
-          bytes = await file.readAsBytes();
+          length = await picked.length();
+          head = await picked
+              .openRead(0, 4)
+              .expand((chunk) => chunk)
+              .take(4)
+              .toList();
         } catch (error) {
           logMoliDegradation(
             'backup file read failed',
@@ -100,7 +224,11 @@ Future<void> showBackupSheet(
           return;
         }
         if (!context.mounted) return;
-        final isZip = bytes.length >= 4 && bytes[0] == 0x50 && bytes[1] == 0x4b;
+        if (length == 0) {
+          toast('备份文件为空，未做任何修改。');
+          return;
+        }
+        final isZip = head.length >= 2 && head[0] == 0x50 && head[1] == 0x4b;
         if (isZip) {
           final confirmed = await showMoliDialog<bool>(
             context: context,
@@ -124,9 +252,41 @@ Future<void> showBackupSheet(
             ),
           );
           if (confirmed != true || !context.mounted) return;
-          toast('正在恢复完整备份…');
+          File? tempFile;
           try {
-            final result = await service.restoreZip(bytes);
+            final result = await _withBackupProgress(context, '正在恢复完整备份', (
+              onProgress,
+            ) async {
+              final pickedFile = File(picked.path);
+              if (picked.path.isNotEmpty && await pickedFile.exists()) {
+                return service.restoreZipFile(
+                  pickedFile,
+                  onProgress: onProgress,
+                );
+              }
+              // No usable path (content URI etc.): stream-copy to
+              // a temp file in chunks, then restore from disk.
+              final tempDir = await getTemporaryDirectory();
+              tempFile = File(
+                p.join(
+                  tempDir.path,
+                  'moli_restore_${DateTime.now().microsecondsSinceEpoch}.zip',
+                ),
+              );
+              final sink = tempFile!.openWrite();
+              var copied = 0;
+              try {
+                await for (final chunk in picked.openRead()) {
+                  sink.add(chunk);
+                  copied += chunk.length;
+                  onProgress(FullBackupProgress('正在读取备份文件', copied, length));
+                }
+                await sink.flush();
+              } finally {
+                await sink.close();
+              }
+              return service.restoreZipFile(tempFile!, onProgress: onProgress);
+            });
             onRestored?.call();
             toast('恢复完成：${result.restoreSummary}');
           } catch (error, stack) {
@@ -137,15 +297,21 @@ Future<void> showBackupSheet(
               stackTrace: stack,
             );
             toast(userFacingErrorMessage(error, '恢复失败，现有数据未改变。'));
+          } finally {
+            if (tempFile != null) await _deleteQuietly(tempFile!);
           }
           return;
         }
 
         // Old JSON backups stay restorable with their original merge /
         // overwrite choices. A JSON export never contained book files.
+        if (length > _legacyBackupMaxBytes) {
+          toast('备份文件过大，未做任何修改。请确认选择的是茉莉备份文件。');
+          return;
+        }
         String text;
         try {
-          text = utf8.decode(bytes);
+          text = await picked.readAsString();
         } catch (error) {
           logMoliDegradation(
             'backup file decode failed',
@@ -155,6 +321,7 @@ Future<void> showBackupSheet(
           toast('备份文件读取失败，未做任何修改。');
           return;
         }
+        if (!context.mounted) return;
         final mode = await showMoliDialog<BackupImportMode>(
           context: context,
           builder: (dialogContext) => AlertDialog(
@@ -185,7 +352,12 @@ Future<void> showBackupSheet(
         );
         if (mode == null || !context.mounted) return;
         try {
-          final result = await repository.importBackup(text, mode: mode);
+          final result = await _withBackupProgress(context, '正在恢复旧版备份', (
+            onProgress,
+          ) async {
+            onProgress(const FullBackupProgress('正在恢复记录', 0, 0));
+            return repository.importBackup(text, mode: mode);
+          });
           onRestored?.call();
           toast('恢复完成：${result.summary}');
         } catch (error, stack) {

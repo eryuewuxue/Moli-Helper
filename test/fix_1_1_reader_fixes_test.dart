@@ -195,9 +195,9 @@ void main() {
       await settle(tester);
       final field = find.byKey(const ValueKey('reader-edit-field'));
       final original = tester.widget<TextField>(field).controller!.text;
-      // 未改动：恢复原文禁用。
+      // 恢复原文常驻可点击（未改动也不变灰）。
       final restore = find.byKey(const ValueKey('reader-edit-restore'));
-      expect(tester.widget<TextButton>(restore).onPressed, isNull);
+      expect(tester.widget<TextButton>(restore).onPressed, isNotNull);
       await tester.enterText(field, '改动后的正文');
       await tester.pump();
       expect(tester.widget<TextButton>(restore).onPressed, isNotNull);
@@ -208,7 +208,7 @@ void main() {
       await tester.tap(find.text('取消').last);
       await settle(tester);
       expect(tester.widget<TextField>(field).controller!.text, '改动后的正文');
-      // 确认恢复：回到原文且按钮重新禁用。
+      // 确认恢复：回到原文，按钮仍常驻可点。
       await tester.tap(restore);
       await settle(tester);
       await tester.tap(
@@ -216,7 +216,7 @@ void main() {
       );
       await settle(tester);
       expect(tester.widget<TextField>(field).controller!.text, original);
-      expect(tester.widget<TextButton>(restore).onPressed, isNull);
+      expect(tester.widget<TextButton>(restore).onPressed, isNotNull);
       expect(tester.takeException(), isNull);
     });
 

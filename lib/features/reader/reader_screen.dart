@@ -8365,6 +8365,13 @@ class _ReaderScreenState extends State<ReaderScreen>
                   label: '划线与笔记',
                   onTap: () => unawaited(_openHighlights()),
                 ),
+                if (widget.book.format == 'extension')
+                  action(
+                    key: const ValueKey('reader-copy-chapter-url'),
+                    icon: Icons.link_rounded,
+                    label: '复制章节网址',
+                    onTap: () => unawaited(_copyChapterUrl()),
+                  ),
                 action(
                   key: const ValueKey('reader-edit-content'),
                   icon: Icons.edit_note_rounded,
@@ -8413,6 +8420,52 @@ class _ReaderScreenState extends State<ReaderScreen>
     }
   }
 
+  /// 复制章节网址：扩展书章节 id/extra.url 即源站地址，从
+  /// ext_book 元数据按当前章 locator 对齐取回。
+  Future<void> _copyChapterUrl() async {
+    try {
+      final chapter = await widget.repository.getChapter(
+        widget.book.id,
+        _chapterIndex,
+      );
+      String? url;
+      final locator = chapter?.locator;
+      if (locator != null && locator.startsWith('http')) url = locator;
+      if (url == null) {
+        final raw = await widget.repository.getSetting(
+          'ext_book:${widget.book.id}',
+        );
+        if (raw != null) {
+          final meta = (jsonDecode(raw) as Map).cast<String, dynamic>();
+          for (final c in (meta['chapters'] as List? ?? const [])) {
+            if (c is Map && '${c['id']}' == locator) {
+              final extra = c['extra'];
+              if (extra is Map && extra['url'] != null) {
+                url = '${extra['url']}';
+              } else if ('${c['id']}'.startsWith('http')) {
+                url = '${c['id']}';
+              }
+              break;
+            }
+          }
+        }
+      }
+      if (url == null || url.isEmpty) {
+        if (mounted) _toast('本章没有可复制的网址');
+        return;
+      }
+      await Clipboard.setData(ClipboardData(text: url));
+      if (mounted) _toast('章节网址已复制');
+    } catch (error) {
+      if (mounted) {
+        _toast(userFacingErrorMessage(error, '复制失败，请重试。'));
+      }
+    }
+  }
+
+  String get _originalTextKey =>
+      'chapter_original:${widget.book.id}:$_chapterIndex';
+
   Future<void> _editChapterContent() async {
     final source = _blocks
         .where(
@@ -8430,10 +8483,16 @@ class _ReaderScreenState extends State<ReaderScreen>
     // after the route future resolves crashed while the dialog was still
     // playing its exit transition ("TextEditingController was used after
     // being disposed"), which also aborted the save/reload frame.
+    final currentText = source.map((block) => block.text).join('\n');
+    // 真原文：首次编辑保存前快照落库，之后恢复恒为该快照，
+    // 不是每次打开编辑时的文本。无快照时原文即当前文本。
+    final storedOriginal = await widget.repository.getSetting(_originalTextKey);
+    if (!mounted) return;
     final result = await showMoliDialog<String>(
       context: _readerContext,
       builder: (_) => _ChapterEditDialog(
-        initialText: source.map((block) => block.text).join('\n'),
+        initialText: currentText,
+        originalText: storedOriginal ?? currentText,
       ),
     );
     if (!mounted || result == null) return;
@@ -8463,6 +8522,9 @@ class _ReaderScreenState extends State<ReaderScreen>
       }
     }
     try {
+      if (storedOriginal == null) {
+        await widget.repository.setSetting(_originalTextKey, currentText);
+      }
       await widget.repository.replaceChapterContent(
         widget.book.id,
         _chapterIndex,
@@ -15128,9 +15190,15 @@ class _ReaderError extends StatelessWidget {
 /// transition; the previous inline controller was disposed the moment
 /// `showMoliDialog` resolved and was then still built by the fading route.
 class _ChapterEditDialog extends StatefulWidget {
-  const _ChapterEditDialog({required this.initialText});
+  const _ChapterEditDialog({
+    required this.initialText,
+    required this.originalText,
+  });
 
   final String initialText;
+
+  /// 真原文（首次编辑前快照），恢复恒回到这里。
+  final String originalText;
 
   @override
   State<_ChapterEditDialog> createState() => _ChapterEditDialogState();
@@ -15140,8 +15208,6 @@ class _ChapterEditDialogState extends State<_ChapterEditDialog> {
   late final TextEditingController _controller = TextEditingController(
     text: widget.initialText,
   );
-
-  bool get _dirty => _controller.text != widget.initialText;
 
   @override
   void initState() {
@@ -15166,7 +15232,7 @@ class _ChapterEditDialogState extends State<_ChapterEditDialog> {
       context: context,
       builder: (ctx) => AlertDialog(
         title: const Text('恢复原文？'),
-        content: const Text('当前修改将被丢弃，正文恢复为打开编辑时的原文。'),
+        content: const Text('当前修改将被丢弃，正文恢复为原始正文。'),
         actions: [
           TextButton(
             onPressed: () => Navigator.of(ctx).pop(false),
@@ -15182,8 +15248,8 @@ class _ChapterEditDialogState extends State<_ChapterEditDialog> {
     );
     if (confirmed != true || !mounted) return;
     _controller.value = TextEditingValue(
-      text: widget.initialText,
-      selection: TextSelection.collapsed(offset: widget.initialText.length),
+      text: widget.originalText,
+      selection: TextSelection.collapsed(offset: widget.originalText.length),
     );
   }
 
@@ -15208,8 +15274,8 @@ class _ChapterEditDialogState extends State<_ChapterEditDialog> {
       actions: [
         TextButton(
           key: const ValueKey('reader-edit-restore'),
-          // 未改动时禁用；改动后可用，点击先二次确认。
-          onPressed: _dirty ? _restoreOriginal : null,
+          // 常驻可点击（不随是否改动变灰），点击先二次确认。
+          onPressed: _restoreOriginal,
           style: TextButton.styleFrom(minimumSize: const Size(0, 48)),
           child: const Text('恢复原文'),
         ),

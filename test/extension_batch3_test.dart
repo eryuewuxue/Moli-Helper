@@ -230,10 +230,8 @@ void main() {
     // 扩展页：卡片终端图标 + 拖动手柄 + 右上多选。
     await tester.pumpWidget(wrap(const ExtensionDiscoverPage(), 'disc'));
     await tester.pump(const Duration(milliseconds: 400));
-    expect(
-      find.byKey(const ValueKey('extension-multi-select')),
-      findsOneWidget,
-    );
+    // 多选非常驻：右上无固定多选钮，长按卡片菜单进入。
+    expect(find.byKey(const ValueKey('extension-multi-select')), findsNothing);
     expect(
       find.byKey(const ValueKey('extension-terminal-com.demo.a')),
       findsOneWidget,
@@ -261,8 +259,12 @@ void main() {
     );
     expect(order!.first, isNot('com.demo.a'));
 
-    // 多选：进入后底部悬浮栏四动作，点选单个 + 选择全部 + 返回退出。
-    await tester.tap(find.byKey(const ValueKey('extension-multi-select')));
+    // 多选：长按卡片菜单进入，底部悬浮栏四动作 + 选择全部 + 返回退出。
+    await tester.longPress(
+      find.byKey(const ValueKey('extension-card-com.demo.a')),
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('多选'));
     await tester.pumpAndSettle();
     expect(
       find.byKey(const ValueKey('extension-selection-bar')),
@@ -274,7 +276,7 @@ void main() {
     expect(find.text('停用'), findsOneWidget);
     await tester.tap(find.byKey(const ValueKey('extension-card-com.demo.b')));
     await tester.pumpAndSettle();
-    expect(find.text('已选 1 个'), findsOneWidget);
+    expect(find.text('已选 2 个'), findsOneWidget);
     await _shoot(tester, 'disc', 'batch3-extension-multi.png');
     await tester.tap(find.byKey(const ValueKey('extension-multi-select-all')));
     await tester.pumpAndSettle();
@@ -285,7 +287,11 @@ void main() {
     expect(find.byKey(const ValueKey('extension-selection-bar')), findsNothing);
     expect(find.textContaining('已停用'), findsNWidgets(3));
     // 重新多选 + 返回键退出多选（不退出页面）。
-    await tester.tap(find.byKey(const ValueKey('extension-multi-select')));
+    await tester.longPress(
+      find.byKey(const ValueKey('extension-card-com.demo.a')),
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('多选'));
     await tester.pumpAndSettle();
     expect(
       find.byKey(const ValueKey('extension-selection-bar')),

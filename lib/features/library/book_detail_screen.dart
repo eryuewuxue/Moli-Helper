@@ -406,7 +406,7 @@ class _BookDetailScreenState extends State<BookDetailScreen> {
                 insets.top + 70,
                 22,
                 // Clearance for the floating capsule row.
-                insets.bottom + 104,
+                insets.bottom + 166,
               ),
               children: [
                 Center(
@@ -419,7 +419,9 @@ class _BookDetailScreenState extends State<BookDetailScreen> {
                           child: _DetailHero(
                             title: book.title,
                             author: book.author,
-                            overline: '本地藏书 · ${book.format.toUpperCase()}',
+                            overline: book.format == 'extension'
+                                ? '扩展书籍'
+                                : '本地藏书 · ${book.format.toUpperCase()}',
                             coverSeed: book.id,
                             coverBytes: controller.coverFor(item),
                           ),
@@ -558,11 +560,42 @@ class _BookDetailScreenState extends State<BookDetailScreen> {
                 child: Center(
                   child: ConstrainedBox(
                     constraints: const BoxConstraints(maxWidth: 640),
-                    child: Row(
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      crossAxisAlignment: CrossAxisAlignment.end,
                       children: [
-                        _buildTocCapsule(item),
-                        const SizedBox(width: 12),
-                        Expanded(child: _buildReadCapsule(item)),
+                        Semantics(
+                          button: true,
+                          label: '已在书架，点击移除',
+                          child: Material(
+                            color: scheme.primary,
+                            shape: const CircleBorder(),
+                            elevation: 6,
+                            shadowColor: scheme.shadow.withValues(alpha: 0.25),
+                            child: InkWell(
+                              key: const ValueKey('detail-shelf-circle'),
+                              customBorder: const CircleBorder(),
+                              onTap: _busy ? null : () => _delete(item),
+                              child: SizedBox(
+                                width: 52,
+                                height: 52,
+                                child: Icon(
+                                  Icons.bookmark_rounded,
+                                  size: 24,
+                                  color: scheme.onPrimary,
+                                ),
+                              ),
+                            ),
+                          ),
+                        ),
+                        const SizedBox(height: 10),
+                        Row(
+                          children: [
+                            _buildTocCapsule(item),
+                            const SizedBox(width: 12),
+                            Expanded(child: _buildReadCapsule(item)),
+                          ],
+                        ),
                       ],
                     ),
                   ),
@@ -812,7 +845,7 @@ class _DetailHero extends StatelessWidget {
             maxLines: 4,
             overflow: TextOverflow.ellipsis,
             style: MoliType.serif(
-              fontSize: 27,
+              fontSize: 21,
               fontWeight: FontWeight.w700,
               height: 1.32,
               color: scheme.onSurface,
@@ -855,7 +888,7 @@ class _DetailHero extends StatelessWidget {
           return Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
-              Center(child: _cover(context, 132, 198)),
+              Center(child: _cover(context, 96, 132)),
               const SizedBox(height: 24),
               _words(context, centered: true),
             ],
@@ -864,8 +897,8 @@ class _DetailHero extends StatelessWidget {
         return Row(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            _cover(context, 126, 189),
-            const SizedBox(width: 20),
+            _cover(context, 96, 132),
+            const SizedBox(width: 16),
             Expanded(
               child: Padding(
                 padding: const EdgeInsets.only(top: 2),

@@ -89,6 +89,10 @@ void main() {
           'lib/features/library/highlights_screen.dart',
           'lib/features/library/bookmarks_list.dart',
           'lib/features/extensions/extension_screens.dart',
+          // 内置浏览器：系统返回先退网页历史，无历史才离开。
+          'lib/features/browser/browser_screen.dart',
+          // 备份进度对话框：进行中禁止返回关闭，防中途退出损坏。
+          'lib/features/library/backup_actions.dart',
         };
         for (final banned in [
           'PopScope(',
@@ -129,6 +133,12 @@ void main() {
         expect(source, contains('PopScope('), reason: path);
         expect(source, contains('canPop: !_selecting'), reason: path);
       }
+      final browser = File('lib/features/browser/browser_screen.dart')
+          .readAsStringSync();
+      expect(browser, contains('canPop: !_canGoBack'));
+      final backupActions = File('lib/features/library/backup_actions.dart')
+          .readAsStringSync();
+      expect(backupActions, contains('canPop: false'));
       final welcome = File('lib/features/onboarding/welcome_flow.dart')
           .readAsStringSync();
       expect(welcome, isNot(contains('AnimatedSwitcher(')));

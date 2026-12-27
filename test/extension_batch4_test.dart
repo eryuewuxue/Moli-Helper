@@ -196,9 +196,12 @@ void main() {
     // 扩展页多选整组移动：选 b、c 整组上移，顺序持久化。
     await tester.pumpWidget(wrap(const ExtensionDiscoverPage(), 'disc'));
     await tester.pump(const Duration(milliseconds: 400));
-    await tester.tap(find.byKey(const ValueKey('extension-multi-select')));
+    await tester.longPress(
+      find.byKey(const ValueKey('extension-card-com.demo.b')),
+    );
     await tester.pumpAndSettle();
-    await tester.tap(find.byKey(const ValueKey('extension-card-com.demo.b')));
+    await tester.tap(find.text('多选'));
+    await tester.pumpAndSettle();
     await tester.pumpAndSettle();
     await tester.tap(find.byKey(const ValueKey('extension-card-com.demo.c')));
     await tester.pumpAndSettle();

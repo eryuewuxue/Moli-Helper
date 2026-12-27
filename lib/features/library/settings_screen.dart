@@ -9,6 +9,7 @@ import '../../import/diagnostic_log.dart' show MoliDiagRing;
 import '../../widgets/edge_blur_band.dart';
 import '../../widgets/moli_action_row.dart';
 import '../../widgets/moli_snackbar.dart';
+import '../browser/browser_screen.dart';
 import 'backup_actions.dart';
 import 'import_dir.dart';
 import 'highlights_screen.dart';
@@ -246,6 +247,24 @@ class _SettingsScreenState extends State<SettingsScreen> {
                                 onTap: () => _setAppearance(option),
                               ),
                           ],
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: MoliSpace.xl),
+                  _Group(
+                    title: '工具',
+                    children: [
+                      MoliActionRow(
+                        key: const ValueKey('settings-browser'),
+                        showChevron: true,
+                        icon: Icons.language_outlined,
+                        title: '内置浏览器',
+                        subtitle: '必应搜索 · 微软 Bing',
+                        onTap: () => Navigator.of(context).push(
+                          MoliPageRoute<void>(
+                            builder: (_) => const BrowserScreen(),
+                          ),
                         ),
                       ),
                     ],

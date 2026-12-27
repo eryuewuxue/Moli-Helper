@@ -294,7 +294,7 @@ class _WelcomeFlowState extends State<WelcomeFlow>
                   const MoliMark(size: 30),
                   const SizedBox(width: 9),
                   Text(
-                    '茉莉',
+                    '茉莉助手',
                     style: MoliType.serif(
                       fontSize: 16,
                       fontWeight: FontWeight.w700,
@@ -497,12 +497,12 @@ class _WelcomePage extends StatelessWidget {
                 ),
                 const SizedBox(height: 18),
                 Text(
-                  '茉莉',
+                  '茉莉助手',
                   style: MoliType.serif(
-                    fontSize: 44,
+                    fontSize: 40,
                     fontWeight: FontWeight.w700,
                     height: 1.05,
-                    letterSpacing: 6,
+                    letterSpacing: 3,
                     color: scheme.onSurface,
                   ),
                 ),
@@ -534,13 +534,13 @@ class _WelcomePage extends StatelessWidget {
                         _WelcomeFeatureCard(
                           width: width,
                           icon: Icons.headphones_rounded,
-                          title: '视听',
+                          title: '听书',
                           accent: const Color(0xFF2A7F7F),
                         ),
                         _WelcomeFeatureCard(
                           width: width,
-                          icon: Icons.photo_library_outlined,
-                          title: '漫画',
+                          icon: Icons.backup_outlined,
+                          title: '备份',
                           accent: const Color(0xFFD16A8A),
                         ),
                         _WelcomeFeatureCard(

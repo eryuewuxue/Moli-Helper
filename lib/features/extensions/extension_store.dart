@@ -812,6 +812,14 @@ class ExtensionStore {
     return book != null;
   }
 
+  /// 移除书架：删扩展书及其进度/书签/划线（repository.deleteBook
+  /// 全套清理）与 ext_book 元数据。详情页圆形书架键切换用。
+  Future<void> removeFromShelf(String extensionId, String itemId) async {
+    final bookId = shelfBookId(extensionId, itemId);
+    await repository.deleteBook(bookId);
+    await repository.deleteSetting(bookMetaKey(bookId));
+  }
+
   /// 阅读器打开扩展书章节时现取正文（repository 回调）。
   /// 返回正文纯文本；扩展不存在/失败抛明确错误。
   Future<String> fetchChapterText(String bookId, String chapterId) async {
