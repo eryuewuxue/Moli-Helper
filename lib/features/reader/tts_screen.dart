@@ -24,8 +24,8 @@ class TtsScreen extends StatefulWidget {
   final Book book;
   final int chapterIndex;
 
-  /// Supplied by the reader: the online preview TOC + current chapter blocks
-  /// so offline preview books and slow source fetches start speaking at once.
+  /// Supplied by the reader: the local chapter list + current chapter blocks
+  /// so playback starts speaking at once without a repository read.
   final TtsChapterSource? chapterSource;
 
   @override

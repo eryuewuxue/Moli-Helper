@@ -13,13 +13,6 @@ import 'backup_actions.dart';
 import 'import_dir.dart';
 import 'highlights_screen.dart';
 import '../../widgets/moli_page_route.dart';
-import '../browser/moli_browser_screen.dart';
-import '../sources/source_entry.dart';
-import '../sources/source_http.dart';
-import '../sources/manual_proxy_screen.dart';
-import '../sources/replace_rule_screen.dart';
-import '../sources/source_manage_screen.dart';
-import '../sources/source_proxy.dart';
 
 /// Settings as a root page beside the shelf (1.0.6): the bottom bar
 /// switches between the two, this page is never pushed, and it has
@@ -147,38 +140,6 @@ class _SettingsScreenState extends State<SettingsScreen> {
     setState(() => _importDir = importDir);
   }
 
-  /// 代理诊断：刷新系统代理后展示当前走法与最近书源请求的路由，
-  /// 让「没走代理」可核对（TUN 模式这里显示直连、请求行显示
-  /// VPN/TUN Fake-IP 即为已走隧道）。
-  Future<void> _showProxyDiagnostics(BuildContext context) async {
-    await SourceSystemProxy.refreshNow();
-    if (!context.mounted) return;
-    final routes = SourceHttp.recentRoutes;
-    await showDialog<void>(
-      context: context,
-      builder: (dialogContext) => AlertDialog(
-        title: const Text('代理状态'),
-        content: SingleChildScrollView(
-          child: Text(
-            <String>[
-              SourceSystemProxy.status.value,
-              '',
-              '最近书源请求：',
-              if (routes.isEmpty) '暂无（先搜索或打开一次发现页）',
-              ...routes.reversed,
-            ].join('\n'),
-          ),
-        ),
-        actions: <Widget>[
-          TextButton(
-            onPressed: () => Navigator.of(dialogContext).pop(),
-            child: const Text('知道了'),
-          ),
-        ],
-      ),
-    );
-  }
-
   Future<void> _pickImportDir() async {
     if (_pickingImportDir) return;
     _pickingImportDir = true;
@@ -286,75 +247,6 @@ class _SettingsScreenState extends State<SettingsScreen> {
                               ),
                           ],
                         ),
-                      ),
-                    ],
-                  ),
-                  const SizedBox(height: MoliSpace.xl),
-                  _Group(
-                    title: '书源',
-                    children: [
-                      MoliActionRow(
-                        key: const ValueKey('settings-source-manage'),
-                        showChevron: true,
-                        icon: Icons.auto_stories_outlined,
-                        title: '书源管理',
-                        subtitle: '查看、启用与整理书源',
-                        onTap: () => Navigator.of(context).push(
-                          MoliPageRoute<void>(
-                            builder: (_) => const BookSourceManageScreen(),
-                          ),
-                        ),
-                      ),
-                      MoliActionRow(
-                        key: const ValueKey('settings-source-import'),
-                        showChevron: true,
-                        icon: Icons.file_download_outlined,
-                        title: '导入书源',
-                        subtitle: '网络链接或本地文件',
-                        onTap: () => openBookSourceImport(context),
-                      ),
-                      ValueListenableBuilder<String>(
-                        valueListenable: SourceSystemProxy.status,
-                        builder: (context, proxyStatus, _) => MoliActionRow(
-                          key: const ValueKey('settings-proxy-status'),
-                          showChevron: true,
-                          icon: Icons.alt_route_rounded,
-                          title: '代理状态',
-                          subtitle: proxyStatus,
-                          onTap: () => _showProxyDiagnostics(context),
-                        ),
-                      ),
-                      MoliActionRow(
-                        key: const ValueKey('settings-manual-proxy'),
-                        showChevron: true,
-                        icon: Icons.vpn_key_outlined,
-                        title: '手动代理',
-                        subtitle: 'HTTP / SOCKS5，覆盖系统代理',
-                        onTap: () => Navigator.of(context).push(
-                          MoliPageRoute<void>(
-                            builder: (_) => const ManualProxyScreen(),
-                          ),
-                        ),
-                      ),
-                      MoliActionRow(
-                        key: const ValueKey('settings-replace-rules'),
-                        showChevron: true,
-                        icon: Icons.cleaning_services_outlined,
-                        title: '替换净化',
-                        subtitle: '去广告、水印与错别字（全局 / 按书）',
-                        onTap: () => Navigator.of(context).push(
-                          MoliPageRoute<void>(
-                            builder: (_) => const ReplaceRuleScreen(),
-                          ),
-                        ),
-                      ),
-                      MoliActionRow(
-                        key: const ValueKey('settings-browser'),
-                        showChevron: true,
-                        icon: Icons.language_rounded,
-                        title: '内置浏览器',
-                        subtitle: '打开书源站点或任意网页',
-                        onTap: () => openMoliBrowser(context),
                       ),
                     ],
                   ),

@@ -167,11 +167,7 @@ class BookCover extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final isDark = Theme.of(context).brightness == Brightness.dark;
-    final editionLabel =
-        generatedEditionLabel ??
-        (seed.startsWith('online_')
-            ? '在线书源 · ONLINE EDITION'
-            : '本地藏书 · LOCAL EDITION');
+    final editionLabel = generatedEditionLabel ?? '本地藏书 · LOCAL EDITION';
     final shadow =
         shadows ??
         [

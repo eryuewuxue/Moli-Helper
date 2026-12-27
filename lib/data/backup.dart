@@ -213,6 +213,27 @@ const backupSettingsWhitelist = <String>{
   'shelf_pinned_ids_v1',
 };
 
+/// app_settings keys that only existed for book sources (removed).
+/// Old backups may carry them (or a whole source segment, which is
+/// ignored as an unknown top-level key); restore drops them silently
+/// instead of counting them as damaged rows.
+const legacySourceSettingKeys = <String>{
+  'book_sources_v1',
+  'book_source_variables_v1',
+  'book_source_login_info_v1',
+  'book_source_login_header_v1',
+  'book_source_cookies_v1',
+  'book_source_values_v1',
+  'book_source_device_id_v1',
+  'replace_rules_v1',
+  'manual_proxy_v1',
+};
+
+bool isLegacySourceSettingKey(String key) =>
+    legacySourceSettingKeys.contains(key) ||
+    key.startsWith('online_meta:') ||
+    key.startsWith('source_toc_v1:');
+
 enum BackupImportMode {
   /// Keep existing data; newer progress wins, bookmarks/highlights are
   /// unioned (deduplicated), whitelisted settings in the backup win.
@@ -287,10 +308,31 @@ Map<String, dynamic> _withChecksum(Map<String, dynamic> payload) {
 }
 
 Future<String> buildBackupJson(AppDatabase db) async {
-  final books = await db.select(db.books).get();
-  final progress = await db.select(db.readingProgresses).get();
-  final bookmarks = await db.select(db.bookmarks).get();
-  final highlights = await db.select(db.highlights).get();
+  final allBooks = await db.select(db.books).get();
+  // Book sources were removed: online books (deleted by the v7
+  // migration; a survivor must not travel) and their records are
+  // never exported. Settings already travel by whitelist only, so
+  // no source segment is written.
+  final onlineIds = {
+    for (final b in allBooks)
+      if (b.format == 'online') b.id,
+  };
+  final books = [
+    for (final b in allBooks)
+      if (!onlineIds.contains(b.id)) b,
+  ];
+  final progress = [
+    for (final row in await db.select(db.readingProgresses).get())
+      if (!onlineIds.contains(row.bookId)) row,
+  ];
+  final bookmarks = [
+    for (final row in await db.select(db.bookmarks).get())
+      if (!onlineIds.contains(row.bookId)) row,
+  ];
+  final highlights = [
+    for (final row in await db.select(db.highlights).get())
+      if (!onlineIds.contains(row.bookId)) row,
+  ];
   final settings = await db.select(db.appSettings).get();
   final payload = <String, dynamic>{
     'format': backupFormat,
@@ -570,6 +612,27 @@ Future<BackupImportResult> applyBackupJson(
   int maxJsonChars = backupMaxJsonChars,
 }) async {
   final backup = _parseBackup(jsonText, maxJsonChars: maxJsonChars);
+  // Old backups may list online (book-source) books. They can never
+  // be opened again: drop them and their records silently — not an
+  // error, not pending, and never matched onto a local book that
+  // happens to share the title. Unknown top-level segments (e.g. a
+  // legacy source list) are likewise ignored.
+  final onlineIds = <String>{
+    for (final row in _rows(backup, 'books'))
+      if (row['format'] == 'online' && row['id'] is String) row['id'] as String,
+  };
+  if (onlineIds.isNotEmpty) {
+    backup['books'] = [
+      for (final row in _rows(backup, 'books'))
+        if (!onlineIds.contains(row['id'])) row,
+    ];
+    for (final key in const ['progress', 'bookmarks', 'highlights']) {
+      backup[key] = [
+        for (final row in _rows(backup, key))
+          if (!onlineIds.contains(row['bookId'])) row,
+      ];
+    }
+  }
   var skippedRows = 0;
   // Unknown forward-compatible settings may be ignored, but malformed rows
   // must never turn an "overwrite" restore into a partial wipe.
@@ -869,7 +932,7 @@ Future<BackupImportResult> applyBackupJson(
       for (final entry in settings.entries) {
         final key = '${entry.key}';
         if (!backupSettingsWhitelist.contains(key)) {
-          skippedRows++;
+          if (!isLegacySourceSettingKey(key)) skippedRows++;
           continue;
         }
         final value = _textOf(entry.value, backupMaxSettingValueChars);
@@ -908,6 +971,7 @@ Future<BackupImportResult> applyBackupJson(
           final keptIds = <String>{};
           for (final oldBook in _rows(oldPending, 'books')) {
             if (oldBook['id'] is! String) continue;
+            if (oldBook['format'] == 'online') continue;
             if (backupBooks.any((b) => _sameBackupBook(oldBook, b))) {
               continue; // Superseded by this backup, matched or not.
             }
@@ -1027,8 +1091,23 @@ Future<int> applyPendingBackup(AppDatabase db) async {
     )..where((t) => t.key.equals(pendingBackupSettingKey))).go();
     return 0;
   }
+  final pendingBooks = _rows(pending, 'books');
+  final localPendingBooks = [
+    for (final b in pendingBooks)
+      if (b['format'] != 'online') b,
+  ];
+  if (localPendingBooks.length != pendingBooks.length &&
+      localPendingBooks.isEmpty) {
+    // Only online (book-source) books were waiting; they can never
+    // be imported again, so clear the blob instead of retrying it
+    // on every import forever.
+    await (db.delete(
+      db.appSettings,
+    )..where((t) => t.key.equals(pendingBackupSettingKey))).go();
+    return 0;
+  }
   final localBooks = await db.select(db.books).get();
-  final mapping = _matchBooks(_rows(pending, 'books'), localBooks);
+  final mapping = _matchBooks(localPendingBooks, localBooks);
   if (mapping.isEmpty) return 0;
   await applyBackupJson(db, row.value, mode: BackupImportMode.merge);
   return mapping.length;

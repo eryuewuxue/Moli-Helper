@@ -8,6 +8,7 @@ import 'package:crypto/crypto.dart';
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 
+import 'backup.dart' show isLegacySourceSettingKey;
 import 'database.dart';
 import 'library_repository.dart';
 
@@ -109,6 +110,12 @@ class FullBackupService {
             _encodeRow(row.data),
       ];
     }
+
+    // Book sources were removed: never export online books, their
+    // rows, or source-only settings. (An online book's source_path
+    // is a remote URL; without this the file collection below would
+    // fail the whole export looking for it on disk.)
+    _stripBookSourceRows(rows);
 
     final files = <String, Uint8List>{};
     for (final name in _managedDirs) {
@@ -287,6 +294,12 @@ class FullBackupService {
             throw const FullBackupException('备份数据格式错误。'),
       ];
     }
+    // Old full backups may contain online (book-source) books and
+    // source-only settings. Drop them silently before validation:
+    // their source_path is a remote URL with no file in the archive,
+    // and they must not be resurrected onto the shelf. Local books
+    // restore exactly as before.
+    _stripBookSourceRows(tables);
     if (tables['books']!.length > 10000 ||
         tables['chapters']!.length > 200000) {
       throw const FullBackupException('备份中的书籍数量超出限制。');
@@ -316,9 +329,16 @@ class FullBackupService {
       sources[entry.key as String] = entry.value as String;
     }
     final bookIds = {for (final row in tables['books']!) row['id'] as String};
-    if (sources.keys.any((id) => !bookIds.contains(id))) {
+    // Entries for stripped online books are expected in old backups;
+    // entries for books that were never listed still mean corruption.
+    final rawBookIds = {
+      for (final row in (rawTables['books'] as List))
+        if (row is Map && row['id'] is String) row['id'] as String,
+    };
+    if (sources.keys.any((id) => !rawBookIds.contains(id))) {
       throw const FullBackupException('备份的原书清单与书籍不匹配。');
     }
+    sources.removeWhere((id, _) => !bookIds.contains(id));
     for (final row in tables['books']!) {
       final id = row['id'] as String;
       final sourcePath = row['source_path'];
@@ -339,7 +359,8 @@ class FullBackupService {
     final staging = Directory(p.join(docs.path, '.moli_restore_new_$stamp'));
     final oldRoot = Directory(p.join(docs.path, '.moli_restore_old_$stamp'));
     final journal = File(p.join(docs.path, _restoreJournalName));
-    final token = stamp.toRadixString(16) +
+    final token =
+        stamp.toRadixString(16) +
         Random.secure().nextInt(0x7fffffff).toRadixString(16);
     var journalWritten = false;
     var committed = false;
@@ -524,19 +545,20 @@ class FullBackupService {
 
   Future<bool> _restoreCommitMarkerExists(String token) async {
     if (!RegExp(r'^[0-9a-f]{1,32}$').hasMatch(token)) return false;
-    final rows = await _db.customSelect(
-      'SELECT "value" FROM app_settings WHERE "key" = \'$_restoreMarkerKey\' LIMIT 1',
-    ).get();
+    final rows = await _db
+        .customSelect(
+          'SELECT "value" FROM app_settings WHERE "key" = \'$_restoreMarkerKey\' LIMIT 1',
+        )
+        .get();
     return rows.length == 1 &&
         rows.first.data['value'] is String &&
         rows.first.data['value'] == token;
   }
 
   Future<void> _clearRestoreCommitMarker() async {
-    await _db.customStatement(
-      'DELETE FROM app_settings WHERE "key" = ?',
-      [_restoreMarkerKey],
-    );
+    await _db.customStatement('DELETE FROM app_settings WHERE "key" = ?', [
+      _restoreMarkerKey,
+    ]);
   }
 
   Future<void> _recoverJournal(Directory docs) async {
@@ -609,7 +631,8 @@ class FullBackupService {
   }
 
   Future<void> _finishCommittedRestore(Directory docs, File journal) async {
-    final raw = jsonDecode(await journal.readAsString()) as Map<String, dynamic>;
+    final raw =
+        jsonDecode(await journal.readAsString()) as Map<String, dynamic>;
     final stamp = raw['stamp'] as int;
     final oldRoot = Directory(p.join(docs.path, '.moli_restore_old_$stamp'));
     final staging = Directory(p.join(docs.path, '.moli_restore_new_$stamp'));
@@ -665,4 +688,38 @@ String _safeFileName(String id, String originalName) {
     extension = '.epub';
   }
   return '$safeId$extension';
+}
+
+/// Removes online (book-source) books, every row attached to them,
+/// and source-only app_settings from a full-backup table snapshot.
+/// Shared by export (never write them) and restore (ignore them in
+/// old backups). Rows are plain maps keyed by snake_case column
+/// names in both directions.
+void _stripBookSourceRows(Map<String, List<dynamic>> rows) {
+  final onlineIds = <String>{
+    for (final row in rows['books'] ?? const [])
+      if (row['format'] == 'online' && row['id'] is String) row['id'] as String,
+  };
+  if (onlineIds.isNotEmpty) {
+    rows['books']!.removeWhere((row) => onlineIds.contains(row['id']));
+    for (final table in const [
+      'chapters',
+      'book_assets',
+      'reading_progress',
+      'bookmarks',
+      'highlights',
+    ]) {
+      final tableRows = rows[table];
+      if (tableRows == null) continue;
+      tableRows.removeWhere((row) => onlineIds.contains(row['book_id']));
+    }
+  }
+  final settings = rows['app_settings'];
+  if (settings != null) {
+    settings.removeWhere(
+      (row) =>
+          row['key'] is String &&
+          isLegacySourceSettingKey(row['key'] as String),
+    );
+  }
 }

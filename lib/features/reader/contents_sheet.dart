@@ -201,10 +201,10 @@ class _ContentsSheetState extends State<ContentsSheet> {
   }
 }
 
-/// The 目录 page of [ContentsSheet] and the online detail page's 目录
+/// The 目录 page of [ContentsSheet] and the book detail page's 目录
 /// drawer: heading (共 N 章 · 共 M 卷), 正序/倒序 toggle, volume rows
 /// badged 卷, current-chapter highlight, fast drag bar and 回到当前章.
-/// One widget so the detail preview's 目录 and the reader's 目录 always
+/// One widget so the detail page's 目录 and the reader's 目录 always
 /// list the same rows, order and counts.
 ///
 /// Scrolling uses a fixed item extent so the initial offset lands

@@ -60,14 +60,14 @@ class _FakeRepository implements LibraryRepository {
 }
 
 const _book = Book(
-  id: 'preview_online_book',
-  title: '网络书',
+  id: 'preview_local_book',
+  title: '本地书',
   author: '作者',
-  format: 'online',
-  fileName: '测试书源',
+  format: 'txt',
+  fileName: '测试书.txt',
   totalWords: 0,
   addedAt: 0,
-  sourcePath: 'https://source.test/book/1',
+  sourcePath: '/tmp/test.txt',
   sourceBytes: 0,
 );
 
@@ -78,7 +78,7 @@ final _chapters = <ChapterMeta>[
 
 void main() {
   test(
-    'reader-provided chapter source starts online TTS without db/network',
+    'reader-provided chapter source starts TTS without db/network',
     () async {
       final bridge = _FakeTtsBridge();
       final repository = _FakeRepository();

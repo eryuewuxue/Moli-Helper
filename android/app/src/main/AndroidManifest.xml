@@ -7,12 +7,7 @@
     <uses-permission
         android:name="android.permission.WRITE_EXTERNAL_STORAGE"
         android:maxSdkVersion="28" />
-    <!-- 1.1.0 在线书源：只在用户添加/搜索/阅读在线书源时访问网络。
-         本地书籍的导入与离线阅读完全不联网。 -->
-    <uses-permission android:name="android.permission.INTERNET" />
-    <!-- 读取系统/Wi-Fi/VPN 的 HTTP 代理（LinkProperties），让书源请求
-         跟随代理；普通权限，不弹窗。 -->
-    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <!-- 本地阅读：不申请 INTERNET，导入与阅读完全离线。 -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
@@ -29,7 +24,6 @@
         android:icon="@mipmap/ic_launcher"
         android:enableOnBackInvokedCallback="true"
         android:allowBackup="false"
-        android:usesCleartextTraffic="true"
         android:largeHeap="true">
         <!-- allowBackup=false: books/progress are local-only; cloud
              backup would silently copy the library off-device.
@@ -121,17 +115,6 @@
                 <data android:pathPattern=".*\\.Epub"/>
                 <data android:pathPattern=".*\\..*\\.Txt"/>
                 <data android:pathPattern=".*\\..*\\.Epub"/>
-            </intent-filter>
-            <!-- Legado one-click import deep links:
-                 legado://import/{type}?src={url} and the legacy
-                 yuedu://booksource/importonline?src={url}. Dart
-                 confirms with the user before downloading. -->
-            <intent-filter android:label="茉莉">
-                <action android:name="android.intent.action.VIEW"/>
-                <category android:name="android.intent.category.DEFAULT"/>
-                <category android:name="android.intent.category.BROWSABLE"/>
-                <data android:scheme="legado" android:host="import"/>
-                <data android:scheme="yuedu" android:host="booksource"/>
             </intent-filter>
             <!-- Share a book to 茉莉. -->
             <intent-filter android:label="茉莉">

@@ -17,12 +17,9 @@ import '../../widgets/edge_blur_band.dart';
 import '../../widgets/floating_button.dart';
 import '../../widgets/moli_bottom_bar.dart';
 import '../../widgets/moli_mark.dart';
-import '../../widgets/moli_sheet.dart';
 import '../../widgets/moli_snackbar.dart';
 import '../reader/reader_screen.dart';
 import '../reader/tts_mini_player.dart';
-import '../sources/source_entry.dart';
-import '../sources/source_explore_screen.dart';
 import 'book_detail_screen.dart';
 import 'book_file_picker.dart';
 import 'library_controller.dart';
@@ -130,7 +127,7 @@ class _LibraryScreenState extends State<LibraryScreen> {
     return false; // observe only; never consume the notification
   }
 
-  /// Root tab: 0 = 我的， 1 = 发现， 2 = 统计， 3 = 设置 (1.0.16; statistics
+  /// Root tab: 0 = 我的， 1 = 统计， 2 = 设置 (1.0.16; statistics
   /// was a settings card before). All pages stay mounted under
   /// one always-visible bottom bar (1.0.6) — stats and settings
   /// are sibling root pages, not pushed routes, so shelf
@@ -257,21 +254,6 @@ class _LibraryScreenState extends State<LibraryScreen> {
     _announceOutcomes(outcomes);
   }
 
-  /// The + FAB no longer imports files directly: it first offers the
-  /// two entry points (1.1.0) — a local file, or a book source.
-  Future<void> _openImportMenu() async {
-    final choice = await showMoliSheet<_ShelfImportChoice>(
-      context: context,
-      builder: (_) => const _ShelfImportSheet(),
-    );
-    if (!mounted || choice == null) return;
-    if (choice == _ShelfImportChoice.file) {
-      await _importLocal();
-    } else {
-      await openBookSourceImport(context);
-    }
-  }
-
   Future<void> _importSample() async {
     final controller = context.read<LibraryController>();
     final outcomes = await controller.importSample();
@@ -386,7 +368,7 @@ class _LibraryScreenState extends State<LibraryScreen> {
             bottom: 0,
             child: RepaintBoundary(
               child: MoliBottomBar(
-                // Four root pages （我的/发现/统计/设置）: keep the
+                // Three root pages （我的/统计/设置）: keep the
                 // capsule compact and centred rather than full
                 // width. Global highlights/bookmarks live in 设置.
                 maxWidth: MoliSpace.rootBarMaxWidth,
@@ -411,21 +393,13 @@ class _LibraryScreenState extends State<LibraryScreen> {
                   ),
                   MoliBottomBarItem(
                     icon: _tab == 1
-                        ? Icons.explore_rounded
-                        : Icons.explore_outlined,
-                    label: '发现',
-                    selected: _tab == 1,
-                    onTap: () => _switchTab(1),
-                  ),
-                  MoliBottomBarItem(
-                    icon: _tab == 2
                         ? Icons.insights_rounded
                         : Icons.insights_outlined,
                     label: '统计',
-                    selected: _tab == 2,
+                    selected: _tab == 1,
                     onTap: () {
-                      if (_tab != 2) {
-                        _switchTab(2);
+                      if (_tab != 1) {
+                        _switchTab(1);
                       } else if (_statsScrollController.hasClients) {
                         _statsScrollController.animateTo(
                           0,
@@ -436,12 +410,12 @@ class _LibraryScreenState extends State<LibraryScreen> {
                     },
                   ),
                   MoliBottomBarItem(
-                    icon: _tab == 3
+                    icon: _tab == 2
                         ? Icons.settings_rounded
                         : Icons.settings_outlined,
                     label: '设置',
-                    selected: _tab == 3,
-                    onTap: () => _switchTab(3),
+                    selected: _tab == 2,
+                    onTap: () => _switchTab(2),
                   ),
                 ],
               ),
@@ -452,7 +426,7 @@ class _LibraryScreenState extends State<LibraryScreen> {
     );
   }
 
-  /// The four sibling root pages （我的/发现/统计/设置）, fading on switch.
+  /// The three sibling root pages （我的/统计/设置）, fading on switch.
   ///
   /// 1.0.10 ghost fix + unified transition: the old simultaneous
   /// 250ms cross-fade let the shelf's continue card and sort
@@ -490,17 +464,6 @@ class _LibraryScreenState extends State<LibraryScreen> {
           ),
           _rootPage(
             1,
-            // Discover has no blur bands (user decision), so
-            // no route-transition blur gate here.
-            SourceDiscoverRoot(
-              key: const ValueKey('root-discover'),
-              // Root tab has no route to pop: back returns
-              // to the shelf tab.
-              onBack: () => _switchTab(0),
-            ),
-          ),
-          _rootPage(
-            2,
             // Route-transition gate (1.0.16): a pushed page/sheet
             // covering the stats root suspends its bands for the
             // transition window, same as the shelf bands.
@@ -508,11 +471,11 @@ class _LibraryScreenState extends State<LibraryScreen> {
               listenable: _routeTransitioning,
               builder: (context, _) => StatsScreen(
                 key: const ValueKey('root-stats'),
-                active: _tab == 2,
+                active: _tab == 1,
                 // Blur only at rest on the settled stats root,
                 // exactly as the shelf bands gate on tab 0.
                 blurEnabled:
-                    _tab == 2 && _settledTab == 2 && !_routeTransitioning.value,
+                    _tab == 1 && _settledTab == 1 && !_routeTransitioning.value,
                 repository: controller.repository,
                 scrollController: _statsScrollController,
                 onGoShelf: () => _switchTab(0),
@@ -527,15 +490,15 @@ class _LibraryScreenState extends State<LibraryScreen> {
             ),
           ),
           _rootPage(
-            3,
+            2,
             // Same route-transition blur gate as the stats root.
             ListenableBuilder(
               listenable: _routeTransitioning,
               builder: (context, _) => SettingsScreen(
                 key: const ValueKey('root-settings'),
-                active: _tab == 3,
+                active: _tab == 2,
                 blurEnabled:
-                    _tab == 3 && _settledTab == 3 && !_routeTransitioning.value,
+                    _tab == 2 && _settledTab == 2 && !_routeTransitioning.value,
                 repository: controller.repository,
                 onDataChanged: () => controller.reload(),
               ),
@@ -834,7 +797,7 @@ class _LibraryScreenState extends State<LibraryScreen> {
                       shadowColor: scheme.primary.withValues(alpha: 0.38),
                       child: InkWell(
                         customBorder: const CircleBorder(),
-                        onTap: _openImportMenu,
+                        onTap: _importLocal,
                         child: SizedBox(
                           width: 56,
                           height: 56,
@@ -2293,107 +2256,6 @@ class _ErrorView extends StatelessWidget {
           const SizedBox(height: 20),
           FilledButton(onPressed: onRetry, child: const Text('再试一次')),
         ],
-      ),
-    );
-  }
-}
-
-enum _ShelfImportChoice { file, source }
-
-/// The + FAB menu (1.1.0): choose a local book file or a book source
-/// before anything else happens. Deliberately the same sheet frame and
-/// tile styling as the shelf-tools sheet, so both sheets read as one
-/// family. Semantic colours only — day/night both covered.
-class _ShelfImportSheet extends StatelessWidget {
-  const _ShelfImportSheet();
-
-  @override
-  Widget build(BuildContext context) {
-    final scheme = Theme.of(context).colorScheme;
-    return Padding(
-      padding: const EdgeInsets.fromLTRB(20, 0, 20, 16),
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          Padding(
-            padding: const EdgeInsets.fromLTRB(4, 12, 4, 10),
-            child: Text(
-              '导入书籍',
-              style: MoliType.serif(
-                fontSize: 23,
-                fontWeight: FontWeight.w700,
-                color: scheme.onSurface,
-              ),
-            ),
-          ),
-          _ShelfImportTile(
-            key: const ValueKey('shelf-import-file'),
-            icon: Icons.file_open_outlined,
-            label: '导入文件',
-            hint: '从设备选择本地书籍文件',
-            onTap: () => Navigator.pop(context, _ShelfImportChoice.file),
-          ),
-          _ShelfImportTile(
-            key: const ValueKey('shelf-import-source'),
-            icon: Icons.hub_outlined,
-            label: '导入书源',
-            hint: '添加网络书源，或导入书源文件',
-            onTap: () => Navigator.pop(context, _ShelfImportChoice.source),
-          ),
-        ],
-      ),
-    );
-  }
-}
-
-class _ShelfImportTile extends StatelessWidget {
-  const _ShelfImportTile({
-    super.key,
-    required this.icon,
-    required this.label,
-    required this.hint,
-    required this.onTap,
-  });
-
-  final IconData icon;
-  final String label;
-  final String hint;
-  final VoidCallback onTap;
-
-  @override
-  Widget build(BuildContext context) {
-    final scheme = Theme.of(context).colorScheme;
-    return Padding(
-      padding: const EdgeInsets.only(bottom: 8),
-      child: Material(
-        color: scheme.surfaceContainerLow.withValues(alpha: 0.9),
-        borderRadius: BorderRadius.circular(18),
-        clipBehavior: Clip.antiAlias,
-        child: ListTile(
-          minTileHeight: 64,
-          leading: Icon(icon, color: scheme.primary),
-          title: Text(
-            label,
-            style: MoliType.sans(
-              fontSize: 16,
-              fontWeight: FontWeight.w600,
-              color: scheme.onSurface,
-            ),
-          ),
-          subtitle: Text(
-            hint,
-            style: MoliType.sans(
-              fontSize: 12.5,
-              color: scheme.onSurfaceVariant,
-            ),
-          ),
-          trailing: Icon(
-            Icons.chevron_right_rounded,
-            color: scheme.onSurfaceVariant,
-          ),
-          onTap: onTap,
-        ),
       ),
     );
   }

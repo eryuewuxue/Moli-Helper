@@ -167,8 +167,8 @@ class ImportProgress {
 
 typedef ImportProgressCallback = void Function(ImportProgress progress);
 
-/// Turns picked local files into shelf-ready books. Deliberately has no HTTP,
-/// browser or book-source dependencies.
+/// Turns picked local files into shelf-ready books. Local files
+/// only: no HTTP or browser dependencies.
 class ImportService {
   ImportService(this.repository, {EpubSourceAccess? sourceAccess})
     : sourceAccess = sourceAccess ?? repository.sourceAccess;
@@ -381,12 +381,10 @@ class ImportService {
   /// leaves exactly that). An eager book is broken when it has no
   /// chapter rows at all.
   Future<String?> brokenReasonOf(Book book) async {
-    // Online books store their remote URL in sourcePath and fetch chapter
-    // content on demand. Treating that URL as a local file marks every
-    // online book as broken (and the full reconcile pass deletes those
-    // rows). Remote failures have their own retry UI; they are not a
-    // reason to destroy the shelf record.
-    if (book.format == 'online') return null;
+    // Book sources were removed and the v7 migration deletes online
+    // books; a survivor is broken by definition (its sourcePath is a
+    // remote URL, not a local file).
+    if (book.format == 'online') return '在线书籍已随书源功能移除';
     final sourcePath = book.sourcePath;
     if (sourcePath != null) {
       if (sourceAccess.isExternalReference(sourcePath)) {
@@ -458,9 +456,7 @@ class ImportService {
     for (final item in shelf) {
       final book = item.book;
       final sourcePath = book.sourcePath;
-      if (book.format != 'online' &&
-          sourcePath != null &&
-          !sourceAccess.isExternalReference(sourcePath)) {
+      if (sourcePath != null && !sourceAccess.isExternalReference(sourcePath)) {
         referenced.add(File(sourcePath).absolute.path);
       }
       final reason = await brokenReasonOf(book);

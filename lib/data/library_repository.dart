@@ -9,7 +9,6 @@ import 'package:flutter/foundation.dart' show visibleForTesting;
 import '../core/content_block.dart';
 import '../core/volume_title.dart';
 import '../features/reader/pagination.dart' show chineseSearchVariants;
-import '../features/sources/replace_rule.dart';
 import '../import/epub_parser.dart';
 import '../import/epub_source_channel.dart';
 import '../import/parsed_book.dart';
@@ -28,39 +27,15 @@ export 'database.dart'
 typedef ReadingProgress = ReadingProgressesData;
 
 class ChapterMeta {
-  ChapterMeta({
+  const ChapterMeta({
     required this.index,
     required this.title,
     required this.wordCount,
-    String? locator,
+    this.locator,
     this.kind = 'chapter',
-    bool isVip = false,
-    bool isPay = false,
-  }) : _locator = locator,
-       _locatorResolved = true,
-       _isVip = isVip,
-       _isPay = isPay,
-       _resolveLocator = null,
-       _resolveIsVip = null,
-       _resolveIsPay = null;
-
-  /// Online TOC rows: locator/VIP markers resolve on first access
-  /// (opening the chapter), not for the whole list up front.
-  ChapterMeta.lazy({
-    required this.index,
-    required this.title,
-    required this.wordCount,
-    required String? Function() resolveLocator,
-    this.kind = 'chapter',
-    bool Function()? resolveIsVip,
-    bool Function()? resolveIsPay,
-  }) : _locator = null,
-       _locatorResolved = false,
-       _isVip = null,
-       _isPay = null,
-       _resolveLocator = resolveLocator,
-       _resolveIsVip = resolveIsVip,
-       _resolveIsPay = resolveIsPay;
+    this.isVip = false,
+    this.isPay = false,
+  });
 
   bool get isVolume => kind == 'volume';
 
@@ -70,30 +45,15 @@ class ChapterMeta {
 
   /// EPUB container path of the chapter document, used to resolve
   /// internal link targets (`OEBPS/ch2.xhtml#note1`) to a chapter.
-  /// For online books this is the source chapter locator, resolved
-  /// lazily on first access.
-  String? get locator {
-    if (!_locatorResolved) {
-      _locator = _resolveLocator?.call();
-      _locatorResolved = true;
-    }
-    return _locator;
-  }
+  final String? locator;
 
   /// 'chapter' or 'volume' （卷扉页， not counted as a chapter).
   final String kind;
 
-  /// Online TOC `isVip`/`isPay` markers (paid / already bought).
-  bool get isVip => _isVip ??= _resolveIsVip?.call() ?? false;
-  bool get isPay => _isPay ??= _resolveIsPay?.call() ?? false;
-
-  String? _locator;
-  bool _locatorResolved;
-  bool? _isVip;
-  bool? _isPay;
-  final String? Function()? _resolveLocator;
-  final bool Function()? _resolveIsVip;
-  final bool Function()? _resolveIsPay;
+  /// Legacy paid-chapter markers. Always false for local books; kept
+  /// so the contents sheet badge code compiles unchanged.
+  final bool isVip;
+  final bool isPay;
 }
 
 class BookShelfItem {
@@ -192,12 +152,6 @@ class LoadedChapterContent {
   final bool fixedLayout;
 }
 
-/// 1.1.0: loads one chapter of an online book source book.
-typedef OnlineChapterLoader = Future<LoadedChapterContent> Function(
-  Book book,
-  Chapter chapter,
-);
-
 /// app_settings keys for per-book EPUB rendering metadata. Keeping the
 /// font family -> asset id mapping and the fixed-layout flag here avoids
 /// a schema migration; both are written at import and removed with the
@@ -207,8 +161,8 @@ String bookFixedLayoutSettingKey(String bookId) => 'book_fixed_layout:$bookId';
 
 /// Single data-access layer for everything stored on the device.
 ///
-/// There is intentionally no network code in this layer. A future book-source
-/// engine would write into the same tables, keeping the UI offline-first.
+/// Local reading only: there is intentionally no network code in
+/// this layer.
 class LibraryRepository {
   LibraryRepository(this.db, {EpubSourceAccess? sourceAccess})
     : sourceAccess = sourceAccess ?? const MethodChannelEpubSourceAccess();
@@ -218,11 +172,6 @@ class LibraryRepository {
   /// External-document access for EPUBs referenced by SAF URI
   /// (1.0.6 storage governance). Injectable for tests.
   final EpubSourceAccess sourceAccess;
-
-  /// 1.1.0: online book sources — fetches + parses a chapter over the
-  /// network on demand. Bound by main() to SourceService; null in tests
-  /// means online books cannot be opened.
-  OnlineChapterLoader? onlineChapterLoader;
 
   final _bookLocks = <String, Future<void>>{};
 
@@ -345,41 +294,15 @@ class LibraryRepository {
   /// indexed EPUBs keep only their original file and read one XHTML entry and
   /// its referenced images on demand, so opening a chapter never materialises
   /// the whole illustrated book in RAM.
-  /// 正文加载统一入口：原始加载后套用替换净化（全局+按书，批次5）。
-  /// 原始存储不变，关掉规则即恢复；预览/搜索同样走这里，保持一致。
   Future<LoadedChapterContent> loadChapterContent(
     Book book,
     Chapter chapter,
   ) async {
-    final loaded = await _loadChapterContentRaw(book, chapter);
-    final blocks = ReplaceRuleStore.instance.applyToBlocks(
-      loaded.blocks,
-      book.id,
-    );
-    if (identical(blocks, loaded.blocks)) return loaded;
-    return LoadedChapterContent(
-      blocks: blocks,
-      assets: loaded.assets,
-      fonts: loaded.fonts,
-      fixedLayout: loaded.fixedLayout,
-    );
-  }
-
-  Future<LoadedChapterContent> _loadChapterContentRaw(
-    Book book,
-    Chapter chapter,
-  ) async {
-    // 1.1.0: online book-source chapters always come from the source (so the
-    // reader refresh re-fetches). An edited chapter has its locator cleared,
-    // so it falls through to the stored blocks below.
-    if (book.format == 'online' &&
-        chapter.locator != null &&
-        chapter.kind != 'volume') {
-      final loader = onlineChapterLoader;
-      if (loader == null) {
-        throw StateError('在线书源未初始化');
-      }
-      return loader(book, chapter);
+    if (book.format == 'online') {
+      // Book sources were removed and the v7 migration deletes these
+      // rows; a survivor (e.g. hand-restored database) fails loudly
+      // instead of treating its remote URL as a local file.
+      throw StateError('在线书籍已随书源功能移除，无法打开，请删除该书');
     }
     final bool lazilyIndexed =
         chapter.blocksJson.isEmpty &&
@@ -605,32 +528,9 @@ class LibraryRepository {
 
   Future<void> _deleteBook(String id) async {
     final existing = await getBook(id);
-    // Every cache row keyed by this book must leave with it: online
-    // metadata (online_meta:<id>), source TOC caches for its URL,
-    // reading time (stats_book_seconds_<id>), a prior broken marker and
-    // reader pagination entries keyed by the book id. Read what we need
-    // before the rows disappear.
-    final bookUrls = <String>{
-      if ((existing?.sourcePath ?? '').trim().isNotEmpty)
-        existing!.sourcePath!.trim(),
-    };
-    String? sourceUrl;
-    try {
-      final metaRaw = await getSetting('online_meta:$id');
-      if (metaRaw != null && metaRaw.trim().isNotEmpty) {
-        final meta = jsonDecode(metaRaw);
-        if (meta is Map) {
-          final source = (meta['sourceUrl'] ?? '').toString().trim();
-          final url = (meta['bookUrl'] ?? '').toString().trim();
-          final resolved = (meta['resolvedBookUrl'] ?? '').toString().trim();
-          if (source.isNotEmpty) sourceUrl = source;
-          if (url.isNotEmpty) bookUrls.add(url);
-          if (resolved.isNotEmpty) bookUrls.add(resolved);
-        }
-      }
-    } catch (_) {
-      // A malformed meta row is still deleted with the book below.
-    }
+    // Every cache row keyed by this book must leave with it: reading
+    // time (stats_book_seconds_<id>), a prior broken marker and reader
+    // pagination entries keyed by the book id.
     String? paginationJson;
     try {
       final raw = await getSetting('pagination_cache_v11');
@@ -657,27 +557,9 @@ class LibraryRepository {
       final settingKeys = <String>{
         bookFontsSettingKey(id),
         bookFixedLayoutSettingKey(id),
-        'online_meta:$id',
         'book_broken:$id',
         statsBookSecondsKey(id),
       };
-      if (bookUrls.isNotEmpty) {
-        final tocRows = await (db.select(
-          db.appSettings,
-        )..where((t) => t.key.like('source_toc_v1:%'))).get();
-        for (final row in tocRows) {
-          final key = row.key;
-          if (!key.startsWith('source_toc_v1:')) continue;
-          final sep = key.indexOf('\n');
-          if (sep < 0) continue;
-          final rowSource = key.substring('source_toc_v1:'.length, sep).trim();
-          final rowBookUrl = key.substring(sep + 1).trim();
-          if ((sourceUrl == null || rowSource == sourceUrl) &&
-              bookUrls.contains(rowBookUrl)) {
-            settingKeys.add(key);
-          }
-        }
-      }
       await (db.delete(db.bookmarks)..where((t) => t.bookId.equals(id))).go();
       await (db.delete(db.highlights)..where((t) => t.bookId.equals(id))).go();
       await (db.delete(
@@ -700,7 +582,9 @@ class LibraryRepository {
       }
       await (db.delete(db.books)..where((t) => t.id.equals(id))).go();
     });
-    final sourcePath = existing?.sourcePath;
+    final sourcePath = existing?.format == 'online'
+        ? null
+        : existing?.sourcePath;
     if (sourcePath != null && sourceAccess.isExternalReference(sourcePath)) {
       // The file is the user's, in their chosen location: deleting
       // the shelf entry must never delete it. Only the persistable
@@ -1660,10 +1544,10 @@ class LibraryRepository {
   /// zero chapters (interrupted insert). Eager books whose text lives
   /// in SQLite are never broken by a missing source file.
   Future<bool> isBookBroken(Book book) async {
-    // Online books use sourcePath for their remote book URL. It is not a
-    // local file, and a failed fetch / empty TOC must never delete the
-    // book together with its reading records.
-    if (book.format == 'online') return false;
+    // Book sources were removed (v7 migration deletes online books);
+    // any survivor is unopenable and reconciles away like other
+    // broken rows, with its records preserved as pending first.
+    if (book.format == 'online') return true;
     final sourcePath = book.sourcePath;
     if (sourcePath != null && sourcePath.isNotEmpty) {
       if (sourceAccess.isExternalReference(sourcePath)) {
@@ -1707,7 +1591,6 @@ class LibraryRepository {
     final broken = <Book>[];
     var brokenReferencesKept = 0;
     for (final book in books) {
-      if (book.format == 'online') continue;
       if (!await isBookBroken(book)) continue;
       final source = book.sourcePath;
       if (source != null && sourceAccess.isExternalReference(source)) {
@@ -1731,8 +1614,7 @@ class LibraryRepository {
     if (sourceDirectory != null && await sourceDirectory.exists()) {
       final referenced = <String>{
         for (final b in await db.select(db.books).get())
-          if (b.format != 'online' &&
-              b.sourcePath != null &&
+          if (b.sourcePath != null &&
               !sourceAccess.isExternalReference(b.sourcePath!))
             File(b.sourcePath!).absolute.path,
       };

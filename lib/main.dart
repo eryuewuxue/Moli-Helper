@@ -12,17 +12,10 @@ import 'features/library/library_controller.dart';
 import 'features/library/search_history.dart';
 import 'features/onboarding/welcome_flow.dart';
 import 'import/import_service.dart';
-import 'features/sources/manual_proxy.dart';
-import 'features/sources/replace_rule.dart';
-import 'features/sources/source_service.dart';
-import 'features/sources/source_proxy.dart';
-import 'features/sources/source_store.dart';
 import 'widgets/moli_color_panel.dart';
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
-  // Follow the Android system/VPN HTTP proxy for book sources too.
-  await SourceSystemProxy.ensureLoaded();
   // Cap decoded-bitmap cache so large EPUB artwork cannot grow it without
   // bound; covers/inline images also decode near their display size.
   PaintingBinding.instance.imageCache.maximumSizeBytes = 64 << 20;
@@ -62,18 +55,6 @@ Future<void> main() async {
   );
   await MoliColorStore.instance.load(repository);
   await SearchHistoryStore.instance.load(repository);
-  await BookSourceStore.instance.bind(repository);
-  await ReplaceRuleStore.instance.bind(
-    read: repository.getSetting,
-    write: repository.setSetting,
-  );
-  await ManualProxyStore.instance.bind(
-    read: repository.getSetting,
-    write: repository.setSetting,
-  );
-  SourceService.instanceFor(repository);
-  repository.onlineChapterLoader = SourceService.instanceFor(repository)
-      .loadChapter;
   // Cold-start predictive back (1.0.21): after cold start
   // only the reader previewed; detail/drawer got preview
   // only after entering+leaving the reader once. 1.0.18

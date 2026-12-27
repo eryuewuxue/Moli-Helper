@@ -54,8 +54,13 @@ final class AppDatabase extends _$AppDatabase {
   /// highlights (with duplicate rows merged during migration). No table
   /// or column changes, so no code generation is involved; the indexes
   /// are plain SQL managed by [_ensureIndexes].
+  ///
+  /// v7: book sources removed (local reading only). Online books and
+  /// every row/setting that only existed for them are deleted by
+  /// [_removeBookSourceData]; local books are untouched. No table or
+  /// column changes, so no code generation is involved.
   @override
-  int get schemaVersion => 6;
+  int get schemaVersion => 7;
 
   @override
   MigrationStrategy get migration => MigrationStrategy(
@@ -101,6 +106,12 @@ final class AppDatabase extends _$AppDatabase {
         // highlight rows are merged first (see _ensureIndexes).
         await _ensureIndexes(this);
       }
+      if (from < 7) {
+        // Book sources removed: delete online books + their rows and
+        // source-only settings. Runs after the additive steps above so
+        // every table it touches exists even when upgrading from v1.
+        await _removeBookSourceData(this);
+      }
     },
     beforeOpen: (details) async {
       await customStatement('PRAGMA foreign_keys = ON');
@@ -110,6 +121,63 @@ final class AppDatabase extends _$AppDatabase {
       // the normal path.
       await _ensureIndexes(this);
     },
+  );
+}
+
+/// v7 migration: book sources are gone, so `format = 'online'` books
+/// can never be opened again. Delete them with every attached row
+/// (chapters, assets, progress, bookmarks, highlights — explicit
+/// deletes rather than relying on FK cascade, which is only enabled
+/// in beforeOpen, after migrations) and every app_settings key that
+/// only existed for sources. Local books and their data are not
+/// touched; per-book keys of online books go with them.
+///
+/// Key inventory (grepped from the removed source code):
+/// book_sources_v1 / book_source_*_v1 (sources, variables, login
+/// info/header, cookies, values, device id), replace_rules_v1,
+/// manual_proxy_v1, `online_meta:<bookId>`, `source_toc_v1:<source>/<book>`.
+/// The pending-backup blob is left alone: backup.dart filters online
+/// books out when it is applied, and editing it here would break its
+/// checksum and lose pending records for local books.
+Future<void> _removeBookSourceData(AppDatabase db) async {
+  const onlineIds = "SELECT id FROM books WHERE format = 'online'";
+  for (final table in const [
+    'bookmarks',
+    'highlights',
+    'reading_progress',
+    'chapters',
+    'book_assets',
+  ]) {
+    await db.customStatement(
+      'DELETE FROM $table WHERE book_id IN ($onlineIds)',
+    );
+  }
+  // Per-book settings keyed by an online book's id.
+  for (final prefix in const [
+    'online_meta:',
+    'book_fonts:',
+    'book_fixed_layout:',
+    'book_broken:',
+    'stats_book_seconds_',
+  ]) {
+    await db.customStatement(
+      'DELETE FROM app_settings WHERE key IN '
+      "(SELECT ? || id FROM books WHERE format = 'online')",
+      [prefix],
+    );
+  }
+  await db.customStatement("DELETE FROM books WHERE format = 'online'");
+  // Source-only settings. substr() instead of LIKE: '_' is a LIKE
+  // wildcard and must not widen the match.
+  await db.customStatement(
+    'DELETE FROM app_settings WHERE key IN ('
+    "'book_sources_v1', 'book_source_variables_v1', "
+    "'book_source_login_info_v1', 'book_source_login_header_v1', "
+    "'book_source_cookies_v1', 'book_source_values_v1', "
+    "'book_source_device_id_v1', 'replace_rules_v1', "
+    "'manual_proxy_v1') "
+    "OR substr(key, 1, 12) = 'online_meta:' "
+    "OR substr(key, 1, 14) = 'source_toc_v1:'",
   );
 }
 

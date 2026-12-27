@@ -35,12 +35,6 @@ import '../../widgets/moli_sheet.dart';
 import '../../widgets/moli_snackbar.dart';
 import '../library/highlights_screen.dart';
 import '../library/user_error.dart';
-import '../sources/book_source.dart';
-import '../sources/legado_engine.dart';
-import '../sources/legado_js.dart';
-import '../sources/source_http.dart';
-import '../sources/source_service.dart';
-import '../sources/source_store.dart';
 import 'book_search_screen.dart';
 import 'contents_sheet.dart';
 import 'custom_background.dart';
@@ -707,9 +701,6 @@ class ReaderScreen extends StatefulWidget {
     this.initialBlock,
     this.initialOffset,
     this.onReselectSource,
-    this.previewSource,
-    this.previewInfo,
-    this.previewBookUrl,
   });
 
   final Book book;
@@ -724,13 +715,6 @@ class ReaderScreen extends StatefulWidget {
   final int? initialChapter;
   final int? initialBlock;
   final int? initialOffset;
-
-  /// Online preview (book not on the shelf yet): read straight from the
-  /// source without adding a shelf row. Progress, bookmarks and highlights
-  /// stay session-only and are not written to the library.
-  final BookSource? previewSource;
-  final SourceBookInfo? previewInfo;
-  final String? previewBookUrl;
 
   /// Drops the reader-side caches belonging to one book when it leaves the
   /// shelf: font registration state and in-memory pagination pages. The
@@ -870,104 +854,13 @@ class _ReaderScreenState extends State<ReaderScreen>
   Timer? _statsTimer;
   bool _finishedCounted = false;
   List<ChapterMeta> _metas = const [];
-  List<SourceChapterItem> _previewToc = const [];
   Chapter? _chapter;
 
-  bool get _isPreview => widget.previewSource != null;
+  Future<Chapter?> _chapterRowFor(int index) =>
+      widget.repository.getChapter(widget.book.id, index);
 
-  BookSource get _previewBookSource {
-    final source = widget.previewSource!;
-    return BookSourceStore.instance.byUrl(source.bookSourceUrl) ?? source;
-  }
-
-  Future<List<ChapterMeta>> _loadPreviewMetas() async {
-    final source = _previewBookSource;
-    final service = SourceService.instanceFor(widget.repository);
-    final bookUrl = widget.previewBookUrl ?? widget.book.sourcePath ?? '';
-    // The source TOC is cached persistently per (source, book), so reopening
-    // the preview reader reuses the chapter list instead of fetching the
-    // whole table of contents again. On a cache miss the first TOC
-    // page returns immediately so reading can start; later pages
-    // append in the background and refresh the chapter list.
-    final firstPage = Completer<List<ChapterMeta>>();
-    unawaited(
-      service
-          .chaptersWithCache(
-            source,
-            bookUrl,
-            info: widget.previewInfo,
-            onPartial: (partial, complete) {
-              _previewToc = partial;
-              final metas = SourceService.chapterMetasFromToc(partial);
-              if (!firstPage.isCompleted && partial.isNotEmpty) {
-                firstPage.complete(metas);
-              } else if (mounted) {
-                setState(() => _metas = metas);
-              }
-            },
-          )
-          .then(
-            (toc) {
-              _previewToc = toc;
-              final metas = SourceService.chapterMetasFromToc(toc);
-              if (!firstPage.isCompleted) {
-                firstPage.complete(metas);
-              } else if (mounted) {
-                setState(() => _metas = metas);
-              }
-            },
-            onError: (Object error) {
-              if (!firstPage.isCompleted) {
-                firstPage.completeError(error);
-              } else if (mounted) {
-                // Partial TOC already readable; surface the
-                // background failure instead of stopping silently.
-                _toast('目录补齐失败（已加载 ${_previewToc.length} 章）：$error');
-              }
-            },
-          ),
-    );
-    return firstPage.future;
-  }
-
-  Future<Chapter?> _chapterRowFor(int index) async {
-    if (_isPreview) {
-      if (index < 0 || index >= _previewToc.length) return null;
-      final item = _previewToc[index];
-      return Chapter(
-        id: index + 1,
-        bookId: widget.book.id,
-        idx: index,
-        title: item.title,
-        blocksJson: '',
-        wordCount: 0,
-        locator: item.isVolume && item.locator.isEmpty ? null : item.locator,
-        kind: item.isVolume ? 'volume' : 'chapter',
-      );
-    }
-    return widget.repository.getChapter(widget.book.id, index);
-  }
-
-  Future<LoadedChapterContent> _loadChapterFor(Chapter row) async {
-    if (!_isPreview) {
-      return widget.repository.loadChapterContent(widget.book, row);
-    }
-    if (row.kind == 'volume' || (row.locator ?? '').isEmpty) {
-      return LoadedChapterContent(
-        blocks: const <ContentBlock>[],
-        assets: const <int, Uint8List>{},
-        fonts: const [],
-        fixedLayout: false,
-      );
-    }
-    return SourceService.instanceFor(widget.repository).loadChapterPreview(
-      _previewBookSource,
-      bookUrl: widget.previewBookUrl ?? widget.book.sourcePath ?? '',
-      locator: row.locator!,
-      bookName: widget.book.title,
-      chapterTitle: row.title,
-    );
-  }
+  Future<LoadedChapterContent> _loadChapterFor(Chapter row) =>
+      widget.repository.loadChapterContent(widget.book, row);
 
   List<ContentBlock> _blocks = const [];
   List<ReaderPage> _pages = const [];
@@ -1810,19 +1703,13 @@ class _ReaderScreenState extends State<ReaderScreen>
       final tableHintSeenFuture = widget.repository.getSetting(
         _tableHintSeenKey,
       );
-      final metasFuture = _isPreview
-          ? _loadPreviewMetas()
-          : widget.repository.getChapterMetas(widget.book.id);
-      // A preview chapter list request can fail before the settings reads
+      final metasFuture = widget.repository.getChapterMetas(widget.book.id);
+      // A chapter list read can fail before the settings reads
       // finish; attach a listener now so the failure is handled by the
       // await below instead of surfacing as an unhandled async error.
       metasFuture.ignore();
-      final progressFuture = _isPreview
-          ? Future<ReadingProgress?>.value(null)
-          : widget.repository.getProgress(widget.book.id);
-      final cacheFuture = _isPreview
-          ? Future<void>.value()
-          : _loadPersistedPaginationCache();
+      final progressFuture = widget.repository.getProgress(widget.book.id);
+      final cacheFuture = _loadPersistedPaginationCache();
       _settings = ReaderSettings.decode(await settingsFuture);
       final rawMenuPrefs = await menuPrefsFuture;
       _tableHintSeen = await tableHintSeenFuture == '1';
@@ -1867,14 +1754,6 @@ class _ReaderScreenState extends State<ReaderScreen>
         _chapterIndex = widget.initialChapter!.clamp(0, _metas.length - 1);
         _anchorBlock = widget.initialBlock ?? 0;
         _anchorOffset = widget.initialOffset ?? 0;
-      } else if (progress == null && widget.book.format == 'online') {
-        // Online sources often open with volume divider rows (`toc.isVolume`)
-        // that carry no body. Opening the book fresh ("开始阅读") should land
-        // on the first readable chapter instead of a volume title page.
-        while (_chapterIndex < _metas.length - 1 &&
-            _metas[_chapterIndex].isVolume) {
-          _chapterIndex++;
-        }
       }
       _finished = progress?.finished ?? false;
       // A book already finished before this session must not be
@@ -1900,24 +1779,18 @@ class _ReaderScreenState extends State<ReaderScreen>
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (!mounted || _disposed) return;
         unawaited(() async {
-          if (!_isPreview) {
-            _bookmarks = await widget.repository.listBookmarks(widget.book.id);
-            await _loadChapterHighlights();
-            await widget.repository.touchBook(widget.book.id);
-          }
+          _bookmarks = await widget.repository.listBookmarks(widget.book.id);
+          await _loadChapterHighlights();
+          await widget.repository.touchBook(widget.book.id);
           if (mounted && !_disposed) setState(() {});
         }());
       });
     } catch (error) {
       // Never render raw exception text (paths, sqlite details).
-      if (widget.book.format == 'online') {
-        _error = _onlineErrorMessage(error);
-      } else {
-        _error = userFacingErrorMessage(
-          error,
-          '这本书暂时打不开，文件可能已移动或损坏。可返回书架，或重新选择文件。',
-        );
-      }
+      _error = userFacingErrorMessage(
+        error,
+        '这本书暂时打不开，文件可能已移动或损坏。可返回书架，或重新选择文件。',
+      );
     }
     if (!mounted) return;
     _loadingSpinnerTimer?.cancel();
@@ -2691,15 +2564,13 @@ class _ReaderScreenState extends State<ReaderScreen>
       }
     }
     var highlights = const <Highlight>[];
-    if (!_isPreview) {
-      try {
-        highlights = await widget.repository.listHighlights(
-          widget.book.id,
-          chapterIndex: index,
-        );
-      } catch (_) {
-        // Highlights are an enhancement; never block the chapter.
-      }
+    try {
+      highlights = await widget.repository.listHighlights(
+        widget.book.id,
+        chapterIndex: index,
+      );
+    } catch (_) {
+      // Highlights are an enhancement; never block the chapter.
     }
     return _FetchedChapter(
       index: index,
@@ -3004,10 +2875,6 @@ class _ReaderScreenState extends State<ReaderScreen>
     int? chapterIndex,
     int? generationToken,
   ]) async {
-    if (_isPreview) {
-      if (mounted) setState(() => _chapterHighlights = const []);
-      return;
-    }
     final generation = generationToken ?? _chapterGeneration;
     try {
       final highlights = await widget.repository.listHighlights(
@@ -3333,10 +3200,6 @@ class _ReaderScreenState extends State<ReaderScreen>
   /// the captured snapshot so a chapter switch cannot corrupt it.
   void _flushProgress({int attempt = 0}) {
     _persistTimer?.cancel();
-    if (_isPreview) {
-      _progressDirty = false;
-      return;
-    }
     if (!_progressDirty) return;
     final chapter = _chapter;
     if (chapter == null) return;
@@ -4346,14 +4209,12 @@ class _ReaderScreenState extends State<ReaderScreen>
             },
         ];
       }
-      if (!_isPreview) {
-        unawaited(
-          widget.repository.setSetting(
-            _paginationCacheKey,
-            jsonEncode(entries),
-          ),
-        );
-      }
+      unawaited(
+        widget.repository.setSetting(
+          _paginationCacheKey,
+          jsonEncode(entries),
+        ),
+      );
     });
   }
 
@@ -7676,11 +7537,6 @@ class _ReaderScreenState extends State<ReaderScreen>
     final selection = _selection;
     final text = _selectionText;
     if (selection == null || text.trim().isEmpty) return;
-    if (_isPreview) {
-      _setSelection(null);
-      _toast('在线阅读暂不保存划线，加入书架后可用');
-      return;
-    }
     try {
       await widget.repository.addHighlight(
         bookId: widget.book.id,
@@ -8417,10 +8273,6 @@ class _ReaderScreenState extends State<ReaderScreen>
   );
 
   Future<void> _toggleBookmark() async {
-    if (_isPreview) {
-      _toast('在线阅读暂不保存书签，加入书架后可用');
-      return;
-    }
     final existing = _bookmarks.where(
       (b) =>
           b.chapterIndex == _chapterIndex &&
@@ -8565,10 +8417,6 @@ class _ReaderScreenState extends State<ReaderScreen>
   }
 
   Future<void> _editChapterContent() async {
-    if (_isPreview) {
-      _toast('在线阅读暂不支持编辑正文，加入书架后可用');
-      return;
-    }
     final source = _blocks
         .where(
           (block) =>
@@ -8664,10 +8512,10 @@ class _ReaderScreenState extends State<ReaderScreen>
     );
   }
 
-  /// Reader-local chapter lookup for TTS: online preview books have no
-  /// chapter rows in the local tables, and the chapter already on screen is
+  /// Reader-local chapter lookup for TTS: the chapter already on screen is
   /// handed over as parsed blocks so playback starts at once instead of
-  /// waiting for a repository read or a source fetch.
+  /// waiting for a repository read; other chapters load from the local
+  /// chapter tables.
   TtsChapterSource _buildTtsChapterSource() {
     final chapters = List<ChapterMeta>.unmodifiable(_metas);
     final currentIndex = _chapterIndex;
@@ -9536,35 +9384,11 @@ class _ReaderScreenState extends State<ReaderScreen>
     );
   }
 
-  /// 1.1.0: 在线书源 may fail on a flaky network — retry the bootstrap
-  /// in place instead of forcing the reader to leave the book.
-  void _retryAfterError() {
-    if (_loading) return;
-    setState(() {
-      _error = null;
-      _loading = true;
-      _showLoadingSpinner = false;
-    });
-    _loadingSpinnerTimer?.cancel();
-    _loadingSpinnerTimer = Timer(const Duration(milliseconds: 600), () {
-      if (mounted && _loading) setState(() => _showLoadingSpinner = true);
-    });
-    unawaited(_bootstrap());
-  }
-
-  static String _onlineErrorMessage(Object error) {
-    if (error is SourceHttpException) return error.message;
-    if (error is SourceRuleException) return error.message;
-    if (error is LegadoJsException) return error.message;
-    return '在线书源暂时无法访问，请检查网络后重试。';
-  }
-
   Widget _buildBody(BuildContext context, ReadingPalette palette) {
     if (_error != null) {
       return _ReaderError(
         palette: palette,
         message: _error!,
-        onRetry: widget.book.format == 'online' ? _retryAfterError : null,
         onBack: () => Navigator.of(context).pop(),
         onReselect: widget.onReselectSource == null
             ? null
@@ -10318,14 +10142,6 @@ class _ReaderScreenState extends State<ReaderScreen>
                                   onMore: _showReaderMoreMenu,
                                   onRefresh: _refreshCurrentPage,
                                 ),
-                                if (widget.book.format == 'online' &&
-                                    (widget.book.sourcePath ?? '')
-                                        .trim()
-                                        .isNotEmpty)
-                                  _ReaderSourceUrlBar(
-                                    palette: chromePalette,
-                                    url: widget.book.sourcePath!.trim(),
-                                  ),
                               ],
                             ),
                           ),
@@ -14643,101 +14459,6 @@ class _ReaderTopBar extends StatelessWidget {
   }
 }
 
-/// 1.1.0: 在线书源的原文网址, shown right under the reader top bar.
-/// Long links scroll horizontally and can be copied with one tap.
-class _ReaderSourceUrlBar extends StatelessWidget {
-  const _ReaderSourceUrlBar({required this.palette, required this.url});
-
-  final ReadingPalette palette;
-  final String url;
-
-  Future<void> _copy(BuildContext context) async {
-    await Clipboard.setData(ClipboardData(text: url));
-    if (!context.mounted) return;
-    showMoliSnackBar(context, '已复制原文网址');
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final light = !palette.isDark;
-    final border = light
-        ? palette.divider
-        : Colors.white.withValues(alpha: 0.16);
-    return MediaQuery.withClampedTextScaling(
-      maxScaleFactor: 1.2,
-      child: Padding(
-        padding: const EdgeInsets.fromLTRB(14, 6, 14, 0),
-        child: Material(
-          color: palette.surface,
-          shape: RoundedRectangleBorder(
-            borderRadius: MoliRadius.pillBorder,
-            side: BorderSide(color: border, width: 0.8),
-          ),
-          clipBehavior: Clip.antiAlias,
-          child: SizedBox(
-            height: 40,
-            child: Row(
-              children: [
-                Padding(
-                  padding: const EdgeInsets.only(left: 14, right: 8),
-                  child: Text(
-                    '原文网址',
-                    style: MoliType.sans(
-                      fontSize: 10.5,
-                      fontWeight: FontWeight.w700,
-                      color: palette.accent,
-                      letterSpacing: 0.6,
-                    ),
-                  ),
-                ),
-                Expanded(
-                  child: SingleChildScrollView(
-                    key: const ValueKey('reader-source-url-scroll'),
-                    scrollDirection: Axis.horizontal,
-                    physics: const BouncingScrollPhysics(),
-                    child: GestureDetector(
-                      key: const ValueKey('reader-source-url-text'),
-                      behavior: HitTestBehavior.opaque,
-                      onTap: () => _copy(context),
-                      onLongPress: () => _copy(context),
-                      child: Text(
-                        url,
-                        maxLines: 1,
-                        softWrap: false,
-                        style: MoliType.sans(
-                          fontSize: 11.5,
-                          color: palette.secondary,
-                          height: 1.2,
-                        ),
-                      ),
-                    ),
-                  ),
-                ),
-                IconButton(
-                  key: const ValueKey('reader-source-url-copy'),
-                  tooltip: '复制原文网址',
-                  onPressed: () => _copy(context),
-                  icon: Icon(
-                    Icons.copy_rounded,
-                    size: 16,
-                    color: palette.secondary,
-                  ),
-                  padding: EdgeInsets.zero,
-                  constraints: const BoxConstraints(
-                    minWidth: 40,
-                    minHeight: 40,
-                  ),
-                  visualDensity: VisualDensity.compact,
-                ),
-              ],
-            ),
-          ),
-        ),
-      ),
-    );
-  }
-}
-
 /// Search and read-aloud shortcuts float independently at the right.
 class _ReaderQuickActions extends StatelessWidget {
   const _ReaderQuickActions({
@@ -15348,14 +15069,12 @@ class _ReaderError extends StatelessWidget {
     required this.message,
     required this.onBack,
     this.onReselect,
-    this.onRetry,
   });
 
   final ReadingPalette palette;
   final String message;
   final VoidCallback onBack;
   final VoidCallback? onReselect;
-  final VoidCallback? onRetry;
 
   @override
   Widget build(BuildContext context) {
@@ -15386,10 +15105,6 @@ class _ReaderError extends StatelessWidget {
               ),
             ),
             const SizedBox(height: 22),
-            if (onRetry != null) ...[
-              FilledButton(onPressed: onRetry, child: const Text('重试')),
-              const SizedBox(height: 10),
-            ],
             if (onReselect != null) ...[
               FilledButton(onPressed: onReselect, child: const Text('重新选择文件')),
               const SizedBox(height: 10),
