@@ -121,10 +121,11 @@ void main() {
     expect(find.byKey(const ValueKey('extension-plus')), findsOneWidget);
     await _shoot(tester, 'disc', 'batch2-extension-page.png');
 
-    // 多功能抽屉新形态：大标题+功能项无小字
+    // + 抽屉与「我的」页同一个导入抽屉：大标题+功能项无小字
     await tester.tap(find.byKey(const ValueKey('extension-plus')));
     await tester.pumpAndSettle();
-    expect(find.text('扩展管理'), findsOneWidget);
+    expect(find.text('导入本地书籍'), findsOneWidget);
+    expect(find.text('导入 JS 扩展'), findsOneWidget);
     await _shoot(tester, 'disc', 'batch2-extension-drawer.png');
     await tester.tapAt(const Offset(206, 120));
     await tester.pumpAndSettle();

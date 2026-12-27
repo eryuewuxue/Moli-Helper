@@ -88,18 +88,16 @@ void main() {
     expect(tester.getCenter(search).dx, tester.getCenter(plus).dx);
     expect(tester.getBottomRight(search).dy, 915 - 180);
 
-    // 多功能抽屉：大标题 + 功能项，无小字说明。
+    // + 抽屉与「我的」页同一个导入抽屉，无管理/布局/分类、无小字。
     await tester.tap(plus);
     await tester.pumpAndSettle();
+    expect(find.text('导入本地书籍'), findsOneWidget);
     expect(find.text('导入 JS 扩展'), findsOneWidget);
+    expect(find.text('扩展管理'), findsNothing);
+    expect(find.text('扩展布局'), findsNothing);
+    expect(find.text('扩展分类'), findsNothing);
     expect(find.textContaining('当前：'), findsNothing);
-    expect(find.textContaining('文件 / 链接'), findsNothing);
-    expect(find.textContaining('启停、删除'), findsNothing);
-    await tester.tap(find.text('扩展布局'));
-    await tester.pumpAndSettle();
-    expect(find.text('列表'), findsOneWidget);
-    expect(find.byIcon(Icons.check_rounded), findsOneWidget);
-    await tester.tap(find.text('网格'));
+    await tester.tapAt(const Offset(206, 120));
     await tester.pumpAndSettle();
 
     // 扩展首页（有登录）：悬浮层 + 蓝色登录块，抽屉提交 emit login.submit。

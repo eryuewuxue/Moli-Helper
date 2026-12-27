@@ -117,12 +117,13 @@ void main() {
     expect(find.text('演示书库'), findsOneWidget);
     await _shoot(tester, 'disc', 'extension-page.png');
 
-    // 右上角 + 多功能抽屉
+    // 右下 + 与「我的」页同一个导入抽屉（无管理/布局/分类）
     await tester.tap(find.byKey(const ValueKey('extension-plus')));
     await tester.pumpAndSettle();
-    expect(find.text('扩展管理'), findsOneWidget);
-    expect(find.text('扩展布局'), findsOneWidget);
-    expect(find.text('扩展分类'), findsOneWidget);
+    expect(find.text('扩展管理'), findsNothing);
+    expect(find.text('扩展布局'), findsNothing);
+    expect(find.text('扩展分类'), findsNothing);
+    expect(find.text('导入本地书籍'), findsOneWidget);
     expect(find.text('导入 JS 扩展'), findsOneWidget);
     await _shoot(tester, 'disc', 'extension-drawer.png');
     await tester.tap(find.text('导入 JS 扩展'));

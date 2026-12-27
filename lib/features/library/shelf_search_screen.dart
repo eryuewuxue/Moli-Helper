@@ -14,33 +14,56 @@ import '../reader/reader_screen.dart';
 import 'library_controller.dart';
 import 'search_history.dart';
 
-/// 搜索范围：全部（书架+扩展聚合，默认）/ 书架（只本地）/
-/// 单个已启用扩展（只搜该源）。
-enum _ScopeKind { all, shelf, extension }
-
+/// 搜索范围（可多选）：书架与各个已启用扩展任意组合勾选。
+/// extensionIds 为 null 表示全部已启用扩展（默认，与书架一起即「全部」）。
 class _SearchScope {
-  const _SearchScope.all() : kind = _ScopeKind.all, extension = null;
-  const _SearchScope.shelf() : kind = _ScopeKind.shelf, extension = null;
-  const _SearchScope.of(InstalledExtension ext)
-    : kind = _ScopeKind.extension,
-      extension = ext;
+  const _SearchScope({this.shelf = true, this.extensionIds});
 
-  final _ScopeKind kind;
-  final InstalledExtension? extension;
+  final bool shelf;
+  final Set<String>? extensionIds;
 
-  String get label => switch (kind) {
-    _ScopeKind.all => '全部',
-    _ScopeKind.shelf => '书架',
-    _ScopeKind.extension => extension!.config.name,
-  };
+  bool get hasExtensions => extensionIds == null || extensionIds!.isNotEmpty;
 
-  bool sameAs(_SearchScope other) =>
-      kind == other.kind && extension?.config.id == other.extension?.config.id;
+  bool get isEmpty => !shelf && !hasExtensions;
+
+  /// 胶囊命名：全选=全部，单个=该项名，多个=多个扩展。
+  String labelWith(List<InstalledExtension> known) {
+    final ids = extensionIds;
+    final allExt =
+        ids == null ||
+        (known.isNotEmpty && known.every((e) => ids.contains(e.config.id)));
+    if (shelf && allExt) return '全部';
+    final count = (shelf ? 1 : 0) + (ids?.length ?? known.length);
+    if (count == 1) {
+      if (shelf) return '书架';
+      final id = ids!.first;
+      return known
+              .where((e) => e.config.id == id)
+              .map((e) => e.config.name)
+              .firstOrNull ??
+          '扩展';
+    }
+    return '多个扩展';
+  }
+
+  /// 段标题用：只选单个扩展时显示扩展名，否则「扩展」。
+  String? get singleExtensionId =>
+      !shelf && extensionIds != null && extensionIds!.length == 1
+      ? extensionIds!.first
+      : null;
+
+  bool sameAs(_SearchScope other) {
+    if (shelf != other.shelf) return false;
+    final a = extensionIds;
+    final b = other.extensionIds;
+    if (a == null || b == null) return a == null && b == null;
+    return a.length == b.length && a.containsAll(b);
+  }
 }
 
 /// 首页搜索：本地书架即时匹配 + 提交后跨扩展聚合搜索
 /// （谁快谁先出、最佳匹配合并列表），两段同页显示。
-/// 右侧范围按钮可切到只搜书架或只搜单个扩展。
+/// 右侧范围按钮多选书架/各扩展任意组合。
 /// 历史搜索长按进入多选删除，普通点击仍直接搜索。
 class ShelfSearchScreen extends StatefulWidget {
   const ShelfSearchScreen({super.key});
@@ -54,7 +77,10 @@ class _ShelfSearchScreenState extends State<ShelfSearchScreen> {
   final _focusNode = FocusNode();
   final _scrollController = ScrollController();
   String _query = '';
-  _SearchScope _scope = const _SearchScope.all();
+  _SearchScope _scope = const _SearchScope();
+
+  /// 已启用书籍扩展（范围胶囊命名与抽屉共用，进页面先加载）。
+  List<InstalledExtension> _knownExtensions = const [];
   List<AggregateEntry> _extEntries = const [];
   final List<String> _extErrors = [];
   bool _extSearching = false;
@@ -74,6 +100,7 @@ class _ShelfSearchScreenState extends State<ShelfSearchScreen> {
     super.initState();
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (mounted) _focusNode.requestFocus();
+      _loadKnownExtensions();
     });
   }
 
@@ -83,6 +110,17 @@ class _ShelfSearchScreenState extends State<ShelfSearchScreen> {
     _focusNode.dispose();
     _scrollController.dispose();
     super.dispose();
+  }
+
+  Future<void> _loadKnownExtensions() async {
+    try {
+      final list = (await extensionStoreOf(
+        context,
+      ).list()).where((e) => e.enabled && e.config.type == 'book').toList();
+      if (mounted) setState(() => _knownExtensions = list);
+    } catch (_) {
+      // 范围抽屉打开时还会再读并报错，这里不打扰。
+    }
   }
 
   void _exitHistorySelection() {
@@ -98,15 +136,15 @@ class _ShelfSearchScreenState extends State<ShelfSearchScreen> {
       _query = term;
       _exitHistorySelection();
     });
-    if (_scope.kind != _ScopeKind.shelf) {
+    if (_scope.hasExtensions) {
       _searchExtensions(reset: true);
     }
   }
 
-  /// 全部范围走聚合；单扩展范围只调该源 search 并自行合并。
+  /// 按范围勾选的扩展聚合搜索（单个扩展也走聚合合并，来源 chips 一致）。
   Future<void> _searchExtensions({required bool reset}) async {
     final scope = _scope;
-    if (scope.kind == _ScopeKind.shelf) return;
+    if (!scope.hasExtensions) return;
     if (reset) {
       _extKey = _query;
       _extPage = 1;
@@ -121,43 +159,24 @@ class _ShelfSearchScreenState extends State<ShelfSearchScreen> {
     setState(() {
       _extSearching = true;
       _extHasMore = true;
-      if (scope.kind == _ScopeKind.extension) _extPending = 1;
     });
-    if (scope.kind == _ScopeKind.extension) {
-      final ext = scope.extension!;
-      try {
-        final items = await store.search(ext, _extKey, _extPage);
-        if (!mounted || run != _runId) return;
-        _merger!.addAll(ext, items);
-        setState(() {
-          _extEntries = _merger!.entries;
-          _extPending = 0;
-        });
-      } catch (e) {
+    await store.aggregateSearch(
+      _extKey,
+      _extPage,
+      merger: _merger,
+      onlyExtensionIds: scope.extensionIds,
+      onUpdate: (entries, pending) {
         if (!mounted || run != _runId) return;
         setState(() {
-          _extErrors.add('${ext.config.name}：$e');
-          _extPending = 0;
+          _extEntries = entries;
+          _extPending = pending;
         });
-      }
-    } else {
-      await store.aggregateSearch(
-        _extKey,
-        _extPage,
-        merger: _merger,
-        onUpdate: (entries, pending) {
-          if (!mounted || run != _runId) return;
-          setState(() {
-            _extEntries = entries;
-            _extPending = pending;
-          });
-        },
-        onError: (name, error) {
-          if (!mounted || run != _runId) return;
-          setState(() => _extErrors.add('$name：$error'));
-        },
-      );
-    }
+      },
+      onError: (name, error) {
+        if (!mounted || run != _runId) return;
+        setState(() => _extErrors.add('$name：$error'));
+      },
+    );
     if (!mounted || run != _runId) return;
     setState(() {
       _extSearching = false;
@@ -167,7 +186,7 @@ class _ShelfSearchScreenState extends State<ShelfSearchScreen> {
   }
 
   bool _onScrollNotification(ScrollNotification n) {
-    if (_scope.kind == _ScopeKind.shelf) return false;
+    if (!_scope.hasExtensions) return false;
     if (_extSearching || !_extHasMore || _extEntries.isEmpty) return false;
     if (n.metrics.pixels >= n.metrics.maxScrollExtent - 320) {
       _extPage++;
@@ -176,7 +195,7 @@ class _ShelfSearchScreenState extends State<ShelfSearchScreen> {
     return false;
   }
 
-  /// 范围抽屉：全部 / 书架 / 各个已启用书籍扩展。
+  /// 范围抽屉：全部 / 书架 / 各个已启用书籍扩展，可多选组合。
   Future<void> _pickScope() async {
     var extensions = const <InstalledExtension>[];
     try {
@@ -187,6 +206,7 @@ class _ShelfSearchScreenState extends State<ShelfSearchScreen> {
       if (mounted) showMoliSnackBar(context, '扩展列表读取失败：$e');
     }
     if (!mounted) return;
+    setState(() => _knownExtensions = extensions);
     final picked = await showMoliSheet<_SearchScope>(
       context: context,
       builder: (ctx) => _ScopeSheet(current: _scope, extensions: extensions),
@@ -210,7 +230,7 @@ class _ShelfSearchScreenState extends State<ShelfSearchScreen> {
       _merger = null;
     });
     // 已有关键词立即按新范围重搜（书架段随 _query 即时匹配）。
-    if (_query.isNotEmpty && next.kind != _ScopeKind.shelf) {
+    if (_query.isNotEmpty && next.hasExtensions) {
       _searchExtensions(reset: true);
     }
   }
@@ -279,8 +299,8 @@ class _ShelfSearchScreenState extends State<ShelfSearchScreen> {
                   FilledButton(
                     key: const ValueKey('shelf-search-history-delete'),
                     style: FilledButton.styleFrom(
-                      backgroundColor: scheme.error,
-                      foregroundColor: scheme.onError,
+                      backgroundColor: scheme.primary,
+                      foregroundColor: scheme.onPrimary,
                     ),
                     onPressed: _selectedHistory.isEmpty
                         ? null
@@ -503,9 +523,17 @@ class _ShelfSearchScreenState extends State<ShelfSearchScreen> {
         )
         .toList();
     final searchedExtensions = _extKey == _query && _extKey.isNotEmpty;
-    final showShelf = _scope.kind != _ScopeKind.extension;
-    final showExtensions = _scope.kind != _ScopeKind.shelf;
-    final single = _scope.kind == _ScopeKind.extension;
+    final showShelf = _scope.shelf;
+    final showExtensions = _scope.hasExtensions;
+    final singleId = _scope.singleExtensionId;
+    final single = singleId != null;
+    final singleName = single
+        ? _knownExtensions
+                  .where((e) => e.config.id == singleId)
+                  .map((e) => e.config.name)
+                  .firstOrNull ??
+              '扩展'
+        : null;
     return NotificationListener<ScrollNotification>(
       onNotification: _onScrollNotification,
       child: ListView(
@@ -531,7 +559,7 @@ class _ShelfSearchScreenState extends State<ShelfSearchScreen> {
           if (showShelf && showExtensions) const SizedBox(height: 12),
           if (showExtensions) ...[
             _sectionHeader(
-              single ? _scope.label : '扩展',
+              single ? singleName! : '扩展',
               _extSearching
                   ? single
                         ? '搜索中…'
@@ -544,9 +572,7 @@ class _ShelfSearchScreenState extends State<ShelfSearchScreen> {
                 child: FilledButton.tonal(
                   onPressed: () => _submit(_query),
                   child: Text(
-                    single
-                        ? '在「${_scope.label}」中搜索「$_query」'
-                        : '在扩展中聚合搜索「$_query」',
+                    single ? '在「$singleName」中搜索「$_query」' : '在扩展中聚合搜索「$_query」',
                   ),
                 ),
               )
@@ -559,9 +585,7 @@ class _ShelfSearchScreenState extends State<ShelfSearchScreen> {
               Padding(
                 padding: const EdgeInsets.only(bottom: 16),
                 child: Text(
-                  single
-                      ? '「${_scope.label}」里没有找到「$_query」'
-                      : '扩展里没有找到「$_query」',
+                  single ? '「$singleName」里没有找到「$_query」' : '扩展里没有找到「$_query」',
                   style: MoliType.sans(
                     fontSize: 14,
                     color: scheme.onSurfaceVariant,
@@ -614,7 +638,7 @@ class _ShelfSearchScreenState extends State<ShelfSearchScreen> {
               ConstrainedBox(
                 constraints: const BoxConstraints(maxWidth: 76),
                 child: Text(
-                  _scope.label,
+                  _scope.labelWith(_knownExtensions),
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
                   style: MoliType.sans(
@@ -712,21 +736,51 @@ class _ShelfSearchScreenState extends State<ShelfSearchScreen> {
   }
 }
 
-/// 搜索范围抽屉：大标题 + 功能项，无小字说明。
-class _ScopeSheet extends StatelessWidget {
+/// 搜索范围抽屉：大标题 + 多选勾选（全部/书架/各扩展任意组合），
+/// 点「确定」生效。至少选一项，空选不能确定。
+class _ScopeSheet extends StatefulWidget {
   const _ScopeSheet({required this.current, required this.extensions});
 
   final _SearchScope current;
   final List<InstalledExtension> extensions;
 
-  Widget _tile(
-    BuildContext context, {
+  @override
+  State<_ScopeSheet> createState() => _ScopeSheetState();
+}
+
+class _ScopeSheetState extends State<_ScopeSheet> {
+  late bool _shelf;
+  late Set<String> _extIds;
+
+  @override
+  void initState() {
+    super.initState();
+    _shelf = widget.current.shelf;
+    _extIds = widget.current.extensionIds == null
+        ? {for (final e in widget.extensions) e.config.id}
+        : Set.of(widget.current.extensionIds!);
+  }
+
+  bool get _allSelected =>
+      _shelf && widget.extensions.every((e) => _extIds.contains(e.config.id));
+
+  bool get _empty => !_shelf && _extIds.isEmpty;
+
+  void _selectAll() {
+    setState(() {
+      _shelf = true;
+      _extIds = {for (final e in widget.extensions) e.config.id};
+    });
+  }
+
+  Widget _tile({
     required Key key,
     required IconData icon,
-    required _SearchScope scope,
+    required String label,
+    required bool checked,
+    required VoidCallback onTap,
   }) {
     final scheme = Theme.of(context).colorScheme;
-    final selected = scope.sameAs(current);
     return ListTile(
       key: key,
       contentPadding: const EdgeInsets.symmetric(horizontal: 4),
@@ -734,22 +788,20 @@ class _ScopeSheet extends StatelessWidget {
       leading: Icon(
         icon,
         size: 21,
-        color: selected ? scheme.primary : scheme.onSurfaceVariant,
+        color: checked ? scheme.primary : scheme.onSurfaceVariant,
       ),
       title: Text(
-        scope.label,
+        label,
         maxLines: 1,
         overflow: TextOverflow.ellipsis,
         style: MoliType.sans(
           fontSize: 15,
-          fontWeight: selected ? FontWeight.w700 : FontWeight.w500,
-          color: selected ? scheme.primary : scheme.onSurface,
+          fontWeight: checked ? FontWeight.w700 : FontWeight.w500,
+          color: checked ? scheme.primary : scheme.onSurface,
         ),
       ),
-      trailing: selected
-          ? Icon(Icons.check_rounded, color: scheme.primary)
-          : null,
-      onTap: () => Navigator.pop(context, scope),
+      trailing: Checkbox(value: checked, onChanged: (_) => onTap()),
+      onTap: onTap,
     );
   }
 
@@ -779,26 +831,53 @@ class _ScopeSheet extends StatelessWidget {
                 shrinkWrap: true,
                 children: [
                   _tile(
-                    context,
                     key: const ValueKey('shelf-search-scope-all'),
                     icon: Icons.all_inclusive_rounded,
-                    scope: const _SearchScope.all(),
+                    label: '全部',
+                    checked: _allSelected,
+                    onTap: _selectAll,
                   ),
                   _tile(
-                    context,
                     key: const ValueKey('shelf-search-scope-shelf'),
                     icon: Icons.library_books_rounded,
-                    scope: const _SearchScope.shelf(),
+                    label: '书架',
+                    checked: _shelf,
+                    onTap: () => setState(() => _shelf = !_shelf),
                   ),
-                  for (final ext in extensions)
+                  for (final ext in widget.extensions)
                     _tile(
-                      context,
                       key: ValueKey('shelf-search-scope-ext-${ext.config.id}'),
                       icon: Icons.extension_rounded,
-                      scope: _SearchScope.of(ext),
+                      label: ext.config.name,
+                      checked: _extIds.contains(ext.config.id),
+                      onTap: () => setState(() {
+                        if (!_extIds.remove(ext.config.id)) {
+                          _extIds.add(ext.config.id);
+                        }
+                      }),
                     ),
                 ],
               ),
+            ),
+            const SizedBox(height: 14),
+            FilledButton(
+              key: const ValueKey('shelf-search-scope-confirm'),
+              onPressed: _empty
+                  ? null
+                  : () => Navigator.pop(
+                      context,
+                      _SearchScope(
+                        shelf: _shelf,
+                        // 全选扩展时存 null（全部），新装扩展自动纳入。
+                        extensionIds:
+                            widget.extensions.every(
+                              (e) => _extIds.contains(e.config.id),
+                            )
+                            ? null
+                            : Set.of(_extIds),
+                      ),
+                    ),
+              child: const Text('确定'),
             ),
           ],
         ),

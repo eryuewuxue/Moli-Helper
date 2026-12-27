@@ -7,6 +7,7 @@ import 'package:moli_reader/features/extensions/extension_models.dart';
 import 'package:moli_reader/features/extensions/extension_store.dart';
 import 'package:moli_reader/features/library/library_controller.dart';
 import 'package:moli_reader/features/library/search_history.dart';
+import 'package:moli_reader/core/app_theme.dart';
 import 'package:moli_reader/features/library/shelf_search_screen.dart';
 import 'package:moli_reader/import/import_service.dart';
 import 'package:provider/provider.dart';
@@ -83,7 +84,10 @@ void main() {
           ChangeNotifierProvider<LibraryController>.value(value: controller),
           Provider<ExtensionStore>.value(value: store),
         ],
-        child: const MaterialApp(home: ShelfSearchScreen()),
+        child: MaterialApp(
+          theme: MoliTheme.light(),
+          home: const ShelfSearchScreen(),
+        ),
       ),
     );
     await tester.pump();
@@ -119,6 +123,14 @@ void main() {
     );
     await tester.pump();
     expect(find.text('删除所选(1)'), findsOneWidget);
+    // 删除所选按钮为软件主蓝色（非黑色/红色）。
+    final deleteButton = tester.widget<FilledButton>(
+      find.byKey(const ValueKey('shelf-search-history-delete')),
+    );
+    expect(
+      deleteButton.style!.backgroundColor!.resolve({}),
+      MoliTheme.light().colorScheme.primary,
+    );
     expect(
       find.byKey(const ValueKey('shelf-search-history-check-旧书页')),
       findsOneWidget,
@@ -174,7 +186,7 @@ void main() {
     expect(find.text('活着·乙源版'), findsOneWidget);
   });
 
-  testWidgets('搜索范围：单扩展只搜该源、书架只本地、切回全部重搜', (tester) async {
+  testWidgets('搜索范围多选：单扩展/书架/组合/全部，胶囊命名随选择', (tester) async {
     await pumpSearch(tester);
     await tester.enterText(find.byType(TextField), '斗破');
     await tester.pump();
@@ -184,10 +196,21 @@ void main() {
     expect(find.text('斗破·甲源版'), findsOneWidget);
     expect(find.text('斗破·乙源版'), findsOneWidget);
 
-    // 打开范围抽屉：大标题 + 全部/书架/已启用扩展（丙源未启用不出现）。
-    await tester.tap(find.byKey(const ValueKey('shelf-search-scope')));
-    await settle(tester);
-    expect(find.text('搜索范围'), findsOneWidget);
+    Future<void> openScope() async {
+      await tester.tap(find.byKey(const ValueKey('shelf-search-scope')));
+      await settle(tester);
+      expect(find.text('搜索范围'), findsOneWidget);
+    }
+
+    Future<void> confirmScope() async {
+      await tester.tap(
+        find.byKey(const ValueKey('shelf-search-scope-confirm')),
+      );
+      await settle(tester);
+    }
+
+    // 抽屉：全部/书架/已启用扩展（丙源未启用不出现），默认全勾。
+    await openScope();
     expect(
       find.byKey(const ValueKey('shelf-search-scope-all')),
       findsOneWidget,
@@ -209,38 +232,67 @@ void main() {
       findsNothing,
     );
 
-    // 选甲源：已有关键词立即只按甲源重搜，书架段隐藏，段标题为扩展名。
+    // 只留甲源：取消书架与乙源，确定后立即只按甲源重搜，胶囊显示扩展名。
+    await tester.tap(find.byKey(const ValueKey('shelf-search-scope-shelf')));
+    await tester.pump();
+    await tester.tap(find.byKey(const ValueKey('shelf-search-scope-ext-b')));
+    await tester.pump();
     final callsBefore = store.calls.length;
-    await tester.tap(find.byKey(const ValueKey('shelf-search-scope-ext-a')));
-    await settle(tester);
+    await confirmScope();
     expect(store.calls.sublist(callsBefore), ['a:斗破:1']);
     expect(find.text('书架'), findsNothing);
     expect(find.text('扩展'), findsNothing);
-    expect(find.text('甲源'), findsWidgets); // 范围按钮 + 段标题
+    expect(find.text('甲源'), findsWidgets); // 范围胶囊 + 段标题
     expect(find.text('斗破·甲源版'), findsOneWidget);
     expect(find.text('斗破·乙源版'), findsNothing);
 
-    // 切书架：只剩书架段，不再调扩展。
-    await tester.tap(find.byKey(const ValueKey('shelf-search-scope')));
-    await settle(tester);
+    // 书架+甲源组合：胶囊显示「多个扩展」，两段同页，只搜甲源。
+    await openScope();
     await tester.tap(find.byKey(const ValueKey('shelf-search-scope-shelf')));
-    await settle(tester);
-    expect(store.calls.length, callsBefore + 1);
-    expect(find.text('书架'), findsWidgets); // 范围按钮 + 段标题
+    await tester.pump();
+    final callsBefore2 = store.calls.length;
+    await confirmScope();
+    expect(store.calls.sublist(callsBefore2), ['a:斗破:1']);
+    expect(find.text('多个扩展'), findsOneWidget);
+    expect(find.text('书架'), findsOneWidget); // 段标题
+    expect(find.text('扩展'), findsOneWidget);
+    expect(find.text('斗破·乙源版'), findsNothing);
+
+    // 只留书架：取消甲源，不再调扩展，胶囊显示「书架」。
+    await openScope();
+    await tester.tap(find.byKey(const ValueKey('shelf-search-scope-ext-a')));
+    await tester.pump();
+    final callsBefore3 = store.calls.length;
+    await confirmScope();
+    expect(store.calls.length, callsBefore3);
+    expect(find.text('书架'), findsWidgets); // 胶囊 + 段标题
     expect(find.text('斗破·甲源版'), findsNothing);
     expect(find.text('书架里没有「斗破」'), findsOneWidget);
 
-    // 切回全部：聚合重搜，两段都回来。
-    await tester.tap(find.byKey(const ValueKey('shelf-search-scope')));
-    await settle(tester);
+    // 全部：点全部勾选一切，聚合重搜，胶囊显示「全部」。
+    await openScope();
     await tester.tap(find.byKey(const ValueKey('shelf-search-scope-all')));
-    await settle(tester);
+    await tester.pump();
+    await confirmScope();
     expect(
-      store.calls.sublist(callsBefore + 1),
+      store.calls.sublist(callsBefore3),
       containsAll(['a:斗破:1', 'b:斗破:1']),
     );
     expect(find.text('全部'), findsOneWidget);
     expect(find.text('扩展'), findsOneWidget);
     expect(find.text('斗破·乙源版'), findsOneWidget);
+
+    // 全取消时确定按钮禁用，不能空选。
+    await openScope();
+    await tester.tap(find.byKey(const ValueKey('shelf-search-scope-shelf')));
+    await tester.pump();
+    await tester.tap(find.byKey(const ValueKey('shelf-search-scope-ext-a')));
+    await tester.pump();
+    await tester.tap(find.byKey(const ValueKey('shelf-search-scope-ext-b')));
+    await tester.pump();
+    final confirm = tester.widget<FilledButton>(
+      find.byKey(const ValueKey('shelf-search-scope-confirm')),
+    );
+    expect(confirm.onPressed, isNull);
   });
 }

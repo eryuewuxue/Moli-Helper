@@ -117,23 +117,90 @@ class ExtensionStore {
     return importScript(utf8.decode(response.bodyBytes));
   }
 
-  Future<void> setEnabled(String id, bool enabled) async {
+  Future<void> setEnabled(String id, bool enabled) =>
+      setEnabledMany({id}, enabled);
+
+  /// 批量启停（扩展页多选）：一次落库，停用的运行时立即释放。
+  Future<void> setEnabledMany(Set<String> ids, bool enabled) async {
+    if (ids.isEmpty) return;
     final items = await list();
     await _saveList([
       for (final e in items)
-        e.config.id == id ? e.copyWith(enabled: enabled) : e,
+        ids.contains(e.config.id) ? e.copyWith(enabled: enabled) : e,
     ]);
-    if (!enabled) _runtimes.remove(id)?.dispose();
+    if (!enabled) {
+      for (final id in ids) {
+        _runtimes.remove(id)?.dispose();
+      }
+    }
   }
 
-  Future<void> remove(String id) async {
+  Future<void> remove(String id) => removeMany({id});
+
+  /// 批量删除（扩展页多选）：一次落库并清各自 storage。
+  Future<void> removeMany(Set<String> ids) async {
+    if (ids.isEmpty) return;
     final items = await list();
     await _saveList([
       for (final e in items)
-        if (e.config.id != id) e,
+        if (!ids.contains(e.config.id)) e,
+    ]);
+    for (final id in ids) {
+      _runtimes.remove(id)?.dispose();
+      await repository.deleteSetting(_storageKey(id));
+    }
+  }
+
+  /// 拖动排序持久化：按 orderedIds 重排，未提及的扩展保持原相对
+  /// 顺序跟在后面（防列表已变化时丢扩展）。
+  Future<void> reorder(List<String> orderedIds) async {
+    final items = await list();
+    final byId = {for (final e in items) e.config.id: e};
+    final next = <InstalledExtension>[
+      for (final id in orderedIds)
+        if (byId.remove(id) case final e?) e,
+      ...byId.values,
+    ];
+    await _saveList(next);
+  }
+
+  /// 终端页编辑源码保存：先沙盒校验 config 与函数表，校验失败抛
+  /// FormatException 且不落库（原脚本原样保留）；config.id 不许改
+  /// （storage/Cookie/书架元数据都按 id 挂靠）。保留启停、安装
+  /// 时间与列表位置，保存后释放旧运行时，下次调用跑新脚本。
+  Future<InstalledExtension> updateScript(String id, String script) async {
+    if (script.trim().isEmpty) {
+      throw const FormatException('扩展脚本为空，未保存');
+    }
+    if (script.length > 2 * 1024 * 1024) {
+      throw const FormatException('扩展脚本超过 2MB 上限，未保存');
+    }
+    final config = ExtensionRuntime.extractConfig(script);
+    if (config.id != id) {
+      throw FormatException('config.id 不能修改（原 $id，新 ${config.id}），未保存');
+    }
+    if (config.type != 'book') {
+      throw FormatException(
+        '扩展 ${config.name} 是 ${config.type} 类型，第一期只支持 book 类型，未保存',
+      );
+    }
+    final items = await list();
+    final index = items.indexWhere((e) => e.config.id == id);
+    if (index < 0) {
+      throw FormatException('扩展 $id 已不存在，未保存');
+    }
+    final old = items[index];
+    final updated = InstalledExtension(
+      config: config,
+      script: script,
+      enabled: old.enabled,
+      installedAt: old.installedAt,
+    );
+    await _saveList([
+      for (var i = 0; i < items.length; i++) i == index ? updated : items[i],
     ]);
     _runtimes.remove(id)?.dispose();
-    await repository.deleteSetting(_storageKey(id));
+    return updated;
   }
 
   ExtensionRuntime runtimeFor(InstalledExtension extension) {
@@ -243,10 +310,19 @@ class ExtensionStore {
     void Function(List<AggregateEntry> entries, int pending)? onUpdate,
     void Function(String extensionName, Object error)? onError,
     Future<List<ExtensionItem>> Function(InstalledExtension ext)? searchFn,
+
+    /// 只搜这些扩展 id（搜索范围多选）；null = 全部已启用书籍扩展。
+    Set<String>? onlyExtensionIds,
   }) async {
     final merge = merger ?? AggregateMerger(key);
     final exts = (await list())
-        .where((e) => e.enabled && e.config.type == 'book')
+        .where(
+          (e) =>
+              e.enabled &&
+              e.config.type == 'book' &&
+              (onlyExtensionIds == null ||
+                  onlyExtensionIds.contains(e.config.id)),
+        )
         .toList();
     var pending = exts.length;
     onUpdate?.call(merge.entries, pending);
@@ -329,6 +405,135 @@ class ExtensionStore {
       extensionId: ext.config.id,
       functionName: 'getContent',
     );
+  }
+
+  // ---- 终端调试（全链） ----
+
+  /// 终端页全链调试：搜索 → 发现 → 详情 → 目录 → 正文，逐行回调
+  /// 过程（每步耗时、返回条数、首条样本、运行时日志增量、失败
+  /// 原文与堆栈摘要）。搜索/发现互相独立，一边失败另一边照跑；
+  /// 详情/目录/正文依赖首个条目，无条目时明确跳过并说明。
+  /// 返回通过步数（满分 5；无分类时发现记跳过不计分母外——
+  /// 返回 (passed, total)，total 为实际执行步数）。
+  Future<({int passed, int total})> debugExtension(
+    InstalledExtension ext,
+    String keyword, {
+    required void Function(String line) onLine,
+  }) async {
+    final runtime = runtimeFor(ext);
+    var passed = 0;
+    var total = 0;
+    final overall = Stopwatch()..start();
+    onLine(
+      '开始调试《${ext.config.name}》v${ext.config.version}'
+      '（${ext.config.id}），关键词「$keyword」',
+    );
+
+    Future<T?> step<T>(
+      String label,
+      Future<T> Function() run,
+      String Function(T value) describe,
+    ) async {
+      total++;
+      final logBefore = runtime.logs.length;
+      final sw = Stopwatch()..start();
+      onLine('▶ $label …');
+      try {
+        final value = await run();
+        sw.stop();
+        passed++;
+        onLine('✓ $label 通过（${sw.elapsedMilliseconds}ms）：${describe(value)}');
+        return value;
+      } catch (e, stack) {
+        sw.stop();
+        onLine('✗ $label 失败（${sw.elapsedMilliseconds}ms）：$e');
+        final frames = stack
+            .toString()
+            .split('\n')
+            .where((l) => l.trim().isNotEmpty)
+            .take(5);
+        for (final frame in frames) {
+          onLine('    $frame');
+        }
+        return null;
+      } finally {
+        // 本步新增的运行时日志（HTTP 状态、UA、丢弃条目等）全量透出。
+        final logs = runtime.logs;
+        for (var i = logBefore; i < logs.length; i++) {
+          onLine('  日志：${logs[i].message}');
+        }
+      }
+    }
+
+    String sampleItems(List<ExtensionItem> items) {
+      if (items.isEmpty) return '返回 0 条';
+      final titles = items.take(3).map((i) => '《${i.title}》').join('、');
+      return '返回 ${items.length} 条，首批 $titles';
+    }
+
+    final searched = await step(
+      '搜索 search("$keyword", 1)',
+      () => search(ext, keyword, 1),
+      sampleItems,
+    );
+
+    List<ExtensionItem>? explored;
+    final categories = ext.config.categories;
+    if (categories.isEmpty) {
+      onLine('－ 发现 explore 跳过：config 未声明 categories');
+    } else {
+      final first = categories.first;
+      final leaf = first.children.isNotEmpty ? first.children.first : first;
+      explored = await step(
+        '发现 explore("${leaf.id}", {}, 1)（${leaf.title}）',
+        () => explore(ext, leaf.id, const {}, 1),
+        sampleItems,
+      );
+    }
+
+    final item = (searched?.isNotEmpty ?? false)
+        ? searched!.first
+        : (explored?.isNotEmpty ?? false)
+        ? explored!.first
+        : null;
+    if (item == null) {
+      onLine('－ 详情/目录/正文跳过：搜索与发现都没有返回条目，无从继续');
+    } else {
+      final detail = await step(
+        '详情 getDetail(《${item.title}》)',
+        () => getDetail(ext, item),
+        (d) =>
+            '《${d.title}》作者 ${d.author ?? '未知'}'
+            '${d.latest == null ? '' : '，最新 ${d.latest}'}'
+            '${d.intro == null || d.intro!.isEmpty ? '，无简介' : '，简介 ${d.intro!.length} 字'}',
+      );
+      final chapters = await step(
+        '目录 getChapters(《${(detail ?? item).title}》)',
+        () => getChapters(ext, detail ?? item),
+        (cs) => cs.isEmpty
+            ? '返回 0 章'
+            : '返回 ${cs.length} 章，首章「${cs.first.title}」，'
+                  '末章「${cs.last.title}」',
+      );
+      final firstChapter = chapters?.where((c) => !c.isVolume).firstOrNull;
+      if (firstChapter == null) {
+        onLine('－ 正文 getContent 跳过：目录为空或只有卷标题');
+      } else {
+        await step(
+          '正文 getContent(「${firstChapter.title}」)',
+          () => getContent(ext, firstChapter, detail ?? item),
+          (text) {
+            final preview = text.replaceAll(RegExp(r'\s+'), ' ').trim();
+            return '正文 ${text.length} 字：'
+                '${preview.length > 80 ? '${preview.substring(0, 80)}…' : preview}';
+          },
+        );
+      }
+    }
+
+    overall.stop();
+    onLine('调试结束：$passed/$total 步通过，总耗时 ${overall.elapsedMilliseconds}ms');
+    return (passed: passed, total: total);
   }
 
   // ---- 书架 ----

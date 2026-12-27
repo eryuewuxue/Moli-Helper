@@ -17,7 +17,6 @@ import '../../widgets/edge_blur_band.dart';
 import '../../widgets/floating_button.dart';
 import '../../widgets/moli_bottom_bar.dart';
 import '../../widgets/moli_mark.dart';
-import '../../widgets/moli_sheet.dart';
 import '../../widgets/moli_snackbar.dart';
 import '../extensions/extension_screens.dart';
 import '../reader/reader_screen.dart';
@@ -256,34 +255,9 @@ class _LibraryScreenState extends State<LibraryScreen> {
     _announceOutcomes(outcomes);
   }
 
-  /// 书架 +：导入本地书籍 / 导入 JS 扩展。
+  /// 书架 +：与扩展页同一个导入抽屉（导入本地书籍 / 导入 JS 扩展）。
   Future<void> _openImportSheet() async {
-    final action = await showMoliSheet<String>(
-      context: context,
-      builder: (ctx) => MoliMenuSheet(
-        title: '导入',
-        items: [
-          MoliMenuItem(
-            icon: Icons.menu_book_outlined,
-            label: '导入本地书籍',
-            onTap: () => Navigator.pop(ctx, 'book'),
-          ),
-          MoliMenuItem(
-            icon: Icons.extension_outlined,
-            label: '导入 JS 扩展',
-            onTap: () => Navigator.pop(ctx, 'extension'),
-          ),
-        ],
-      ),
-    );
-    if (!mounted || action == null) return;
-    if (action == 'book') {
-      await _importLocal();
-    } else {
-      await Navigator.of(
-        context,
-      ).push(MoliPageRoute<bool>(builder: (_) => const ExtensionImportPage()));
-    }
+    await showMoliImportDrawer(context, onImportBook: _importLocal);
   }
 
   Future<void> _importSample() async {
@@ -504,9 +478,14 @@ class _LibraryScreenState extends State<LibraryScreen> {
           ),
           _rootPage(
             1,
-            const KeyedSubtree(
-              key: ValueKey('root-discover'),
-              child: ExtensionDiscoverPage(),
+            KeyedSubtree(
+              key: const ValueKey('root-discover'),
+              // 扩展页搜索/+ 与「我的」页同一个搜索页面、同一个导入抽屉。
+              child: ExtensionDiscoverPage(
+                active: _tab == 1,
+                onSearch: () async => _openShelfSearch(context),
+                onPlus: _openImportSheet,
+              ),
             ),
           ),
           _rootPage(
@@ -595,9 +574,9 @@ class _LibraryScreenState extends State<LibraryScreen> {
     );
   }
 
-  void _openShelfSearch(BuildContext context) {
+  Future<void> _openShelfSearch(BuildContext context) {
     FocusManager.instance.primaryFocus?.unfocus();
-    Navigator.of(context)
+    return Navigator.of(context)
         .push(MoliPageRoute<void>(builder: (_) => const ShelfSearchScreen()));
   }
 

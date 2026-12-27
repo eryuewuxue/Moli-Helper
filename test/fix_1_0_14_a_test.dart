@@ -83,10 +83,12 @@ void main() {
         // suffix exceptions below are written with '/' like lib paths.
         final path = entity.path.replaceAll('\\', '/');
         // 1.1.0：合集页（书签/划线/笔记）多选态需要系统返回先退出多选；
-        // 仅这两个文件允许 PopScope，并单独断言只有多选态才拦截返回。
+        // 扩展页多选同理。仅这三个文件允许 PopScope，并单独断言
+        // 只有多选态才拦截返回。
         final multiSelectPopFiles = {
           'lib/features/library/highlights_screen.dart',
           'lib/features/library/bookmarks_list.dart',
+          'lib/features/extensions/extension_screens.dart',
         };
         for (final banned in [
           'PopScope(',
@@ -121,6 +123,7 @@ void main() {
       for (final path in [
         'lib/features/library/highlights_screen.dart',
         'lib/features/library/bookmarks_list.dart',
+        'lib/features/extensions/extension_screens.dart',
       ]) {
         final source = File(path).readAsStringSync();
         expect(source, contains('PopScope('), reason: path);
