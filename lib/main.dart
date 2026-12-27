@@ -9,6 +9,7 @@ import 'data/database.dart';
 import 'data/full_backup.dart';
 import 'data/library_repository.dart';
 import 'features/library/library_controller.dart';
+import 'features/extensions/extension_store.dart';
 import 'features/library/search_history.dart';
 import 'features/onboarding/welcome_flow.dart';
 import 'import/import_service.dart';
@@ -49,6 +50,8 @@ Future<void> main() async {
   } catch (error) {
     debugPrint('[full-backup] interrupted restore recovery deferred: $error');
   }
+  final extensionStore = ExtensionStore(repository);
+  LibraryRepository.extensionChapterFetcher = extensionStore.fetchChapterText;
   final controller = LibraryController(
     repository: repository,
     importService: ImportService(repository),
@@ -83,8 +86,11 @@ Future<void> main() async {
         SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge),
   );
   runApp(
-    ChangeNotifierProvider<LibraryController>.value(
-      value: controller,
+    MultiProvider(
+      providers: [
+        ChangeNotifierProvider<LibraryController>.value(value: controller),
+        Provider<ExtensionStore>.value(value: extensionStore),
+      ],
       child: MoliApp(
         // 首次启动欢迎流程标记存现有 app_settings 表（与 reader_settings 同表）。
         onboardingCompleted: () async =>

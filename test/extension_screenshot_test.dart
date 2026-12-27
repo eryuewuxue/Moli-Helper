@@ -1,0 +1,126 @@
+import 'dart:io';
+import 'dart:ui' as ui;
+
+import 'package:drift/native.dart';
+import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:provider/provider.dart';
+import 'package:moli_reader/core/app_theme.dart';
+import 'package:moli_reader/data/database.dart';
+import 'package:moli_reader/data/library_repository.dart';
+import 'package:moli_reader/features/extensions/extension_models.dart';
+import 'package:moli_reader/features/extensions/extension_screens.dart';
+import 'package:moli_reader/features/extensions/extension_store.dart';
+import 'package:moli_reader/features/library/library_controller.dart';
+import 'package:moli_reader/import/import_service.dart';
+
+const _outDir = '/home/hatch/workspace/your_files/screenshots';
+
+const _script = '''
+var config = {
+  id: "com.demo.books", name: "示例书城", version: "1.0.0", type: "book",
+  description: "纯 JS 扩展演示", icon: "📚",
+  categories: [{ id: "hot", title: "热门" }, { id: "new", title: "最新" }],
+  search: { placeholder: "搜书名或作者", hotKeywords: ["斗破苍穹"] },
+  buttons: [{ id: "hi", place: "detail.actions", label: "打招呼" }]
+};
+const BOOKS = [
+  { id: "1", title: "斗破苍穹", author: "天蚕土豆", kind: "玄幻", latest: "第1663章", intro: "这里是属于斗气的世界，没有花俏艳丽的魔法，有的，仅仅是繁衍到巅峰的斗气！" },
+  { id: "2", title: "诡秘之主", author: "爱潜水的乌贼", kind: "奇幻", latest: "完结" },
+  { id: "3", title: "剑来", author: "烽火戏诸侯", kind: "仙侠", latest: "连载中" }
+];
+async function search(key, page) { return BOOKS; }
+async function explore(categoryId, filters, page) { return BOOKS; }
+async function getDetail(item) { return { ...item, sections: [{ title: "相关推荐", items: [BOOKS[1]] }] }; }
+async function getChapters(item) {
+  return Array.from({length: 30}, (_, i) => ({ id: "c" + i, title: "第" + (i+1) + "章 示例章节" }));
+}
+async function getContent(chapter, item) { return "正文示例。"; }
+''';
+
+Future<void> _shoot(WidgetTester tester, String key, String name) async {
+  final boundary = tester.renderObject<RenderRepaintBoundary>(
+    find.byKey(ValueKey(key)),
+  );
+  await tester.runAsync(() async {
+    final image = await boundary.toImage(pixelRatio: 2);
+    final bytes = await image.toByteData(format: ui.ImageByteFormat.png);
+    final dir = Directory(_outDir);
+    await dir.create(recursive: true);
+    await File('${dir.path}/$name').writeAsBytes(bytes!.buffer.asUint8List());
+  });
+}
+
+void main() {
+  testWidgets('extension discover/home/detail/search screenshots', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(412, 915);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final db = AppDatabase(NativeDatabase.memory());
+    final repo = LibraryRepository(db);
+    addTearDown(db.close);
+    final store = ExtensionStore(repo);
+    final controller = LibraryController(
+      repository: repo,
+      importService: ImportService(repo),
+    );
+    addTearDown(controller.dispose);
+
+    late InstalledExtension ext;
+    await tester.runAsync(() async {
+      ext = await store.importScript(_script);
+    });
+
+    Widget wrap(Widget child, String key) => MultiProvider(
+      providers: [
+        ChangeNotifierProvider<LibraryController>.value(value: controller),
+        Provider<ExtensionStore>.value(value: store),
+      ],
+      child: MaterialApp(
+        theme: MoliTheme.light(),
+        home: RepaintBoundary(key: ValueKey(key), child: child),
+      ),
+    );
+
+    await tester.pumpWidget(wrap(const ExtensionDiscoverPage(), 'disc'));
+    await tester.pump(const Duration(milliseconds: 300));
+    expect(find.text('发现'), findsWidgets);
+    expect(find.text('示例书城'), findsOneWidget);
+    await _shoot(tester, 'disc', 'extension-discover.png');
+
+    await tester.pumpWidget(wrap(ExtensionHomePage(extension: ext), 'home'));
+    await tester.pump(const Duration(milliseconds: 500));
+    expect(find.text('斗破苍穹'), findsWidgets);
+    await _shoot(tester, 'home', 'extension-home.png');
+
+    await tester.pumpWidget(
+      wrap(
+        ExtensionDetailPage(
+          extension: ext,
+          item: const ExtensionItem(
+            id: '1',
+            title: '斗破苍穹',
+            author: '天蚕土豆',
+            kind: '玄幻',
+            latest: '第1663章',
+            intro: '这里是属于斗气的世界，没有花俏艳丽的魔法，有的，仅仅是繁衍到巅峰的斗气！',
+          ),
+        ),
+        'detail',
+      ),
+    );
+    await tester.pump(const Duration(milliseconds: 500));
+    expect(find.text('开始阅读'), findsOneWidget);
+    await _shoot(tester, 'detail', 'extension-detail.png');
+
+    await tester.pumpWidget(wrap(ExtensionSearchPage(extension: ext), 'search'));
+    await tester.pump(const Duration(milliseconds: 300));
+    expect(find.text('斗破苍穹'), findsWidgets);
+    await _shoot(tester, 'search', 'extension-search.png');
+  });
+}

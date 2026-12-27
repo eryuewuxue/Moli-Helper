@@ -18,6 +18,7 @@ import '../../widgets/floating_button.dart';
 import '../../widgets/moli_bottom_bar.dart';
 import '../../widgets/moli_mark.dart';
 import '../../widgets/moli_snackbar.dart';
+import '../extensions/extension_screens.dart';
 import '../reader/reader_screen.dart';
 import '../reader/tts_mini_player.dart';
 import 'book_detail_screen.dart';
@@ -393,13 +394,21 @@ class _LibraryScreenState extends State<LibraryScreen> {
                   ),
                   MoliBottomBarItem(
                     icon: _tab == 1
+                        ? Icons.explore_rounded
+                        : Icons.explore_outlined,
+                    label: '发现',
+                    selected: _tab == 1,
+                    onTap: () => _switchTab(1),
+                  ),
+                  MoliBottomBarItem(
+                    icon: _tab == 2
                         ? Icons.insights_rounded
                         : Icons.insights_outlined,
                     label: '统计',
-                    selected: _tab == 1,
+                    selected: _tab == 2,
                     onTap: () {
-                      if (_tab != 1) {
-                        _switchTab(1);
+                      if (_tab != 2) {
+                        _switchTab(2);
                       } else if (_statsScrollController.hasClients) {
                         _statsScrollController.animateTo(
                           0,
@@ -410,12 +419,12 @@ class _LibraryScreenState extends State<LibraryScreen> {
                     },
                   ),
                   MoliBottomBarItem(
-                    icon: _tab == 2
+                    icon: _tab == 3
                         ? Icons.settings_rounded
                         : Icons.settings_outlined,
                     label: '设置',
-                    selected: _tab == 2,
-                    onTap: () => _switchTab(2),
+                    selected: _tab == 3,
+                    onTap: () => _switchTab(3),
                   ),
                 ],
               ),
@@ -464,6 +473,13 @@ class _LibraryScreenState extends State<LibraryScreen> {
           ),
           _rootPage(
             1,
+            const KeyedSubtree(
+              key: ValueKey('root-discover'),
+              child: ExtensionDiscoverPage(),
+            ),
+          ),
+          _rootPage(
+            2,
             // Route-transition gate (1.0.16): a pushed page/sheet
             // covering the stats root suspends its bands for the
             // transition window, same as the shelf bands.
@@ -471,11 +487,11 @@ class _LibraryScreenState extends State<LibraryScreen> {
               listenable: _routeTransitioning,
               builder: (context, _) => StatsScreen(
                 key: const ValueKey('root-stats'),
-                active: _tab == 1,
+                active: _tab == 2,
                 // Blur only at rest on the settled stats root,
                 // exactly as the shelf bands gate on tab 0.
                 blurEnabled:
-                    _tab == 1 && _settledTab == 1 && !_routeTransitioning.value,
+                    _tab == 2 && _settledTab == 2 && !_routeTransitioning.value,
                 repository: controller.repository,
                 scrollController: _statsScrollController,
                 onGoShelf: () => _switchTab(0),
@@ -490,15 +506,15 @@ class _LibraryScreenState extends State<LibraryScreen> {
             ),
           ),
           _rootPage(
-            2,
+            3,
             // Same route-transition blur gate as the stats root.
             ListenableBuilder(
               listenable: _routeTransitioning,
               builder: (context, _) => SettingsScreen(
                 key: const ValueKey('root-settings'),
-                active: _tab == 2,
+                active: _tab == 3,
                 blurEnabled:
-                    _tab == 2 && _settledTab == 2 && !_routeTransitioning.value,
+                    _tab == 3 && _settledTab == 3 && !_routeTransitioning.value,
                 repository: controller.repository,
                 onDataChanged: () => controller.reload(),
               ),

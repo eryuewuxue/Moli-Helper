@@ -14,7 +14,7 @@ import 'package:moli_reader/features/library/library_screen.dart';
 import 'package:moli_reader/features/library/settings_screen.dart';
 import 'package:moli_reader/import/import_service.dart';
 
-/// 删除书源后截图：书架根页（无发现 tab）与设置页（无书源组）。
+/// 删除书源后截图：书架根页（发现 tab 为扩展入口）与设置页（无书源组）。
 /// 412×915 Golden 画布，无状态栏/系统底栏，一屏比真机多；
 /// 截图字体缺字形会显方块，真机正常。
 const _outDir = '/home/hatch/workspace/your_files/screenshots';
@@ -62,7 +62,7 @@ void main() {
     );
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 500));
-    expect(find.text('发现'), findsNothing);
+    expect(find.text('发现'), findsWidgets);
     expect(tester.takeException(), isNull);
     await _shoot(tester, 'shelf-shot', 'local-only-shelf.png');
 

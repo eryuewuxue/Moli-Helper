@@ -164,6 +164,11 @@ String bookFixedLayoutSettingKey(String bookId) => 'book_fixed_layout:$bookId';
 /// Local reading only: there is intentionally no network code in
 /// this layer.
 class LibraryRepository {
+  /// 扩展书正文现取回调（main 注入 ExtensionStore.fetchChapterText）：
+  /// (bookId, chapterId) -> 正文纯文本。未注入时扩展书打开明确报错。
+  static Future<String> Function(String bookId, String chapterId)?
+  extensionChapterFetcher;
+
   LibraryRepository(this.db, {EpubSourceAccess? sourceAccess})
     : sourceAccess = sourceAccess ?? const MethodChannelEpubSourceAccess();
 
@@ -298,6 +303,29 @@ class LibraryRepository {
     Book book,
     Chapter chapter,
   ) async {
+    if (book.format == 'extension' && chapter.blocksJson.isEmpty) {
+      final fetcher = extensionChapterFetcher;
+      if (fetcher == null || chapter.locator == null) {
+        throw StateError('扩展引擎未就绪，无法打开正文');
+      }
+      final text = await fetcher(book.id, chapter.locator!);
+      final blocks = text
+          .split(RegExp(r'\n\s*\n|\n'))
+          .map((p) => p.trim())
+          .where((p) => p.isNotEmpty)
+          .map(ContentBlock.paragraph)
+          .toList();
+      final effective = blocks.isEmpty
+          ? const [ContentBlock.paragraph('（本章暂无正文）')]
+          : blocks;
+      await replaceChapterContent(book.id, chapter.idx, effective);
+      return LoadedChapterContent(
+        blocks: effective,
+        assets: const {},
+        fonts: const [],
+        fixedLayout: false,
+      );
+    }
     if (book.format == 'online') {
       // Book sources were removed and the v7 migration deletes these
       // rows; a survivor (e.g. hand-restored database) fails loudly
