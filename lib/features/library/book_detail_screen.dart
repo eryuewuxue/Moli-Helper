@@ -1,7 +1,9 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart' show Clipboard, ClipboardData;
 
 import 'package:provider/provider.dart';
 
@@ -9,12 +11,13 @@ import '../../core/app_theme.dart';
 import '../../core/moli_date.dart';
 import '../../core/reader_settings.dart';
 import '../../data/library_repository.dart';
+import '../extensions/extension_models.dart';
+import '../extensions/extension_store.dart';
 import '../reader/contents_sheet.dart';
 import '../reader/reader_screen.dart';
 import '../../widgets/book_cover.dart';
 import '../../widgets/moli_floating_page.dart';
 import '../../widgets/floating_button.dart';
-import '../../widgets/moli_action_row.dart';
 import '../../widgets/moli_dialog.dart';
 import '../../widgets/moli_sheet.dart';
 import '../../widgets/moli_snackbar.dart';
@@ -56,6 +59,89 @@ Future<bool> confirmDeleteBook(
         '这个操作无法撤销。',
     cancelLabel: '先留着',
     confirmLabel: '移除',
+  );
+}
+
+/// 书架详情与扩展详情共用的右上多功能菜单：同一抽屉形态
+/// （[MoliMenuSheet]）、同一项序——开始/继续阅读、刷新详情与
+/// 目录（仅扩展书）、复制链接（仅扩展书）、编辑书籍、置顶/
+/// 取消置顶、加入/移除书架。返回动作字符串
+/// `read|refresh|copy|edit|pin|shelf`，抽屉关闭后由调用方
+/// 执行，编辑抽屉/删除确认不与本抽屉叠层。
+///
+/// 扩展详情未入架时没有可编辑/置顶的书架行，传
+/// [showEdit]/[showPin] 为 false 隐藏对应项；[onShelf] 决定
+/// 末项是加入还是移除，[pinned] 决定置顶项文案，
+/// [readIsContinue] 决定首项是开始还是继续阅读。
+Future<String?> showUnifiedBookMoreMenu(
+  BuildContext context, {
+  required String title,
+  required bool isExtension,
+  required bool onShelf,
+  bool pinned = false,
+  bool readIsContinue = false,
+  bool showEdit = true,
+  bool showPin = true,
+}) {
+  return showMoliSheet<String>(
+    context: context,
+    builder: (ctx) => MoliMenuSheet(
+      title: title,
+      items: [
+        MoliMenuItem(
+          key: const ValueKey('book-more-read'),
+          icon: Icons.chrome_reader_mode_outlined,
+          label: readIsContinue ? '继续阅读' : '开始阅读',
+          onTap: () => Navigator.pop(ctx, 'read'),
+        ),
+        if (isExtension)
+          MoliMenuItem(
+            key: const ValueKey('book-more-refresh'),
+            icon: Icons.refresh_rounded,
+            label: '刷新详情与目录',
+            onTap: () => Navigator.pop(ctx, 'refresh'),
+          ),
+        if (isExtension)
+          MoliMenuItem(
+            key: const ValueKey('book-more-copy'),
+            icon: Icons.link_rounded,
+            label: '复制链接',
+            onTap: () => Navigator.pop(ctx, 'copy'),
+          ),
+        if (showEdit)
+          MoliMenuItem(
+            key: const ValueKey('book-more-edit'),
+            icon: Icons.edit_outlined,
+            label: '编辑书籍',
+            onTap: () => Navigator.pop(ctx, 'edit'),
+          ),
+        if (showPin)
+          MoliMenuItem(
+            key: const ValueKey('book-more-pin'),
+            icon: pinned ? Icons.push_pin_rounded : Icons.push_pin_outlined,
+            label: pinned ? '取消置顶' : '置顶',
+            onTap: () => Navigator.pop(ctx, 'pin'),
+          ),
+        MoliMenuItem(
+          key: const ValueKey('book-more-shelf'),
+          icon: onShelf
+              ? Icons.bookmark_remove_outlined
+              : Icons.bookmark_add_outlined,
+          label: onShelf ? '移除书架' : '加入书架',
+          onTap: () => Navigator.pop(ctx, 'shelf'),
+        ),
+      ],
+    ),
+  );
+}
+
+/// 编辑书名/作者/封面抽屉（书架详情与扩展详情共用）：保存成功
+/// 返回 true，取消返回 false/null。需要已入架的 [item]——
+/// 扩展详情未入架时先入架拿到书架行再调。
+Future<bool?> showEditBookSheet(BuildContext context, BookShelfItem item) {
+  return showMoliSheet<bool>(
+    context: context,
+    builder: (_) => _EditBookSheet(item: item),
   );
 }
 
@@ -109,11 +195,92 @@ class _BookDetailScreenState extends State<BookDetailScreen> {
   /// tap on 阅读 mid-load) cannot stack a sheet over the reader.
   bool _openingToc = false;
 
+  // ---- 扩展书元数据（与扩展详情同源同形态）----
+  // ext_book:<bookId> setting 里的 extensionId/item/chapters，
+  // 入架/刷新时由 ExtensionStore.addToShelf 落盘。本地书恒空。
+  // Provider<ExtensionStore> 取不到（测试/降级环境）时 store 为
+  // null：元信息照常展示，按钮/刷新/复制降级提示，不崩。
+  ExtensionStore? _extStore;
+  ExtensionItem? _extItem;
+  int? _extChapterCount;
+  InstalledExtension? _extInstalled;
+  List<ExtensionButton> _extButtons = const [];
+
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (mounted) unawaited(_loadStats());
+      if (!mounted) return;
+      unawaited(_loadStats());
+      unawaited(_loadExtensionMeta());
+    });
+  }
+
+  /// 加载扩展书元数据与已安装扩展。任何一步失败都降级为
+  /// 「只有书架行信息」，页面照常可用。
+  Future<void> _loadExtensionMeta() async {
+    final controller = context.read<LibraryController>();
+    final item = _itemOf(controller);
+    if (item == null || item.book.format != 'extension') return;
+    ExtensionStore? store;
+    try {
+      store = Provider.of<ExtensionStore>(context, listen: false);
+    } catch (_) {
+      store = null;
+    }
+    String? extId;
+    ExtensionItem? extItem;
+    int? chapterCount;
+    try {
+      final raw = await controller.repository.getSetting(
+        'ext_book:${widget.bookId}',
+      );
+      if (raw != null && raw.isNotEmpty) {
+        final meta = (jsonDecode(raw) as Map).cast<String, dynamic>();
+        extId = meta['extensionId'] as String?;
+        extItem = ExtensionItem.tryFromJson(meta['item']);
+        final chapters = meta['chapters'];
+        if (chapters is List) {
+          chapterCount = chapters
+              .where((c) => c is Map && c['isVolume'] != true)
+              .length;
+        }
+      }
+    } catch (_) {
+      // 元数据损坏/缺失：降级展示书架行信息。
+    }
+    InstalledExtension? installed;
+    if (store != null && extId != null) {
+      try {
+        for (final e in await store.list()) {
+          if (e.config.id == extId) {
+            installed = e;
+            break;
+          }
+        }
+      } catch (_) {
+        installed = null;
+      }
+    }
+    var buttons = const <ExtensionButton>[];
+    if (store != null && installed != null) {
+      try {
+        buttons = store
+            .runtimeFor(installed)
+            .buttons
+            .where((b) => b.place == 'detail.actions')
+            .toList();
+      } catch (_) {
+        buttons = const [];
+      }
+    }
+    if (!mounted) return;
+    setState(() {
+      _extStore = store;
+      _extItem = extItem;
+      _extChapterCount = chapterCount;
+      _extInstalled = installed;
+      _extButtons = buttons;
     });
   }
 
@@ -143,10 +310,7 @@ class _BookDetailScreenState extends State<BookDetailScreen> {
     final controller = context.read<LibraryController>();
     final item = _itemOf(controller);
     if (item == null || _busy) return;
-    final saved = await showMoliSheet<bool>(
-      context: context,
-      builder: (_) => _EditBookSheet(item: item),
-    );
+    final saved = await showEditBookSheet(context, item);
     if (saved == true && mounted) {
       showMoliSnackBar(context, '已更新书籍信息');
       await _loadStats();
@@ -171,28 +335,101 @@ class _BookDetailScreenState extends State<BookDetailScreen> {
     if (mounted) Navigator.of(context).pop(true);
   }
 
-  /// Top-right 功能收纳键 (1.0.10): the former shelf long-press
-  /// drawer, moved whole into the detail page — read, edit
-  /// title/author/cover, pin/unpin, remove. （书籍详情 itself is
-  /// this page, so it is the one drawer entry not repeated.)
-  /// The sheet returns an action string and the work runs after
-  /// it closes, so the edit sheet / delete dialog never stack on
-  /// top of this sheet. Entrance/exit is the framework modal
-  /// sheet transition via [showMoliSheet], same as every drawer.
+  /// 刷新扩展书详情与目录：getDetail + getChapters 后走
+  /// addToShelf 更新元数据/目录（已缓存正文按 locator 保留），
+  /// 再重载书架行、统计与本页扩展元数据。目录为空时不落盘，
+  /// 避免把已有目录刷没。
+  Future<void> _refreshExtensionBook(BookShelfItem item) async {
+    if (_busy) return;
+    final store = _extStore;
+    final ext = _extInstalled;
+    final extItem = _extItem;
+    if (store == null || ext == null || extItem == null) {
+      showMoliSnackBar(context, '扩展信息不可用，无法刷新');
+      return;
+    }
+    final controller = context.read<LibraryController>();
+    setState(() => _busy = true);
+    try {
+      final detail = await store.getDetail(ext, extItem);
+      final chapters = await store.getChapters(ext, detail);
+      if (chapters.isEmpty) {
+        if (mounted) showMoliSnackBar(context, '目录为空，已保留原目录');
+        return;
+      }
+      await store.addToShelf(ext, detail, chapters);
+      await controller.reload();
+      await _loadExtensionMeta();
+      await _loadStats();
+      if (mounted) showMoliSnackBar(context, '已刷新详情与目录');
+    } catch (e) {
+      if (mounted) showMoliSnackBar(context, '刷新失败：$e');
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  /// 复制扩展书链接：item.extra.url 优先，否则 item.id（与
+  /// 扩展详情右上菜单同一取法）。
+  Future<void> _copyExtLink() async {
+    final extItem = _extItem;
+    if (extItem == null) {
+      showMoliSnackBar(context, '暂无可复制的链接');
+      return;
+    }
+    final link = '${extItem.extra['url'] ?? extItem.id}';
+    await Clipboard.setData(ClipboardData(text: link));
+    if (mounted) showMoliSnackBar(context, '链接已复制');
+  }
+
+  /// 扩展 detail.actions 按钮：emit button.tap，处理返回的
+  /// toast / refresh（与扩展详情同一契约；refresh 在书架
+  /// 详情即整书刷新详情与目录）。
+  Future<void> _tapExtButton(BookShelfItem item, ExtensionButton button) async {
+    final store = _extStore;
+    final ext = _extInstalled;
+    final extItem = _extItem;
+    if (store == null || ext == null || extItem == null || _busy) return;
+    try {
+      final result = await store.runtimeFor(ext).emit('button.tap', {
+        'buttonId': button.id,
+        'item': extItem.toJson(),
+      });
+      if (!mounted) return;
+      if (result is Map) {
+        if (result['toast'] != null) {
+          showMoliSnackBar(context, '${result['toast']}');
+        }
+        if (result['refresh'] == true) await _refreshExtensionBook(item);
+      }
+    } catch (e) {
+      if (mounted) showMoliSnackBar(context, '操作失败：$e');
+    }
+  }
+
+  /// Top-right 功能收纳键：与扩展详情共用 [showUnifiedBookMoreMenu]
+  /// （同一抽屉、同一项序）。抽屉返回动作字符串、关闭后才
+  /// 执行，编辑抽屉/删除确认不与菜单叠层。本页已在书架，
+  /// 末项恒为移除书架（走现有 [_delete] 二次确认）。
   Future<void> _showActions(BookShelfItem item) async {
     if (_busy) return;
     final controller = context.read<LibraryController>();
-    final action = await showMoliSheet<String>(
-      context: context,
-      builder: (_) => _BookActionsSheet(
-        item: item,
-        pinned: controller.isPinned(item.book.id),
-      ),
+    final action = await showUnifiedBookMoreMenu(
+      context,
+      title: item.book.title,
+      isExtension: item.book.format == 'extension',
+      onShelf: true,
+      pinned: controller.isPinned(item.book.id),
+      readIsContinue: !item.isUnread,
     );
     if (!mounted || action == null) return;
     switch (action) {
       case 'read':
         await _readItem(item);
+      case 'refresh':
+        await _refreshExtensionBook(item);
+      case 'copy':
+        await _copyExtLink();
       case 'edit':
         await _edit();
       case 'pin':
@@ -205,7 +442,7 @@ class _BookDetailScreenState extends State<BookDetailScreen> {
                 : '已取消置顶',
           );
         }
-      case 'delete':
+      case 'shelf':
         await _delete(item);
     }
   }
@@ -380,8 +617,74 @@ class _BookDetailScreenState extends State<BookDetailScreen> {
         : '读到 · ${stats!.currentChapterTitle}';
 
     // 与扩展详情同一共享骨架（MoliBookDetailScaffold）：封面+书名+
-    // 元信息行、底栏目录/阅读+圆形书架键完全一致；本地特有的
-    // 阅读进度/统计/书签/编辑/档案以扩展页的分区形态注入。
+    // 元信息行、底栏目录/阅读+圆形书架键完全一致；扩展书的
+    // 元信息/来源/简介/按钮/sections 与扩展详情同源同拼法，
+    // 本地书保持原有信息、拼法同形态；阅读进度/书签/编辑/
+    // 档案为书架详情保留分区。
+    final isExtension = book.format == 'extension';
+    final extItem = isExtension ? _extItem : null;
+    final List<String> metaLines;
+    final String sourceLine;
+    if (isExtension) {
+      // 与 ExtensionDetailPage 完全一致的拼法：作者（书架行
+      // 优先，用户编辑过的不被元数据盖回）· kind · 万字 ·
+      // 分；最新 · 共 N 章。元数据未加载/缺失时用书架行字段
+      // 同形态兜底。
+      final author = book.author.isNotEmpty ? book.author : extItem?.author;
+      final wordCount =
+          extItem?.wordCount ?? (book.totalWords > 0 ? book.totalWords : null);
+      final chapterCount = _extChapterCount ?? stats?.chapterCount;
+      metaLines = [
+        [
+          if (author != null && author.isNotEmpty) author,
+          if (extItem?.kind != null) extItem!.kind!,
+          if (wordCount != null) '${(wordCount / 10000).toStringAsFixed(1)}万字',
+          if (extItem?.score != null) '${extItem!.score}分',
+        ].join(' · '),
+        [
+          if (extItem?.latest != null) '最新：${extItem!.latest}',
+          if (chapterCount != null && chapterCount > 0) '共 $chapterCount 章',
+        ].join(' · '),
+      ];
+      // 来源：已安装扩展名优先；扩展已卸载/取不到时用入架时
+      // 写进 fileName 的「扩展名 · 书名」前段，再不行兜底。
+      final extName = _extInstalled?.config.name;
+      final fileHead = book.fileName.split(' · ').first.trim();
+      sourceLine =
+          '来源：${(extName != null && extName.isNotEmpty)
+              ? extName
+              : (fileHead.isNotEmpty && fileHead != book.title)
+              ? fileHead
+              : '扩展书籍'}';
+    } else {
+      metaLines = [
+        [
+          if (book.author.isNotEmpty) book.author,
+          '本地藏书 · ${book.format.toUpperCase()}',
+          if (book.totalWords > 0) formatWordCount(book.totalWords),
+        ].join(' · '),
+        [if (stats != null) '共 ${stats.chapterCount} 章', status].join(' · '),
+      ];
+      sourceLine = '来源：本地书架';
+    }
+    final bookmarkEditRow = Wrap(
+      spacing: 8,
+      runSpacing: 8,
+      children: [
+        OutlinedButton.icon(
+          key: const ValueKey('detail-bookmarks-link'),
+          onPressed: _busy ? null : () => _openToc(item, initialTab: 1),
+          icon: const Icon(Icons.bookmark_border_rounded, size: 18),
+          label: const Text('查看书签'),
+        ),
+        OutlinedButton.icon(
+          key: const ValueKey('detail-edit-link'),
+          onPressed: _busy ? null : _edit,
+          icon: const Icon(Icons.edit_outlined, size: 18),
+          label: const Text('编辑书籍'),
+        ),
+      ],
+    );
     return MoliBookDetailScaffold(
       cover: BookCover(
         title: book.title,
@@ -391,17 +694,8 @@ class _BookDetailScreenState extends State<BookDetailScreen> {
         borderRadius: BorderRadius.circular(10),
       ),
       title: book.title,
-      metaLines: [
-        [
-          book.author,
-          book.format == 'extension'
-              ? '扩展书籍'
-              : '本地藏书 · ${book.format.toUpperCase()}',
-          formatWordCount(book.totalWords),
-        ].join(' · '),
-        [if (stats != null) '共 ${stats.chapterCount} 章', status].join(' · '),
-      ],
-      sourceLine: '来源：本地书架',
+      metaLines: metaLines,
+      sourceLine: sourceLine,
       busy: _busy,
       onShelf: true,
       shelfKey: const ValueKey('detail-shelf-circle'),
@@ -415,27 +709,45 @@ class _BookDetailScreenState extends State<BookDetailScreen> {
       moreTooltip: '书籍功能',
       onMore: () => _showActions(item),
       children: [
-        const SizedBox(height: 16),
-        Text(caption, style: const TextStyle(height: 1.6)),
-        const SizedBox(height: 20),
-        Wrap(
-          spacing: 8,
-          runSpacing: 8,
-          children: [
-            OutlinedButton.icon(
-              key: const ValueKey('detail-bookmarks-link'),
-              onPressed: _busy ? null : () => _openToc(item, initialTab: 1),
-              icon: const Icon(Icons.bookmark_border_rounded, size: 18),
-              label: const Text('查看书签'),
-            ),
-            OutlinedButton.icon(
-              key: const ValueKey('detail-edit-link'),
-              onPressed: _busy ? null : _edit,
-              icon: const Icon(Icons.edit_outlined, size: 18),
-              label: const Text('编辑书籍'),
+        if (isExtension) ...[
+          // 扩展书正文顺序与扩展详情对齐：intro → detail.actions
+          // 按钮 → sections；之后才是书架保留的阅读进度分区与
+          // 查看书签/编辑书籍行（见下方）。
+          if (extItem?.intro != null && extItem!.intro!.isNotEmpty) ...[
+            const SizedBox(height: 16),
+            Text(extItem.intro!, style: const TextStyle(height: 1.6)),
+          ],
+          if (_extButtons.isNotEmpty) ...[
+            const SizedBox(height: 20),
+            Wrap(
+              spacing: 8,
+              runSpacing: 8,
+              children: [
+                for (final b in _extButtons)
+                  OutlinedButton(
+                    onPressed: _busy ? null : () => _tapExtButton(item, b),
+                    child: Text(b.label),
+                  ),
+              ],
             ),
           ],
-        ),
+          for (final section in extItem?.sections ?? const <ExtensionSection>[])
+            MoliBookDetailSection(
+              title: section.title,
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  for (final entry in section.items)
+                    _ExtSectionRow(entry: entry),
+                ],
+              ),
+            ),
+        ] else ...[
+          const SizedBox(height: 16),
+          Text(caption, style: const TextStyle(height: 1.6)),
+          const SizedBox(height: 20),
+          bookmarkEditRow,
+        ],
         MoliBookDetailSection(
           title: '阅读进度',
           child: Column(
@@ -466,6 +778,7 @@ class _BookDetailScreenState extends State<BookDetailScreen> {
             ],
           ),
         ),
+        if (isExtension) ...[const SizedBox(height: 20), bookmarkEditRow],
         MoliBookDetailSection(
           title: '书籍档案',
           child: _DetailColophon(book: book),
@@ -804,6 +1117,56 @@ class MoliBookDetailSection extends StatelessWidget {
   }
 }
 
+/// 扩展 sections 条目行：与扩展详情 ExtensionItemTile 同形态
+/// （卡片 + 44×60 封面 + 书名 + 作者·类型·最新副行）。书架
+/// 详情只展示不跳转——跳扩展详情需 extension_screens，反向
+/// 导入会成环；入架元数据的 item 亦可能不带 sections
+/// （ExtensionItem.toJson 未序列化 sections），有才显示。
+class _ExtSectionRow extends StatelessWidget {
+  const _ExtSectionRow({required this.entry});
+
+  final ExtensionItem entry;
+
+  @override
+  Widget build(BuildContext context) {
+    final subtitle = [
+      if (entry.author != null) entry.author!,
+      if (entry.kind != null) entry.kind!,
+      if (entry.latest != null) entry.latest!,
+    ].join(' · ');
+    return Card(
+      margin: const EdgeInsets.only(bottom: 10),
+      child: ListTile(
+        leading: SizedBox(
+          width: 44,
+          height: 60,
+          child: entry.cover == null
+              ? BookCover(
+                  title: entry.title,
+                  author: entry.author ?? '',
+                  seed: entry.id,
+                  borderRadius: BorderRadius.circular(4),
+                )
+              : Image.network(
+                  entry.cover!,
+                  fit: BoxFit.cover,
+                  errorBuilder: (_, _, _) => BookCover(
+                    title: entry.title,
+                    author: entry.author ?? '',
+                    seed: entry.id,
+                    borderRadius: BorderRadius.circular(4),
+                  ),
+                ),
+        ),
+        title: Text(entry.title, maxLines: 1, overflow: TextOverflow.ellipsis),
+        subtitle: subtitle.isEmpty
+            ? null
+            : Text(subtitle, maxLines: 2, overflow: TextOverflow.ellipsis),
+      ),
+    );
+  }
+}
+
 /// Colophon-style book file facts (1.1.0). The local model has no
 /// blurb/description field, so the page closes with real archive
 /// facts rather than invented prose: file name, added date, and
@@ -1068,81 +1431,6 @@ class _EditBookSheetState extends State<_EditBookSheet> {
                 ),
               ),
             ],
-          ),
-        ],
-      ),
-    );
-  }
-}
-
-/// The collected book actions behind the detail page's top-right
-/// 功能收纳键 (1.0.10) — every entry of the former shelf
-/// long-press drawer except 书籍详情 (this page itself). Pops with
-/// the chosen action string; see [_BookDetailScreenState].
-class _BookActionsSheet extends StatelessWidget {
-  const _BookActionsSheet({required this.item, required this.pinned});
-
-  final BookShelfItem item;
-  final bool pinned;
-
-  @override
-  Widget build(BuildContext context) {
-    final scheme = Theme.of(context).colorScheme;
-    final book = item.book;
-    return SingleChildScrollView(
-      padding: const EdgeInsets.fromLTRB(
-        MoliSpace.xl,
-        MoliSpace.lg,
-        MoliSpace.xl,
-        MoliSpace.xl,
-      ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          Text(
-            book.title,
-            maxLines: 2,
-            overflow: TextOverflow.ellipsis,
-            style: MoliType.serif(
-              fontSize: 20,
-              fontWeight: FontWeight.w700,
-              color: scheme.onSurface,
-              height: 1.35,
-            ),
-          ),
-          const SizedBox(height: MoliSpace.xs),
-          Text(
-            book.author,
-            maxLines: 1,
-            overflow: TextOverflow.ellipsis,
-            style: MoliType.sans(fontSize: 13, color: scheme.onSurfaceVariant),
-          ),
-          const SizedBox(height: MoliSpace.lg),
-          FilledButton.icon(
-            onPressed: () => Navigator.of(context).pop('read'),
-            style: FilledButton.styleFrom(
-              minimumSize: const Size(0, MoliSpace.touchTarget),
-            ),
-            icon: const Icon(Icons.chrome_reader_mode_outlined, size: 20),
-            label: Text(item.isUnread ? '开始阅读' : '继续阅读'),
-          ),
-          const SizedBox(height: MoliSpace.sm),
-          MoliActionRow(
-            icon: Icons.edit_outlined,
-            title: '编辑书名 / 作者 / 封面',
-            onTap: () => Navigator.of(context).pop('edit'),
-          ),
-          MoliActionRow(
-            icon: pinned ? Icons.push_pin_rounded : Icons.push_pin_outlined,
-            title: pinned ? '取消置顶' : '置顶到书架前面',
-            onTap: () => Navigator.of(context).pop('pin'),
-          ),
-          MoliActionRow(
-            icon: Icons.delete_outline_rounded,
-            title: '移除这本书',
-            destructive: true,
-            onTap: () => Navigator.of(context).pop('delete'),
           ),
         ],
       ),

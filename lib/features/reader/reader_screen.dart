@@ -912,6 +912,12 @@ class _ReaderScreenState extends State<ReaderScreen>
   // summons the floating frosted menu bars; it never pushes the text around.
   bool _chromeVisible = false;
 
+  /// 章节原网址胶囊（主菜单顶部栏正下方）解析缓存：按章节索引
+  /// 缓存 Future，菜单展开/收起的重建不重复查库；换章时索引
+  /// 不符自动重解析。仅扩展书使用。
+  int? _chapterUrlChapter;
+  Future<String?>? _chapterUrlFuture;
+
   // --- 1.0.3 gesture state machine -------------------------------------
   // States are mutually exclusive: menu open (_chromeVisible) or a text
   // selection (_selection != null) disables every page-turn gesture on
@@ -8420,36 +8426,65 @@ class _ReaderScreenState extends State<ReaderScreen>
     }
   }
 
-  /// 复制章节网址：扩展书章节 id/extra.url 即源站地址，从
-  /// ext_book 元数据按当前章 locator 对齐取回。
-  Future<void> _copyChapterUrl() async {
-    try {
-      final chapter = await widget.repository.getChapter(
-        widget.book.id,
-        _chapterIndex,
+  /// 解析某章原网址：扩展书章节 locator/extra.url 即源站地址，
+  /// 先看章节行 locator，再从 ext_book 元数据按 locator 对齐
+  /// 取 extra.url 或章节 id。只认 http(s) 地址，其余返回 null
+  /// （胶囊不显示、复制提示无网址）。
+  Future<String?> _resolveChapterUrl(int chapterIndex) async {
+    final chapter = await widget.repository.getChapter(
+      widget.book.id,
+      chapterIndex,
+    );
+    String? url;
+    final locator = chapter?.locator;
+    if (locator != null && locator.startsWith('http')) url = locator;
+    if (url == null) {
+      final raw = await widget.repository.getSetting(
+        'ext_book:${widget.book.id}',
       );
-      String? url;
-      final locator = chapter?.locator;
-      if (locator != null && locator.startsWith('http')) url = locator;
-      if (url == null) {
-        final raw = await widget.repository.getSetting(
-          'ext_book:${widget.book.id}',
-        );
-        if (raw != null) {
-          final meta = (jsonDecode(raw) as Map).cast<String, dynamic>();
-          for (final c in (meta['chapters'] as List? ?? const [])) {
-            if (c is Map && '${c['id']}' == locator) {
-              final extra = c['extra'];
-              if (extra is Map && extra['url'] != null) {
-                url = '${extra['url']}';
-              } else if ('${c['id']}'.startsWith('http')) {
-                url = '${c['id']}';
-              }
-              break;
+      if (raw != null) {
+        final meta = (jsonDecode(raw) as Map).cast<String, dynamic>();
+        final metaChapters = meta['chapters'] as List? ?? const [];
+        for (var i = 0; i < metaChapters.length; i++) {
+          final c = metaChapters[i];
+          // 正文现取落库后 locator 被清（replaceChapterContent），
+          // 此时按章节序号对齐元数据取原网址。
+          if (c is Map &&
+              (locator != null ? '${c['id']}' == locator : i == chapterIndex)) {
+            final extra = c['extra'];
+            if (extra is Map && extra['url'] != null) {
+              url = '${extra['url']}';
+            } else if ('${c['id']}'.startsWith('http')) {
+              url = '${c['id']}';
             }
+            break;
           }
         }
       }
+    }
+    if (url == null || !url.startsWith('http')) return null;
+    return url;
+  }
+
+  /// 按章节缓存的解析 Future（见 [_chapterUrlFuture]）。
+  /// [force] 时丢弃缓存重解析——复制动作走这条，刷新章节后
+  /// locator 变了也能拿到新地址；胶囊的 FutureBuilder 随之更新。
+  Future<String?> _chapterUrlFutureFor(int chapterIndex, {bool force = false}) {
+    if (force ||
+        _chapterUrlChapter != chapterIndex ||
+        _chapterUrlFuture == null) {
+      _chapterUrlChapter = chapterIndex;
+      _chapterUrlFuture = _resolveChapterUrl(chapterIndex);
+    }
+    return _chapterUrlFuture!;
+  }
+
+  /// 复制章节网址：胶囊点击直接传已解析的 [knownUrl]；更多菜单
+  /// 入口无参，强制重解析当前章。无网址/失败都 toast，不静默。
+  Future<void> _copyChapterUrl([String? knownUrl]) async {
+    try {
+      final url =
+          knownUrl ?? await _chapterUrlFutureFor(_chapterIndex, force: true);
       if (url == null || url.isEmpty) {
         if (mounted) _toast('本章没有可复制的网址');
         return;
@@ -8461,6 +8496,80 @@ class _ReaderScreenState extends State<ReaderScreen>
         _toast(userFacingErrorMessage(error, '复制失败，请重试。'));
       }
     }
+  }
+
+  /// 主菜单顶部栏正下方的章节原网址胶囊：截断显示当前章原
+  /// 网址 + 复制图标，点击复制。仅扩展书进树（调用处已判
+  /// format），解析不到 http 网址（或解析失败）时占位为零；
+  /// 显示/可点与否由外层 chrome 的透明度/IgnorePointer 统一
+  /// 控制，即菜单展开才露面。固定 overlay 与 wholePageTurn
+  /// 共用同一顶部 Column，两模式都带。
+  Widget _buildChapterUrlCapsule(ReadingPalette palette) {
+    return FutureBuilder<String?>(
+      future: _chapterUrlFutureFor(_chapterIndex),
+      builder: (context, snapshot) {
+        final url = snapshot.data;
+        if (url == null || url.isEmpty) return const SizedBox.shrink();
+        final light = !palette.isDark;
+        final border = light
+            ? palette.divider
+            : Colors.white.withValues(alpha: 0.16);
+        return Padding(
+          padding: const EdgeInsets.fromLTRB(14, 8, 14, 0),
+          child: Semantics(
+            button: true,
+            label: '复制章节网址',
+            child: Material(
+              key: const ValueKey('reader-chapter-url'),
+              color: palette.surface,
+              shape: StadiumBorder(side: BorderSide(color: border, width: 0.8)),
+              elevation: light ? 2 : 0,
+              shadowColor: Colors.black.withValues(alpha: 0.24),
+              clipBehavior: Clip.antiAlias,
+              child: InkWell(
+                onTap: () => unawaited(_copyChapterUrl(url)),
+                splashColor: palette.text.withValues(alpha: 0.08),
+                highlightColor: palette.text.withValues(alpha: 0.05),
+                child: SizedBox(
+                  height: 38,
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(horizontal: 14),
+                    child: Row(
+                      children: [
+                        Icon(
+                          Icons.link_rounded,
+                          size: 15,
+                          color: palette.secondary,
+                        ),
+                        const SizedBox(width: 6),
+                        Expanded(
+                          child: Text(
+                            url,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: MoliType.sans(
+                              fontSize: 11.5,
+                              color: palette.secondary,
+                              height: 1.15,
+                            ),
+                          ),
+                        ),
+                        const SizedBox(width: 6),
+                        Icon(
+                          Icons.content_copy_rounded,
+                          size: 15,
+                          color: palette.secondary,
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        );
+      },
+    );
   }
 
   String get _originalTextKey =>
@@ -10201,6 +10310,11 @@ class _ReaderScreenState extends State<ReaderScreen>
                                   onMore: _showReaderMoreMenu,
                                   onRefresh: _refreshCurrentPage,
                                 ),
+                                // 章节原网址胶囊：顶部栏正下方，
+                                // 仅扩展书且解析到 http 网址时
+                                // 露面（见 _buildChapterUrlCapsule）。
+                                if (widget.book.format == 'extension')
+                                  _buildChapterUrlCapsule(chromePalette),
                               ],
                             ),
                           ),

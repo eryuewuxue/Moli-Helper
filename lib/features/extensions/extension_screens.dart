@@ -11,6 +11,7 @@ import '../../data/library_repository.dart' show Book;
 import '../library/book_detail_screen.dart';
 import '../library/library_controller.dart';
 import '../library/shelf_search_screen.dart';
+import '../library/shelf_tools.dart' show ShelfRoundAction;
 import '../../widgets/book_cover.dart';
 import '../../widgets/edge_blur_band.dart';
 import '../../widgets/floating_button.dart';
@@ -79,8 +80,9 @@ ExtensionStore _storeOf(BuildContext context) {
 }
 
 /// 扩展页（底栏「扩展」）：我的扩展。搜索与 + 与「我的」页同一个
-/// 搜索页面、同一个导入抽屉（由外壳注入回调）；右上多选按钮进
-/// 入多选（底部悬浮栏选择全部/删除/启用/停用，返回退出多选）；
+/// 搜索页面、同一个导入抽屉（由外壳注入回调）；标题行右侧多选
+/// 按钮（随页面滚动）进入多选（底部悬浮栏选择全部/删除/启用/
+/// 停用，返回退出多选；多选态长按选中卡片整组拖动排序）；
 /// 卡片拖动手柄换位置并持久化，终端图标进调试+源码编辑页。
 /// 顶部与「我的/统计/设置」对齐（insets.top+74、serif 31/36 标题），
 /// 上下模糊带高度与「我的」页一致（top+150 / bottom+110）。
@@ -108,9 +110,13 @@ class _ExtensionDiscoverPageState extends State<ExtensionDiscoverPage> {
   bool _loading = true;
   String? _error;
 
-  /// 多选态：右上按钮进入，返回键/取消退出。
+  /// 多选态：标题行按钮进入，返回键/取消退出。
   bool _selecting = false;
   final Set<String> _selected = {};
+
+  /// 正在拖动的扩展 id（onReorderStart/End 维护）：多选整组拖动
+  /// 时其余选中卡片 dim，代理块列出全部选中项。
+  String? _draggingId;
   final _scrollController = ScrollController();
   final _scrolling = ValueNotifier<bool>(false);
 
@@ -348,23 +354,24 @@ class _ExtensionDiscoverPageState extends State<ExtensionDiscoverPage> {
 
   Future<void> _onReorder(int oldIndex, int newIndex) async {
     // onReorderItem 的 newIndex 已按移除旧项调整过。
+    // 原地放下不重排（避免长按松手就把选中项聚拢）。
     if (oldIndex == newIndex) return;
+    final draggedId = _extensions[oldIndex].config.id;
+    // 多选态拖选中项且选中多于一个：整组插入落点，相对顺序不变。
+    if (_selecting && _selected.length > 1 && _selected.contains(draggedId)) {
+      final ids = [for (final e in _extensions) e.config.id];
+      final nextIds = insertSelectedGroup(ids, _selected, oldIndex, newIndex);
+      if (nextIds.join() == ids.join()) return;
+      final byId = {for (final e in _extensions) e.config.id: e};
+      setState(() => _extensions = [for (final id in nextIds) byId[id]!]);
+      await _store.reorder(nextIds);
+      return;
+    }
     final next = List.of(_extensions);
     final moved = next.removeAt(oldIndex);
     next.insert(newIndex, moved);
     setState(() => _extensions = next);
     await _store.reorder([for (final e in next) e.config.id]);
-  }
-
-  /// 多选整组移动：选中项保持相对顺序整组上移/下移一格，持久化。
-  Future<void> _moveSelected(int delta) async {
-    if (_selected.isEmpty) return;
-    final ids = [for (final e in _extensions) e.config.id];
-    final nextIds = moveSelectedIds(ids, _selected, delta);
-    if (nextIds.join() == ids.join()) return; // 已到边缘
-    final byId = {for (final e in _extensions) e.config.id: e};
-    setState(() => _extensions = [for (final id in nextIds) byId[id]!]);
-    await _store.reorder(nextIds);
   }
 
   Future<void> _openTerminal(InstalledExtension ext) async {
@@ -429,7 +436,31 @@ class _ExtensionDiscoverPageState extends State<ExtensionDiscoverPage> {
                                     ),
                                   ),
                                 ),
-                                SizedBox(width: _selecting ? 104 : 56),
+                                // 多选/取消钮在标题行内随页面滚动，样式
+                                // 与「我的」页书架工具键一致
+                                // （ShelfRoundAction 42dp）。无扩展时
+                                // 不显示、保留 42 占位防标题跳动。
+                                if (_selecting)
+                                  ShelfRoundAction(
+                                    key: const ValueKey(
+                                      'extension-multi-cancel',
+                                    ),
+                                    tooltip: '取消多选',
+                                    icon: Icons.close_rounded,
+                                    onTap: _exitSelection,
+                                  )
+                                else if (_extensions.isNotEmpty)
+                                  ShelfRoundAction(
+                                    key: const ValueKey(
+                                      'extension-multi-select',
+                                    ),
+                                    tooltip: '多选',
+                                    icon: Icons.checklist_rounded,
+                                    onTap: () =>
+                                        setState(() => _selecting = true),
+                                  )
+                                else
+                                  const SizedBox(width: 42, height: 42),
                               ],
                             ),
                           ),
@@ -471,35 +502,6 @@ class _ExtensionDiscoverPageState extends State<ExtensionDiscoverPage> {
                 ),
               ),
             ),
-            // 右上多选入口常驻可见（图标与划线/书签合集页多选
-            // 按钮一致：checklist_rounded；书签列表本身的多选是
-            // 文字按钮、无图标）；多选态同位换成取消。长按卡片
-            // 菜单进多选保留。
-            if (_selecting)
-              Positioned(
-                top: insets.top + 72,
-                right: 18,
-                child: MoliFloatingButton(
-                  key: const ValueKey('extension-multi-cancel'),
-                  icon: Icons.close_rounded,
-                  tooltip: '取消多选',
-                  label: '取消',
-                  onPressed: _exitSelection,
-                ),
-              )
-            else
-              Positioned(
-                top: insets.top + 72,
-                right: 18,
-                child: MoliFloatingButton(
-                  key: const ValueKey('extension-multi-select'),
-                  icon: Icons.checklist_rounded,
-                  tooltip: '多选',
-                  onPressed: _extensions.isEmpty
-                      ? null
-                      : () => setState(() => _selecting = true),
-                ),
-              ),
             if (_selecting)
               Positioned(
                 left: 18,
@@ -556,7 +558,8 @@ class _ExtensionDiscoverPageState extends State<ExtensionDiscoverPage> {
     );
   }
 
-  /// 多选底部悬浮栏：选择全部 / 删除 / 启用 / 停用 / 整组上移下移。
+  /// 多选底部悬浮栏：选择全部 / 删除 / 启用 / 停用。
+  /// 整组排序改为长按选中卡片拖动（见 _onReorder）。
   Widget _selectionBar(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
     final hasSelection = _selected.isNotEmpty;
@@ -590,54 +593,32 @@ class _ExtensionDiscoverPageState extends State<ExtensionDiscoverPage> {
         borderRadius: BorderRadius.circular(28),
         side: BorderSide(color: scheme.outlineVariant.withValues(alpha: 0.6)),
       ),
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
+      child: Row(
         children: [
-          Row(
-            children: [
-              action(
-                key: const ValueKey('extension-multi-select-all'),
-                icon: Icons.select_all_rounded,
-                label: '选择全部',
-                onPressed: _selectAll,
-              ),
-              action(
-                key: const ValueKey('extension-multi-delete'),
-                icon: Icons.delete_outline_rounded,
-                label: '删除',
-                color: scheme.error,
-                onPressed: hasSelection ? _deleteSelected : null,
-              ),
-              action(
-                key: const ValueKey('extension-multi-enable'),
-                icon: Icons.play_circle_outline_rounded,
-                label: '启用',
-                onPressed: hasSelection ? () => _applyEnabled(true) : null,
-              ),
-              action(
-                key: const ValueKey('extension-multi-disable'),
-                icon: Icons.pause_circle_outline_rounded,
-                label: '停用',
-                onPressed: hasSelection ? () => _applyEnabled(false) : null,
-              ),
-            ],
+          action(
+            key: const ValueKey('extension-multi-select-all'),
+            icon: Icons.select_all_rounded,
+            label: '选择全部',
+            onPressed: _selectAll,
           ),
-          // 整组排序移动：选中多个后整组上移/下移，相对顺序不变。
-          Row(
-            children: [
-              action(
-                key: const ValueKey('extension-multi-move-up'),
-                icon: Icons.arrow_upward_rounded,
-                label: '整组上移',
-                onPressed: hasSelection ? () => _moveSelected(-1) : null,
-              ),
-              action(
-                key: const ValueKey('extension-multi-move-down'),
-                icon: Icons.arrow_downward_rounded,
-                label: '整组下移',
-                onPressed: hasSelection ? () => _moveSelected(1) : null,
-              ),
-            ],
+          action(
+            key: const ValueKey('extension-multi-delete'),
+            icon: Icons.delete_outline_rounded,
+            label: '删除',
+            color: scheme.error,
+            onPressed: hasSelection ? _deleteSelected : null,
+          ),
+          action(
+            key: const ValueKey('extension-multi-enable'),
+            icon: Icons.play_circle_outline_rounded,
+            label: '启用',
+            onPressed: hasSelection ? () => _applyEnabled(true) : null,
+          ),
+          action(
+            key: const ValueKey('extension-multi-disable'),
+            icon: Icons.pause_circle_outline_rounded,
+            label: '停用',
+            onPressed: hasSelection ? () => _applyEnabled(false) : null,
           ),
         ],
       ),
@@ -692,10 +673,69 @@ class _ExtensionDiscoverPageState extends State<ExtensionDiscoverPage> {
         ),
       );
     }
-    // 拖动手柄换位置（非长按），顺序持久化到扩展列表。
+    // 非多选态拖动手柄换位置；多选态长按选中卡片整组拖动。
+    // 顺序持久化到扩展列表。
     return SliverReorderableList(
       itemCount: _extensions.length,
       onReorderItem: _onReorder,
+      onReorderStart: (index) =>
+          setState(() => _draggingId = _extensions[index].config.id),
+      onReorderEnd: (_) => setState(() => _draggingId = null),
+      proxyDecorator: (child, index, animation) {
+        final draggedId = index >= 0 && index < _extensions.length
+            ? _extensions[index].config.id
+            : null;
+        // 多选整组拖动：代理块列出全部选中扩展名跟随手指。
+        if (_selecting &&
+            _selected.length > 1 &&
+            draggedId != null &&
+            _selected.contains(draggedId)) {
+          final scheme = Theme.of(context).colorScheme;
+          final names = [
+            for (final e in _extensions)
+              if (_selected.contains(e.config.id)) e.config.name,
+          ];
+          return Material(
+            elevation: 8,
+            color: scheme.primaryContainer,
+            shadowColor: scheme.shadow.withValues(alpha: 0.3),
+            shape: RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(16),
+            ),
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(16, 12, 16, 12),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    '已选 ${names.length} 个',
+                    style: TextStyle(
+                      fontWeight: FontWeight.w700,
+                      color: scheme.onPrimaryContainer,
+                    ),
+                  ),
+                  const SizedBox(height: 6),
+                  for (final name in names)
+                    Text(
+                      name,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(color: scheme.onPrimaryContainer),
+                    ),
+                ],
+              ),
+            ),
+          );
+        }
+        return Material(
+          elevation: 6,
+          color: Colors.transparent,
+          shadowColor: Theme.of(context).colorScheme.shadow
+              .withValues(alpha: 0.25),
+          child: child,
+        );
+      },
       itemBuilder: (context, i) => _extensionListCard(_extensions[i], i),
     );
   }
@@ -711,8 +751,7 @@ class _ExtensionDiscoverPageState extends State<ExtensionDiscoverPage> {
     final scheme = Theme.of(context).colorScheme;
     final config = ext.config;
     final selected = _selected.contains(config.id);
-    return Card(
-      key: ValueKey('extension-card-${config.id}'),
+    final card = Card(
       margin: const EdgeInsets.only(bottom: 12),
       color: _selecting && selected ? scheme.primaryContainer : null,
       child: ListTile(
@@ -780,6 +819,8 @@ class _ExtensionDiscoverPageState extends State<ExtensionDiscoverPage> {
             : ext.enabled
             ? () => _openExtension(ext)
             : null,
+        // 多选态长按起拖（下方 DelayedDragStartListener），
+        // 不触发长按菜单；点按仍切换选中。
         onLongPress: _selecting
             ? null
             : () => showExtensionMenu(
@@ -793,6 +834,22 @@ class _ExtensionDiscoverPageState extends State<ExtensionDiscoverPage> {
                 }),
               ),
       ),
+    );
+    // 整组拖动中其余选中卡片 dim（被拖项由代理合并块呈现）。
+    final dimmed =
+        _draggingId != null &&
+        _selected.length > 1 &&
+        selected &&
+        config.id != _draggingId;
+    Widget result = dimmed ? Opacity(opacity: 0.35, child: card) : card;
+    // 多选态选中卡片长按起拖（未选中不拖）。
+    if (_selecting && selected) {
+      result = ReorderableDelayedDragStartListener(index: index, child: result);
+    }
+    // key 必须在 SliverReorderableList 直接子级上。
+    return KeyedSubtree(
+      key: ValueKey('extension-card-${config.id}'),
+      child: result,
     );
   }
 }
@@ -1557,10 +1614,12 @@ class _ExtensionHomePageState extends State<ExtensionHomePage> {
     final scheme = Theme.of(context).colorScheme;
     final insets = MediaQuery.paddingOf(context);
     final hasCategories = _leaves.isNotEmpty;
+    final hasLogin = _hasLogin;
     // 悬浮层高度：顶距 8 + 返回/标题/搜索行 48
-    // (+ 间隔 10 + 分类条 40) + 内容间隔 16。搜索为右上圆钮，
-    // 不再占一整行输入框。
-    final topOffset = insets.top + 8 + 48 + (hasCategories ? 10 + 40 : 0) + 16;
+    // (+ 间隔 10 + 分类/登录行 40) + 内容间隔 16。搜索为右上
+    // 圆钮，不再占一整行输入框；登录块在分类行右侧同高。
+    final topOffset =
+        insets.top + 8 + 48 + ((hasCategories || hasLogin) ? 10 + 40 : 0) + 16;
     final isDark = Theme.of(context).brightness == Brightness.dark;
     return Scaffold(
       backgroundColor: scheme.surface,
@@ -1670,96 +1729,103 @@ class _ExtensionHomePageState extends State<ExtensionHomePage> {
                             top: 0,
                             bottom: 0,
                             child: Center(
-                              child: Row(
-                                mainAxisSize: MainAxisSize.min,
-                                children: [
-                                  if (_hasLogin) ...[
-                                    Material(
-                                      color: scheme.primary,
-                                      borderRadius: MoliRadius.pillBorder,
-                                      elevation: 6,
-                                      shadowColor: scheme.primary.withValues(
-                                        alpha: 0.38,
-                                      ),
-                                      child: InkWell(
-                                        key: const ValueKey(
-                                          'extension-home-login',
-                                        ),
-                                        borderRadius: MoliRadius.pillBorder,
-                                        onTap: _openLogin,
-                                        child: SizedBox(
-                                          height: 48,
-                                          child: Padding(
-                                            padding: const EdgeInsets.symmetric(
-                                              horizontal: 18,
-                                            ),
-                                            child: Center(
-                                              child: Text(
-                                                '登录',
-                                                style: TextStyle(
-                                                  fontSize: 15,
-                                                  fontWeight: FontWeight.w700,
-                                                  color: scheme.onPrimary,
-                                                ),
-                                              ),
-                                            ),
-                                          ),
-                                        ),
-                                      ),
-                                    ),
-                                    const SizedBox(width: 10),
-                                  ],
-                                  MoliFloatingButton(
-                                    key: const ValueKey(
-                                      'extension-home-search',
-                                    ),
-                                    icon: Icons.search_rounded,
-                                    tooltip: '搜索',
-                                    onPressed: _openSearch,
-                                  ),
-                                ],
+                              child: MoliFloatingButton(
+                                key: const ValueKey('extension-home-search'),
+                                icon: Icons.search_rounded,
+                                tooltip: '搜索',
+                                onPressed: _openSearch,
                               ),
                             ),
                           ),
                         ],
                       ),
                     ),
-                    if (hasCategories) ...[
+                    // 第二行：分类胶囊（Expanded，文字居中截断）+
+                    // 登录蓝块（同高 40）在其右侧，不与标题行重叠；
+                    // 无分类但有登录时右对齐只放登录块。
+                    if (hasCategories || hasLogin) ...[
                       const SizedBox(height: 10),
-                      Material(
-                        color: Colors.transparent,
-                        child: InkWell(
-                          key: const ValueKey('extension-home-category'),
-                          borderRadius: MoliRadius.pillBorder,
-                          onTap: _pickCategory,
-                          child: Container(
-                            height: 40,
-                            padding: const EdgeInsets.symmetric(horizontal: 18),
-                            decoration: _pillDecoration(context),
-                            child: Row(
-                              mainAxisSize: MainAxisSize.min,
-                              mainAxisAlignment: MainAxisAlignment.center,
-                              children: [
-                                Flexible(
-                                  child: Text(
-                                    '切换分类 · ${_selected?.path ?? ''}',
-                                    maxLines: 1,
-                                    overflow: TextOverflow.ellipsis,
-                                    textAlign: TextAlign.center,
-                                    style: const TextStyle(
-                                      fontSize: 13.5,
-                                      fontWeight: FontWeight.w600,
+                      Row(
+                        children: [
+                          if (hasCategories)
+                            Expanded(
+                              child: Material(
+                                color: Colors.transparent,
+                                child: InkWell(
+                                  key: const ValueKey(
+                                    'extension-home-category',
+                                  ),
+                                  borderRadius: MoliRadius.pillBorder,
+                                  onTap: _pickCategory,
+                                  child: Container(
+                                    height: 40,
+                                    padding: const EdgeInsets.symmetric(
+                                      horizontal: 18,
+                                    ),
+                                    decoration: _pillDecoration(context),
+                                    child: Row(
+                                      mainAxisAlignment:
+                                          MainAxisAlignment.center,
+                                      children: [
+                                        Flexible(
+                                          child: Text(
+                                            '切换分类 · ${_selected?.path ?? ''}',
+                                            maxLines: 1,
+                                            overflow: TextOverflow.ellipsis,
+                                            textAlign: TextAlign.center,
+                                            style: const TextStyle(
+                                              fontSize: 13.5,
+                                              fontWeight: FontWeight.w600,
+                                            ),
+                                          ),
+                                        ),
+                                        const Icon(
+                                          Icons.keyboard_arrow_down_rounded,
+                                          size: 20,
+                                        ),
+                                      ],
                                     ),
                                   ),
                                 ),
-                                const Icon(
-                                  Icons.keyboard_arrow_down_rounded,
-                                  size: 20,
+                              ),
+                            )
+                          else
+                            const Spacer(),
+                          if (hasLogin) ...[
+                            if (hasCategories) const SizedBox(width: 10),
+                            Material(
+                              color: scheme.primary,
+                              borderRadius: MoliRadius.pillBorder,
+                              elevation: 6,
+                              shadowColor: scheme.primary.withValues(
+                                alpha: 0.38,
+                              ),
+                              child: InkWell(
+                                key: const ValueKey('extension-home-login'),
+                                borderRadius: MoliRadius.pillBorder,
+                                onTap: _openLogin,
+                                child: SizedBox(
+                                  height: 40,
+                                  child: Padding(
+                                    padding: const EdgeInsets.symmetric(
+                                      horizontal: 18,
+                                    ),
+                                    child: Center(
+                                      child: Text(
+                                        '登录',
+                                        style: TextStyle(
+                                          fontSize: 15,
+                                          fontWeight: FontWeight.w700,
+                                          color: scheme.onPrimary,
+                                        ),
+                                      ),
+                                    ),
+                                  ),
                                 ),
-                              ],
+                              ),
                             ),
-                          ),
-                        ),
+                          ],
+                        ],
                       ),
                     ],
                   ],
@@ -2497,14 +2563,27 @@ class _ExtensionDetailPageState extends State<ExtensionDetailPage> {
     }
   }
 
-  /// 右上多功能抽屉：刷新详情/目录、复制链接、加入或移除书架。
+  /// 右上多功能抽屉（与书架详情菜单合并）：开始/继续阅读、
+  /// 刷新详情与目录、复制链接、编辑书籍（已入架）、置顶/取消
+  /// 置顶（已入架）、加入/移除书架。
   Future<void> _showMore() async {
     final link = _item.extra['url'] ?? _item.id;
+    final controller = context.read<LibraryController>();
+    final shelfId = ExtensionStore.shelfBookId(ext.config.id, _item.id);
+    final shelfItem = controller.allItems
+        .where((e) => e.book.id == shelfId)
+        .firstOrNull;
+    final pinned = controller.isPinned(shelfId);
     final action = await showMoliSheet<String>(
       context: context,
       builder: (ctx) => MoliMenuSheet(
         title: _item.title,
         items: [
+          MoliMenuItem(
+            icon: Icons.chrome_reader_mode_outlined,
+            label: (shelfItem == null || shelfItem.isUnread) ? '开始阅读' : '继续阅读',
+            onTap: () => Navigator.pop(ctx, 'read'),
+          ),
           MoliMenuItem(
             icon: Icons.refresh_rounded,
             label: '刷新详情与目录',
@@ -2515,6 +2594,18 @@ class _ExtensionDetailPageState extends State<ExtensionDetailPage> {
             label: '复制链接',
             onTap: () => Navigator.pop(ctx, 'copy'),
           ),
+          if (_onShelf)
+            MoliMenuItem(
+              icon: Icons.edit_outlined,
+              label: '编辑书籍',
+              onTap: () => Navigator.pop(ctx, 'edit'),
+            ),
+          if (_onShelf)
+            MoliMenuItem(
+              icon: pinned ? Icons.push_pin_rounded : Icons.push_pin_outlined,
+              label: pinned ? '取消置顶' : '置顶',
+              onTap: () => Navigator.pop(ctx, 'pin'),
+            ),
           MoliMenuItem(
             icon: _onShelf
                 ? Icons.bookmark_remove_outlined
@@ -2527,11 +2618,45 @@ class _ExtensionDetailPageState extends State<ExtensionDetailPage> {
     );
     if (!mounted || action == null) return;
     switch (action) {
+      case 'read':
+        // 已入架且有进度时按进度续读，否则走开始阅读（先入架）。
+        final progress = shelfItem?.progress;
+        if (_onShelf && progress != null) {
+          final book = await controller.repository.getBook(shelfId);
+          if (!mounted) return;
+          if (book != null) {
+            await _openReaderAt(
+              book,
+              progress.chapterIndex,
+              block: progress.blockIndex,
+              offset: progress.charOffset,
+            );
+            break;
+          }
+        }
+        await _openReader();
       case 'refresh':
         await _load();
       case 'copy':
         await Clipboard.setData(ClipboardData(text: '$link'));
         if (mounted) showMoliSnackBar(context, '链接已复制');
+      case 'edit':
+        final item = controller.allItems
+            .where((e) => e.book.id == shelfId)
+            .firstOrNull;
+        if (item == null) {
+          showMoliSnackBar(context, '书籍不在书架上');
+        } else {
+          await showEditBookSheet(context, item);
+        }
+      case 'pin':
+        controller.togglePin(shelfId);
+        if (mounted) {
+          showMoliSnackBar(
+            context,
+            controller.isPinned(shelfId) ? '已置顶《${_item.title}》' : '已取消置顶',
+          );
+        }
       case 'shelf':
         await _toggleShelf();
     }

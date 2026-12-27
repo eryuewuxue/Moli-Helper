@@ -193,7 +193,8 @@ void main() {
     );
     await _shoot(tester, 'term', 'batch4-source-edit.png');
 
-    // 扩展页多选整组移动：选 b、c 整组上移，顺序持久化。
+    // 扩展页多选整组移动：选 b、c，长按拖动整组下移，顺序持久化；
+    // 底栏不再有整组上移/下移按键。
     await tester.pumpWidget(wrap(const ExtensionDiscoverPage(), 'disc'));
     await tester.pump(const Duration(milliseconds: 400));
     await tester.longPress(
@@ -202,24 +203,25 @@ void main() {
     await tester.pumpAndSettle();
     await tester.tap(find.text('多选'));
     await tester.pumpAndSettle();
-    await tester.pumpAndSettle();
     await tester.tap(find.byKey(const ValueKey('extension-card-com.demo.c')));
     await tester.pumpAndSettle();
-    expect(find.text('整组上移'), findsOneWidget);
-    expect(find.text('整组下移'), findsOneWidget);
+    expect(find.text('整组上移'), findsNothing);
+    expect(find.text('整组下移'), findsNothing);
     await _shoot(tester, 'disc', 'batch4-multi-group-move.png');
-    await tester.tap(find.byKey(const ValueKey('extension-multi-move-up')));
-    await tester.pumpAndSettle();
-    var order = await tester.runAsync(
-      () async => (await store.list()).map((e) => e.config.id).toList(),
+    // 长按 b 起拖，整组（b、c）合并块跟随，拖到 d 下方松手。
+    final start = tester.getCenter(
+      find.byKey(const ValueKey('extension-card-com.demo.b')),
     );
-    expect(order, ['com.demo.b', 'com.demo.c', 'com.demo.a', 'com.demo.d']);
-    // 再整组下移两次回到偏后位置，相对顺序不变。
-    await tester.tap(find.byKey(const ValueKey('extension-multi-move-down')));
+    final gesture = await tester.startGesture(start);
+    await tester.pump(const Duration(milliseconds: 700));
+    for (var i = 0; i < 16; i++) {
+      await gesture.moveBy(const Offset(0, 20));
+      await tester.pump(const Duration(milliseconds: 50));
+    }
+    await tester.pump(const Duration(milliseconds: 300));
+    await gesture.up();
     await tester.pumpAndSettle();
-    await tester.tap(find.byKey(const ValueKey('extension-multi-move-down')));
-    await tester.pumpAndSettle();
-    order = await tester.runAsync(
+    final order = await tester.runAsync(
       () async => (await store.list()).map((e) => e.config.id).toList(),
     );
     expect(order, ['com.demo.a', 'com.demo.d', 'com.demo.b', 'com.demo.c']);

@@ -302,7 +302,7 @@ void main() {
       await settle(tester);
       await tester.tap(find.byTooltip('书籍功能'));
       await settle(tester);
-      await tester.tap(find.text('移除这本书'));
+      await tester.tap(find.text('移除书架'));
       await settle(tester);
       expect(find.text('移除这本书？'), findsOneWidget);
       await tester.tap(find.widgetWithText(FilledButton, '移除'));

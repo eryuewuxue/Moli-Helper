@@ -306,9 +306,11 @@ void main() {
     await tester.tap(find.byKey(const ValueKey('extension-card-com.demo.b')));
     await tester.pumpAndSettle();
     expect(find.text('已选 2 个'), findsOneWidget);
-    for (final label in ['选择全部', '删除', '启用', '停用', '整组上移', '整组下移']) {
+    for (final label in ['选择全部', '删除', '启用', '停用']) {
       expect(find.text(label), findsOneWidget, reason: label);
     }
+    expect(find.text('整组上移'), findsNothing);
+    expect(find.text('整组下移'), findsNothing);
     await _shoot(tester, 'batch6-extension-multiselect.png');
     expect(tester.takeException(), isNull);
   });

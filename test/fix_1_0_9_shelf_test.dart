@@ -385,7 +385,7 @@ void main() {
       expect(find.text('移除这本书'), findsNothing);
       await tester.tap(find.byTooltip('书籍功能'));
       await tester.pumpAndSettle();
-      await tester.tap(find.text('编辑书名 / 作者 / 封面'));
+      await tester.tap(find.text('编辑书籍').last);
       await tester.pumpAndSettle();
       await tester.enterText(find.widgetWithText(TextField, '茉莉与旧书页'), '新书名');
       await tester.enterText(find.widgetWithText(TextField, '沈知白'), '新作者');
@@ -425,7 +425,7 @@ void main() {
       // 1.0.10: remove is inside the 功能收纳键 sheet.
       await tester.tap(find.byTooltip('书籍功能'));
       await tester.pumpAndSettle();
-      await tester.tap(find.text('移除这本书'));
+      await tester.tap(find.text('移除书架'));
       await tester.pumpAndSettle();
       expect(find.textContaining('划线与笔记'), findsOneWidget);
       expect(find.textContaining('1 条划线'), findsOneWidget);

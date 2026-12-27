@@ -368,11 +368,11 @@ void main() {
 
       await tester.tap(find.byTooltip('书籍功能'));
       await tester.pumpAndSettle(const Duration(milliseconds: 80));
-      for (final label in ['继续阅读', '编辑书名 / 作者 / 封面', '置顶到书架前面', '移除这本书']) {
+      for (final label in ['继续阅读', '编辑书籍', '置顶', '移除书架']) {
         expect(find.text(label), findsWidgets, reason: label);
       }
 
-      await tester.tap(find.text('置顶到书架前面'));
+      await tester.tap(find.text('置顶'));
       await tester.pumpAndSettle(const Duration(milliseconds: 80));
       expect(controller.isPinned('a'), isTrue);
       expect(find.textContaining('已置顶'), findsOneWidget);
@@ -396,7 +396,7 @@ void main() {
       await tester.pumpAndSettle(const Duration(milliseconds: 80));
       await tester.tap(find.byTooltip('书籍功能'));
       await tester.pumpAndSettle(const Duration(milliseconds: 80));
-      await tester.tap(find.text('编辑书名 / 作者 / 封面'));
+      await tester.tap(find.text('编辑书籍').last);
       await tester.pumpAndSettle(const Duration(milliseconds: 80));
       await tester.enterText(find.widgetWithText(TextField, '茉莉与旧书页'), '新书名');
       await tester.tap(find.text('保存'));

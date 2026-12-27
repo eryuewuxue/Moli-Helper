@@ -396,3 +396,36 @@ List<String> moveSelectedIds(
   }
   return next;
 }
+
+/// 多选长按拖动整组插入：被拖项 [oldIndex] 落到 [newIndex]
+/// （onReorderItem 语义，newIndex 已按移除被拖项调整）时，
+/// 全部选中项保持原相对顺序作为一组插入：group = ids 中选中项，
+/// rest = 未选中项；L = ids 去掉被拖项，k = L 前 newIndex 项中
+/// 未选中个数，group 插入 rest 的 k 处。
+/// 例 ids[a,b,c,d,e] selected{b,d} drag b old1 new3 => [a,c,b,d,e]；
+/// drag d old3 new0 => [b,d,a,c,e]。
+List<String> insertSelectedGroup(
+  List<String> ids,
+  Set<String> selected,
+  int oldIndex,
+  int newIndex,
+) {
+  if (oldIndex < 0 || oldIndex >= ids.length || selected.isEmpty) {
+    return List.of(ids);
+  }
+  final group = [
+    for (final id in ids)
+      if (selected.contains(id)) id,
+  ];
+  final rest = [
+    for (final id in ids)
+      if (!selected.contains(id)) id,
+  ];
+  final withoutDragged = List.of(ids)..removeAt(oldIndex);
+  final clamped = newIndex.clamp(0, withoutDragged.length);
+  final k = withoutDragged
+      .take(clamped)
+      .where((id) => !selected.contains(id))
+      .length;
+  return [...rest.sublist(0, k), ...group, ...rest.sublist(k)];
+}
