@@ -32,7 +32,6 @@ Future<void> showBackupSheet(
   await showMoliSheet<void>(
     context: context,
     builder: (sheetContext) {
-      final scheme = Theme.of(sheetContext).colorScheme;
       final service = FullBackupService(repository);
 
       void toast(String message) {
@@ -209,7 +208,7 @@ Future<void> showBackupSheet(
               mainAxisSize: MainAxisSize.min,
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
-                const SheetHeading(overline: 'BACKUP', title: '数据备份与恢复'),
+                const SheetHeading(title: '数据备份与恢复'),
                 Padding(
                   padding: const EdgeInsets.symmetric(
                     horizontal: MoliSpace.sheetInset,
@@ -217,15 +216,6 @@ Future<void> showBackupSheet(
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.stretch,
                     children: [
-                      Text(
-                        '把书籍、进度、书签、笔记、设置、字体、背景和头像打包为一个 ZIP；可在另一台设备完整恢复。',
-                        style: MoliType.sans(
-                          fontSize: 13.5,
-                          height: 1.65,
-                          color: scheme.onSurfaceVariant,
-                        ),
-                      ),
-                      const SizedBox(height: 18),
                       FilledButton.icon(
                         key: const ValueKey('backup-export-zip'),
                         onPressed: exportZip,
@@ -243,7 +233,7 @@ Future<void> showBackupSheet(
                           minimumSize: const Size(0, 52),
                         ),
                         icon: const Icon(Icons.restore_rounded),
-                        label: const Text('导入备份（ZIP / 旧版 JSON）'),
+                        label: const Text('导入备份'),
                       ),
                     ],
                   ),

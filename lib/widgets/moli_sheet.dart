@@ -430,12 +430,15 @@ class _SheetHandle extends StatelessWidget {
 class SheetHeading extends StatelessWidget {
   const SheetHeading({
     super.key,
-    required this.overline,
+    this.overline,
     required this.title,
     this.trailing,
   });
 
-  final String overline;
+  /// Optional English overline. Menu sheets omit it (the user asked
+  /// for no English small print there); existing callers that pass
+  /// one render exactly as before.
+  final String? overline;
   final String title;
   final Widget? trailing;
 
@@ -456,15 +459,17 @@ class SheetHeading extends StatelessWidget {
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                Text(
-                  overline,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: MoliType.overline.copyWith(
-                    color: scheme.onSurfaceVariant,
+                if (overline != null && overline!.isNotEmpty) ...[
+                  Text(
+                    overline!,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: MoliType.overline.copyWith(
+                      color: scheme.onSurfaceVariant,
+                    ),
                   ),
-                ),
-                const SizedBox(height: MoliSpace.sm),
+                  const SizedBox(height: MoliSpace.sm),
+                ],
                 Text(
                   title,
                   style: MoliType.serif(
@@ -479,6 +484,142 @@ class SheetHeading extends StatelessWidget {
           ),
           ?trailing,
         ],
+      ),
+    );
+  }
+}
+
+/// One row of a [MoliMenuSheet]: icon + label, nothing else.
+///
+/// Deliberately has no subtitle field — menu drawers show the big
+/// title and the actions only, no small-print explanations under
+/// each item (user decision, unified with the backup sheet).
+class MoliMenuItem {
+  const MoliMenuItem({
+    this.key,
+    this.icon,
+    required this.label,
+    this.trailing,
+    this.onTap,
+    this.selected = false,
+  });
+
+  /// Optional key for the row (tests / finders).
+  final Key? key;
+
+  /// Leading icon; omit for a text-only row.
+  final IconData? icon;
+
+  final String label;
+
+  /// Trailing widget. When null the row shows a check when
+  /// [selected], otherwise a chevron; pass [SizedBox.shrink] to
+  /// show nothing (e.g. unselected rows of a picker).
+  final Widget? trailing;
+
+  /// Null disables the row.
+  final VoidCallback? onTap;
+
+  /// Highlights the row (primary container, bold label, check).
+  final bool selected;
+}
+
+/// The one menu-drawer shape: a [SheetHeading] big title (25pt
+/// serif, no English overline) over a stack of [MoliMenuItem]
+/// cards. Used by the shelf import / sort / tools drawers; the
+/// backup sheet keeps its filled/outlined buttons under the same
+/// heading. Scrolls internally when the items overflow the card.
+class MoliMenuSheet extends StatelessWidget {
+  const MoliMenuSheet({
+    super.key,
+    required this.title,
+    required this.items,
+    this.trailing,
+  });
+
+  final String title;
+  final List<MoliMenuItem> items;
+
+  /// Optional widget at the heading's right edge.
+  final Widget? trailing;
+
+  @override
+  Widget build(BuildContext context) {
+    return SafeArea(
+      top: false,
+      child: SingleChildScrollView(
+        child: Padding(
+          padding: const EdgeInsets.only(bottom: MoliSpace.xl),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              SheetHeading(title: title, trailing: trailing),
+              Padding(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: MoliSpace.sheetInset,
+                ),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    for (var i = 0; i < items.length; i++) ...[
+                      if (i > 0) const SizedBox(height: 8),
+                      _MoliMenuRow(item: items[i]),
+                    ],
+                  ],
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _MoliMenuRow extends StatelessWidget {
+  const _MoliMenuRow({required this.item});
+
+  final MoliMenuItem item;
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    final selected = item.selected;
+    final foreground = selected ? scheme.onPrimaryContainer : scheme.onSurface;
+    return Material(
+      key: item.key,
+      color: selected
+          ? scheme.primaryContainer
+          : scheme.surfaceContainerLow.withValues(alpha: 0.9),
+      borderRadius: BorderRadius.circular(18),
+      clipBehavior: Clip.antiAlias,
+      child: ListTile(
+        minTileHeight: 58,
+        leading: item.icon == null
+            ? null
+            : Icon(
+                item.icon,
+                color: selected ? scheme.onPrimaryContainer : scheme.primary,
+              ),
+        title: Text(
+          item.label,
+          style: MoliType.sans(
+            fontSize: 16,
+            fontWeight: selected ? FontWeight.w700 : FontWeight.w600,
+            color: foreground,
+          ),
+        ),
+        trailing:
+            item.trailing ??
+            (selected
+                ? Icon(Icons.check_rounded, color: foreground)
+                : Icon(
+                    Icons.chevron_right_rounded,
+                    color: scheme.onSurfaceVariant,
+                  )),
+        onTap: item.onTap,
       ),
     );
   }

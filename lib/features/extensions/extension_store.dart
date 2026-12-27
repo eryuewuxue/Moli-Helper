@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'dart:typed_data';
 
 import 'package:drift/drift.dart' show Value;
 
@@ -79,30 +80,37 @@ class ExtensionStore {
     return installed;
   }
 
-  Future<InstalledExtension> importFromUrl(String url) async {
-    // 与扩展请求一致：原生 OkHttp 优先（TLS 指纹）、走系统代理，
-    // 通道不可用回退 Dart，避免代理模式/WAF 下导入拉取失败。
+  /// 与扩展请求一致的 GET 通道：原生 OkHttp 优先（TLS 指纹）、
+  /// 走系统代理，通道不可用回退 Dart，避免代理模式/WAF 下拉取失败。
+  /// 扩展导入与封面下载共用。
+  Future<ExtensionHttpResponse> _fetchBytes(
+    Uri uri, {
+    required int timeoutMs,
+    Map<String, String> headers = const {},
+  }) async {
     await SystemProxy.ensureFresh();
-    final uri = Uri.parse(url);
     final proxy = proxyFromDirective(SystemProxy.routeFor(uri).directive);
     final request = ExtensionHttpRequest(
       method: 'GET',
       url: uri,
-      headers: const {'User-Agent': ExtensionRuntime.defaultUserAgent},
-      timeoutMs: 60000,
+      headers: {'User-Agent': ExtensionRuntime.defaultUserAgent, ...headers},
+      timeoutMs: timeoutMs,
       proxyHost: proxy?.host,
       proxyPort: proxy?.port,
       proxyType: proxy == null ? null : 'http',
     );
-    ExtensionHttpResponse response;
     try {
-      response = await ExtensionHttp.requestViaNative(request);
+      return await ExtensionHttp.requestViaNative(request);
     } on ExtensionHttpUnavailable {
-      response = await ExtensionHttp.requestViaDart(
+      return ExtensionHttp.requestViaDart(
         request,
         defaultUserAgent: ExtensionRuntime.defaultUserAgent,
       );
     }
+  }
+
+  Future<InstalledExtension> importFromUrl(String url) async {
+    final response = await _fetchBytes(Uri.parse(url), timeoutMs: 60000);
     if (response.status != 200) {
       throw FormatException('下载扩展失败：HTTP ${response.status}（$url）');
     }
@@ -329,13 +337,26 @@ class ExtensionStore {
       'ext:$extensionId:$itemId';
 
   /// 加入书架：写 books(format='extension') + chapters(locator=chapterId，
-  /// 正文为空打开时现取缓存) + ext_book 元数据。已在书架则刷新目录。
+  /// 正文为空打开时现取缓存) + ext_book 元数据，并下载 item.cover
+  /// 落库为封面（失败只记日志，不阻断入架）。已在书架则刷新目录；
+  /// 封面 URL 未变且已有封面时不重复下载。
   Future<String> addToShelf(
     InstalledExtension ext,
     ExtensionItem item,
     List<ExtensionChapter> chapters,
   ) async {
     final bookId = shelfBookId(ext.config.id, item.id);
+    // 覆盖元数据前先读旧封面 URL，判断是否需要重新下载。
+    String? previousCover;
+    try {
+      final rawMeta = await repository.getSetting(bookMetaKey(bookId));
+      if (rawMeta != null) {
+        final meta = (jsonDecode(rawMeta) as Map).cast<String, dynamic>();
+        previousCover = (meta['item'] as Map?)?['cover'] as String?;
+      }
+    } catch (e) {
+      _log(ext.config.id, '旧扩展书元数据解析失败，封面将重新下载：$e');
+    }
     final db = repository.db;
     final now = DateTime.now().millisecondsSinceEpoch;
     await db.transaction(() async {
@@ -390,8 +411,195 @@ class ExtensionStore {
         'chapters': [for (final c in chapters) c.toJson()],
       }),
     );
+    // 先建 runtime，封面失败日志才能落进扩展日志页可见的 runtime logs。
+    runtimeFor(ext);
+    final existingCoverId = (await repository.getBook(bookId))?.coverAssetId;
+    if (existingCoverId == null || previousCover != item.cover) {
+      await _fetchAndStoreCover(
+        bookId: bookId,
+        extensionId: ext.config.id,
+        coverUrl: item.cover,
+        title: item.title,
+      );
+    }
     await runtimeFor(ext).emit('shelf.add', {'item': item.toJson()});
     return bookId;
+  }
+
+  // ---- 封面 ----
+
+  static const _coverMaxBytes = 8 * 1024 * 1024;
+  static const _coverTimeoutMs = 30000;
+
+  /// 封面相关日志：进对应扩展的 runtime logs（扩展日志页可见），
+  /// 同时回调 onLog，不静默吞错。
+  void _log(String extensionId, String message) {
+    final entry = ExtensionLogEntry(DateTime.now(), extensionId, message);
+    final runtime = _runtimes[extensionId];
+    if (runtime != null) {
+      runtime.logs.add(entry);
+      if (runtime.logs.length > 500) {
+        runtime.logs.removeRange(0, runtime.logs.length - 500);
+      }
+    }
+    onLog?.call(entry);
+  }
+
+  /// 按图片魔数判 mime（jpeg/png/webp/gif），不认则返回 null。
+  /// 魔数为准：错误页常带 text/html 甚至伪造 image/* 头，不能只信
+  /// Content-Type 把 HTML 存成封面。
+  static String? _imageMimeOf(List<int> bytes) {
+    bool startsWith(List<int> magic) {
+      if (bytes.length < magic.length) return false;
+      for (var i = 0; i < magic.length; i++) {
+        if (bytes[i] != magic[i]) return false;
+      }
+      return true;
+    }
+
+    if (startsWith(const [0xFF, 0xD8, 0xFF])) return 'image/jpeg';
+    if (startsWith(const [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A])) {
+      return 'image/png';
+    }
+    if (startsWith('GIF87a'.codeUnits) || startsWith('GIF89a'.codeUnits)) {
+      return 'image/gif';
+    }
+    if (bytes.length >= 12 &&
+        startsWith('RIFF'.codeUnits) &&
+        String.fromCharCodes(bytes.sublist(8, 12)) == 'WEBP') {
+      return 'image/webp';
+    }
+    return null;
+  }
+
+  /// 下载封面并落库。无 cover 直接返回 false（非失败）；
+  /// 非 http(s) URL、非 200、超 8MB、非图片魔数、网络异常都记
+  /// 日志后返回 false，绝不抛错阻断入架/补齐。
+  Future<bool> _fetchAndStoreCover({
+    required String bookId,
+    required String extensionId,
+    required String? coverUrl,
+    required String title,
+  }) async {
+    final raw = coverUrl?.trim() ?? '';
+    if (raw.isEmpty) return false;
+    final uri = Uri.tryParse(raw);
+    if (uri == null ||
+        (uri.scheme != 'http' && uri.scheme != 'https') ||
+        uri.host.isEmpty) {
+      _log(extensionId, '封面跳过《$title》：cover 不是 http(s) URL（$raw）');
+      return false;
+    }
+    try {
+      final response = await _fetchBytes(
+        uri,
+        timeoutMs: _coverTimeoutMs,
+        headers: const {
+          'Accept': 'image/jpeg,image/png,image/webp,image/gif,image/*',
+        },
+      );
+      if (response.status != 200) {
+        _log(extensionId, '封面下载失败《$title》：HTTP ${response.status}（$uri）');
+        return false;
+      }
+      final bytes = response.bodyBytes;
+      if (bytes.isEmpty) {
+        _log(extensionId, '封面下载失败《$title》：响应为空（$uri）');
+        return false;
+      }
+      if (bytes.length > _coverMaxBytes) {
+        _log(extensionId, '封面跳过《$title》：${bytes.length} 字节超过 8MB 上限（$uri）');
+        return false;
+      }
+      final mime = _imageMimeOf(bytes);
+      if (mime == null) {
+        _log(
+          extensionId,
+          '封面跳过《$title》：响应不是 jpeg/png/webp/gif 图片'
+          '（content-type: ${response.header('content-type') ?? '无'}，'
+          '${bytes.length} 字节，$uri）',
+        );
+        return false;
+      }
+      final assetId = await repository.setBookCover(
+        bookId,
+        bytes: Uint8List.fromList(bytes),
+        mimeType: mime,
+      );
+      if (assetId == null) {
+        _log(extensionId, '封面落库失败《$title》：书已不在书架（$bookId）');
+        return false;
+      }
+      return true;
+    } catch (e) {
+      _log(extensionId, '封面下载失败《$title》：$e（$uri）');
+      return false;
+    }
+  }
+
+  Future<int>? _backfillCoversFuture;
+
+  /// 补齐已入架扩展书的封面（修复前入架的书 coverAssetId 为空）：
+  /// 扫描 format='extension' 且无封面的书，从 ext_book 元数据
+  /// item.cover 下载补上，返回本次补好的数量。并发调用共享同
+  /// 一次扫描，不重复下载。单本失败记日志后继续，不抛错。
+  Future<int> backfillShelfCovers() {
+    final running = _backfillCoversFuture;
+    if (running != null) return running;
+    late final Future<int> future;
+    future = _backfillShelfCovers().whenComplete(() {
+      if (identical(_backfillCoversFuture, future)) {
+        _backfillCoversFuture = null;
+      }
+    });
+    _backfillCoversFuture = future;
+    return future;
+  }
+
+  Future<int> _backfillShelfCovers() async {
+    final db = repository.db;
+    final books =
+        await (db.select(db.books)
+              ..where((t) => t.format.equals('extension'))
+              ..where((t) => t.coverAssetId.isNull()))
+            .get();
+    if (books.isEmpty) return 0;
+    // 建好对应 runtime，失败日志能落进扩展日志页。
+    final extsById = {for (final e in await list()) e.config.id: e};
+    var filled = 0;
+    for (final book in books) {
+      var extensionId = '';
+      String? cover;
+      try {
+        final raw = await repository.getSetting(bookMetaKey(book.id));
+        if (raw == null) {
+          _log(book.id, '封面补齐跳过《${book.title}》：扩展书元数据丢失');
+          continue;
+        }
+        final meta = (jsonDecode(raw) as Map).cast<String, dynamic>();
+        extensionId = '${meta['extensionId'] ?? ''}';
+        cover = (meta['item'] as Map?)?['cover'] as String?;
+      } catch (e) {
+        _log(
+          extensionId.isEmpty ? book.id : extensionId,
+          '封面补齐跳过《${book.title}》：元数据解析失败：$e',
+        );
+        continue;
+      }
+      if (cover == null || cover.trim().isEmpty) continue;
+      final ext = extsById[extensionId];
+      if (ext != null) runtimeFor(ext);
+      if (await _fetchAndStoreCover(
+        bookId: book.id,
+        extensionId: extensionId,
+        coverUrl: cover,
+        title: book.title,
+      )) {
+        filled++;
+      }
+    }
+    _log('extension-store', '扩展书封面补齐：扫描 ${books.length} 本无封面，补好 $filled 本');
+    return filled;
   }
 
   Future<bool> isOnShelf(String extensionId, String itemId) async {

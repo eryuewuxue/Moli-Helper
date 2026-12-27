@@ -100,6 +100,15 @@ void main() {
     await tester.pump();
     await tester.longPress(find.text('旧书页'));
     await tester.pump();
+    // 长按进入多选删除：该条默认选中，此时尚未删除。
+    expect(SearchHistoryStore.instance.terms, contains('旧书页'));
+    expect(find.text('删除所选(1)'), findsOneWidget);
+    expect(
+      find.byKey(const ValueKey('shelf-search-history-check-旧书页')),
+      findsOneWidget,
+    );
+    await tester.tap(find.byKey(const ValueKey('shelf-search-history-delete')));
+    await tester.pump();
     expect(SearchHistoryStore.instance.terms, isNot(contains('旧书页')));
     expect(SearchHistoryStore.instance.terms, contains('活着'));
     expect(find.text('活着'), findsOneWidget);

@@ -47,8 +47,13 @@ class SearchHistoryStore extends ChangeNotifier {
     await _save();
   }
 
-  Future<void> remove(String term) async {
-    final next = _terms.where((existing) => existing != term).toList();
+  Future<void> remove(String term) => removeMany([term]);
+
+  /// 批量删除（历史多选删除）：一次通知、一次落盘。
+  Future<void> removeMany(Iterable<String> terms) async {
+    final drop = terms.toSet();
+    if (drop.isEmpty) return;
+    final next = _terms.where((existing) => !drop.contains(existing)).toList();
     if (next.length == _terms.length) return;
     _terms = List.unmodifiable(next);
     notifyListeners();

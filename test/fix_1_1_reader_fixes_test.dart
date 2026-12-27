@@ -184,6 +184,42 @@ void main() {
       expect(tester.takeException(), isNull);
     });
 
+    testWidgets('edit dialog restore-original needs confirm and resets text', (
+      tester,
+    ) async {
+      await openReader(tester, 'edit');
+      await openMenu(tester);
+      await tester.tap(find.byKey(const ValueKey('reader-more')));
+      await settle(tester);
+      await tester.tap(find.byKey(const ValueKey('reader-edit-content')));
+      await settle(tester);
+      final field = find.byKey(const ValueKey('reader-edit-field'));
+      final original = tester.widget<TextField>(field).controller!.text;
+      // 未改动：恢复原文禁用。
+      final restore = find.byKey(const ValueKey('reader-edit-restore'));
+      expect(tester.widget<TextButton>(restore).onPressed, isNull);
+      await tester.enterText(field, '改动后的正文');
+      await tester.pump();
+      expect(tester.widget<TextButton>(restore).onPressed, isNotNull);
+      // 二次确认：取消保留改动。
+      await tester.tap(restore);
+      await settle(tester);
+      expect(find.text('恢复原文？'), findsOneWidget);
+      await tester.tap(find.text('取消').last);
+      await settle(tester);
+      expect(tester.widget<TextField>(field).controller!.text, '改动后的正文');
+      // 确认恢复：回到原文且按钮重新禁用。
+      await tester.tap(restore);
+      await settle(tester);
+      await tester.tap(
+        find.byKey(const ValueKey('reader-edit-restore-confirm')),
+      );
+      await settle(tester);
+      expect(tester.widget<TextField>(field).controller!.text, original);
+      expect(tester.widget<TextButton>(restore).onPressed, isNull);
+      expect(tester.takeException(), isNull);
+    });
+
     testWidgets(
       'day/night paints the target reader palette immediately in both directions',
       (tester) async {

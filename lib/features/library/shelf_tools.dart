@@ -214,61 +214,26 @@ class _ShelfSortSheet extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final scheme = Theme.of(context).colorScheme;
-    return SafeArea(
-      top: false,
-      child: Padding(
-        padding: const EdgeInsets.fromLTRB(22, 20, 22, 24),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            Text(
-              '排序方式',
-              style: MoliType.serif(
-                fontSize: 19,
-                fontWeight: FontWeight.w700,
-                color: scheme.onSurface,
-              ),
-            ),
-            const SizedBox(height: 10),
-            for (final sort in ShelfSort.values)
-              ListTile(
-                key: ValueKey('shelf-sort-${sort.name}'),
-                contentPadding: const EdgeInsets.symmetric(horizontal: 4),
-                shape: RoundedRectangleBorder(
-                  borderRadius: BorderRadius.circular(14),
-                ),
-                leading: Icon(
-                  switch (sort) {
-                    ShelfSort.recent => Icons.history_rounded,
-                    ShelfSort.title => Icons.sort_by_alpha_rounded,
-                    ShelfSort.imported => Icons.download_done_rounded,
-                    ShelfSort.progress => Icons.trending_up_rounded,
-                  },
-                  size: 21,
-                  color: sort == current
-                      ? scheme.primary
-                      : scheme.onSurfaceVariant,
-                ),
-                title: Text(
-                  _label(sort),
-                  style: MoliType.sans(
-                    fontSize: 15,
-                    fontWeight: sort == current
-                        ? FontWeight.w700
-                        : FontWeight.w500,
-                    color: sort == current ? scheme.primary : scheme.onSurface,
-                  ),
-                ),
-                trailing: sort == current
-                    ? Icon(Icons.check_rounded, color: scheme.primary)
-                    : null,
-                onTap: () => Navigator.pop(context, sort),
-              ),
-          ],
-        ),
-      ),
+    return MoliMenuSheet(
+      title: '排序方式',
+      items: [
+        for (final sort in ShelfSort.values)
+          MoliMenuItem(
+            key: ValueKey('shelf-sort-${sort.name}'),
+            icon: switch (sort) {
+              ShelfSort.recent => Icons.history_rounded,
+              ShelfSort.title => Icons.sort_by_alpha_rounded,
+              ShelfSort.imported => Icons.download_done_rounded,
+              ShelfSort.progress => Icons.trending_up_rounded,
+            },
+            label: _label(sort),
+            selected: sort == current,
+            // Picker rows: check on the current sort, nothing else
+            // (no chevron — these rows don't navigate).
+            trailing: sort == current ? null : const SizedBox.shrink(),
+            onTap: () => Navigator.pop(context, sort),
+          ),
+      ],
     );
   }
 }
@@ -282,28 +247,25 @@ Future<void> showShelfToolsSheet({
 }) async {
   final tool = await showMoliSheet<_ShelfTool>(
     context: context,
-    builder: (sheetContext) => _SheetFrame(
+    builder: (sheetContext) => MoliMenuSheet(
       title: '书架工具',
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          _ToolTile(
-            icon: Icons.bookmarks_outlined,
-            label: '书架管理',
-            onTap: () => Navigator.pop(sheetContext, _ShelfTool.manage),
-          ),
-          _ToolTile(
-            icon: Icons.folder_copy_outlined,
-            label: '分组管理',
-            onTap: () => Navigator.pop(sheetContext, _ShelfTool.groups),
-          ),
-          _ToolTile(
-            icon: Icons.grid_view_rounded,
-            label: '书架布局',
-            onTap: () => Navigator.pop(sheetContext, _ShelfTool.layout),
-          ),
-        ],
-      ),
+      items: [
+        MoliMenuItem(
+          icon: Icons.bookmarks_outlined,
+          label: '书架管理',
+          onTap: () => Navigator.pop(sheetContext, _ShelfTool.manage),
+        ),
+        MoliMenuItem(
+          icon: Icons.folder_copy_outlined,
+          label: '分组管理',
+          onTap: () => Navigator.pop(sheetContext, _ShelfTool.groups),
+        ),
+        MoliMenuItem(
+          icon: Icons.grid_view_rounded,
+          label: '书架布局',
+          onTap: () => Navigator.pop(sheetContext, _ShelfTool.layout),
+        ),
+      ],
     ),
   );
   if (tool == null || !context.mounted) return;
@@ -358,48 +320,6 @@ class _SheetFrame extends StatelessWidget {
           ),
           Flexible(child: child),
         ],
-      ),
-    );
-  }
-}
-
-class _ToolTile extends StatelessWidget {
-  const _ToolTile({
-    required this.icon,
-    required this.label,
-    required this.onTap,
-  });
-
-  final IconData icon;
-  final String label;
-  final VoidCallback onTap;
-
-  @override
-  Widget build(BuildContext context) {
-    final scheme = Theme.of(context).colorScheme;
-    return Padding(
-      padding: const EdgeInsets.only(bottom: 8),
-      child: Material(
-        color: scheme.surfaceContainerLow.withValues(alpha: 0.9),
-        borderRadius: BorderRadius.circular(18),
-        clipBehavior: Clip.antiAlias,
-        child: ListTile(
-          minTileHeight: 58,
-          leading: Icon(icon, color: scheme.primary),
-          title: Text(
-            label,
-            style: MoliType.sans(
-              fontSize: 16,
-              fontWeight: FontWeight.w600,
-              color: scheme.onSurface,
-            ),
-          ),
-          trailing: Icon(
-            Icons.chevron_right_rounded,
-            color: scheme.onSurfaceVariant,
-          ),
-          onTap: onTap,
-        ),
       ),
     );
   }

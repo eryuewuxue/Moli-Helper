@@ -4210,10 +4210,7 @@ class _ReaderScreenState extends State<ReaderScreen>
         ];
       }
       unawaited(
-        widget.repository.setSetting(
-          _paginationCacheKey,
-          jsonEncode(entries),
-        ),
+        widget.repository.setSetting(_paginationCacheKey, jsonEncode(entries)),
       );
     });
   }
@@ -15144,10 +15141,50 @@ class _ChapterEditDialogState extends State<_ChapterEditDialog> {
     text: widget.initialText,
   );
 
+  bool get _dirty => _controller.text != widget.initialText;
+
+  @override
+  void initState() {
+    super.initState();
+    _controller.addListener(_onChanged);
+  }
+
+  void _onChanged() {
+    if (mounted) setState(() {});
+  }
+
   @override
   void dispose() {
+    _controller.removeListener(_onChanged);
     _controller.dispose();
     super.dispose();
+  }
+
+  /// 恢复原文：二次确认防误触，确认后丢弃全部修改。
+  Future<void> _restoreOriginal() async {
+    final confirmed = await showMoliDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('恢复原文？'),
+        content: const Text('当前修改将被丢弃，正文恢复为打开编辑时的原文。'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop(false),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            key: const ValueKey('reader-edit-restore-confirm'),
+            onPressed: () => Navigator.of(ctx).pop(true),
+            child: const Text('恢复原文'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true || !mounted) return;
+    _controller.value = TextEditingValue(
+      text: widget.initialText,
+      selection: TextSelection.collapsed(offset: widget.initialText.length),
+    );
   }
 
   @override
@@ -15169,6 +15206,13 @@ class _ChapterEditDialogState extends State<_ChapterEditDialog> {
       ),
       actionsPadding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
       actions: [
+        TextButton(
+          key: const ValueKey('reader-edit-restore'),
+          // 未改动时禁用；改动后可用，点击先二次确认。
+          onPressed: _dirty ? _restoreOriginal : null,
+          style: TextButton.styleFrom(minimumSize: const Size(0, 48)),
+          child: const Text('恢复原文'),
+        ),
         TextButton(
           onPressed: () => Navigator.of(context).pop(),
           style: TextButton.styleFrom(minimumSize: const Size(0, 48)),

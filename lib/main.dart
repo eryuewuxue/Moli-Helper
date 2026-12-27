@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -52,6 +54,8 @@ Future<void> main() async {
   }
   final extensionStore = ExtensionStore(repository);
   LibraryRepository.extensionChapterFetcher = extensionStore.fetchChapterText;
+  // 旧版入架的扩展书没保存封面：启动后后台补下载（失败记日志不阻断）。
+  unawaited(extensionStore.backfillShelfCovers());
   final controller = LibraryController(
     repository: repository,
     importService: ImportService(repository),

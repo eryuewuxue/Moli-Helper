@@ -260,25 +260,20 @@ class _LibraryScreenState extends State<LibraryScreen> {
   Future<void> _openImportSheet() async {
     final action = await showMoliSheet<String>(
       context: context,
-      builder: (ctx) => SafeArea(
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            const ListTile(title: Text('导入')),
-            ListTile(
-              leading: const Icon(Icons.menu_book_outlined),
-              title: const Text('导入本地书籍'),
-              subtitle: const Text('TXT / EPUB / Markdown / MOBI / AZW3'),
-              onTap: () => Navigator.pop(ctx, 'book'),
-            ),
-            ListTile(
-              leading: const Icon(Icons.extension_outlined),
-              title: const Text('导入 JS 扩展'),
-              subtitle: const Text('文件 / 链接 / 粘贴代码'),
-              onTap: () => Navigator.pop(ctx, 'extension'),
-            ),
-          ],
-        ),
+      builder: (ctx) => MoliMenuSheet(
+        title: '导入',
+        items: [
+          MoliMenuItem(
+            icon: Icons.menu_book_outlined,
+            label: '导入本地书籍',
+            onTap: () => Navigator.pop(ctx, 'book'),
+          ),
+          MoliMenuItem(
+            icon: Icons.extension_outlined,
+            label: '导入 JS 扩展',
+            onTap: () => Navigator.pop(ctx, 'extension'),
+          ),
+        ],
       ),
     );
     if (!mounted || action == null) return;

@@ -258,11 +258,20 @@ void main() {
       await tester.pump(const Duration(milliseconds: 500));
       final heading = tester.getRect(find.byType(SheetHeading));
       final title = tester.getRect(find.text('数据备份与恢复'));
-      final body = tester.getRect(find.textContaining('把书籍、进度、书签'));
+      final body = tester.getRect(
+        find.byKey(const ValueKey('backup-export-zip')),
+      );
       // Inside the floating sheet card, heading title and body
       // share the sheetInset left edge (was 22+24 vs 22).
       expect(title.left - heading.left, MoliSpace.sheetInset);
       expect(body.left, title.left);
+      // Menu-drawer shape: big title + actions only — no English
+      // overline, no explanatory small print, plain import label.
+      expect(find.text('BACKUP'), findsNothing);
+      expect(find.textContaining('把书籍、进度、书签'), findsNothing);
+      expect(find.text('导出完整备份（ZIP）'), findsOneWidget);
+      expect(find.text('导入备份'), findsOneWidget);
+      expect(find.text('导入备份（ZIP / 旧版 JSON）'), findsNothing);
       expect(tester.takeException(), isNull);
     });
   });
