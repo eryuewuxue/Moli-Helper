@@ -332,6 +332,20 @@ class MainActivity : FlutterActivity() {
                 else -> result.notImplemented()
             }
         }
+        // System HTTP proxy (generic capability, used by extension
+        // requests and extension import downloads): the WebView picks
+        // up Android's proxy by itself, but Dart's HttpClient does
+        // not, so those requests would bypass a Wi-Fi / VPN system
+        // proxy and go direct. Dart side: system_proxy.dart.
+        MethodChannel(
+            flutterEngine.dartExecutor.binaryMessenger,
+            "com.moli.reader/system_proxy"
+        ).setMethodCallHandler { call, result ->
+            when (call.method) {
+                "getProxy" -> result.success(systemProxyInfo())
+                else -> result.notImplemented()
+            }
+        }
         // System TTS bridge: playback and lock-screen controls live in a
         // foreground service, so audio keeps going with the screen off.
         MethodChannel(
@@ -817,6 +831,102 @@ class MainActivity : FlutterActivity() {
                     else -> result.notImplemented()
                 }
             }
+    }
+
+    /**
+     * System HTTP proxy as Android itself sees it, in priority order:
+     * 1. LinkProperties.httpProxy of the active network — this is where a
+     *    Wi-Fi proxy and a VPN's VpnService.Builder.setHttpProxy (Clash/
+     *    Mihomo "system proxy" mode) actually land. http.proxyHost is
+     *    usually empty for both, which is why the old read missed them.
+     * 2. ProxySelector, scanning every entry and taking only HTTP type:
+     *    the first entry is often DIRECT, and a SOCKS entry must not be
+     *    handed to Dart as if it were an HTTP proxy.
+     * 3. JVM http(s).proxyHost properties (legacy fallback).
+     * A TUN-only VPN exposes none of these; that is expected — its
+     * traffic is captured at the IP layer and Dart sockets already go
+     * through it (Fake-IP DNS answers are preferred on the Dart side).
+     */
+    private fun systemProxyInfo(): Map<String, Any?> {
+        fun prop(key: String): String =
+            try { System.getProperty(key)?.trim().orEmpty() } catch (_: Exception) { "" }
+
+        // 1. Active-network LinkProperties (Wi-Fi proxy / VPN httpProxy).
+        try {
+            val cm = getSystemService(Context.CONNECTIVITY_SERVICE)
+                as? android.net.ConnectivityManager
+            val network = cm?.activeNetwork
+            val proxyInfo = network?.let { cm.getLinkProperties(it)?.httpProxy }
+            if (proxyInfo != null) {
+                val host = proxyInfo.host?.trim().orEmpty()
+                if (host.isNotEmpty() && proxyInfo.port > 0) {
+                    return mapOf(
+                        "host" to host,
+                        "port" to proxyInfo.port,
+                        "nonProxyHosts" to proxyInfo.exclusionList.joinToString("|"),
+                        "source" to "系统网络代理",
+                        "type" to "http"
+                    )
+                }
+                if (proxyInfo.pacFileUrl != null) {
+                    return mapOf(
+                        "host" to null,
+                        "port" to 0,
+                        "nonProxyHosts" to "",
+                        "source" to "系统网络代理",
+                        "type" to "pac"
+                    )
+                }
+            }
+        } catch (_: Exception) {
+            // ConnectivityManager unavailable: fall through.
+        }
+
+        // 2. ProxySelector: first HTTP entry, skipping DIRECT/SOCKS.
+        try {
+            val proxies = java.net.ProxySelector.getDefault()
+                ?.select(java.net.URI("https://example.com"))
+                .orEmpty()
+            for (proxy in proxies) {
+                if (proxy.type() != java.net.Proxy.Type.HTTP) continue
+                val address = proxy.address() as? java.net.InetSocketAddress
+                    ?: continue
+                val host = address.hostString?.trim().orEmpty()
+                if (host.isNotEmpty() && address.port > 0) {
+                    return mapOf(
+                        "host" to host,
+                        "port" to address.port,
+                        "nonProxyHosts" to prop("http.nonProxyHosts"),
+                        "source" to "ProxySelector",
+                        "type" to "http"
+                    )
+                }
+            }
+        } catch (_: Exception) {
+            // ProxySelector unavailable: JVM properties remain.
+        }
+
+        // 3. JVM properties.
+        val propHost = prop("http.proxyHost").ifBlank { prop("https.proxyHost") }
+        if (propHost.isNotBlank()) {
+            val propPort = prop("http.proxyPort")
+                .ifBlank { prop("https.proxyPort") }
+                .toIntOrNull() ?: 8080
+            return mapOf(
+                "host" to propHost,
+                "port" to propPort,
+                "nonProxyHosts" to prop("http.nonProxyHosts"),
+                "source" to "系统属性",
+                "type" to "http"
+            )
+        }
+        return mapOf(
+            "host" to null,
+            "port" to 0,
+            "nonProxyHosts" to "",
+            "source" to "",
+            "type" to "none"
+        )
     }
 
     /**

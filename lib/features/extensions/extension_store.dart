@@ -9,6 +9,7 @@ import '../../data/database.dart';
 import '../../data/library_repository.dart';
 import 'extension_models.dart';
 import 'extension_runtime.dart';
+import 'system_proxy.dart';
 
 /// 扩展存储与服务：扩展列表/脚本/storage/Cookie 持久化在 app_settings，
 /// 运行时按扩展缓存；加入书架的扩展书 format='extension'，
@@ -78,11 +79,17 @@ class ExtensionStore {
   }
 
   Future<InstalledExtension> importFromUrl(String url) async {
+    // 与扩展请求一致走系统代理，避免代理模式下导入拉取直连失败。
+    await SystemProxy.ensureFresh();
     final client = HttpClient()
       ..connectionTimeout = const Duration(seconds: 30)
-      ..findProxy = HttpClient.findProxyFromEnvironment;
+      ..findProxy = SystemProxy.findProxy;
     try {
       final request = await client.getUrl(Uri.parse(url));
+      request.headers.set(
+        HttpHeaders.userAgentHeader,
+        ExtensionRuntime.defaultUserAgent,
+      );
       final response = await request.close();
       final body = await response.transform(utf8.decoder).join();
       if (response.statusCode != 200) {

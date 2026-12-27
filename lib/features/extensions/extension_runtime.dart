@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math';
 
 import 'package:archive/archive.dart' as archive_pkg;
 import 'package:crypto/crypto.dart' as crypto;
@@ -9,6 +10,8 @@ import 'package:fast_gbk/fast_gbk.dart';
 import '../../third_party/quickjs/quickjs_runtime2.dart';
 import 'extension_crypto.dart';
 import 'extension_models.dart';
+import 'extension_prelude.dart';
+import 'system_proxy.dart';
 
 /// 扩展宿主回调：存储与 UI 由上层注入，运行时本身不碰数据库/界面。
 typedef ExtensionStorageLoad = Future<Map<String, dynamic>> Function();
@@ -48,12 +51,26 @@ class ExtensionRuntime {
   final bool allowNetwork;
   final void Function(ExtensionLogEntry)? onLog;
 
+  /// 扩展未自带 UA 时的默认 UA（prelude 里 navigator.userAgent 同值）。
+  static const defaultUserAgent =
+      'Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 '
+      '(KHTML, like Gecko) Chrome/126.0 Mobile Safari/537.36';
+
   QuickJsRuntime2? _js;
   bool _loaded = false;
   int _callSeq = 0;
   final _pendingCalls = <int, Completer<dynamic>>{};
   Map<String, dynamic>? _storageCache;
   final List<ExtensionLogEntry> logs = [];
+
+  /// JS setTimeout/setInterval 的宿主 Timer（id → Timer）。
+  final Map<int, Timer> _timers = {};
+
+  /// localStorage 增量落盘串行队列，避免并发 sync 互相覆盖。
+  Future<void> _localStorageQueue = Future.value();
+
+  /// 等待 localStorage 等异步持久化落盘（dispose 前/测试用）。
+  Future<void> flushStorage() => _localStorageQueue;
 
   String get id => extension.config.id;
 
@@ -69,6 +86,61 @@ class ExtensionRuntime {
 
   Future<void> _persistStorage() async {
     if (_storageCache != null) await saveStorage(_storageCache!);
+  }
+
+  /// Cookie jar 的 key 是 host（小写），不是完整 URL：旧版
+  /// setCookie 以完整 URL 为 key、_http 按 host 查，cookie 永远
+  /// 发不出去。入参可为完整 URL 或裸 host。
+  static String cookieHostKey(String urlOrHost) {
+    final input = urlOrHost.trim();
+    final host = Uri.tryParse(input)?.host ?? '';
+    if (host.isNotEmpty) return host.toLowerCase();
+    // 裸 host（可能带端口/路径）：剥掉 scheme、路径与端口。
+    var bare = input.replaceFirst(RegExp(r'^[a-zA-Z][a-zA-Z0-9+.-]*://'), '');
+    bare = bare.split('/').first.split('?').first;
+    if (bare.startsWith('[')) {
+      final end = bare.indexOf(']');
+      if (end > 0) return bare.substring(0, end + 1).toLowerCase();
+    }
+    return bare.split(':').first.toLowerCase();
+  }
+
+  /// 读 jar 中某 host 的 cookie，兼容旧版完整 URL key。
+  static String? cookieForHost(Map<dynamic, dynamic> jar, String host) {
+    final direct = jar[host.toLowerCase()];
+    if (direct is String && direct.isNotEmpty) return direct;
+    for (final entry in jar.entries) {
+      final key = '${entry.key}';
+      if (key.contains('://') &&
+          cookieHostKey(key) == host.toLowerCase() &&
+          entry.value is String &&
+          (entry.value as String).isNotEmpty) {
+        return entry.value as String;
+      }
+    }
+    return null;
+  }
+
+  /// 合并 cookie 串（新值按名覆盖旧值），避免 Set-Cookie 把
+  /// setCookie 预置的 cookie（如 __cn_v）整串冲掉。
+  static String mergeCookies(String? existing, String incoming) {
+    final byName = <String, String>{};
+    final order = <String>[];
+    void addAll(String? raw) {
+      if (raw == null) return;
+      for (final part in raw.split(';')) {
+        final pair = part.trim();
+        final eq = pair.indexOf('=');
+        if (eq <= 0) continue;
+        final name = pair.substring(0, eq).trim();
+        if (!byName.containsKey(name)) order.add(name);
+        byName[name] = pair;
+      }
+    }
+
+    addAll(existing);
+    addAll(incoming);
+    return [for (final name in order) byName[name]!].join('; ');
   }
 
   void _ensureLoaded() {
@@ -99,13 +171,18 @@ class ExtensionRuntime {
     });
     bind('__hostSync', (String name, String arg) => _handleSync(name, arg));
 
-    final prelude = js.evaluate(_prelude, name: '<moli-prelude>');
+    final prelude = js.evaluate(extensionPrelude, name: '<moli-prelude>');
     if (prelude.isError) {
       throw ExtensionException('宿主 API 初始化失败：${prelude.stringResult}');
     }
+    // localStorage 种子必须在扩展脚本执行前预载：脚本顶层同步
+    // getItem 要能读到上次的值。call/emit 会先 await 存储加载；
+    // 同步入口（buttons）未预载时种子为空，增量落盘不会覆盖旧键。
+    final seed = _storageCache?['__localStorage'];
     js.evaluate(
       'moli.env.extensionVersion = ${jsonEncode(extension.config.version)};'
-      '${allowNetwork ? '' : '__moliNoNetwork = true;'}',
+      '${allowNetwork ? '' : '__moliNoNetwork = true;'}'
+      '__moliLocalStorageSeed(${jsonEncode(seed is Map ? seed : const {})});',
     );
     final result = js.evaluate(extension.script, name: '<$id>');
     if (result.isError) {
@@ -148,6 +225,53 @@ class ExtensionRuntime {
         return latin1.decode(base64Decode(arg));
       case 'bytes.base64EncodeLatin1':
         return base64Encode(latin1.encode(arg));
+      case 'timer.set':
+        final spec = (jsonDecode(arg) as Map).cast<String, dynamic>();
+        final timerId = (spec['id'] as num).toInt();
+        final ms = (spec['ms'] as num).toInt();
+        _timers.remove(timerId)?.cancel();
+        void fire() {
+          final js = _js;
+          if (js == null) return;
+          js.setExecutionTimeout(300000);
+          final r = js.evaluate('__moliTimerFire($timerId)');
+          if (r.isError) _log('定时器回调失败：${r.stringResult}');
+          js.executePendingJob();
+        }
+
+        _timers[timerId] = spec['interval'] == true
+            ? Timer.periodic(Duration(milliseconds: ms), (_) => fire())
+            : Timer(Duration(milliseconds: ms), () {
+                _timers.remove(timerId);
+                fire();
+              });
+        return '';
+      case 'timer.clear':
+        _timers.remove(int.tryParse(arg))?.cancel();
+        return '';
+      case 'crypto.randomBytes':
+        final count = int.tryParse(arg) ?? 0;
+        if (count < 0 || count > 65536) {
+          throw const ExtensionException('getRandomValues 单次最多 65536 字节');
+        }
+        final random = Random.secure();
+        return base64Encode([
+          for (var i = 0; i < count; i++) random.nextInt(256),
+        ]);
+      case 'crypto.digest':
+        final spec = (jsonDecode(arg) as Map).cast<String, dynamic>();
+        final data = base64Decode('${spec['dataBase64'] ?? ''}');
+        final digest = switch ('${spec['algo']}'.toUpperCase()) {
+          'SHA-1' => crypto.sha1.convert(data),
+          'SHA-256' => crypto.sha256.convert(data),
+          'SHA-384' => crypto.sha384.convert(data),
+          'SHA-512' => crypto.sha512.convert(data),
+          'MD5' => crypto.md5.convert(data),
+          final other => throw ExtensionException(
+            'crypto.subtle.digest 不支持算法 $other（支持 SHA-1/256/384/512）',
+          ),
+        };
+        return base64Encode(digest.bytes);
       default:
         throw ExtensionException('未知同步宿主调用 $name');
     }
@@ -192,14 +316,45 @@ class ExtensionRuntime {
         final jar =
             (store['__cookies'] as Map?)?.cast<String, dynamic>() ??
             <String, dynamic>{};
-        jar['${payload['url']}'] = '${payload['cookie']}';
+        final host = cookieHostKey('${payload['url']}');
+        jar[host] = mergeCookies(
+          cookieForHost(jar, host),
+          '${payload['cookie']}',
+        );
+        // 清掉同 host 的旧版完整 URL key，避免双份残留。
+        jar.removeWhere(
+          (key, _) => key.contains('://') && cookieHostKey(key) == host,
+        );
         store['__cookies'] = jar;
         await _persistStorage();
         return true;
       case 'http.getCookie':
         final store = await _storage();
         final jar = (store['__cookies'] as Map?) ?? const {};
-        return jar['${payload['url']}'] ?? '';
+        return cookieForHost(jar, cookieHostKey('${payload['url']}')) ?? '';
+      case 'localStorage.sync':
+        // 增量落盘：串行排队，按 set/remove/clear 应用到
+        // __localStorage，不整表覆盖（未预载种子时也不丢旧键）。
+        final sync = _localStorageQueue.then((_) async {
+          final store = await _storage();
+          final data =
+              (store['__localStorage'] as Map?)?.cast<String, dynamic>() ??
+              <String, dynamic>{};
+          if (payload['clear'] == true) data.clear();
+          final set = (payload['set'] as Map?) ?? const {};
+          set.forEach((k, v) => data['$k'] = '$v');
+          final remove = (payload['remove'] as List?) ?? const [];
+          for (final k in remove) {
+            data.remove('$k');
+          }
+          store['__localStorage'] = data;
+          await _persistStorage();
+        });
+        _localStorageQueue = sync.catchError((Object e) {
+          _log('localStorage 持久化失败：$e');
+        });
+        await sync;
+        return true;
       case 'storage.get':
         final store = await _storage();
         return store['${payload['key']}'] ?? payload['default'];
@@ -287,33 +442,49 @@ class ExtensionRuntime {
         (payload['options'] as Map?)?.cast<String, dynamic>() ??
         const <String, dynamic>{};
     final timeoutMs = (options['timeout'] as num?)?.toInt() ?? 300000;
+    // 系统代理：请求前节流刷新，findProxy 跟随 Android 系统代理
+    // （Clash 系统代理模式等），不再只读环境变量直连。
+    await SystemProxy.ensureFresh();
+    final route = SystemProxy.routeFor(url);
     final client = HttpClient()
       ..connectionTimeout = const Duration(seconds: 60)
-      ..findProxy = HttpClient.findProxyFromEnvironment;
+      // HttpClient 默认 UA 是 Dart/x.y (dart:io)，请求头里预置了
+      // 它，旧代码「UA 为空才设浏览器 UA」永远不触发，扩展请求
+      // 实际带着 Dart UA 出去（站点按 UA 拦 403）。把 client 级
+      // 默认 UA 换成浏览器 UA，扩展显式 UA 头仍可覆盖。
+      ..userAgent = defaultUserAgent
+      ..findProxy = SystemProxy.findProxy;
     final sw = Stopwatch()..start();
+    var userAgent = defaultUserAgent;
+    var cookieNames = const <String>[];
     try {
       final request = await client
           .openUrl(method, url)
           .timeout(Duration(milliseconds: timeoutMs));
-      request.followRedirects = true;
+      request.followRedirects = options['followRedirects'] != false;
       request.maxRedirects = 10;
       final headers = (options['headers'] as Map?) ?? const {};
       headers.forEach((k, v) => request.headers.set('$k', '$v'));
-      if (request.headers.value(HttpHeaders.userAgentHeader) == null) {
-        request.headers.set(
-          HttpHeaders.userAgentHeader,
-          'Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 '
-          '(KHTML, like Gecko) Chrome/126.0 Mobile Safari/537.36',
-        );
-      }
-      // Cookie jar（按扩展隔离，host 维度）
+      userAgent =
+          request.headers.value(HttpHeaders.userAgentHeader) ??
+          defaultUserAgent;
+      request.headers.set(HttpHeaders.userAgentHeader, userAgent);
+      // Cookie jar（按扩展隔离，host 维度，兼容旧完整 URL key）；
+      // 扩展显式 Cookie 头优先，jar 按名补齐不覆盖。
       final store = await _storage();
       final jar = (store['__cookies'] as Map?) ?? const {};
-      final cookie = jar[url.host];
-      if (cookie is String && cookie.isNotEmpty) {
-        request.headers.set(HttpHeaders.cookieHeader, cookie);
+      final jarCookie = cookieForHost(jar, url.host);
+      final explicitCookie = request.headers.value(HttpHeaders.cookieHeader);
+      final mergedCookie = mergeCookies(jarCookie, explicitCookie ?? '');
+      if (mergedCookie.isNotEmpty) {
+        request.headers.set(HttpHeaders.cookieHeader, mergedCookie);
+        cookieNames = [
+          for (final part in mergedCookie.split(';'))
+            part.trim().split('=').first.trim(),
+        ];
       }
       final body = options['body'];
+      final bodyBase64 = options['bodyBase64'];
       final form = options['form'];
       if (form is Map) {
         final encoded = form.entries
@@ -328,6 +499,8 @@ class ExtensionRuntime {
           charset: 'utf-8',
         );
         request.write(encoded);
+      } else if (bodyBase64 is String && bodyBase64.isNotEmpty) {
+        request.add(base64Decode(bodyBase64));
       } else if (body != null) {
         request.write('$body');
       }
@@ -337,7 +510,12 @@ class ExtensionRuntime {
       final bytes = await response
           .fold<List<int>>(<int>[], (a, b) => a..addAll(b))
           .timeout(Duration(milliseconds: timeoutMs));
-      // 收 Set-Cookie 进 jar
+      // 重定向后的最终 URL（fetch Response.url）。
+      var finalUrl = url;
+      for (final redirect in response.redirects) {
+        finalUrl = finalUrl.resolveUri(redirect.location);
+      }
+      // 收 Set-Cookie 进 jar（按名合并，不冲掉预置 cookie）
       final setCookies = response.headers[HttpHeaders.setCookieHeader];
       if (setCookies != null && setCookies.isNotEmpty) {
         final pairs = setCookies
@@ -348,7 +526,14 @@ class ExtensionRuntime {
           final mutableJar =
               (store['__cookies'] as Map?)?.cast<String, dynamic>() ??
               <String, dynamic>{};
-          mutableJar[url.host] = pairs.join('; ');
+          final host = finalUrl.host.toLowerCase();
+          mutableJar[host] = mergeCookies(
+            cookieForHost(mutableJar, host),
+            pairs.join('; '),
+          );
+          mutableJar.removeWhere(
+            (key, _) => key.contains('://') && cookieHostKey(key) == host,
+          );
           store['__cookies'] = mutableJar;
           await _persistStorage();
         }
@@ -360,29 +545,34 @@ class ExtensionRuntime {
           : utf8.decode(bytes, allowMalformed: true);
       _log(
         'HTTP $method ${url.host}${url.path} → ${response.statusCode} '
-        '（${bytes.length} 字节，${sw.elapsedMilliseconds}ms）',
+        '（${bytes.length} 字节，${sw.elapsedMilliseconds}ms，'
+        '${route.description}，UA: $userAgent'
+        '${cookieNames.isEmpty ? '' : '，cookie: ${cookieNames.join(',')}'}）',
       );
+      final responseHeaders = <String, String>{};
+      response.headers.forEach((name, values) {
+        responseHeaders[name.toLowerCase()] = values.join(', ');
+      });
       return {
         'status': response.statusCode,
-        'headers': {
-          for (final name in response.headers.toString().split('\n'))
-            if (name.contains(':'))
-              name.split(':').first.trim().toLowerCase(): name
-                  .split(':')
-                  .skip(1)
-                  .join(':')
-                  .trim(),
-        },
+        'statusText': response.reasonPhrase,
+        'headers': responseHeaders,
         'body': text,
-        'url': url.toString(),
+        if (options['wantBytes'] == true) 'bodyBase64': base64Encode(bytes),
+        'url': finalUrl.toString(),
+        'redirected': response.redirects.isNotEmpty,
       };
     } on TimeoutException {
       throw ExtensionException(
-        'HTTP $method ${url.host}${url.path} 超时（${timeoutMs}ms）',
+        'HTTP $method ${url.host}${url.path} 超时（${timeoutMs}ms，'
+        '${route.description}，UA: $userAgent）',
       );
     } catch (e) {
       if (e is ExtensionException) rethrow;
-      throw ExtensionException('HTTP $method ${url.host}${url.path} 网络失败：$e');
+      throw ExtensionException(
+        'HTTP $method ${url.host}${url.path} 网络失败'
+        '（${route.description}，UA: $userAgent）：$e',
+      );
     } finally {
       client.close(force: true);
     }
@@ -390,6 +580,8 @@ class ExtensionRuntime {
 
   /// 调用扩展函数，返回 JSON 归一化后的值。
   Future<dynamic> call(String functionName, List<dynamic> args) async {
+    // 先预载存储（localStorage 种子），再加载扩展脚本。
+    if (!_loaded) await _storage();
     _ensureLoaded();
     final callId = ++_callSeq;
     final completer = Completer<dynamic>();
@@ -434,6 +626,7 @@ class ExtensionRuntime {
 
   /// 广播事件给扩展 handler，返回 handler 指令（可为 null）。
   Future<dynamic> emit(String event, Map<String, dynamic> ctx) async {
+    if (!_loaded) await _storage();
     _ensureLoaded();
     final callId = ++_callSeq;
     final completer = Completer<dynamic>();
@@ -476,6 +669,10 @@ class ExtensionRuntime {
   ];
 
   void dispose() {
+    for (final timer in _timers.values) {
+      timer.cancel();
+    }
+    _timers.clear();
     _js?.dispose();
     _js = null;
     _loaded = false;
@@ -542,134 +739,4 @@ JSON.stringify({
       runtime.dispose();
     }
   }
-
-  static const _prelude = r'''
-var __moliPending = {}, __moliSeq = 0, __moliHandlers = {}, __moliButtons = [], __moliNoNetwork = false;
-function __moliHost(name, payload) {
-  return new Promise(function (resolve, reject) {
-    var id = ++__moliSeq;
-    __moliPending[id] = { resolve: resolve, reject: reject };
-    __hostCall(name, JSON.stringify(payload || {}), id);
-  });
-}
-function __moliResolve(id, json) {
-  var p = __moliPending[id];
-  if (!p) return;
-  delete __moliPending[id];
-  var r = JSON.parse(json);
-  if (r.ok) p.resolve(r.value); else p.reject(new Error(r.error));
-}
-function __moliWrapRes(r) {
-  r.json = function () { return JSON.parse(r.body); };
-  r.text = function () { return r.body; };
-  return r;
-}
-async function __moliDispatch(name, ctx) {
-  var hs = __moliHandlers[name] || [];
-  var out = null;
-  for (var i = 0; i < hs.length; i++) {
-    var r = await hs[i](ctx);
-    if (r !== undefined && r !== null) out = r;
-  }
-  return out;
-}
-function __moliCall(id, name, argsJson) {
-  (async function () {
-    try {
-      var fn = globalThis[name];
-      if (typeof fn !== 'function') throw new Error('扩展未实现函数 ' + name);
-      var v = await fn.apply(null, JSON.parse(argsJson));
-      __hostDone(id, JSON.stringify({ ok: true, value: v === undefined ? null : v }));
-    } catch (e) {
-      __hostDone(id, JSON.stringify({ ok: false, error: String((e && e.message) || e) + '\n' + String((e && e.stack) || '') }));
-    }
-  })();
-}
-function __moliEmit(id, name, ctxJson) {
-  (async function () {
-    try {
-      var v = await __moliDispatch(name, JSON.parse(ctxJson));
-      __hostDone(id, JSON.stringify({ ok: true, value: v === undefined ? null : v }));
-    } catch (e) {
-      __hostDone(id, JSON.stringify({ ok: false, error: String((e && e.message) || e) + '\n' + String((e && e.stack) || '') }));
-    }
-  })();
-}
-if (typeof atob === 'undefined') {
-  var atob = function (s) { return __hostSync('bytes.base64DecodeLatin1', String(s)); };
-}
-if (typeof btoa === 'undefined') {
-  var btoa = function (s) { return __hostSync('bytes.base64EncodeLatin1', String(s)); };
-}
-var moli = {
-  archive: {
-    unzipText: function (base64Data) {
-      return __moliHost('archive.unzipText', { data: String(base64Data) });
-    }
-  },
-  http: {
-    get: function (url, options) {
-      if (__moliNoNetwork) throw new Error('导入校验阶段禁止网络请求');
-      return __moliHost('http', { method: 'GET', url: url, options: options || {} }).then(__moliWrapRes);
-    },
-    post: function (url, options) {
-      if (__moliNoNetwork) throw new Error('导入校验阶段禁止网络请求');
-      return __moliHost('http', { method: 'POST', url: url, options: options || {} }).then(__moliWrapRes);
-    },
-    setCookie: function (url, cookie) { return __moliHost('http.setCookie', { url: url, cookie: cookie }); },
-    getCookie: function (url) { return __moliHost('http.getCookie', { url: url }); }
-  },
-  storage: {
-    get: function (key, def) { return __moliHost('storage.get', { key: key, 'default': def === undefined ? null : def }); },
-    set: function (key, value) { return __moliHost('storage.set', { key: key, value: value }); },
-    remove: function (key) { return __moliHost('storage.remove', { key: key }); }
-  },
-  cache: {
-    get: async function (key) {
-      var v = await moli.storage.get('__cache:' + key, null);
-      if (!v || (v.exp && v.exp < Date.now())) return null;
-      return v.value;
-    },
-    set: function (key, value, ttlSeconds) {
-      return moli.storage.set('__cache:' + key,
-        { value: value, exp: ttlSeconds ? Date.now() + ttlSeconds * 1000 : 0 });
-    }
-  },
-  ui: {
-    toast: function (message) { return __moliHost('ui.toast', { message: String(message) }); },
-    confirm: function (o) { return __moliHost('ui.confirm', o || {}); },
-    prompt: function (o) { return __moliHost('ui.prompt', o || {}); },
-    select: function (o) { return __moliHost('ui.select', o || {}); },
-    addButton: function (b) { __moliButtons.push(b); return Promise.resolve(true); }
-  },
-  crypto: {
-    md5: function (s) { return __hostSync('crypto.md5', String(s)); },
-    sha1: function (s) { return __hostSync('crypto.sha1', String(s)); },
-    sha256: function (s) { return __hostSync('crypto.sha256', String(s)); },
-    hmacSha256: function (key, message) {
-      return __moliHost('crypto.hmacSha256', { key: String(key), message: String(message) });
-    },
-    aesEncrypt: function (o) { return __moliHost('crypto.aesEncrypt', o || {}); },
-    aesDecrypt: function (o) { return __moliHost('crypto.aesDecrypt', o || {}); },
-    base64Encode: function (s) { return __hostSync('crypto.base64Encode', String(s)); },
-    base64Decode: function (s) { return __hostSync('crypto.base64Decode', String(s)); },
-    hexEncode: function (s) { return __hostSync('crypto.hexEncode', String(s)); },
-    hexDecode: function (s) { return __hostSync('crypto.hexDecode', String(s)); }
-  },
-  event: {
-    on: function (name, handler) {
-      (__moliHandlers[name] = __moliHandlers[name] || []).push(handler);
-    },
-    off: function (name, handler) {
-      var hs = __moliHandlers[name] || [];
-      __moliHandlers[name] = hs.filter(function (h) { return h !== handler; });
-    },
-    emit: function (name, payload) { return __moliDispatch(name, payload || {}); }
-  },
-  log: function () {
-    __hostSync('log', Array.prototype.map.call(arguments, String).join(' '));
-  },
-  env: { platform: 'android', appVersion: '', extensionVersion: '' }
-};
-''';
 }
