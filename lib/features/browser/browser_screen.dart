@@ -15,9 +15,9 @@ import 'browser_url.dart';
 ///
 /// 全部操作收进顶部一个悬浮块（[BrowserTopBar]）：第一行离开本页 /
 /// 地址 / 刷新，第二行网页后退 / 前进 / 必应主页 / 页标题 / 复制
-/// 链接，不再有顶部多块与底部胶囊。上下边缘模糊带与「我的」页同高
-/// （top insets.top+150 / bottom insets.bottom+110），网页本体在
-/// 悬浮块与底模糊带之间留白，不被压住。系统返回先退网页历史，
+/// 链接，不再有顶部多块与底部胶囊。顶部边缘模糊带与「我的」页同高
+/// （top insets.top+150），网页本体顶部让开悬浮块、底部铺满到
+/// 屏幕底边（无底部留白与底模糊带，末行内容不被遮）。系统返回先退网页历史，
 /// 退无可退才离开本页；块内左上返回键始终直接离开本页。
 class BrowserScreen extends StatefulWidget {
   const BrowserScreen({super.key, this.initialUrl});
@@ -181,7 +181,6 @@ class _BrowserScreenState extends State<BrowserScreen> {
     final semantic = MoliSemanticColors.of(context);
     final insets = MediaQuery.paddingOf(context);
     final isDark = Theme.of(context).brightness == Brightness.dark;
-    final keyboardOpen = MediaQuery.viewInsetsOf(context).bottom > 0;
 
     return PopScope(
       // 系统返回先退网页历史；无历史时才放行离开本页。
@@ -257,9 +256,6 @@ class _BrowserScreenState extends State<BrowserScreen> {
                       ],
                     ),
                   ),
-                  // 底部留白沿用原底部胶囊占位：网页末行不被底
-                  // 模糊带糊住（模糊带高 insets.bottom+110）。
-                  SizedBox(height: insets.bottom + 96),
                 ],
               ),
             ),
@@ -276,21 +272,6 @@ class _BrowserScreenState extends State<BrowserScreen> {
                 ),
               ),
             ),
-            // 键盘弹起时隐藏底模糊带，避免糊住键盘上方内容。
-            if (!keyboardOpen)
-              Positioned(
-                left: 0,
-                right: 0,
-                bottom: 0,
-                height: insets.bottom + 110,
-                child: IgnorePointer(
-                  child: EdgeBlurBand(
-                    fromTop: false,
-                    tint: scheme.surface,
-                    isDark: isDark,
-                  ),
-                ),
-              ),
             Positioned(
               top: insets.top + 8,
               left: 14,

@@ -14,7 +14,7 @@ import 'package:moli_reader/widgets/edge_blur_band.dart';
 ///
 /// WebView 是平台视图，widget test 里没有平台实现、泵不了整页
 /// BrowserScreen，故这里泵顶部块组件本身；截图把组件按整页的
-/// 真实位置（top 8、左右 14）放在模拟网页与真实上下模糊带之上，
+/// 真实位置（top 8、左右 14）放在模拟网页与真实顶部模糊带之上，
 /// 412×915 Golden 画布。网页本体与整页留白未在截图中验证。
 const _outDir = '/home/hatch/workspace/your_files/screenshots';
 
@@ -196,14 +196,15 @@ void main() {
               backgroundColor: scheme.surface,
               body: Stack(
                 children: [
-                  // 模拟网页本体：整页中位于悬浮块下方、底留白
-                  // 96 之上（无状态栏画布，insets 为 0）。
+                  // 模拟网页本体：整页中位于悬浮块下方、底部铺满
+                  // 到屏幕底边（无底部留白/底模糊带）。
                   Positioned(
                     top: 8 + BrowserTopBar.height + 10,
                     left: 0,
                     right: 0,
-                    bottom: 96,
+                    bottom: 0,
                     child: ColoredBox(
+                      key: const ValueKey('browser-page-body'),
                       color: Colors.white,
                       child: Padding(
                         padding: const EdgeInsets.fromLTRB(28, 36, 28, 0),
@@ -275,6 +276,15 @@ void main() {
                               ),
                               const SizedBox(height: 22),
                             ],
+                            const Spacer(),
+                            Text(
+                              '网页底部内容铺满到底边',
+                              style: MoliType.sans(
+                                fontSize: 14,
+                                color: semantic.secondary,
+                              ),
+                            ),
+                            const SizedBox(height: 18),
                           ],
                         ),
                       ),
@@ -287,15 +297,6 @@ void main() {
                     height: 150,
                     child: IgnorePointer(
                       child: EdgeBlurBand(fromTop: true, tint: scheme.surface),
-                    ),
-                  ),
-                  Positioned(
-                    left: 0,
-                    right: 0,
-                    bottom: 0,
-                    height: 110,
-                    child: IgnorePointer(
-                      child: EdgeBlurBand(fromTop: false, tint: scheme.surface),
                     ),
                   ),
                   Positioned(
@@ -329,6 +330,12 @@ void main() {
     );
     await tester.pump(const Duration(milliseconds: 300));
 
+    // 网页本体底边与画布底边齐平：底部无留白、无遮挡。
+    final pageRect = tester.getRect(
+      find.byKey(const ValueKey('browser-page-body')),
+    );
+    expect(pageRect.bottom, 915);
+
     final boundary = tester.renderObject<RenderRepaintBoundary>(
       find.byKey(const ValueKey('browser-top-shot')),
     );
@@ -337,7 +344,7 @@ void main() {
       final bytes = await image.toByteData(format: ui.ImageByteFormat.png);
       final dir = Directory(_outDir);
       await dir.create(recursive: true);
-      await File('${dir.path}/batch6-browser-top.png')
+      await File('${dir.path}/browser-bottom-fill.png')
           .writeAsBytes(bytes!.buffer.asUint8List());
     });
   });
