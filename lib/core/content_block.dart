@@ -180,7 +180,7 @@ class InlineImageData {
       other.marginRightEm == marginRightEm;
 
   @override
-  int get hashCode => Object.hash(
+  int get hashCode => Object.hashAll([
     assetId,
     svgText,
     imageMimeType,
@@ -189,7 +189,7 @@ class InlineImageData {
     aspectRatio,
     marginLeftEm,
     marginRightEm,
-  );
+  ]);
 }
 
 class InlineStyle {
@@ -213,6 +213,8 @@ class InlineStyle {
     this.textShadows,
     this.boxShadows,
     this.inlineImage,
+    this.darkColorArgb,
+    this.darkBackgroundArgb,
   });
 
   /// Foreground colour override, ARGB. Null inherits the block colour.
@@ -277,6 +279,8 @@ class InlineStyle {
 
   /// Present on the U+FFFC placeholder run for an inline image.
   final InlineImageData? inlineImage;
+  final int? darkColorArgb;
+  final int? darkBackgroundArgb;
 
   bool get isPlain =>
       colorArgb == null &&
@@ -296,7 +300,9 @@ class InlineStyle {
       verticalAlign == null &&
       (textShadows == null || textShadows!.isEmpty) &&
       (boxShadows == null || boxShadows!.isEmpty) &&
-      inlineImage == null;
+      inlineImage == null &&
+      darkColorArgb == null &&
+      darkBackgroundArgb == null;
 
   InlineStyle copyWith({
     int? colorArgb,
@@ -318,6 +324,8 @@ class InlineStyle {
     List<CssShadow>? textShadows,
     List<CssShadow>? boxShadows,
     InlineImageData? inlineImage,
+    int? darkColorArgb,
+    int? darkBackgroundArgb,
   }) {
     return InlineStyle(
       colorArgb: colorArgb ?? this.colorArgb,
@@ -339,6 +347,8 @@ class InlineStyle {
       textShadows: textShadows ?? this.textShadows,
       boxShadows: boxShadows ?? this.boxShadows,
       inlineImage: inlineImage ?? this.inlineImage,
+      darkColorArgb: darkColorArgb ?? this.darkColorArgb,
+      darkBackgroundArgb: darkBackgroundArgb ?? this.darkBackgroundArgb,
     );
   }
 
@@ -368,6 +378,8 @@ class InlineStyle {
       if (boxShadows != null && boxShadows!.isNotEmpty)
         'bs': boxShadows!.map((s) => s.toJson()).toList(),
       if (inlineImage != null) 'ii': inlineImage!.toJson(),
+      if (darkColorArgb != null) 'dc': darkColorArgb,
+      if (darkBackgroundArgb != null) 'dg': darkBackgroundArgb,
     };
   }
 
@@ -391,6 +403,8 @@ class InlineStyle {
       verticalAlign: json['va'] as String?,
       textShadows: _decodeCssShadows(json['ts']),
       boxShadows: _decodeCssShadows(json['bs']),
+      darkColorArgb: _asInt(json['dc']),
+      darkBackgroundArgb: _asInt(json['dg']),
       inlineImage: json['ii'] is Map
           ? InlineImageData.fromJson(
               Map<String, dynamic>.from(json['ii'] as Map),
@@ -420,10 +434,12 @@ class InlineStyle {
       other.verticalAlign == verticalAlign &&
       _sameCssShadowList(other.textShadows, textShadows) &&
       _sameCssShadowList(other.boxShadows, boxShadows) &&
-      other.inlineImage == inlineImage;
+      other.inlineImage == inlineImage &&
+      other.darkColorArgb == darkColorArgb &&
+      other.darkBackgroundArgb == darkBackgroundArgb;
 
   @override
-  int get hashCode => Object.hash(
+  int get hashCode => Object.hashAll([
     colorArgb,
     backgroundArgb,
     underlineArgb,
@@ -443,7 +459,9 @@ class InlineStyle {
     Object.hashAll(textShadows ?? const []),
     Object.hashAll(boxShadows ?? const []),
     inlineImage,
-  );
+    darkColorArgb,
+    darkBackgroundArgb,
+  ]);
 
   @override
   String toString() => 'InlineStyle(${toJson()})';
@@ -646,6 +664,97 @@ class BlockBorderSide {
       );
 }
 
+/// CSS flex container membership stamped on every block produced by a
+/// flex item (EPUB flex subset): direction row/column, justify/align
+/// keywords, gap in em, container height as page fraction and/or em,
+/// and the item's flex-grow / flex-basis fraction.
+class FlexData {
+  const FlexData({
+    required this.groupId,
+    required this.itemIndex,
+    this.direction = 'row',
+    this.justify = 'flex-start',
+    this.align = 'stretch',
+    this.gapEm = 0,
+    this.heightFraction,
+    this.heightEm,
+    this.grow = 0,
+    this.basisFraction,
+  });
+  final int groupId;
+  final int itemIndex;
+  final String direction;
+  final String justify;
+  final String align;
+  final double gapEm;
+  final double? heightFraction;
+  final double? heightEm;
+  final double grow;
+  final double? basisFraction;
+  Map<String, dynamic> toJson() => {
+    'g': groupId,
+    'i': itemIndex,
+    if (direction != 'row') 'd': direction,
+    if (justify != 'flex-start') 'j': justify,
+    if (align != 'stretch') 'a': align,
+    if (gapEm != 0) 'gap': gapEm,
+    if (heightFraction != null) 'hf': heightFraction,
+    if (heightEm != null) 'he': heightEm,
+    if (grow != 0) 'gr': grow,
+    if (basisFraction != null) 'bf': basisFraction,
+  };
+  factory FlexData.fromJson(Map<String, dynamic> j) => FlexData(
+    groupId: _asInt(j['g']) ?? 0,
+    itemIndex: _asInt(j['i']) ?? 0,
+    direction: j['d'] == 'column' ? 'column' : 'row',
+    justify: j['j'] as String? ?? 'flex-start',
+    align: j['a'] as String? ?? 'stretch',
+    gapEm: _asDouble(j['gap']) ?? 0,
+    heightFraction: _asDouble(j['hf']),
+    heightEm: _asDouble(j['he']),
+    grow: _asDouble(j['gr']) ?? 0,
+    basisFraction: _asDouble(j['bf']),
+  );
+}
+
+/// CSS transform subset (rotate/scale/translate) on a block. Uniform
+/// scale is folded into font/width at import; this carries the visual
+/// remainder the painter applies.
+class TransformData {
+  const TransformData({
+    this.rotateDeg = 0,
+    this.scaleX = 1,
+    this.scaleY = 1,
+    this.translateXEm = 0,
+    this.translateYEm = 0,
+  });
+  final double rotateDeg;
+  final double scaleX;
+  final double scaleY;
+  final double translateXEm;
+  final double translateYEm;
+  bool get isIdentity =>
+      rotateDeg == 0 &&
+      scaleX == 1 &&
+      scaleY == 1 &&
+      translateXEm == 0 &&
+      translateYEm == 0;
+  Map<String, dynamic> toJson() => {
+    if (rotateDeg != 0) 'r': rotateDeg,
+    if (scaleX != 1) 'sx': scaleX,
+    if (scaleY != 1) 'sy': scaleY,
+    if (translateXEm != 0) 'tx': translateXEm,
+    if (translateYEm != 0) 'ty': translateYEm,
+  };
+  factory TransformData.fromJson(Map<String, dynamic> j) => TransformData(
+    rotateDeg: _asDouble(j['r']) ?? 0,
+    scaleX: _asDouble(j['sx']) ?? 1,
+    scaleY: _asDouble(j['sy']) ?? 1,
+    translateXEm: _asDouble(j['tx']) ?? 0,
+    translateYEm: _asDouble(j['ty']) ?? 0,
+  );
+}
+
 class ContentBlock {
   const ContentBlock.paragraph(
     this.text, {
@@ -703,6 +812,10 @@ class ContentBlock {
     this.tableBorderCollapse = false,
     this.fixedPage = false,
     this.cssClear,
+    this.flex,
+    this.transform,
+    this.darkColorArgb,
+    this.darkBackgroundArgb,
   }) : type = BlockType.paragraph,
        assetId = null,
        level = null,
@@ -771,6 +884,10 @@ class ContentBlock {
     this.tableBorderCollapse = false,
     this.fixedPage = false,
     this.cssClear,
+    this.flex,
+    this.transform,
+    this.darkColorArgb,
+    this.darkBackgroundArgb,
   }) : type = BlockType.quote,
        assetId = null,
        level = null,
@@ -841,6 +958,10 @@ class ContentBlock {
     this.tableBorderCollapse = false,
     this.fixedPage = false,
     this.cssClear,
+    this.flex,
+    this.transform,
+    this.darkColorArgb,
+    this.darkBackgroundArgb,
   }) : type = BlockType.heading,
        assetId = null,
        imageRole = 'inline',
@@ -884,6 +1005,10 @@ class ContentBlock {
     this.tableBorderCollapse = false,
     this.fixedPage = false,
     this.cssClear,
+    this.flex,
+    this.transform,
+    this.darkColorArgb,
+    this.darkBackgroundArgb,
     this.borderSides,
     this.boxShadows,
     this.marginTopEm,
@@ -944,6 +1069,10 @@ class ContentBlock {
     this.tableBorderCollapse = false,
     this.fixedPage = false,
     this.cssClear,
+    this.flex,
+    this.transform,
+    this.darkColorArgb,
+    this.darkBackgroundArgb,
     this.borderSides,
     this.boxShadows,
     this.marginTopEm,
@@ -1057,6 +1186,10 @@ class ContentBlock {
     this.tableBorderCollapse = false,
     this.fixedPage = false,
     this.cssClear,
+    this.flex,
+    this.transform,
+    this.darkColorArgb,
+    this.darkBackgroundArgb,
   }) : type = BlockType.paragraph,
        assetId = null,
        level = null,
@@ -1126,6 +1259,10 @@ class ContentBlock {
     this.tableBorderCollapse = false,
     this.fixedPage = false,
     this.cssClear,
+    this.flex,
+    this.transform,
+    this.darkColorArgb,
+    this.darkBackgroundArgb,
   }) : type = BlockType.paragraph,
        floatSide = null,
        widthFraction = null,
@@ -1217,6 +1354,10 @@ class ContentBlock {
     this.tableBorderCollapse = false,
     this.fixedPage = false,
     this.cssClear,
+    this.flex,
+    this.transform,
+    this.darkColorArgb,
+    this.darkBackgroundArgb,
   });
 
   final BlockType type;
@@ -1441,6 +1582,17 @@ class ContentBlock {
   /// wrapping beside it. Null = no clearing request.
   final String? cssClear;
 
+  /// Flex container membership (see [FlexData]); null = ordinary flow.
+  final FlexData? flex;
+
+  /// CSS transform subset; null = none.
+  final TransformData? transform;
+
+  /// `@media (prefers-color-scheme: dark)` colour/background overrides.
+  /// Null = same as [colorArgb]/[backgroundArgb] in dark mode.
+  final int? darkColorArgb;
+  final int? darkBackgroundArgb;
+
   /// Block font size relative to the reader's base size for this block
   /// type. Null = 1.0.
   final double? fontScale;
@@ -1579,6 +1731,10 @@ class ContentBlock {
     if (tableBorderCollapse) 'tbc': true,
     if (fixedPage) 'fx': true,
     if (cssClear != null) 'clr': cssClear,
+    if (flex != null) 'fxl': flex!.toJson(),
+    if (transform != null && !transform!.isIdentity) 'trf': transform!.toJson(),
+    if (darkColorArgb != null) 'dfg': darkColorArgb,
+    if (darkBackgroundArgb != null) 'dbg': darkBackgroundArgb,
   };
 
   factory ContentBlock.fromJson(Map<String, dynamic> json) {
@@ -1666,6 +1822,16 @@ class ContentBlock {
       tableBorderCollapse: json['tbc'] == true,
       fixedPage: json['fx'] == true,
       cssClear: json['clr'] as String?,
+      flex: json['fxl'] is Map
+          ? FlexData.fromJson(Map<String, dynamic>.from(json['fxl'] as Map))
+          : null,
+      transform: json['trf'] is Map
+          ? TransformData.fromJson(
+              Map<String, dynamic>.from(json['trf'] as Map),
+            )
+          : null,
+      darkColorArgb: _asInt(json['dfg']),
+      darkBackgroundArgb: _asInt(json['dbg']),
     );
   }
 
@@ -1778,6 +1944,10 @@ class ContentBlock {
       tableBorderCollapse: tableBorderCollapse,
       fixedPage: fixedPage,
       cssClear: cssClear,
+      flex: flex,
+      transform: transform,
+      darkColorArgb: darkColorArgb,
+      darkBackgroundArgb: darkBackgroundArgb,
       fontScale: fontScale,
       firstLineIndentEm: firstLineIndentEm,
       preformatted: preformatted,
@@ -1830,6 +2000,7 @@ class ContentBlock {
     Object? floatSide = _copyUnset,
     Object? widthFraction = _copyUnset,
     Object? cssClear = _copyUnset,
+    Object? flex = _copyUnset,
     List<InlineSpanData>? spans,
     String? text,
   }) {
@@ -1852,6 +2023,7 @@ class ContentBlock {
       floatSide: floatSide,
       widthFraction: widthFraction,
       cssClear: cssClear,
+      flex: flex,
       spans: spans,
       text: text,
     );
@@ -1879,6 +2051,7 @@ class ContentBlock {
     Object? floatSide = _copyUnset,
     Object? widthFraction = _copyUnset,
     Object? cssClear = _copyUnset,
+    Object? flex = _copyUnset,
     List<InlineSpanData>? spans,
     String? text,
   }) {
@@ -1970,6 +2143,10 @@ class ContentBlock {
       cssClear: identical(cssClear, _copyUnset)
           ? this.cssClear
           : cssClear as String?,
+      flex: identical(flex, _copyUnset) ? this.flex : flex as FlexData?,
+      transform: transform,
+      darkColorArgb: darkColorArgb,
+      darkBackgroundArgb: darkBackgroundArgb,
       imageCaption: identical(imageCaption, _copyUnset)
           ? this.imageCaption
           : imageCaption as String?,

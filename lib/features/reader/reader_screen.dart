@@ -11412,6 +11412,10 @@ class _ReaderPageView extends StatelessWidget {
         singleFragment.layout == FragmentLayout.fixedPage &&
         singleFragment.blockIndex >= 0 &&
         singleFragment.blockIndex < blocks.length &&
+        // A declared small width (title-page logo) never bleeds:
+        // cover-cropping it filled the screen with a blurred crop.
+        (blocks[singleFragment.blockIndex].widthFraction == null ||
+            blocks[singleFragment.blockIndex].widthFraction! >= 0.85) &&
         (blocks[singleFragment.blockIndex].imageCaption?.trim() ?? '').isEmpty;
     // CSS artwork covers (rather than being book-content illustrations) live
     // on a background-role block. The importer marks these blocks fixedPage
@@ -11890,30 +11894,46 @@ class _PageContent extends StatelessWidget {
               ),
             );
           }
+          final flexRow = fragment.flexWidth > 0;
+          Widget fragmentView = _FragmentView(
+            key: ValueKey(
+              'frag-${fragment.blockIndex}-${fragment.start}-${fragment.end}-${fragment.tableRowStart}',
+            ),
+            block: block,
+            fragment: fragment,
+            styles: styles,
+            palette: palette,
+            assets: assets,
+            width: flexRow ? width * fragment.flexWidth : width,
+            visualTop: visualTop,
+            visualBottom: visualBottom,
+            onLinkTap: onLinkTap,
+            onImageLongPress: onImageLongPress,
+            onTableLongPress: onTableLongPress,
+            highlights: highlightsForBlock(fragment.blockIndex),
+            pageHeight: pageHeight,
+            suppressBackgroundIds: suppressBackgroundIds,
+          );
+          final transform = block.transform;
+          if (transform != null && !transform.isIdentity) {
+            final em = styles.settings.fontSize;
+            fragmentView = Transform.translate(
+              offset: Offset(
+                transform.translateXEm * em,
+                transform.translateYEm * em,
+              ),
+              child: Transform.rotate(
+                angle: transform.rotateDeg * 3.141592653589793 / 180,
+                child: fragmentView,
+              ),
+            );
+          }
           flowChildren.add(
             Positioned(
-              left: 0,
-              top: flowY,
-              width: width,
-              child: _FragmentView(
-                key: ValueKey(
-                  'frag-${fragment.blockIndex}-${fragment.start}-${fragment.end}-${fragment.tableRowStart}',
-                ),
-                block: block,
-                fragment: fragment,
-                styles: styles,
-                palette: palette,
-                assets: assets,
-                width: width,
-                visualTop: visualTop,
-                visualBottom: visualBottom,
-                onLinkTap: onLinkTap,
-                onImageLongPress: onImageLongPress,
-                onTableLongPress: onTableLongPress,
-                highlights: highlightsForBlock(fragment.blockIndex),
-                pageHeight: pageHeight,
-                suppressBackgroundIds: suppressBackgroundIds,
-              ),
+              left: flexRow ? width * fragment.flexLeft : 0,
+              top: flowY + fragment.flexTopOffset,
+              width: flexRow ? width * fragment.flexWidth : width,
+              child: fragmentView,
             ),
           );
           flowY += fragment.height;

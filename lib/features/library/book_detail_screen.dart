@@ -740,7 +740,9 @@ class _BookDetailScreenState extends State<BookDetailScreen> {
       cover: BookCover(
         title: book.title,
         author: book.author,
-        seed: book.id,
+        // 扩展书与扩展详情同一封面种子（item.id），两入口
+        // 生成封面颜色一致；本地书仍用 book.id。
+        seed: isExtension ? (extItem?.id ?? book.id) : book.id,
         imageBytes: controller.coverFor(item),
         borderRadius: BorderRadius.circular(10),
       ),
@@ -757,7 +759,6 @@ class _BookDetailScreenState extends State<BookDetailScreen> {
       readLabel: item.isUnread ? '开始阅读' : '继续阅读',
       onRead: () => _readItem(item),
       moreKey: const ValueKey('detail-more-button'),
-      moreTooltip: '书籍功能',
       onMore: () => _showActions(item),
       children: [
         if (isExtension) ...[
@@ -799,41 +800,9 @@ class _BookDetailScreenState extends State<BookDetailScreen> {
           const SizedBox(height: 20),
           bookmarkEditRow,
         ],
-        MoliBookDetailSection(
-          title: '阅读进度',
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              ClipRRect(
-                borderRadius: BorderRadius.circular(4),
-                child: LinearProgressIndicator(
-                  value: item.isUnread ? 0 : item.fraction,
-                  minHeight: 4,
-                  backgroundColor: scheme.outlineVariant.withValues(
-                    alpha: 0.55,
-                  ),
-                  valueColor: AlwaysStoppedAnimation(scheme.primary),
-                ),
-              ),
-              const SizedBox(height: 10),
-              Text(
-                [
-                  '进度 ${item.isUnread ? '未读' : '$percent%'}',
-                  '章节 ${stats != null ? '${stats.chapterCount} 章' : '…'}',
-                  '划线 ${stats != null ? '${stats.highlightCount} 条' : '…'}',
-                  '笔记 ${stats != null ? '${stats.noteCount} 条' : '…'}',
-                  '书签 ${stats != null ? '${stats.bookmarkCount} 个' : '…'}',
-                ].join(' · '),
-                style: const TextStyle(height: 1.6),
-              ),
-            ],
-          ),
-        ),
+        MoliDetailProgressSection(item: item, stats: stats),
         if (isExtension) ...[const SizedBox(height: 20), bookmarkEditRow],
-        MoliBookDetailSection(
-          title: '书籍档案',
-          child: _DetailColophon(book: book),
-        ),
+        MoliDetailArchiveSection(book: book),
       ],
     );
   }
@@ -863,7 +832,7 @@ class MoliBookDetailScaffold extends StatelessWidget {
     required this.onRead,
     required this.moreKey,
     required this.onMore,
-    this.moreTooltip = '更多功能',
+    this.moreTooltip = '书籍功能',
   });
 
   /// 封面（骨架统一裁成 96×132、圆角 10）。
@@ -903,7 +872,7 @@ class MoliBookDetailScaffold extends StatelessWidget {
       trailing: [
         MoliFloatingButton(
           key: moreKey,
-          icon: Icons.more_horiz_rounded,
+          icon: Icons.more_vert_rounded,
           tooltip: moreTooltip,
           onPressed: busy ? null : onMore,
         ),
@@ -1163,6 +1132,68 @@ class MoliBookDetailSection extends StatelessWidget {
         const SizedBox(height: 8),
         child,
       ],
+    );
+  }
+}
+
+/// 阅读进度分区（书架详情与扩展详情共用同一组件：任何入口
+/// 打开同一本书，进度条与计数行完全一致）。
+class MoliDetailProgressSection extends StatelessWidget {
+  const MoliDetailProgressSection({
+    super.key,
+    required this.item,
+    required this.stats,
+  });
+
+  final BookShelfItem item;
+  final BookDetailStats? stats;
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    final percent = (item.fraction * 100).round();
+    return MoliBookDetailSection(
+      title: '阅读进度',
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          ClipRRect(
+            borderRadius: BorderRadius.circular(4),
+            child: LinearProgressIndicator(
+              value: item.isUnread ? 0 : item.fraction,
+              minHeight: 4,
+              backgroundColor: scheme.outlineVariant.withValues(alpha: 0.55),
+              valueColor: AlwaysStoppedAnimation(scheme.primary),
+            ),
+          ),
+          const SizedBox(height: 10),
+          Text(
+            [
+              '进度 ${item.isUnread ? '未读' : '$percent%'}',
+              '章节 ${stats != null ? '${stats!.chapterCount} 章' : '…'}',
+              '划线 ${stats != null ? '${stats!.highlightCount} 条' : '…'}',
+              '笔记 ${stats != null ? '${stats!.noteCount} 条' : '…'}',
+              '书签 ${stats != null ? '${stats!.bookmarkCount} 个' : '…'}',
+            ].join(' · '),
+            style: const TextStyle(height: 1.6),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+/// 书籍档案分区（两详情共用）。
+class MoliDetailArchiveSection extends StatelessWidget {
+  const MoliDetailArchiveSection({super.key, required this.book});
+
+  final Book book;
+
+  @override
+  Widget build(BuildContext context) {
+    return MoliBookDetailSection(
+      title: '书籍档案',
+      child: _DetailColophon(book: book),
     );
   }
 }

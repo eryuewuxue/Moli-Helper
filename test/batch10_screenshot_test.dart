@@ -11,6 +11,7 @@ import 'package:moli_reader/data/database.dart';
 import 'package:moli_reader/data/library_repository.dart';
 import 'package:moli_reader/features/extensions/extension_models.dart';
 import 'package:moli_reader/features/extensions/extension_screens.dart';
+import 'package:moli_reader/features/extensions/extension_terminal_page.dart';
 import 'package:moli_reader/features/extensions/extension_store.dart';
 import 'package:moli_reader/features/library/library_controller.dart';
 import 'package:moli_reader/import/import_service.dart';
@@ -80,7 +81,7 @@ void main() {
     ),
   );
 
-  testWidgets('batch10 截图：扩展首页三点多功能抽屉/清除 Cookie', (tester) async {
+  testWidgets('batch11 截图：扩展首页恢复 + 终端页三点清除 Cookie', (tester) async {
     tester.view.physicalSize = const Size(412, 915);
     tester.view.devicePixelRatio = 1;
     addTearDown(tester.view.reset);
@@ -92,20 +93,33 @@ void main() {
         '{"__cookies":{"demo.example.com":"sid=1"}}',
       );
     });
+    // 扩展首页恢复之前：无三点钮，只有搜索钮。
     await tester.pumpWidget(wrap(ExtensionHomePage(extension: ext)));
     await tester.pump(const Duration(milliseconds: 600));
-    expect(find.byKey(const ValueKey('extension-home-more')), findsOneWidget);
+    expect(find.byKey(const ValueKey('extension-home-more')), findsNothing);
     expect(find.byKey(const ValueKey('extension-home-search')), findsOneWidget);
-    await _shoot(tester, 'batch10-extension-home-more.png');
+    await _shoot(tester, 'batch11-extension-home-restored.png');
 
-    await tester.tap(find.byKey(const ValueKey('extension-home-more')));
+    // 终端页右上竖三点抽屉含清除 Cookie。
+    await tester.pumpWidget(
+      wrap(ExtensionTerminalPage(extension: ext, store: store)),
+    );
+    await tester.pump(const Duration(milliseconds: 300));
+    expect(
+      find.byKey(const ValueKey('extension-terminal-more')),
+      findsOneWidget,
+    );
+    expect(find.byIcon(Icons.more_vert_rounded), findsOneWidget);
+    await _shoot(tester, 'batch11-terminal-more.png');
+
+    await tester.tap(find.byKey(const ValueKey('extension-terminal-more')));
     await tester.pumpAndSettle(const Duration(milliseconds: 50));
     expect(find.text('清除 Cookie'), findsOneWidget);
-    await _shoot(tester, 'batch10-extension-home-drawer.png');
+    await _shoot(tester, 'batch11-terminal-drawer.png');
 
     await tester.tap(find.text('清除 Cookie'));
     await tester.pumpAndSettle(const Duration(milliseconds: 50));
     expect(find.textContaining('已清除「演示书城」的 Cookie'), findsOneWidget);
-    await _shoot(tester, 'batch10-clear-cookie-toast.png');
+    await _shoot(tester, 'batch11-clear-cookie-toast.png');
   });
 }

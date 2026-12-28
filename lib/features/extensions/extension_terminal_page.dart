@@ -5,6 +5,7 @@ import '../../core/app_theme.dart';
 import '../../widgets/floating_button.dart';
 import '../../widgets/moli_floating_page.dart';
 import '../../widgets/moli_page_route.dart';
+import '../../widgets/moli_sheet.dart';
 import '../../widgets/moli_snackbar.dart';
 import 'extension_models.dart';
 import 'extension_store.dart';
@@ -26,6 +27,36 @@ class ExtensionTerminalPage extends StatefulWidget {
 
 class _ExtensionTerminalPageState extends State<ExtensionTerminalPage> {
   late InstalledExtension _extension = widget.extension;
+
+  /// 右上三点多功能抽屉（单这个源）：清除 Cookie。
+  Future<void> _showMore() async {
+    final action = await showMoliSheet<String>(
+      context: context,
+      builder: (ctx) => MoliMenuSheet(
+        title: _extension.config.name,
+        items: [
+          MoliMenuItem(
+            icon: Icons.cookie_outlined,
+            label: '清除 Cookie',
+            onTap: () => Navigator.pop(ctx, 'clearCookies'),
+          ),
+        ],
+      ),
+    );
+    if (!mounted || action != 'clearCookies') return;
+    try {
+      final count = await widget.store.clearCookies(_extension.config.id);
+      if (!mounted) return;
+      showMoliSnackBar(
+        context,
+        count > 0
+            ? '已清除「${_extension.config.name}」的 Cookie（$count 个站点）'
+            : '「${_extension.config.name}」没有可清除的 Cookie',
+      );
+    } catch (e) {
+      if (mounted) showMoliSnackBar(context, '清除 Cookie 失败：$e');
+    }
+  }
 
   Future<void> _openDebug() async {
     await Navigator.of(context).push(
@@ -84,6 +115,14 @@ class _ExtensionTerminalPageState extends State<ExtensionTerminalPage> {
 
     return MoliFloatingScaffold(
       title: '${config.name} 终端',
+      trailing: [
+        MoliFloatingButton(
+          key: const ValueKey('extension-terminal-more'),
+          icon: Icons.more_vert_rounded,
+          tooltip: '多功能',
+          onPressed: _showMore,
+        ),
+      ],
       body: ListView(
         padding: EdgeInsets.fromLTRB(
           18,

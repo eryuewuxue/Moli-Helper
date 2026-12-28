@@ -87,6 +87,9 @@ class PageFragment {
     this.tableFontShrink = 0,
     this.tableFitScale = 1.0,
     this.tableCanvasWidth = 0,
+    this.flexLeft = 0,
+    this.flexWidth = 0,
+    this.flexTopOffset = 0,
   });
 
   final int blockIndex;
@@ -185,6 +188,12 @@ class PageFragment {
   /// [tableFitScale]. 0 on old snapshots / non-whole fragments.
   final double tableCanvasWidth;
 
+  /// Flex-row geometry: left/width as fractions of the content width
+  /// (flexWidth 0 = not a row item), top offset within the row (dp).
+  final double flexLeft;
+  final double flexWidth;
+  final double flexTopOffset;
+
   bool get isSlice => sliceContentHeight > height + 0.5;
   bool get isOverlay => layout == FragmentLayout.overlay;
   bool get isSpecialLayout => layout != FragmentLayout.normal;
@@ -232,6 +241,9 @@ class PageFragment {
       tableFontShrink: tableFontShrink,
       tableFitScale: tableFitScale,
       tableCanvasWidth: tableCanvasWidth,
+      flexLeft: flexLeft,
+      flexWidth: flexWidth,
+      flexTopOffset: flexTopOffset,
     );
   }
 
@@ -850,7 +862,9 @@ class ReaderStyles {
     ContentBlock block,
     ReadingPalette palette,
   ) {
-    final bg = block.backgroundArgb;
+    final bg = palette.isDark
+        ? (block.darkBackgroundArgb ?? block.backgroundArgb)
+        : block.backgroundArgb;
     final page = argbOfColor(palette.background);
     final surface = argbOfColor(palette.surface);
     if (bg == null) {
@@ -987,21 +1001,37 @@ class ReaderStyles {
 
   bool hasBox(ContentBlock block) =>
       block.backgroundArgb != null ||
+      block.darkBackgroundArgb != null ||
       hasVisibleBorder(block) ||
       block.backgroundAssetId != null ||
       (block.boxShadows?.isNotEmpty ?? false) ||
       block.preformatted;
 
-  /// CSS-like outer shadows resolved to painter units. A shadow offends no
-  /// reading contrast on its own (it sits outside the box), so its colour is
-  /// kept and only its geometry follows the reader's font size.
+  /// Publisher shadows are authored for a light page (the reference
+  /// chat nicknames carry `text-shadow: 0 2px 2px #fff`). On a dark
+  /// palette the foreground is recoloured light but a near-white
+  /// shadow stayed verbatim, painting a ghost copy of every glyph.
+  /// Blend bright shadows toward the page on dark palettes (and
+  /// near-black shadows toward the page on light ones) so the halo
+  /// keeps its softening role without becoming a second copy.
+  int adaptedShadowArgb(int argb) {
+    if (palette.isDark && argbLuminance(argb) > 0.5) {
+      return blendArgbToward(argb, pageBackgroundArgb, 0.88);
+    }
+    if (!palette.isDark && argbLuminance(argb) < 0.004) {
+      return blendArgbToward(argb, pageBackgroundArgb, 0.55);
+    }
+    return argb;
+  }
+
+  /// CSS-like outer shadows resolved to painter units.
   List<BoxShadow>? boxShadowsFor(ContentBlock block) {
     final shadows = block.boxShadows;
     if (shadows == null || shadows.isEmpty) return null;
     return [
       for (final s in shadows)
         BoxShadow(
-          color: Color(s.colorArgb),
+          color: Color(adaptedShadowArgb(s.colorArgb)),
           offset: Offset(s.dxEm * _em, s.dyEm * _em),
           blurRadius: s.blurEm * _em,
           spreadRadius: s.spreadEm * _em,
@@ -1459,14 +1489,17 @@ class ReaderStyles {
     final background = effectiveBackgroundArgb(block);
     final isHeading = block.type == BlockType.heading;
     int foreground;
-    if (block.colorArgb != null && isDecorativeWatermarkBlock(block)) {
+    final blockColor = palette.isDark
+        ? (block.darkColorArgb ?? block.colorArgb)
+        : block.colorArgb;
+    if (blockColor != null && isDecorativeWatermarkBlock(block)) {
       // 1.0.22: faint watermark glyphs stay faint — contrast
       // adaptation turned them into solid display text over the
       // title. Decoration is exempt from readability boosting.
-      foreground = block.colorArgb!;
-    } else if (block.colorArgb != null) {
+      foreground = blockColor;
+    } else if (blockColor != null) {
       foreground = adaptArgbForBackground(
-        block.colorArgb!,
+        blockColor,
         background,
         minContrast: isHeading ? 3.0 : 4.5,
       );
@@ -1543,6 +1576,14 @@ class ReaderStyles {
         return TextAlign.start;
       case null:
         break;
+    }
+    // Flex column align-items centres/ends items without their own
+    // text-align (title pages).
+    final flex = block.flex;
+    if (flex != null && flex.direction == 'column') {
+      if (flex.align == 'center') return TextAlign.center;
+      if (flex.align == 'flex-end') return TextAlign.end;
+      if (flex.align == 'flex-start') return TextAlign.start;
     }
     if (block.type == BlockType.divider) return TextAlign.center;
     if (block.preformatted || block.isListItem || block.isTable) {
@@ -1780,17 +1821,23 @@ class ReaderStyles {
     final baseSize = base.fontSize ?? _em;
     var scale = (data.fontScale ?? 1.0).clamp(0.5, 2.0);
     if (data.baselineShift != 0 && data.fontScale == null) scale *= 0.72;
-    final highlight = data.backgroundArgb == null
+    final dataBackground = palette.isDark
+        ? (data.darkBackgroundArgb ?? data.backgroundArgb)
+        : data.backgroundArgb;
+    final dataColor = palette.isDark
+        ? (data.darkColorArgb ?? data.colorArgb)
+        : data.colorArgb;
+    final highlight = dataBackground == null
         ? null
-        : _highlightArgb(data.backgroundArgb!);
+        : _highlightArgb(dataBackground);
     final behind = highlight ?? effectiveBackground;
     final isLink = data.linkHref != null;
     int foreground;
-    if (data.colorArgb != null && keepFaintColor) {
-      foreground = data.colorArgb!;
-    } else if (data.colorArgb != null) {
+    if (dataColor != null && keepFaintColor) {
+      foreground = dataColor;
+    } else if (dataColor != null) {
       foreground = adaptArgbForBackground(
-        data.colorArgb!,
+        dataColor,
         behind,
         minContrast: isHeading ? 3.0 : 4.5,
       );
@@ -1841,7 +1888,7 @@ class ReaderStyles {
         : [
             for (final shadow in data.textShadows!)
               Shadow(
-                color: Color(shadow.colorArgb),
+                color: Color(adaptedShadowArgb(shadow.colorArgb)),
                 offset: Offset(shadow.dxEm * spanSize, shadow.dyEm * spanSize),
                 blurRadius: shadow.blurEm * spanSize,
               ),
@@ -3751,39 +3798,76 @@ Iterable<({List<ReaderPage> pages, bool isFinal})?> _paginateBlocksSteps({
     }
   }
 
-  double measureKeepGroup(int start, int end) {
+  double measureBlockHeight(int i, double width) {
+    final b = blocks[i];
+    if (ReaderStyles.isOverlayPositionBlock(b)) return 0;
+    if (b.type == BlockType.image) {
+      if (b.assetId == null && b.svgText == null) return 0;
+      return styles.imageHeightFor(b, width, safeHeight) +
+          styles.captionHeightFor(b, width);
+    }
+    if (b.isTable) {
+      return styles
+          .tableLayoutForPage(b, styles.contentWidthFor(b, width), safeHeight)
+          .paintedHeight;
+    }
+    if (b.text.trim().isEmpty) return 0;
+    final h = _measureSpan(
+      styles.buildSpan(b, 0, b.text.length),
+      styles.contentWidthFor(b, width),
+      align: styles.alignFor(b),
+      direction: styles.directionFor(b),
+    );
+    var total = styles.isGridFlowText(b) ? styles.gridCeil(h) : h;
+    if (styles.hasBox(b)) total += styles.boxGeometry(b).padding.vertical;
+    return total;
+  }
+
+  double measureKeepGroup(int start, int end, [double? width]) {
     var total = 0.0;
     for (var i = start; i < end; i++) {
-      final b = blocks[i];
-      if (ReaderStyles.isOverlayPositionBlock(b)) continue;
-      if (i > start) total += styles.gapBetween(blocks[i - 1], b);
-      if (b.type == BlockType.image) {
-        if (b.assetId == null && b.svgText == null) continue;
-        total +=
-            styles.imageHeightFor(b, safeWidth, safeHeight) +
-            styles.captionHeightFor(b, safeWidth);
-      } else if (b.isTable) {
-        total += styles
-            .tableLayoutForPage(
-              b,
-              styles.contentWidthFor(b, safeWidth),
-              safeHeight,
-            )
-            .paintedHeight;
-      } else if (b.text.trim().isNotEmpty) {
-        final h = _measureSpan(
-          styles.buildSpan(b, 0, b.text.length),
-          styles.contentWidthFor(b, safeWidth),
-          align: styles.alignFor(b),
-          direction: styles.directionFor(b),
-        );
-        total += styles.isGridFlowText(b) ? styles.gridCeil(h) : h;
-        if (styles.hasBox(b)) {
-          total += styles.boxGeometry(b).padding.vertical;
-        }
-      }
+      if (ReaderStyles.isOverlayPositionBlock(blocks[i])) continue;
+      if (i > start) total += styles.gapBetween(blocks[i - 1], blocks[i]);
+      total += measureBlockHeight(i, width ?? safeWidth);
     }
     return total;
+  }
+
+  // Flex groups: consecutive blocks sharing a flex group id, split
+  // into items by itemIndex. Column groups distribute extra height
+  // as spacers; row groups are laid out as one unit.
+  final flexGroupEnd = <int, int>{};
+  {
+    var i = 0;
+    while (i < blocks.length) {
+      final flex = blocks[i].flex;
+      if (flex == null) {
+        i++;
+        continue;
+      }
+      var j = i + 1;
+      while (j < blocks.length && blocks[j].flex?.groupId == flex.groupId) {
+        j++;
+      }
+      if (j - i > 1) flexGroupEnd[i] = j;
+      i = j;
+    }
+  }
+  final flexSpacerBefore = <int, double>{};
+
+  List<(int, int)> flexItems(int start, int end) {
+    final items = <(int, int)>[];
+    var i = start;
+    while (i < end) {
+      final itemIndex = blocks[i].flex!.itemIndex;
+      var j = i + 1;
+      while (j < end && blocks[j].flex!.itemIndex == itemIndex) {
+        j++;
+      }
+      items.add((i, j));
+      i = j;
+    }
+    return items;
   }
 
   var partialYielded = 0;
@@ -3830,6 +3914,183 @@ Iterable<({List<ReaderPage> pages, bool isFinal})?> _paginateBlocksSteps({
         flush();
       }
     }
+    // --- Flex groups -------------------------------------------------------
+    final flexEnd = flexGroupEnd[blockIndex];
+    if (flexEnd != null) {
+      final spec = block.flex!;
+      final items = flexItems(blockIndex, flexEnd);
+      final gapPx = spec.gapEm * styles.settings.fontSize;
+      if (spec.direction == 'column') {
+        // Distribute the container's extra height (declared height,
+        // or the rest of the page for a page-filling title layout)
+        // between items per justify-content, as spacer fragments.
+        final contentHeight = measureKeepGroup(blockIndex, flexEnd);
+        final declared = spec.heightFraction != null
+            ? spec.heightFraction! * safeHeight
+            : spec.heightEm != null
+            ? spec.heightEm! * styles.settings.fontSize
+            : null;
+        final container =
+            declared ??
+            (spec.justify != 'flex-start' && flowEmpty()
+                ? safeHeight
+                : contentHeight);
+        if (declared != null &&
+            declared <= safeHeight + 0.5 &&
+            !flowEmpty() &&
+            used + declared > safeHeight + 0.5) {
+          flush();
+        }
+        final extra = container - contentHeight - gapPx * (items.length - 1);
+        var leading = 0.0;
+        var between = gapPx;
+        if (extra > 0 && items.length > 1) {
+          switch (spec.justify) {
+            case 'center':
+              leading = extra / 2;
+            case 'flex-end':
+              leading = extra;
+            case 'space-between':
+              between += extra / (items.length - 1);
+            case 'space-around':
+              leading = extra / items.length / 2;
+              between += extra / items.length;
+            case 'space-evenly':
+              leading = extra / (items.length + 1);
+              between += extra / (items.length + 1);
+          }
+        } else if (extra > 0 && items.length == 1) {
+          if (spec.justify == 'center') leading = extra / 2;
+          if (spec.justify == 'flex-end') leading = extra;
+        }
+        if (leading > 0) flexSpacerBefore[blockIndex] = leading;
+        for (var k = 1; k < items.length; k++) {
+          if (between > 0) flexSpacerBefore[items[k].$1] = between;
+        }
+      } else {
+        // Row: items side by side as one unit. Widths from
+        // flex-basis/width, else flex-grow shares, else equal shares;
+        // leftover distributed per justify-content.
+        final gapTotal = gapPx * (items.length - 1);
+        final widths = List<double>.filled(items.length, 0);
+        var fixed = 0.0;
+        var growTotal = 0.0;
+        for (var k = 0; k < items.length; k++) {
+          final f = blocks[items[k].$1].flex!;
+          final basis = f.basisFraction ?? blocks[items[k].$1].widthFraction;
+          if (basis != null && basis > 0) {
+            widths[k] = basis.clamp(0.05, 1.0) * safeWidth;
+            fixed += widths[k];
+          } else {
+            growTotal += f.grow > 0 ? f.grow : 1;
+          }
+        }
+        final free = math.max(0.0, safeWidth - gapTotal - fixed);
+        for (var k = 0; k < items.length; k++) {
+          if (widths[k] == 0) {
+            final f = blocks[items[k].$1].flex!;
+            final share = growTotal > 0
+                ? (f.grow > 0 ? f.grow : 1) / growTotal
+                : 1 / items.length;
+            widths[k] = free * share;
+          }
+        }
+        final usedWidth = widths.fold(0.0, (a, b) => a + b) + gapTotal;
+        final leftover = math.max(0.0, safeWidth - usedWidth);
+        var left = 0.0;
+        var between = gapPx;
+        if (leftover > 0 && items.length > 1) {
+          switch (spec.justify) {
+            case 'center':
+              left = leftover / 2;
+            case 'flex-end':
+              left = leftover;
+            case 'space-between':
+              between += leftover / (items.length - 1);
+            case 'space-around':
+              left = leftover / items.length / 2;
+              between += leftover / items.length;
+            case 'space-evenly':
+              left = leftover / (items.length + 1);
+              between += leftover / (items.length + 1);
+          }
+        } else if (leftover > 0) {
+          if (spec.justify == 'center') left = leftover / 2;
+          if (spec.justify == 'flex-end') left = leftover;
+        }
+        final itemHeights = [
+          for (var k = 0; k < items.length; k++)
+            measureKeepGroup(items[k].$1, items[k].$2, widths[k]),
+        ];
+        final rowHeight = itemHeights.fold(0.0, math.max);
+        final leadGap = flowEmpty()
+            ? 0.0
+            : styles.gapBetween(blocks[blockIndex - 1], block);
+        if (!flowEmpty() && used + leadGap + rowHeight > safeHeight + 0.5) {
+          flush();
+        }
+        final gap = flowEmpty() ? 0.0 : leadGap;
+        var cursor = left;
+        final emitted = <PageFragment>[];
+        for (var k = 0; k < items.length; k++) {
+          final align = blocks[items[k].$1].flex!.align;
+          final topOffset = switch (align) {
+            'center' => (rowHeight - itemHeights[k]) / 2,
+            'flex-end' => rowHeight - itemHeights[k],
+            _ => 0.0,
+          };
+          var itemY = 0.0;
+          for (var i = items[k].$1; i < items[k].$2; i++) {
+            final h = measureBlockHeight(i, widths[k]);
+            emitted.add(
+              PageFragment(
+                type: blocks[i].type,
+                blockIndex: i,
+                start: 0,
+                end: blocks[i].text.length,
+                height: h,
+                leadingGap: emitted.isEmpty ? gap : 0,
+                trailingGap: -h,
+                flexLeft: cursor / safeWidth,
+                flexWidth: widths[k] / safeWidth,
+                flexTopOffset: topOffset + itemY,
+              ),
+            );
+            itemY += h;
+            if (i + 1 < items[k].$2) {
+              itemY += styles.gapBetween(blocks[i], blocks[i + 1]);
+            }
+          }
+          cursor += widths[k] + between;
+        }
+        if (emitted.isNotEmpty) {
+          final last = emitted.last;
+          emitted[emitted.length - 1] = last.copyWith(
+            trailingGap: rowHeight - last.height,
+          );
+          fragments.addAll(emitted);
+          used += gap + rowHeight;
+        }
+        blockIndex = flexEnd - 1;
+        continue;
+      }
+    }
+    final flexSpacer = flexSpacerBefore[blockIndex];
+    if (flexSpacer != null && flexSpacer > 0) {
+      fragments.add(
+        PageFragment(
+          type: block.type,
+          blockIndex: blockIndex,
+          start: 0,
+          end: 0,
+          height: flexSpacer,
+          leadingGap: 0,
+          trailingGap: 0,
+          layout: FragmentLayout.spacer,
+        ),
+      );
+      used += flexSpacer;
+    }
 
     // --- EPUB layout blocks (1.0.21) ---------------------------------------
     // Priority when several hints stack on one block: fixedPage image
@@ -3848,8 +4109,13 @@ Iterable<({List<ReaderPage> pages, bool isFinal})?> _paginateBlocksSteps({
         block.positionMode == 'absolute' || block.positionMode == 'fixed';
 
     // Fixed-layout page image: contain-scaled, alone on its page.
+    // A publisher-declared small width (title-page logo at 50%)
+    // means the image was never meant to own the page, whatever
+    // fixedPage stamp the importer gave the chapter; it flows at
+    // its declared fraction instead of being cover-cropped huge.
     if (block.type == BlockType.image &&
         block.fixedPage &&
+        (block.widthFraction == null || block.widthFraction! >= 0.85) &&
         chapterTextChars <= 80) {
       if (block.assetId == null && block.svgText == null) continue;
       if (!flowEmpty()) flush();

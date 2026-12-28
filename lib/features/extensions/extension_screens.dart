@@ -7,7 +7,8 @@ import 'package:provider/provider.dart';
 
 import '../../core/app_theme.dart';
 import '../../core/reader_settings.dart';
-import '../../data/library_repository.dart' show Book;
+import '../../data/library_repository.dart'
+    show Book, BookDetailStats, BookShelfItem, ReadingProgress;
 import '../library/book_detail_screen.dart';
 import '../library/library_controller.dart';
 import '../library/shelf_search_screen.dart';
@@ -76,26 +77,6 @@ ExtensionStore _storeOf(BuildContext context) {
     return _fallbackStore ??= ExtensionStore(
       context.read<LibraryController>().repository,
     );
-  }
-}
-
-/// 清除单个扩展的 Cookie 并 toast 反馈（扩展首页多功能
-/// 抽屉与详情多功能抽屉共用）。只清该扩展，不影响其他源。
-Future<void> clearExtensionCookies(
-  BuildContext context,
-  InstalledExtension ext,
-) async {
-  try {
-    final count = await _storeOf(context).clearCookies(ext.config.id);
-    if (!context.mounted) return;
-    showMoliSnackBar(
-      context,
-      count > 0
-          ? '已清除「${ext.config.name}」的 Cookie（$count 个站点）'
-          : '「${ext.config.name}」没有可清除的 Cookie',
-    );
-  } catch (e) {
-    if (context.mounted) showMoliSnackBar(context, '清除 Cookie 失败：$e');
   }
 }
 
@@ -1376,27 +1357,6 @@ class _ExtensionHomePageState extends State<ExtensionHomePage> {
     MoliPageRoute<void>(builder: (_) => ExtensionSearchPage(extension: ext)),
   );
 
-  /// 右上三点多功能抽屉（单这个源）：先放清除 Cookie。
-  Future<void> _showMore() async {
-    final action = await showMoliSheet<String>(
-      context: context,
-      builder: (ctx) => MoliMenuSheet(
-        title: ext.config.name,
-        items: [
-          MoliMenuItem(
-            icon: Icons.cookie_outlined,
-            label: '清除 Cookie',
-            onTap: () => Navigator.pop(ctx, 'clearCookies'),
-          ),
-        ],
-      ),
-    );
-    if (!mounted || action == null) return;
-    if (action == 'clearCookies') {
-      await clearExtensionCookies(context, ext);
-    }
-  }
-
   Future<void> _openLogin() async {
     final submitted = await showMoliSheet<bool>(
       context: context,
@@ -1488,12 +1448,9 @@ class _ExtensionHomePageState extends State<ExtensionHomePage> {
                       child: Stack(
                         alignment: Alignment.center,
                         children: [
-                          // 标题药丸居中按内容收缩（两侧对称留三点+
-                          // 搜索两钮宽度，药丸保持真居中不重叠）。
+                          // 标题药丸居中按内容收缩（两侧留返回钮宽度防重叠）。
                           Padding(
-                            padding: const EdgeInsets.symmetric(
-                              horizontal: 104,
-                            ),
+                            padding: const EdgeInsets.symmetric(horizontal: 56),
                             child: Align(
                               alignment: Alignment.center,
                               widthFactor: 1,
@@ -1536,25 +1493,11 @@ class _ExtensionHomePageState extends State<ExtensionHomePage> {
                             top: 0,
                             bottom: 0,
                             child: Center(
-                              child: Row(
-                                mainAxisSize: MainAxisSize.min,
-                                children: [
-                                  MoliFloatingButton(
-                                    key: const ValueKey('extension-home-more'),
-                                    icon: Icons.more_vert_rounded,
-                                    tooltip: '多功能',
-                                    onPressed: _showMore,
-                                  ),
-                                  const SizedBox(width: 8),
-                                  MoliFloatingButton(
-                                    key: const ValueKey(
-                                      'extension-home-search',
-                                    ),
-                                    icon: Icons.search_rounded,
-                                    tooltip: '搜索',
-                                    onPressed: _openSearch,
-                                  ),
-                                ],
+                              child: MoliFloatingButton(
+                                key: const ValueKey('extension-home-search'),
+                                icon: Icons.search_rounded,
+                                tooltip: '搜索',
+                                onPressed: _openSearch,
                               ),
                             ),
                           ),
@@ -2166,6 +2109,12 @@ class _ExtensionDetailPageState extends State<ExtensionDetailPage> {
   bool _hasProgress = false;
   bool _busy = false;
 
+  /// 本地书籍记录（预览/已入架）与统计：与书架详情同源，
+  /// 阅读进度/书籍档案分区两入口显示一致。无记录时为空。
+  Book? _shelfBook;
+  BookDetailStats? _stats;
+  ReadingProgress? _progress;
+
   ExtensionStore get _store => _storeOf(context);
   InstalledExtension get ext => widget.extension;
 
@@ -2197,18 +2146,29 @@ class _ExtensionDetailPageState extends State<ExtensionDetailPage> {
     }
     // 成员/进度本地查询与目录网络请求并行，少一轮串行等待与
     // 一次整页重建。
+    final shelfId = ExtensionStore.shelfBookId(ext.config.id, _item.id);
     final onShelfFuture = _store.isOnShelf(ext.config.id, _item.id);
-    final progressFuture = _store.repository.getProgress(
-      ExtensionStore.shelfBookId(ext.config.id, _item.id),
-    );
+    final progressFuture = _store.repository.getProgress(shelfId);
+    final bookFuture = _store.repository.getBook(shelfId);
+    final statsFuture = _store.repository.bookDetailStats(shelfId);
     await _loadChapters();
     final onShelf = await onShelfFuture;
     final progress = await progressFuture;
+    final shelfBook = await bookFuture;
+    BookDetailStats? stats;
+    try {
+      stats = await statsFuture;
+    } catch (_) {
+      stats = null;
+    }
     // 防竞态：加载期间用户已加入书架时，旧查询结果不得覆盖。
     if (mounted) {
       setState(() {
         _onShelf = _onShelf || onShelf;
         _hasProgress = progress != null;
+        _shelfBook = shelfBook;
+        _stats = stats;
+        _progress = progress;
       });
     }
   }
@@ -2265,7 +2225,20 @@ class _ExtensionDetailPageState extends State<ExtensionDetailPage> {
     setState(() => _busy = true);
     try {
       final bookId = await _store.addToShelf(ext, _item, _chapters);
-      if (mounted) setState(() => _onShelf = true);
+      final shelfBook = await _store.repository.getBook(bookId);
+      BookDetailStats? stats;
+      try {
+        stats = await _store.repository.bookDetailStats(bookId);
+      } catch (_) {
+        stats = null;
+      }
+      if (mounted) {
+        setState(() {
+          _onShelf = true;
+          _shelfBook = shelfBook;
+          _stats = stats;
+        });
+      }
       return bookId;
     } catch (e) {
       if (mounted) showMoliSnackBar(context, '加入书架失败：$e');
@@ -2314,6 +2287,9 @@ class _ExtensionDetailPageState extends State<ExtensionDetailPage> {
         setState(() {
           _onShelf = false;
           _hasProgress = false;
+          _shelfBook = null;
+          _stats = null;
+          _progress = null;
         });
         showMoliSnackBar(context, '已移除书架');
       }
@@ -2330,7 +2306,7 @@ class _ExtensionDetailPageState extends State<ExtensionDetailPage> {
   /// （ContentsSheet：目录|书签|划线|笔记，与阅读器/书架详情
   /// 同一组件）。未入架时先按现有入架逻辑加入书架再开目录，
   /// 选章直接进阅读器对应章。
-  Future<void> _openToc() async {
+  Future<void> _openToc({int initialTab = 0}) async {
     if (_busy || _openingToc) return;
     if (_loadingChapters) {
       showMoliSnackBar(context, '目录加载中…');
@@ -2368,6 +2344,7 @@ class _ExtensionDetailPageState extends State<ExtensionDetailPage> {
       await showMoliSheet<void>(
         context: context,
         builder: (_) => ContentsSheet(
+          initialTab: initialTab,
           tocDescending: readerSettings.tocDescending,
           onTocOrderChanged: (descending) {
             () async {
@@ -2440,9 +2417,9 @@ class _ExtensionDetailPageState extends State<ExtensionDetailPage> {
     }
   }
 
-  /// 右上多功能抽屉（与书架详情菜单合并）：开始/继续阅读、
-  /// 刷新详情与目录、复制链接、编辑书籍（已入架）、置顶/取消
-  /// 置顶（已入架）、加入/移除书架、清除 Cookie（单这个源）。
+  /// 右上多功能抽屉：与书架详情共用 [showUnifiedBookMoreMenu]
+  /// （同一抽屉、同一项序，任何入口打开一致；不含清除
+  /// Cookie——该项在终端页右上角）。未入架时隐藏编辑/置顶。
   Future<void> _showMore() async {
     final link = _item.extra['url'] ?? _item.id;
     final controller = context.read<LibraryController>();
@@ -2450,53 +2427,15 @@ class _ExtensionDetailPageState extends State<ExtensionDetailPage> {
     final shelfItem = controller.allItems
         .where((e) => e.book.id == shelfId)
         .firstOrNull;
-    final pinned = controller.isPinned(shelfId);
-    final action = await showMoliSheet<String>(
-      context: context,
-      builder: (ctx) => MoliMenuSheet(
-        title: _item.title,
-        items: [
-          MoliMenuItem(
-            icon: Icons.chrome_reader_mode_outlined,
-            label: (shelfItem == null || shelfItem.isUnread) ? '开始阅读' : '继续阅读',
-            onTap: () => Navigator.pop(ctx, 'read'),
-          ),
-          MoliMenuItem(
-            icon: Icons.refresh_rounded,
-            label: '刷新详情与目录',
-            onTap: () => Navigator.pop(ctx, 'refresh'),
-          ),
-          MoliMenuItem(
-            icon: Icons.link_rounded,
-            label: '复制链接',
-            onTap: () => Navigator.pop(ctx, 'copy'),
-          ),
-          if (_onShelf)
-            MoliMenuItem(
-              icon: Icons.edit_outlined,
-              label: '编辑书籍',
-              onTap: () => Navigator.pop(ctx, 'edit'),
-            ),
-          if (_onShelf)
-            MoliMenuItem(
-              icon: pinned ? Icons.push_pin_rounded : Icons.push_pin_outlined,
-              label: pinned ? '取消置顶' : '置顶',
-              onTap: () => Navigator.pop(ctx, 'pin'),
-            ),
-          MoliMenuItem(
-            icon: _onShelf
-                ? Icons.bookmark_remove_outlined
-                : Icons.bookmark_add_outlined,
-            label: _onShelf ? '移除书架' : '加入书架',
-            onTap: () => Navigator.pop(ctx, 'shelf'),
-          ),
-          MoliMenuItem(
-            icon: Icons.cookie_outlined,
-            label: '清除 Cookie',
-            onTap: () => Navigator.pop(ctx, 'clearCookies'),
-          ),
-        ],
-      ),
+    final action = await showUnifiedBookMoreMenu(
+      context,
+      title: _item.title,
+      isExtension: true,
+      onShelf: _onShelf,
+      pinned: controller.isPinned(shelfId),
+      readIsContinue: shelfItem != null && !shelfItem.isUnread,
+      showEdit: _onShelf,
+      showPin: _onShelf,
     );
     if (!mounted || action == null) return;
     switch (action) {
@@ -2541,8 +2480,6 @@ class _ExtensionDetailPageState extends State<ExtensionDetailPage> {
         }
       case 'shelf':
         await _toggleShelf();
-      case 'clearCookies':
-        await clearExtensionCookies(context, ext);
     }
   }
 
@@ -2711,6 +2648,51 @@ class _ExtensionDetailPageState extends State<ExtensionDetailPage> {
               ),
             ],
           ),
+        ],
+        // 与书架详情同一分区：有本地记录（已入架/预览）时
+        // 阅读进度 + 查看书签/编辑书籍 + 书籍档案，任何入口
+        // 打开显示一致；未入架无记录时不显示（书架亦无此书）。
+        if (_shelfBook != null) ...[
+          MoliDetailProgressSection(
+            item: BookShelfItem(book: _shelfBook!, progress: _progress),
+            stats: _stats,
+          ),
+          if (_onShelf) ...[
+            const SizedBox(height: 20),
+            Wrap(
+              spacing: 8,
+              runSpacing: 8,
+              children: [
+                OutlinedButton.icon(
+                  key: const ValueKey('detail-bookmarks-link'),
+                  onPressed: _busy ? null : () => _openToc(initialTab: 1),
+                  icon: const Icon(Icons.bookmark_border_rounded, size: 18),
+                  label: const Text('查看书签'),
+                ),
+                OutlinedButton.icon(
+                  key: const ValueKey('detail-edit-link'),
+                  onPressed: _busy
+                      ? null
+                      : () async {
+                          final controller = context.read<LibraryController>();
+                          final shelfId = ExtensionStore.shelfBookId(
+                            ext.config.id,
+                            _item.id,
+                          );
+                          final item = controller.allItems
+                              .where((e) => e.book.id == shelfId)
+                              .firstOrNull;
+                          if (item != null) {
+                            await showEditBookSheet(context, item);
+                          }
+                        },
+                  icon: const Icon(Icons.edit_outlined, size: 18),
+                  label: const Text('编辑书籍'),
+                ),
+              ],
+            ),
+          ],
+          MoliDetailArchiveSection(book: _shelfBook!),
         ],
       ],
     );

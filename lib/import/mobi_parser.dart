@@ -600,8 +600,8 @@ String _imageExtension(String mimeType) {
 /// Owns the ParsedAsset list and stable synthetic relative names for images.
 class _MobiAssets {
   final List<ParsedAsset> assets = <ParsedAsset>[];
-  final Map<String, ({int id, String mimeType})> _byName =
-      <String, ({int id, String mimeType})>{};
+  final Map<String, ({int id, String mimeType, double? aspectRatio})> _byName =
+      <String, ({int id, String mimeType, double? aspectRatio})>{};
   final Map<int, int> _byResource = <int, int>{};
   final Map<int, String> _nameByResource = <int, String>{};
 
@@ -614,7 +614,11 @@ class _MobiAssets {
     final name =
         'mobi-${resource.number.toString().padLeft(5, '0')}.${resource.extension}';
     _nameByResource[resource.number] = name;
-    _byName[name] = (id: id, mimeType: resource.mimeType);
+    _byName[name] = (
+      id: id,
+      mimeType: resource.mimeType,
+      aspectRatio: imageAspectRatioOf(resource.bytes),
+    );
     return id;
   }
 
@@ -627,11 +631,18 @@ class _MobiAssets {
     final name = 'mobi-inline-${assets.length}.$extension';
     final id = assets.length;
     assets.add(ParsedAsset(bytes: bytes, mimeType: mime));
-    _byName[name] = (id: id, mimeType: mime);
+    _byName[name] = (
+      id: id,
+      mimeType: mime,
+      aspectRatio: imageAspectRatioOf(bytes),
+    );
     return id;
   }
 
-  ({int id, String mimeType})? ensure(String url, {String? mimeHint}) {
+  ({int id, String mimeType, double? aspectRatio})? ensure(
+    String url, {
+    String? mimeHint,
+  }) {
     if (url.contains(':')) return null;
     var key = url;
     final slash = key.lastIndexOf('/');
@@ -1498,7 +1509,11 @@ class _MobiBookReader {
       ensureBytesAsset: (Uint8List data, String mimeHint) {
         final id = assets.addBytes(data, mimeHint);
         if (id == null) return null;
-        return (id: id, mimeType: mimeHint.trim().toLowerCase());
+        return (
+          id: id,
+          mimeType: mimeHint.trim().toLowerCase(),
+          aspectRatio: imageAspectRatioOf(data),
+        );
       },
     );
   }

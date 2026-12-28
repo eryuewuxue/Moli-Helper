@@ -461,7 +461,11 @@ class EpubParser {
         if (key == null) return null;
         final existing = assetIndexByPath[key];
         if (existing != null) {
-          return (id: existing, mimeType: assets[existing].mimeType);
+          return (
+            id: existing,
+            mimeType: assets[existing].mimeType,
+            aspectRatio: imageAspectRatioOf(assets[existing].bytes),
+          );
         }
         final data = readBytes(key);
         if (data == null || data.isEmpty) return null;
@@ -479,7 +483,11 @@ class EpubParser {
         final index = assets.length;
         assets.add(ParsedAsset(bytes: stored, mimeType: mime));
         assetIndexByPath[key] = index;
-        return (id: index, mimeType: mime);
+        return (
+          id: index,
+          mimeType: mime,
+          aspectRatio: imageAspectRatioOf(stored),
+        );
       }
 
       // Data-URI raster images have no ZIP entry; materialise them through
@@ -494,7 +502,12 @@ class EpubParser {
         if (stored.isEmpty) return null;
         final digest = '$mimeType:${crypto.sha256.convert(stored)}';
         final existing = byteAssetIndexByDigest[digest];
-        if (existing != null) return (id: existing, mimeType: mimeType);
+        if (existing != null)
+          return (
+            id: existing,
+            mimeType: mimeType,
+            aspectRatio: imageAspectRatioOf(assets[existing].bytes),
+          );
         if (assetBytesTotal + stored.length >
             EpubArchiveBudget.maxEagerAssetBytes) {
           return null;
@@ -503,7 +516,11 @@ class EpubParser {
         final index = assets.length;
         assets.add(ParsedAsset(bytes: stored, mimeType: mimeType));
         byteAssetIndexByDigest[digest] = index;
-        return (id: index, mimeType: mimeType);
+        return (
+          id: index,
+          mimeType: mimeType,
+          aspectRatio: imageAspectRatioOf(stored),
+        );
       }
 
       _ManifestItem? coverItem;
@@ -689,8 +706,8 @@ class EpubParser {
             );
           }
         }
-        _walkNodes(
-          body.nodes,
+        _walkBody(
+          body,
           blocks,
           env: _WalkEnv(
             docDir: docDir == '.' ? '' : docDir,
@@ -944,7 +961,7 @@ class _ManifestItem {
 // becomes the colour box of every block it contains.
 // ---------------------------------------------------------------------------
 
-typedef _AssetRef = ({int id, String mimeType});
+typedef _AssetRef = ({int id, String mimeType, double? aspectRatio});
 
 class _WalkEnv {
   const _WalkEnv({
@@ -1017,6 +1034,9 @@ class _Ctx {
     this.boxGroupId,
     this.keepTogetherGroupId,
     this.fixedPage = false,
+    this.darkColor,
+    this.darkBackground,
+    this.transform,
   });
 
   /// Inherited inline style (colour/bold/italic/… from ancestors).
@@ -1096,6 +1116,9 @@ class _Ctx {
   final int? boxGroupId;
   final int? keepTogetherGroupId;
   final bool fixedPage;
+  final int? darkColor;
+  final int? darkBackground;
+  final TransformData? transform;
 
   /// Directory of the current document inside the container, for
   /// resolving internal link targets.
@@ -1153,6 +1176,9 @@ class _Ctx {
     Object? boxGroupId = _unset,
     Object? keepTogetherGroupId = _unset,
     bool? fixedPage,
+    Object? darkColor = _unset,
+    Object? darkBackground = _unset,
+    Object? transform = _unset,
   }) {
     return _Ctx(
       inline: inline ?? this.inline,
@@ -1283,6 +1309,15 @@ class _Ctx {
           ? this.keepTogetherGroupId
           : keepTogetherGroupId as int?,
       fixedPage: fixedPage ?? this.fixedPage,
+      darkColor: identical(darkColor, _unset)
+          ? this.darkColor
+          : darkColor as int?,
+      darkBackground: identical(darkBackground, _unset)
+          ? this.darkBackground
+          : darkBackground as int?,
+      transform: identical(transform, _unset)
+          ? this.transform
+          : transform as TransformData?,
     );
   }
 }
@@ -1307,6 +1342,8 @@ InlineStyle _inlineWith(
   Object? textShadows = _unset,
   Object? boxShadows = _unset,
   Object? inlineImage = _unset,
+  Object? darkColor = _unset,
+  Object? darkBackground = _unset,
 }) {
   return InlineStyle(
     colorArgb: identical(color, _unset) ? s.colorArgb : color as int?,
@@ -1343,6 +1380,12 @@ InlineStyle _inlineWith(
     inlineImage: identical(inlineImage, _unset)
         ? s.inlineImage
         : inlineImage as InlineImageData?,
+    darkColorArgb: identical(darkColor, _unset)
+        ? s.darkColorArgb
+        : darkColor as int?,
+    darkBackgroundArgb: identical(darkBackground, _unset)
+        ? s.darkBackgroundArgb
+        : darkBackground as int?,
   );
 }
 
@@ -1604,12 +1647,113 @@ _Selector? _parseSelector(String raw) {
 }
 
 class _CssRule {
-  _CssRule(this.selectors, this.declarations, this.important, this.order);
+  _CssRule(
+    this.selectors,
+    this.declarations,
+    this.important,
+    this.order, [
+    this.media = 'always',
+  ]);
 
   final List<_Selector> selectors;
   final Map<String, String> declarations;
   final Map<String, String> important;
   final int order;
+
+  /// @media applicability: always / dark / light / never, evaluated
+  /// against a nominal portrait phone viewport (400x800) at import;
+  /// colour-scheme variants ride to the renderer as dark overrides.
+  final String media;
+}
+
+/// Evaluates an @media query list. Returns always/dark/light/never.
+String _mediaApplicability(String query) {
+  final results = <String>{};
+  for (final alt in query.split(',')) {
+    results.add(_mediaAlternative(alt.trim()));
+  }
+  if (results.contains('always')) return 'always';
+  if (results.contains('dark') && results.contains('light')) {
+    return 'always';
+  }
+  if (results.contains('dark')) return 'dark';
+  if (results.contains('light')) return 'light';
+  return 'never';
+}
+
+String _mediaAlternative(String alt) {
+  if (alt.isEmpty) return 'always';
+  var scheme = 'always';
+  final features = RegExp(r'\(([^)]+)\)').allMatches(alt);
+  for (final f in features) {
+    final body = f.group(1)!.trim();
+    final colon = body.indexOf(':');
+    final name = (colon < 0 ? body : body.substring(0, colon)).trim();
+    final value = colon < 0 ? '' : body.substring(colon + 1).trim();
+    double? px() {
+      final m = RegExp(r'^([\d.]+)(px|em|rem)?$').firstMatch(value);
+      if (m == null) return null;
+      final n = double.parse(m.group(1)!);
+      return (m.group(2) == 'em' || m.group(2) == 'rem') ? n * 16 : n;
+    }
+
+    switch (name) {
+      case 'prefers-color-scheme':
+        if (value == 'dark' || value == 'light') {
+          if (scheme != 'always' && scheme != value) return 'never';
+          scheme = value;
+        } else {
+          return 'never';
+        }
+      case 'max-width':
+        if ((px() ?? -1) < 400) return 'never';
+      case 'min-width':
+        if ((px() ?? 1e9) > 400) return 'never';
+      case 'max-height':
+        if ((px() ?? -1) < 800) return 'never';
+      case 'min-height':
+        if ((px() ?? 1e9) > 800) return 'never';
+      case 'orientation':
+        if (value != 'portrait') return 'never';
+      case 'hover':
+        if (value != 'none') return 'never';
+      case 'pointer':
+        if (value != 'coarse') return 'never';
+      case 'prefers-reduced-motion':
+        if (value != 'no-preference') return 'never';
+      default:
+        return 'never'; // unknown feature: do not guess
+    }
+  }
+  final words = alt
+      .replaceAll(RegExp(r'\([^)]+\)'), ' ')
+      .split(RegExp(r'\s+'))
+      .where((w) => w.isNotEmpty && w != 'and' && w != 'only')
+      .toList();
+  var negate = false;
+  for (final w in words) {
+    if (w == 'not') {
+      negate = true;
+    } else if (w == 'print' ||
+        w == 'speech' ||
+        w == 'tv' ||
+        w == 'projection') {
+      return negate ? scheme : 'never';
+    } else if (w != 'screen' && w != 'all') {
+      return 'never';
+    }
+  }
+  if (negate && scheme != 'always') {
+    return scheme == 'dark' ? 'light' : 'dark';
+  }
+  return scheme;
+}
+
+String _combineMedia(String outer, String inner) {
+  if (outer == 'never' || inner == 'never') return 'never';
+  if (outer == 'always') return inner;
+  if (inner == 'always') return outer;
+  return outer == inner ? outer : 'never';
 }
 
 /// Parses a declaration block (`color:red; font-size:1.2em !important`).
@@ -1743,8 +1887,9 @@ class _CssRules {
     List<_CssRule> out,
     int order,
     List<_FontFace> faces,
-    String baseDir,
-  ) {
+    String baseDir, [
+    String media = 'always',
+  ]) {
     var text = sheet.replaceAll(RegExp(r'/\*.*?\*/', dotAll: true), '');
     var i = 0;
     while (i < text.length) {
@@ -1780,18 +1925,17 @@ class _CssRules {
       }
       if (prelude.startsWith('@')) {
         final lower = prelude.toLowerCase();
-        if (lower.startsWith('@media') || lower.startsWith('@supports')) {
-          // Screen/all queries apply to a reading screen; print-only
-          // sheets must not restyle the book. Nested rules keep
-          // source order after the rules before the block.
-          final query = lower.substring(lower.indexOf(' ') + 1);
-          final printOnly =
-              query.contains('print') &&
-              !query.contains('screen') &&
-              !query.contains('all');
-          if (!printOnly) {
-            order = _parseSheet(body, out, order, faces, baseDir);
+        if (lower.startsWith('@media')) {
+          final query = prelude.substring('@media'.length).trim();
+          final combined = _combineMedia(
+            media,
+            _mediaApplicability(query.toLowerCase()),
+          );
+          if (combined != 'never') {
+            order = _parseSheet(body, out, order, faces, baseDir, combined);
           }
+        } else if (lower.startsWith('@supports')) {
+          order = _parseSheet(body, out, order, faces, baseDir, media);
         }
         continue;
       }
@@ -1804,7 +1948,7 @@ class _CssRules {
       final (normal, important) = _parseDeclarations(body);
       if (normal.isEmpty && important.isEmpty) continue;
       if (out.length >= maxRules) break;
-      out.add(_CssRule(selectors, normal, important, order++));
+      out.add(_CssRule(selectors, normal, important, order++, media));
     }
     return order;
   }
@@ -1864,22 +2008,35 @@ class _CssRules {
       if (sa.$3 != sb.$3) return sa.$3 - sb.$3;
       return a.$1.order - b.$1.order;
     });
-    final out = <String, String>{};
-    for (final (rule, _) in matched) {
-      out.addAll(rule.declarations);
-    }
-    final inline = pseudoElement == null ? el.attributes['style'] : null;
-    if (inline != null && inline.trim().isNotEmpty) {
-      final (normal, important) = _parseDeclarations(inline);
-      out.addAll(normal);
-      // Inline !important beats stylesheet !important; both applied last.
+    Map<String, String> apply(Set<String> media) {
+      final out = <String, String>{};
       for (final (rule, _) in matched) {
-        out.addAll(rule.important);
+        if (media.contains(rule.media)) out.addAll(rule.declarations);
       }
-      out.addAll(important);
-    } else {
-      for (final (rule, _) in matched) {
-        out.addAll(rule.important);
+      final inline = pseudoElement == null ? el.attributes['style'] : null;
+      if (inline != null && inline.trim().isNotEmpty) {
+        final (normal, important) = _parseDeclarations(inline);
+        out.addAll(normal);
+        for (final (rule, _) in matched) {
+          if (media.contains(rule.media)) out.addAll(rule.important);
+        }
+        out.addAll(important);
+      } else {
+        for (final (rule, _) in matched) {
+          if (media.contains(rule.media)) out.addAll(rule.important);
+        }
+      }
+      return out;
+    }
+
+    final out = apply(const {'always', 'light'});
+    // Dark-scheme variant: only colour/background differences ride
+    // along (synthetic keys read by _ctxForElement); layout from a
+    // dark query is not modelled.
+    final dark = apply(const {'always', 'dark'});
+    for (final key in const ['color', 'background-color', 'background']) {
+      if (dark[key] != null && dark[key] != out[key]) {
+        out['@dark-$key'] = dark[key]!;
       }
     }
     if (pseudoElement == null) _cache[el] = out;
@@ -2455,6 +2612,92 @@ List<CssShadow>? _parseCssShadows(String raw) {
   return parsed.isEmpty ? null : List<CssShadow>.unmodifiable(parsed);
 }
 
+/// CSS transform subset parser: rotate(deg/rad/turn), scale(x[,y]),
+/// scaleX/Y, translate(x[,y]) / translateX/Y (lengths in em, % read
+/// against a nominal 10em box). matrix()/skew/perspective unsupported.
+TransformData? _parseTransform(String raw) {
+  var rotate = 0.0, scaleX = 1.0, scaleY = 1.0, tx = 0.0, ty = 0.0;
+  var any = false;
+  double? num(String s) => double.tryParse(s.trim());
+  double? lenEm(String s) {
+    s = s.trim();
+    if (s.endsWith('%')) {
+      final n = num(s.substring(0, s.length - 1));
+      return n == null ? null : n / 100 * 10;
+    }
+    return _lengthEm(s) ?? num(s)?.let((n) => n / 16);
+  }
+
+  for (final m in RegExp(r'([a-z]+)\(([^)]*)\)').allMatches(raw)) {
+    final fn = m.group(1)!;
+    final args = m
+        .group(2)!
+        .split(RegExp(r'[,\s]+'))
+        .where((a) => a.isNotEmpty)
+        .toList();
+    switch (fn) {
+      case 'rotate':
+        if (args.isEmpty) break;
+        final a = args.first;
+        final n = num(a.replaceAll(RegExp(r'(deg|rad|turn)$'), ''));
+        if (n == null) break;
+        rotate += a.endsWith('rad')
+            ? n * 57.29578
+            : a.endsWith('turn')
+            ? n * 360
+            : n;
+        any = true;
+      case 'scale':
+        if (args.isEmpty) break;
+        final x = num(args.first.replaceAll('%', ''));
+        if (x == null) break;
+        final xv = args.first.endsWith('%') ? x / 100 : x;
+        var yv = xv;
+        if (args.length > 1) {
+          final y = num(args[1].replaceAll('%', ''));
+          if (y != null) yv = args[1].endsWith('%') ? y / 100 : y;
+        }
+        scaleX *= xv.clamp(0.1, 4.0);
+        scaleY *= yv.clamp(0.1, 4.0);
+        any = true;
+      case 'scalex':
+        final x = args.isEmpty ? null : num(args.first);
+        if (x != null) {
+          scaleX *= x.clamp(0.1, 4.0);
+          any = true;
+        }
+      case 'scaley':
+        final y = args.isEmpty ? null : num(args.first);
+        if (y != null) {
+          scaleY *= y.clamp(0.1, 4.0);
+          any = true;
+        }
+      case 'translate':
+        if (args.isNotEmpty) tx += lenEm(args.first) ?? 0;
+        if (args.length > 1) ty += lenEm(args[1]) ?? 0;
+        any = true;
+      case 'translatex':
+        if (args.isNotEmpty) tx += lenEm(args.first) ?? 0;
+        any = true;
+      case 'translatey':
+        if (args.isNotEmpty) ty += lenEm(args.first) ?? 0;
+        any = true;
+    }
+  }
+  if (!any) return null;
+  return TransformData(
+    rotateDeg: rotate.clamp(-360.0, 360.0),
+    scaleX: scaleX,
+    scaleY: scaleY,
+    translateXEm: tx.clamp(-8.0, 8.0),
+    translateYEm: ty.clamp(-8.0, 8.0),
+  );
+}
+
+extension on double {
+  double let(double Function(double) f) => f(this);
+}
+
 /// Context for [el]'s children: tag defaults first, presentational
 /// attributes next, cascaded CSS last (so CSS always wins). [block] tells
 /// whether background/border/font-size land on the block box or on the
@@ -2533,6 +2776,10 @@ _Ctx _ctxForElement(
   double? posBottomEm;
   var boxGroupId = ctx.boxGroupId;
   var keepTogetherGroupId = ctx.keepTogetherGroupId;
+  var darkColor = ctx.darkColor;
+  var darkBackground = ctx.darkBackground;
+  // transform applies to the declaring element alone (like position).
+  TransformData? transformData;
 
   void applyBackground(int? color) {
     if (color == null) return;
@@ -2846,7 +3093,9 @@ _Ctx _ctxForElement(
         borderColor = null;
       }
     }
-    final indent = decls['text-indent'];
+    // duokan-text-indent is the Duokan spelling of text-indent;
+    // standard declaration wins when both are present.
+    final indent = decls['text-indent'] ?? decls['duokan-text-indent'];
     if (indent != null) indentEm = _indentEm(indent) ?? indentEm;
     // Colour-box geometry (1.0.26): padding shorthand per CSS
     // (1 value all sides, 2 = vertical/horizontal, 3 = top/
@@ -3399,6 +3648,85 @@ _Ctx _ctxForElement(
     borderSides = null;
   }
 
+  // @media dark-scheme colour overrides (synthetic cascade keys).
+  final darkColorValue = decls['@dark-color'];
+  if (darkColorValue != null) {
+    final parsed = _parseCssColor(darkColorValue);
+    if (parsed != null && parsed != 0) {
+      darkColor = parsed;
+      inline = _inlineWith(inline, darkColor: parsed);
+    }
+  }
+  final darkBgValue =
+      decls['@dark-background-color'] ?? decls['@dark-background'];
+  if (darkBgValue != null) {
+    final parsed =
+        _parseCssColor(darkBgValue) ?? _colorInShorthand(darkBgValue);
+    if (parsed != null) {
+      darkBackground = parsed == 0 ? null : parsed;
+      if (!block) {
+        inline = _inlineWith(
+          inline,
+          darkBackground: parsed == 0 ? null : parsed,
+        );
+      }
+    }
+  }
+
+  if (block) {
+    // duokan-bleed: extend the box to the named page edges. Modelled
+    // as negative margins (the painter already bleeds negative-margin
+    // boxes past the content column); ~1em approximates the reader
+    // page margin. Declared margins win.
+    final bleed = decls['duokan-bleed']?.trim().toLowerCase();
+    if (bleed != null && bleed != 'none') {
+      if (bleed.contains('left') && marginLeftEm == null) {
+        marginLeftEm = -1.0;
+      }
+      if (bleed.contains('right') && marginRightEm == null) {
+        marginRightEm = -1.0;
+      }
+      if (bleed.contains('top') && marginTopEm == null) {
+        marginTopEm = -1.0;
+        spaceBeforeEm = null;
+      }
+      if (bleed.contains('bottom') && marginBottomEm == null) {
+        marginBottomEm = -1.0;
+        spaceAfterEm = null;
+      }
+      final horizontal = [?marginLeftEm, ?marginRightEm];
+      if (horizontal.isNotEmpty) {
+        marginHorizontalEm = horizontal
+            .map((v) => v.clamp(0.0, 3.0))
+            .reduce((a, b) => a > b ? a : b);
+      }
+    }
+    // CSS transform subset: rotate/scale/translate. Scale folds into
+    // font size / width fraction so flow height stays honest; the
+    // stored transform keeps rotate/translate for the painter.
+    final transformValue = decls['transform']?.trim().toLowerCase();
+    if (transformValue != null && transformValue != 'none') {
+      final parsed = _parseTransform(transformValue);
+      if (parsed != null) {
+        if (parsed.scaleY != 1) {
+          fontScale = _clampScale(fontScale * parsed.scaleY);
+        }
+        if (parsed.scaleX != 1) {
+          widthFraction = ((widthFraction ?? 1.0) * parsed.scaleX).clamp(
+            0.05,
+            1.0,
+          );
+        }
+        final visual = TransformData(
+          rotateDeg: parsed.rotateDeg,
+          translateXEm: parsed.translateXEm,
+          translateYEm: parsed.translateYEm,
+        );
+        transformData = visual.isIdentity ? null : visual;
+      }
+    }
+  }
+
   return ctx.copyWith(
     inline: inline,
     blockBackground: blockBackground,
@@ -3446,6 +3774,9 @@ _Ctx _ctxForElement(
     posBottomEm: posBottomEm,
     boxGroupId: boxGroupId,
     keepTogetherGroupId: keepTogetherGroupId,
+    darkColor: darkColor,
+    darkBackground: darkBackground,
+    transform: transformData,
   );
 }
 
@@ -3964,6 +4295,9 @@ bool _emitTextBlock(
           boxGroupId: ctx.boxGroupId,
           keepTogetherGroupId: ctx.keepTogetherGroupId,
           fixedPage: ctx.fixedPage,
+          transform: ctx.transform,
+          darkColorArgb: ctx.darkColor,
+          darkBackgroundArgb: ctx.darkBackground,
         ),
       );
     case BlockType.quote:
@@ -4019,6 +4353,9 @@ bool _emitTextBlock(
           boxGroupId: ctx.boxGroupId,
           keepTogetherGroupId: ctx.keepTogetherGroupId,
           fixedPage: ctx.fixedPage,
+          transform: ctx.transform,
+          darkColorArgb: ctx.darkColor,
+          darkBackgroundArgb: ctx.darkBackground,
         ),
       );
     default:
@@ -4076,6 +4413,9 @@ bool _emitTextBlock(
           boxGroupId: ctx.boxGroupId,
           keepTogetherGroupId: ctx.keepTogetherGroupId,
           fixedPage: ctx.fixedPage,
+          transform: ctx.transform,
+          darkColorArgb: ctx.darkColor,
+          darkBackgroundArgb: ctx.darkBackground,
         ),
       );
   }
@@ -4199,9 +4539,15 @@ List<ContentBlock> htmlToContentBlocks(
   String htmlText, {
   String docDir = '',
   Iterable<(String, String)> cssSheets = const [],
-  required ({int id, String mimeType})? Function(String, {String? mimeHint})
+  required ({int id, String mimeType, double? aspectRatio})? Function(
+    String, {
+    String? mimeHint,
+  })
   ensureAsset,
-  required ({int id, String mimeType})? Function(Uint8List, String)
+  required ({int id, String mimeType, double? aspectRatio})? Function(
+    Uint8List,
+    String,
+  )
   ensureBytesAsset,
   bool fixedLayout = false,
 }) {
@@ -4214,8 +4560,8 @@ List<ContentBlock> htmlToContentBlocks(
     for (final style in doc.querySelectorAll('style')) (style.text, dir),
   ]);
   final blocks = <ContentBlock>[];
-  _walkNodes(
-    body.nodes,
+  _walkBody(
+    body,
     blocks,
     env: _WalkEnv(
       docDir: dir,
@@ -4227,6 +4573,166 @@ List<ContentBlock> htmlToContentBlocks(
   );
   _foldClearMarkers(blocks);
   return blocks;
+}
+
+/// Flex container spec parsed from declarations, null when the
+/// element is not display:flex/inline-flex.
+typedef _FlexSpec = ({
+  String direction,
+  bool reverse,
+  String justify,
+  String align,
+  double gapEm,
+  double? heightFraction,
+  double? heightEm,
+});
+
+_FlexSpec? _flexSpecOf(Map<String, String> decls) {
+  final display = decls['display']?.trim().toLowerCase();
+  if (display != 'flex' && display != 'inline-flex') return null;
+  final dir = decls['flex-direction']?.trim().toLowerCase() ?? 'row';
+  final direction = dir.startsWith('column') ? 'column' : 'row';
+  String keyword(String? raw, Set<String> allowed, String fallback) {
+    final v = raw?.trim().toLowerCase();
+    return v != null && allowed.contains(v) ? v : fallback;
+  }
+
+  double gapOf(String? raw) => raw == null
+      ? 0
+      : (_lengthEm(raw.trim().split(RegExp(r'\s+')).last) ?? 0).clamp(0.0, 4.0);
+  // gap shorthand: row-gap column-gap; direction picks its axis.
+  final gapRaw = decls['gap'];
+  var gap = 0.0;
+  if (gapRaw != null) {
+    final parts = gapRaw.trim().split(RegExp(r'\s+'));
+    gap = gapOf(direction == 'column' ? parts.first : parts.last);
+  }
+  final axisGap = direction == 'column'
+      ? decls['row-gap']
+      : decls['column-gap'];
+  if (axisGap != null) gap = gapOf(axisGap);
+  double? heightFraction;
+  double? heightEm;
+  final heightRaw = (decls['height'] ?? decls['min-height'])
+      ?.trim()
+      .toLowerCase();
+  if (heightRaw != null) {
+    if (heightRaw.endsWith('%') || heightRaw.endsWith('vh')) {
+      final n = double.tryParse(heightRaw.replaceAll(RegExp(r'(%|vh)$'), ''));
+      if (n != null && n > 0) heightFraction = (n / 100).clamp(0.05, 1.0);
+    } else {
+      final em = _lengthEm(heightRaw);
+      if (em != null && em > 0) heightEm = em.clamp(0.0, 80.0);
+    }
+  }
+  return (
+    direction: direction,
+    reverse: dir.endsWith('reverse'),
+    justify: keyword(decls['justify-content'], const {
+      'flex-start',
+      'center',
+      'flex-end',
+      'space-between',
+      'space-around',
+      'space-evenly',
+    }, 'flex-start'),
+    align: keyword(decls['align-items'], const {
+      'stretch',
+      'center',
+      'flex-start',
+      'flex-end',
+      'baseline',
+    }, 'stretch'),
+    gapEm: gap,
+    heightFraction: heightFraction,
+    heightEm: heightEm,
+  );
+}
+
+/// Walks a flex container's children item by item, stamping every
+/// produced block with its flex membership. Blocks already stamped
+/// by a nested flex container keep the inner stamp (the inner
+/// distribution is the one that shapes them).
+void _walkFlexChildren(
+  Iterable<dom.Node> nodes,
+  List<ContentBlock> out, {
+  required _WalkEnv env,
+  required _Ctx ctx,
+  required _FlexSpec spec,
+}) {
+  final groupId = _nextBoxGroupId++;
+  final items = <List<ContentBlock>>[];
+  for (final node in nodes) {
+    if (node is dom.Text && node.data.trim().isEmpty) continue;
+    final inner = <ContentBlock>[];
+    _walkNodes([node], inner, env: env, ctx: ctx);
+    if (inner.isEmpty) continue;
+    // Item-level flex properties from the child element itself.
+    var grow = 0.0;
+    double? basis;
+    var align = spec.align;
+    if (node is dom.Element) {
+      final decls = env.css.computedFor(node);
+      final flexShort = decls['flex']?.trim().toLowerCase();
+      if (flexShort != null && flexShort != 'none' && flexShort != 'auto') {
+        final parts = flexShort.split(RegExp(r'\s+'));
+        grow = double.tryParse(parts.first) ?? 0;
+        if (parts.length >= 3) basis = _widthFraction(parts[2]);
+      }
+      final growRaw = decls['flex-grow'];
+      if (growRaw != null) grow = double.tryParse(growRaw.trim()) ?? grow;
+      final basisRaw = decls['flex-basis'];
+      if (basisRaw != null && basisRaw.trim() != 'auto') {
+        basis = _widthFraction(basisRaw) ?? basis;
+      }
+      basis ??= decls['width'] == null ? null : _widthFraction(decls['width']!);
+      final alignSelf = decls['align-self']?.trim().toLowerCase();
+      if (alignSelf != null && alignSelf != 'auto') align = alignSelf;
+    }
+    final itemIndex = items.length;
+    items.add([
+      for (final block in inner)
+        block.flex != null
+            ? block
+            : block.copyWith(
+                flex: FlexData(
+                  groupId: groupId,
+                  itemIndex: itemIndex,
+                  direction: spec.direction,
+                  justify: spec.justify,
+                  align: align,
+                  gapEm: spec.gapEm,
+                  heightFraction: spec.heightFraction,
+                  heightEm: spec.heightEm,
+                  grow: grow.clamp(0.0, 10.0),
+                  basisFraction: basis,
+                ),
+              ),
+    ]);
+  }
+  final ordered = spec.reverse ? items.reversed : items;
+  for (final item in ordered) {
+    out.addAll(item);
+  }
+}
+
+/// Chapter body entry: a flex body (title pages declare
+/// `body.fy{display:flex;...}`) walks as a flex container; anything
+/// else keeps the ordinary walk with the untouched context.
+void _walkBody(
+  dom.Element body,
+  List<ContentBlock> out, {
+  required _WalkEnv env,
+  required _Ctx ctx,
+}) {
+  final decls = env.css.computedFor(body);
+  final spec = _flexSpecOf(decls);
+  if (spec == null) {
+    _walkNodes(body.nodes, out, env: env, ctx: ctx);
+    return;
+  }
+  final bodyCtx = _ctxForElement(ctx, body, decls, block: true, env: env);
+  _walkFlexChildren(body.nodes, out, env: env, ctx: bodyCtx, spec: spec);
 }
 
 void _walkNodes(
@@ -4381,6 +4887,9 @@ void _walkNodes(
           boxGroupId: hrCtx.boxGroupId,
           keepTogetherGroupId: hrCtx.keepTogetherGroupId,
           fixedPage: hrCtx.fixedPage,
+          transform: hrCtx.transform,
+          darkColorArgb: hrCtx.darkColor,
+          darkBackgroundArgb: hrCtx.darkBackground,
         ),
       );
       continue;
@@ -4486,6 +4995,19 @@ void _walkNodes(
     if (_containerTags.contains(tag) || _hasBlockChildren(node)) {
       flush();
       var childCtx = _ctxForElement(ctx, node, decls, block: true, env: env);
+      final flexSpec = _flexSpecOf(decls);
+      if (flexSpec != null) {
+        final anchor = _anchorOf(node);
+        if (anchor != null) childCtx = childCtx.copyWith(anchorId: anchor);
+        _walkFlexChildren(
+          node.nodes,
+          out,
+          env: env,
+          ctx: childCtx,
+          spec: flexSpec,
+        );
+        continue;
+      }
       final anchor = _anchorOf(node);
       if (anchor != null) childCtx = childCtx.copyWith(anchorId: anchor);
       if (childCtx.floatSide != null) {
@@ -4563,6 +5085,11 @@ bool _hasBlockChildren(dom.Element el) {
 int _singleImagePageIndex(List<ContentBlock> blocks) {
   final images = blocks.where((b) => b.type == BlockType.image).toList();
   if (images.length != 1) return -1;
+  // A publisher-declared small width (title-page logo `width:50%`)
+  // is a sized illustration, not a whole-page plate, even when the
+  // chapter's only other content is a short title/author line.
+  final fraction = images.first.widthFraction;
+  if (fraction != null && fraction < 0.85) return -1;
   final others = blocks.where((b) => b.type != BlockType.image);
   if (others.any((b) => b.text.trim().length > 80)) return -1;
   return blocks.indexOf(images.first);
@@ -5686,6 +6213,80 @@ double? _aspectFromAttrs(dom.Element el) {
   return null;
 }
 
+/// Real width/height ratio from the image header (PNG/JPEG/GIF/WebP/
+/// BMP), so pagination reserves the true height instead of the 0.86
+/// estimate. Header-only: no decode, bounded scan for JPEG markers.
+double? imageAspectRatioOf(Uint8List b) {
+  double? ratio(int w, int h) =>
+      (w > 0 && h > 0) ? (w / h).clamp(0.05, 20.0) : null;
+  int be32(int o) =>
+      (b[o] << 24) | (b[o + 1] << 16) | (b[o + 2] << 8) | b[o + 3];
+  int be16(int o) => (b[o] << 8) | b[o + 1];
+  int le16(int o) => b[o] | (b[o + 1] << 8);
+  int le32(int o) =>
+      b[o] | (b[o + 1] << 8) | (b[o + 2] << 16) | (b[o + 3] << 24);
+  if (b.length >= 24 &&
+      b[0] == 0x89 &&
+      b[1] == 0x50 &&
+      b[2] == 0x4E &&
+      b[3] == 0x47) {
+    return ratio(be32(16), be32(20)); // PNG IHDR
+  }
+  if (b.length >= 10 && b[0] == 0x47 && b[1] == 0x49 && b[2] == 0x46) {
+    return ratio(le16(6), le16(8)); // GIF
+  }
+  if (b.length >= 26 && b[0] == 0x42 && b[1] == 0x4D) {
+    return ratio(le32(18).abs(), le32(22).abs()); // BMP
+  }
+  if (b.length >= 30 &&
+      b[0] == 0x52 &&
+      b[1] == 0x49 &&
+      b[2] == 0x46 &&
+      b[3] == 0x46 &&
+      b[8] == 0x57 &&
+      b[9] == 0x45 &&
+      b[10] == 0x42 &&
+      b[11] == 0x50) {
+    final kind = String.fromCharCodes(b.sublist(12, 16));
+    if (kind == 'VP8X' && b.length >= 30) {
+      int le24(int o) => b[o] | (b[o + 1] << 8) | (b[o + 2] << 16);
+      return ratio(le24(24) + 1, le24(27) + 1);
+    }
+    if (kind == 'VP8L' && b.length >= 25) {
+      final bits = le32(21);
+      return ratio((bits & 0x3FFF) + 1, ((bits >> 14) & 0x3FFF) + 1);
+    }
+    if (kind == 'VP8 ' && b.length >= 30) {
+      return ratio(le16(26) & 0x3FFF, le16(28) & 0x3FFF);
+    }
+    return null;
+  }
+  if (b.length >= 4 && b[0] == 0xFF && b[1] == 0xD8) {
+    var o = 2;
+    while (o + 9 < b.length && o < 1024 * 1024) {
+      if (b[o] != 0xFF) {
+        o++;
+        continue;
+      }
+      final marker = b[o + 1];
+      if (marker == 0xD8 ||
+          marker == 0x01 ||
+          (marker >= 0xD0 && marker <= 0xD7)) {
+        o += 2;
+        continue;
+      }
+      final len = be16(o + 2);
+      if (len < 2) return null;
+      // SOF0/1/2 carry precision(1) height(2) width(2).
+      if (marker == 0xC0 || marker == 0xC1 || marker == 0xC2) {
+        return ratio(be16(o + 7), be16(o + 5));
+      }
+      o += 2 + len;
+    }
+  }
+  return null;
+}
+
 ContentBlock? _imageBlockForElement(
   dom.Element el, {
   required _WalkEnv env,
@@ -5802,6 +6403,9 @@ ContentBlock? _imageBlockForSrc(
       boxGroupId: ctx.boxGroupId,
       keepTogetherGroupId: ctx.keepTogetherGroupId,
       fixedPage: ctx.fixedPage,
+      transform: ctx.transform,
+      darkColorArgb: ctx.darkColor,
+      darkBackgroundArgb: ctx.darkBackground,
       borderSides: ctx.borderSides,
       boxShadows: ctx.inline.boxShadows,
       marginTopEm: ctx.marginTopEm,
@@ -5817,7 +6421,7 @@ ContentBlock? _imageBlockForSrc(
     asset.id,
     text: alt,
     imageMimeType: asset.mimeType,
-    aspectRatio: aspectRatio,
+    aspectRatio: aspectRatio ?? asset.aspectRatio,
     backgroundArgb: ctx.blockBackground,
     anchorId: anchorId,
     floatSide: ctx.floatSide,
@@ -5833,6 +6437,9 @@ ContentBlock? _imageBlockForSrc(
     boxGroupId: ctx.boxGroupId,
     keepTogetherGroupId: ctx.keepTogetherGroupId,
     fixedPage: ctx.fixedPage,
+    transform: ctx.transform,
+    darkColorArgb: ctx.darkColor,
+    darkBackgroundArgb: ctx.darkBackground,
     borderSides: ctx.borderSides,
     boxShadows: ctx.inline.boxShadows,
     marginTopEm: ctx.marginTopEm,
@@ -5886,6 +6493,9 @@ ContentBlock? _dataUriImageBlock(
       boxGroupId: ctx.boxGroupId,
       keepTogetherGroupId: ctx.keepTogetherGroupId,
       fixedPage: ctx.fixedPage,
+      transform: ctx.transform,
+      darkColorArgb: ctx.darkColor,
+      darkBackgroundArgb: ctx.darkBackground,
       borderSides: ctx.borderSides,
       boxShadows: ctx.inline.boxShadows,
       marginTopEm: ctx.marginTopEm,
@@ -5902,6 +6512,7 @@ ContentBlock? _dataUriImageBlock(
       asset.id,
       text: alt,
       imageMimeType: mime,
+      aspectRatio: imageAspectRatioOf(bytes),
       backgroundArgb: ctx.blockBackground,
       columnCount: ctx.columnCount,
       positionMode: ctx.positionMode,
@@ -5914,6 +6525,9 @@ ContentBlock? _dataUriImageBlock(
       boxGroupId: ctx.boxGroupId,
       keepTogetherGroupId: ctx.keepTogetherGroupId,
       fixedPage: ctx.fixedPage,
+      transform: ctx.transform,
+      darkColorArgb: ctx.darkColor,
+      darkBackgroundArgb: ctx.darkBackground,
       borderSides: ctx.borderSides,
       boxShadows: ctx.inline.boxShadows,
       marginTopEm: ctx.marginTopEm,
@@ -6003,6 +6617,9 @@ ContentBlock _svgTextBlock(
       boxGroupId: ctx.boxGroupId,
       keepTogetherGroupId: ctx.keepTogetherGroupId,
       fixedPage: ctx.fixedPage,
+      transform: ctx.transform,
+      darkColorArgb: ctx.darkColor,
+      darkBackgroundArgb: ctx.darkBackground,
       borderSides: ctx.borderSides,
       boxShadows: ctx.inline.boxShadows,
       marginTopEm: ctx.marginTopEm,
@@ -6032,6 +6649,9 @@ ContentBlock _svgTextBlock(
     boxGroupId: ctx.boxGroupId,
     keepTogetherGroupId: ctx.keepTogetherGroupId,
     fixedPage: ctx.fixedPage,
+    transform: ctx.transform,
+    darkColorArgb: ctx.darkColor,
+    darkBackgroundArgb: ctx.darkBackground,
     borderSides: ctx.borderSides,
     boxShadows: ctx.inline.boxShadows,
     marginTopEm: ctx.marginTopEm,
@@ -6971,7 +7591,11 @@ EpubLazyChapterContent _readLazyEpubChapter(
       final stored = mime == 'image/svg+xml' ? sanitiseSvgBytes(data) : data;
       if (stored.isEmpty) return null;
       assetBytesTotal += stored.length;
-      final ref = (id: assets.length, mimeType: mime);
+      final ref = (
+        id: assets.length,
+        mimeType: mime,
+        aspectRatio: imageAspectRatioOf(stored),
+      );
       assets[ref.id] = stored;
       pathToRef[key] = ref;
       return ref;
@@ -6989,7 +7613,11 @@ EpubLazyChapterContent _readLazyEpubChapter(
       final existing = digestToRef[digest];
       if (existing != null) return existing;
       assetBytesTotal += data.length;
-      final ref = (id: assets.length, mimeType: mimeType);
+      final ref = (
+        id: assets.length,
+        mimeType: mimeType,
+        aspectRatio: imageAspectRatioOf(data),
+      );
       assets[ref.id] = data;
       digestToRef[digest] = ref;
       return ref;
@@ -7089,8 +7717,8 @@ EpubLazyChapterContent _readLazyEpubChapter(
         ),
       );
     }
-    _walkNodes(
-      body.nodes,
+    _walkBody(
+      body,
       blocks,
       env: _WalkEnv(
         docDir: docDir == '.' ? '' : docDir,
