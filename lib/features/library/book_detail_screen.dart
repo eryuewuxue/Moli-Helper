@@ -334,12 +334,10 @@ class _BookDetailScreenState extends State<BookDetailScreen> {
   Future<void> _delete(BookShelfItem item) async {
     if (_busy) return;
     final controller = context.read<LibraryController>();
-    // 扩展书移除书架与扩展详情同一逻辑：移除+删缓存，
-    // 再进从头开始。本地书仍走删除确认。
-    if (item.book.format == 'extension' &&
-        _extStore != null &&
-        _extInstalled != null &&
-        _extItem != null) {
+    // 扩展书移除书架与扩展详情同一逻辑：移除+删缓存+删阅读
+    // 进度与书籍档案，再进从头开始。扩展已卸载/元数据缺失时
+    // 同样走此确认与清理，不降级本地删除。本地书仍走删除确认。
+    if (item.book.format == 'extension') {
       final confirmed = await showMoliDialog<bool>(
         context: context,
         builder: (ctx) => AlertDialog(
@@ -358,8 +356,18 @@ class _BookDetailScreenState extends State<BookDetailScreen> {
         ),
       );
       if (confirmed != true || !mounted) return;
-      await _extStore!.removeFromShelf(_extInstalled!.config.id, _extItem!.id);
-      await controller.reload();
+      if (_extStore != null && _extInstalled != null && _extItem != null) {
+        await _extStore!.removeFromShelf(
+          _extInstalled!.config.id,
+          _extItem!.id,
+        );
+        controller.forgetRemovedBook(item.book.id);
+        await controller.reload();
+      } else {
+        // 扩展/元数据不可用：controller.deleteBook 最终同走
+        // repository.deleteBook，进度与档案清理结果一致。
+        await controller.deleteBook(item.book.id);
+      }
       if (mounted) Navigator.of(context).pop(true);
       return;
     }

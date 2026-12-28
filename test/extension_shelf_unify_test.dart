@@ -103,6 +103,42 @@ void main() {
     expect(await repo.listBookmarks(bookId), isEmpty);
   });
 
+  test('书架入口删除与扩展页移除一致：进度与档案全清', () async {
+    // 书架详情在扩展已卸载/元数据不可用时走 controller.deleteBook
+    // → repository.deleteBook；结果须与 removeFromShelf 完全一致。
+    final bookId = await store.addToShelf(ext, item, chapters);
+    await repo.saveProgress(
+      bookId: bookId,
+      chapterIndex: 0,
+      blockIndex: 0,
+      charOffset: 0,
+      percent: 0.5,
+      finished: false,
+    );
+    await repo.setSetting('chapter_original:$bookId:0', '原文快照');
+    // 另一本书的档案/快照不受影响（本地书不误伤同理）。
+    await repo.setSetting('ext_book:other-book', '{}');
+    await repo.setSetting('chapter_original:other-book:0', '别书快照');
+
+    await repo.deleteBook(bookId);
+
+    expect(await repo.getBook(bookId), isNull, reason: '书籍档案已删');
+    expect(await repo.getProgress(bookId), isNull, reason: '阅读进度已删');
+    expect(await repo.listShelf(), isEmpty);
+    expect(
+      await repo.getSetting(ExtensionStore.bookMetaKey(bookId)),
+      isNull,
+      reason: '扩展档案已删',
+    );
+    expect(
+      await repo.getSetting('chapter_original:$bookId:0'),
+      isNull,
+      reason: '编辑原文快照已删',
+    );
+    expect(await repo.getSetting('ext_book:other-book'), '{}');
+    expect(await repo.getSetting('chapter_original:other-book:0'), '别书快照');
+  });
+
   test('元数据被旧版删除后正文仍可重建打开', () async {
     final bookId = await store.addToShelf(ext, item, chapters);
     await repo.deleteSetting(ExtensionStore.bookMetaKey(bookId));

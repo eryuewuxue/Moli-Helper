@@ -699,6 +699,14 @@ class LibraryRepository {
         'ext_item:$id',
         'ext_toc:$id',
       };
+      // 编辑原文快照 chapter_original:<id>:<idx> 逐章多键，按前缀
+      // 过滤（id 含 _ 等 LIKE 通配符，不用 LIKE 匹配）。
+      final originalPrefix = 'chapter_original:$id:';
+      final settingRows = await db.select(db.appSettings).get();
+      settingKeys.addAll([
+        for (final row in settingRows)
+          if (row.key.startsWith(originalPrefix)) row.key,
+      ]);
       await (db.delete(db.bookmarks)..where((t) => t.bookId.equals(id))).go();
       await (db.delete(db.highlights)..where((t) => t.bookId.equals(id))).go();
       await (db.delete(

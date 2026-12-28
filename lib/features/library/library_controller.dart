@@ -1057,6 +1057,19 @@ class LibraryController extends ChangeNotifier {
     }
   }
 
+  /// 书已从数据库删除后清书架侧残留（阅读器缓存/分组/置顶）。
+  /// 扩展页移除与书架删除共用，避免再进时旧置顶/分组复活。
+  void forgetRemovedBook(String bookId) {
+    ReaderScreen.clearBookCaches(bookId);
+    if (_bookGroups.containsKey(bookId)) {
+      _bookGroups = {..._bookGroups}..remove(bookId);
+      _persistSetting(_bookGroupsSettingKey, jsonEncode(_bookGroups));
+    }
+    if (_pinnedIds.remove(bookId)) {
+      _persistSetting(_pinnedSettingKey, jsonEncode(_pinnedIds.toList()));
+    }
+  }
+
   Future<void> deleteBook(String bookId) async {
     // Capture the cover id before deletion. reload() prunes it too, but
     // removing it here frees the bytes even if that reload then fails.
@@ -1083,14 +1096,7 @@ class LibraryController extends ChangeNotifier {
     } catch (_) {
       // Marker cleanup is best-effort; the shelf row is already gone.
     }
-    ReaderScreen.clearBookCaches(bookId);
-    if (_bookGroups.containsKey(bookId)) {
-      _bookGroups = {..._bookGroups}..remove(bookId);
-      _persistSetting(_bookGroupsSettingKey, jsonEncode(_bookGroups));
-    }
-    if (_pinnedIds.remove(bookId)) {
-      _persistSetting(_pinnedSettingKey, jsonEncode(_pinnedIds.toList()));
-    }
+    forgetRemovedBook(bookId);
     if (coverAssetId != null &&
         !_items.any(
           (item) =>
