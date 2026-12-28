@@ -222,19 +222,37 @@ class LibraryRepository {
     // 元数据 onShelf=false 的不进书架列表；旧元数据无该字段
     // 视为已入架（兼容历史数据）。
     final previewIds = <String>{};
-    if (allBooks.any((b) => b.format == 'extension')) {
-      final metas = await (db.select(
+    final extBooks = allBooks.where((b) => b.format == 'extension').toList();
+    if (extBooks.isNotEmpty) {
+      // 性能：ext_book 元数据含全部章节（一本数百 KB），返回书架
+      // 时逐本 jsonDecode 只为读 onShelf 是掉帧主因之一。改读
+      // 小标记键 ext_shelf:<bookId>（ExtensionStore 维护）；无标记
+      // 的旧数据才解码一次并回填标记，之后不再解码。
+      final markers = await (db.select(
         db.appSettings,
-      )..where((t) => t.key.like('ext_book:%'))).get();
-      for (final row in metas) {
+      )..where((t) => t.key.like('ext_shelf:%'))).get();
+      final marked = <String, bool>{};
+      for (final row in markers) {
+        marked[row.key.substring('ext_shelf:'.length)] = row.value == '1';
+      }
+      for (final book in extBooks) {
+        final onShelf = marked[book.id];
+        if (onShelf != null) {
+          if (!onShelf) previewIds.add(book.id);
+          continue;
+        }
+        var legacyOnShelf = true;
         try {
-          final meta = (jsonDecode(row.value) as Map).cast<String, dynamic>();
-          if (meta['onShelf'] == false) {
-            previewIds.add(row.key.substring('ext_book:'.length));
+          final raw = await getSetting('ext_book:${book.id}');
+          if (raw != null) {
+            final meta = (jsonDecode(raw) as Map).cast<String, dynamic>();
+            legacyOnShelf = meta['onShelf'] != false;
           }
         } catch (_) {
           // 元数据损坏不隐藏书籍，避免书架凭空少书。
         }
+        if (!legacyOnShelf) previewIds.add(book.id);
+        await setSetting('ext_shelf:${book.id}', legacyOnShelf ? '1' : '0');
       }
     }
     final books = allBooks
@@ -277,6 +295,19 @@ class LibraryRepository {
           ),
         )
         .toList(growable: false);
+  }
+
+  /// 非卷章节数（详情页展示用，免拉全部目录行）。
+  Future<int> chapterCount(String bookId) async {
+    final count = db.chapters.idx.count();
+    final query = db.selectOnly(db.chapters)
+      ..addColumns([count])
+      ..where(
+        db.chapters.bookId.equals(bookId) &
+            (db.chapters.kind.isNull() | db.chapters.kind.equals('chapter')),
+      );
+    final row = await query.getSingle();
+    return row.read(count) ?? 0;
   }
 
   Future<Chapter?> getChapter(String bookId, int index) async {
@@ -662,6 +693,11 @@ class LibraryRepository {
         bookFixedLayoutSettingKey(id),
         'book_broken:$id',
         statsBookSecondsKey(id),
+        // 扩展书元数据与小标记键随书删除，避免孤儿大 meta 残留。
+        'ext_book:$id',
+        'ext_shelf:$id',
+        'ext_item:$id',
+        'ext_toc:$id',
       };
       await (db.delete(db.bookmarks)..where((t) => t.bookId.equals(id))).go();
       await (db.delete(db.highlights)..where((t) => t.bookId.equals(id))).go();

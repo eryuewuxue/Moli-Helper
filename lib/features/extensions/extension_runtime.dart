@@ -58,6 +58,11 @@ class ExtensionRuntime {
 
   QuickJsRuntime2? _js;
   bool _loaded = false;
+
+  /// 运行时按钮缓存：详情 build 每帧读 buttons，旧实现每 build
+  /// 都 JS 求值+解码，且首次 build 同步加载整份扩展脚本（转场
+  /// 掉帧）。JS 执行（call/emit/加载）后置脏，下次读重取一次。
+  List<ExtensionButton>? _buttonsCache;
   int _callSeq = 0;
   final _pendingCalls = <int, Completer<dynamic>>{};
   Map<String, dynamic>? _storageCache;
@@ -71,6 +76,22 @@ class ExtensionRuntime {
 
   /// 等待 localStorage 等异步持久化落盘（dispose 前/测试用）。
   Future<void> flushStorage() => _localStorageQueue;
+
+  /// 清除本扩展全部 Cookie（jar 按扩展隔离，只动自己的
+  /// __cookies，不碰 localStorage/其他扩展）。返回清除的
+  /// 站点（host）数。先等 localStorage 队列落盘，避免
+  /// 排队中的增量同步把旧 jar 写回。
+  Future<int> clearCookies() async {
+    await _localStorageQueue;
+    final store = await _storage();
+    final jar = store['__cookies'];
+    final count = jar is Map ? jar.length : 0;
+    if (count == 0 && !store.containsKey('__cookies')) return 0;
+    store.remove('__cookies');
+    await _persistStorage();
+    _log('已清除 Cookie（$count 个站点）');
+    return count;
+  }
 
   String get id => extension.config.id;
 
@@ -192,6 +213,7 @@ class ExtensionRuntime {
       );
     }
     _loaded = true;
+    _buttonsCache = null;
     _log('扩展已加载 v${extension.config.version}');
   }
 
@@ -630,6 +652,7 @@ class ExtensionRuntime {
       );
     }
     _js!.executePendingJob();
+    _buttonsCache = null;
     try {
       final value = await completer.future.timeout(const Duration(minutes: 10));
       final count = value is List
@@ -638,6 +661,7 @@ class ExtensionRuntime {
           ? '${value.length} 字符'
           : '完成';
       _log('$functionName → $count（${sw.elapsedMilliseconds}ms）');
+      _buttonsCache = null;
       return value;
     } on TimeoutException {
       _pendingCalls.remove(callId);
@@ -671,8 +695,11 @@ class ExtensionRuntime {
       return null;
     }
     _js!.executePendingJob();
+    _buttonsCache = null;
     try {
-      return await completer.future.timeout(const Duration(minutes: 2));
+      final result = await completer.future.timeout(const Duration(minutes: 2));
+      _buttonsCache = null;
+      return result;
     } catch (e) {
       _pendingCalls.remove(callId);
       _log('事件 $event 处理失败：$e');
@@ -680,16 +707,29 @@ class ExtensionRuntime {
     }
   }
 
-  /// 运行时注册的按钮（moli.ui.addButton）+ config 静态按钮。
-  List<ExtensionButton> runtimeButtons() {
+  /// 异步确保脚本已加载（预载 storage 后同步求值）。详情页在
+  /// 加载路径调用，build 只读 [buttons] 缓存。
+  Future<void> ensureLoaded() async {
+    if (!_loaded) await _storage();
     _ensureLoaded();
+  }
+
+  /// 运行时注册的按钮（moli.ui.addButton）。未加载时返回空，
+  /// 绝不在 build 里同步加载脚本；加载由 call/emit 在加载路径
+  /// 完成，按钮随下一次 setState 出现。
+  List<ExtensionButton> runtimeButtons() {
+    if (!_loaded) return const [];
+    final cached = _buttonsCache;
+    if (cached != null) return cached;
     final r = _js!.evaluate('JSON.stringify(__moliButtons)');
     if (r.isError) return const [];
     final decoded = jsonDecode(r.stringResult) as List;
-    return [
+    final buttons = [
       for (final b in decoded)
         if (b is Map) ExtensionButton.fromJson(b.cast<String, dynamic>()),
     ];
+    _buttonsCache = buttons;
+    return buttons;
   }
 
   List<ExtensionButton> get buttons => [
@@ -705,6 +745,7 @@ class ExtensionRuntime {
     _js?.dispose();
     _js = null;
     _loaded = false;
+    _buttonsCache = null;
   }
 
   /// 导入校验：沙盒执行脚本顶层，提取 config 与函数表。

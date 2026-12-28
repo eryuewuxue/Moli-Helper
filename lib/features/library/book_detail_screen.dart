@@ -232,18 +232,32 @@ class _BookDetailScreenState extends State<BookDetailScreen> {
     ExtensionItem? extItem;
     int? chapterCount;
     try {
-      final raw = await controller.repository.getSetting(
-        'ext_book:${widget.bookId}',
+      // 小 item 键优先：ext_book 大 meta 含全部章节，整包解码
+      // 是详情打开掉帧之一。extId 从 bookId 前缀解析
+      // （ext:<extensionId>:<itemId>，extensionId 不含冒号）。
+      final parts = widget.bookId.split(':');
+      if (parts.length >= 3 && parts.first == 'ext') extId = parts[1];
+      final rawItem = await controller.repository.getSetting(
+        'ext_item:${widget.bookId}',
       );
-      if (raw != null && raw.isNotEmpty) {
-        final meta = (jsonDecode(raw) as Map).cast<String, dynamic>();
-        extId = meta['extensionId'] as String?;
-        extItem = ExtensionItem.tryFromJson(meta['item']);
-        final chapters = meta['chapters'];
-        if (chapters is List) {
-          chapterCount = chapters
-              .where((c) => c is Map && c['isVolume'] != true)
-              .length;
+      if (rawItem != null && rawItem.isNotEmpty) {
+        extItem = ExtensionItem.tryFromJson(jsonDecode(rawItem));
+        chapterCount = await controller.repository.chapterCount(widget.bookId);
+      } else {
+        // 旧数据无小键：解码大 meta 一次。
+        final raw = await controller.repository.getSetting(
+          'ext_book:${widget.bookId}',
+        );
+        if (raw != null && raw.isNotEmpty) {
+          final meta = (jsonDecode(raw) as Map).cast<String, dynamic>();
+          extId = meta['extensionId'] as String? ?? extId;
+          extItem = ExtensionItem.tryFromJson(meta['item']);
+          final chapters = meta['chapters'];
+          if (chapters is List) {
+            chapterCount = chapters
+                .where((c) => c is Map && c['isVolume'] != true)
+                .length;
+          }
         }
       }
     } catch (_) {
@@ -265,9 +279,9 @@ class _BookDetailScreenState extends State<BookDetailScreen> {
     var buttons = const <ExtensionButton>[];
     if (store != null && installed != null) {
       try {
-        buttons = store
-            .runtimeFor(installed)
-            .buttons
+        final runtime = store.runtimeFor(installed);
+        await runtime.ensureLoaded();
+        buttons = runtime.buttons
             .where((b) => b.place == 'detail.actions')
             .toList();
       } catch (_) {
@@ -1178,6 +1192,9 @@ class _ExtSectionRow extends StatelessWidget {
               : Image.network(
                   entry.cover!,
                   fit: BoxFit.cover,
+                  cacheWidth: 132,
+                  cacheHeight: 180,
+                  gaplessPlayback: true,
                   errorBuilder: (_, _, _) => BookCover(
                     title: entry.title,
                     author: entry.author ?? '',

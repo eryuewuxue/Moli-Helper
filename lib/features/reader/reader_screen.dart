@@ -917,6 +917,10 @@ class _ReaderScreenState extends State<ReaderScreen>
   int? _chapterUrlChapter;
   Future<String?>? _chapterUrlFuture;
 
+  /// ext_book meta 章节表缓存：meta 含全部章节（数百 KB），
+  /// 每换一章整包 jsonDecode 是阅读器掉帧之一；一本书只解一次。
+  List<dynamic>? _metaChaptersCache;
+
   // --- 1.0.3 gesture state machine -------------------------------------
   // States are mutually exclusive: menu open (_chromeVisible) or a text
   // selection (_selection != null) disables every page-turn gesture on
@@ -8385,12 +8389,18 @@ class _ReaderScreenState extends State<ReaderScreen>
     final locator = chapter?.locator;
     if (locator != null && locator.startsWith('http')) url = locator;
     if (url == null) {
-      final raw = await widget.repository.getSetting(
-        'ext_book:${widget.book.id}',
-      );
-      if (raw != null) {
-        final meta = (jsonDecode(raw) as Map).cast<String, dynamic>();
-        final metaChapters = meta['chapters'] as List? ?? const [];
+      var metaChapters = _metaChaptersCache;
+      if (metaChapters == null) {
+        final raw = await widget.repository.getSetting(
+          'ext_book:${widget.book.id}',
+        );
+        if (raw != null) {
+          final meta = (jsonDecode(raw) as Map).cast<String, dynamic>();
+          metaChapters = meta['chapters'] as List? ?? const [];
+          _metaChaptersCache = metaChapters;
+        }
+      }
+      if (metaChapters != null) {
         for (var i = 0; i < metaChapters.length; i++) {
           final c = metaChapters[i];
           // 正文现取落库后 locator 被清（replaceChapterContent），

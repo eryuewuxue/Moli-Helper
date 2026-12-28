@@ -79,6 +79,26 @@ ExtensionStore _storeOf(BuildContext context) {
   }
 }
 
+/// 清除单个扩展的 Cookie 并 toast 反馈（扩展首页多功能
+/// 抽屉与详情多功能抽屉共用）。只清该扩展，不影响其他源。
+Future<void> clearExtensionCookies(
+  BuildContext context,
+  InstalledExtension ext,
+) async {
+  try {
+    final count = await _storeOf(context).clearCookies(ext.config.id);
+    if (!context.mounted) return;
+    showMoliSnackBar(
+      context,
+      count > 0
+          ? '已清除「${ext.config.name}」的 Cookie（$count 个站点）'
+          : '「${ext.config.name}」没有可清除的 Cookie',
+    );
+  } catch (e) {
+    if (context.mounted) showMoliSnackBar(context, '清除 Cookie 失败：$e');
+  }
+}
+
 /// 扩展页（底栏「扩展」）：我的扩展。搜索与 + 与「我的」页同一个
 /// 搜索页面、同一个导入抽屉（由外壳注入回调）；标题行右侧多选
 /// 按钮（随页面滚动）进入多选（底部悬浮栏选择全部/删除/启用/
@@ -1078,6 +1098,10 @@ class AggregateEntryTile extends StatelessWidget {
                     : Image.network(
                         item.cover!,
                         fit: BoxFit.cover,
+                        // 44×60 显示位按 3x 限解码，免原图全尺寸解码掉帧/占内存。
+                        cacheWidth: 132,
+                        cacheHeight: 180,
+                        gaplessPlayback: true,
                         errorBuilder: (_, _, _) => const ColoredBox(
                           color: Color(0xFFE8E2D5),
                           child: Icon(Icons.menu_book_outlined),
@@ -1172,6 +1196,9 @@ class ExtensionItemTile extends StatelessWidget {
               : Image.network(
                   item.cover!,
                   fit: BoxFit.cover,
+                  cacheWidth: 132,
+                  cacheHeight: 180,
+                  gaplessPlayback: true,
                   errorBuilder: (_, _, _) => const ColoredBox(
                     color: Color(0xFFE8E2D5),
                     child: Icon(Icons.menu_book_outlined),
@@ -1333,6 +1360,27 @@ class _ExtensionHomePageState extends State<ExtensionHomePage> {
     MoliPageRoute<void>(builder: (_) => ExtensionSearchPage(extension: ext)),
   );
 
+  /// 右上三点多功能抽屉（单这个源）：先放清除 Cookie。
+  Future<void> _showMore() async {
+    final action = await showMoliSheet<String>(
+      context: context,
+      builder: (ctx) => MoliMenuSheet(
+        title: ext.config.name,
+        items: [
+          MoliMenuItem(
+            icon: Icons.cookie_outlined,
+            label: '清除 Cookie',
+            onTap: () => Navigator.pop(ctx, 'clearCookies'),
+          ),
+        ],
+      ),
+    );
+    if (!mounted || action == null) return;
+    if (action == 'clearCookies') {
+      await clearExtensionCookies(context, ext);
+    }
+  }
+
   Future<void> _openLogin() async {
     final submitted = await showMoliSheet<bool>(
       context: context,
@@ -1424,9 +1472,12 @@ class _ExtensionHomePageState extends State<ExtensionHomePage> {
                       child: Stack(
                         alignment: Alignment.center,
                         children: [
-                          // 标题药丸居中按内容收缩（两侧留返回钮宽度防重叠）。
+                          // 标题药丸居中按内容收缩（两侧对称留三点+
+                          // 搜索两钮宽度，药丸保持真居中不重叠）。
                           Padding(
-                            padding: const EdgeInsets.symmetric(horizontal: 56),
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 104,
+                            ),
                             child: Align(
                               alignment: Alignment.center,
                               widthFactor: 1,
@@ -1469,11 +1520,25 @@ class _ExtensionHomePageState extends State<ExtensionHomePage> {
                             top: 0,
                             bottom: 0,
                             child: Center(
-                              child: MoliFloatingButton(
-                                key: const ValueKey('extension-home-search'),
-                                icon: Icons.search_rounded,
-                                tooltip: '搜索',
-                                onPressed: _openSearch,
+                              child: Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  MoliFloatingButton(
+                                    key: const ValueKey('extension-home-more'),
+                                    icon: Icons.more_vert_rounded,
+                                    tooltip: '多功能',
+                                    onPressed: _showMore,
+                                  ),
+                                  const SizedBox(width: 8),
+                                  MoliFloatingButton(
+                                    key: const ValueKey(
+                                      'extension-home-search',
+                                    ),
+                                    icon: Icons.search_rounded,
+                                    tooltip: '搜索',
+                                    onPressed: _openSearch,
+                                  ),
+                                ],
                               ),
                             ),
                           ),
@@ -2114,11 +2179,15 @@ class _ExtensionDetailPageState extends State<ExtensionDetailPage> {
         });
       }
     }
-    await _loadChapters();
-    final onShelf = await _store.isOnShelf(ext.config.id, _item.id);
-    final progress = await _store.repository.getProgress(
+    // 成员/进度本地查询与目录网络请求并行，少一轮串行等待与
+    // 一次整页重建。
+    final onShelfFuture = _store.isOnShelf(ext.config.id, _item.id);
+    final progressFuture = _store.repository.getProgress(
       ExtensionStore.shelfBookId(ext.config.id, _item.id),
     );
+    await _loadChapters();
+    final onShelf = await onShelfFuture;
+    final progress = await progressFuture;
     // 防竞态：加载期间用户已加入书架时，旧查询结果不得覆盖。
     if (mounted) {
       setState(() {
@@ -2357,7 +2426,7 @@ class _ExtensionDetailPageState extends State<ExtensionDetailPage> {
 
   /// 右上多功能抽屉（与书架详情菜单合并）：开始/继续阅读、
   /// 刷新详情与目录、复制链接、编辑书籍（已入架）、置顶/取消
-  /// 置顶（已入架）、加入/移除书架。
+  /// 置顶（已入架）、加入/移除书架、清除 Cookie（单这个源）。
   Future<void> _showMore() async {
     final link = _item.extra['url'] ?? _item.id;
     final controller = context.read<LibraryController>();
@@ -2405,6 +2474,11 @@ class _ExtensionDetailPageState extends State<ExtensionDetailPage> {
             label: _onShelf ? '移除书架' : '加入书架',
             onTap: () => Navigator.pop(ctx, 'shelf'),
           ),
+          MoliMenuItem(
+            icon: Icons.cookie_outlined,
+            label: '清除 Cookie',
+            onTap: () => Navigator.pop(ctx, 'clearCookies'),
+          ),
         ],
       ),
     );
@@ -2451,6 +2525,8 @@ class _ExtensionDetailPageState extends State<ExtensionDetailPage> {
         }
       case 'shelf':
         await _toggleShelf();
+      case 'clearCookies':
+        await clearExtensionCookies(context, ext);
     }
   }
 
@@ -2499,6 +2575,9 @@ class _ExtensionDetailPageState extends State<ExtensionDetailPage> {
           : Image.network(
               _item.cover!,
               fit: BoxFit.cover,
+              // 详情封面 96×132，按 3x 限解码。
+              cacheWidth: 288,
+              cacheHeight: 396,
               gaplessPlayback: true,
               errorBuilder: (_, _, _) => BookCover(
                 title: _item.title,

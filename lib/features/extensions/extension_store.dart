@@ -1,7 +1,7 @@
 import 'dart:convert';
 import 'dart:typed_data';
 
-import 'package:drift/drift.dart' show Value;
+import 'package:drift/drift.dart' show OrderingTerm, Value;
 
 import '../../core/content_block.dart';
 import '../../data/chapter_codec.dart';
@@ -25,7 +25,40 @@ class ExtensionStore {
   static String _storageKey(String id) => 'ext_storage:$id';
   static String bookMetaKey(String bookId) => 'ext_book:$bookId';
 
+  /// 小标记键：书架成员资格（'1'/'0'）与书籍 item JSON。ext_book
+  /// 元数据含全部章节（数百 KB），listShelf/isOnShelf/详情只读
+  /// 小键，避免打开/返回时整包 jsonDecode 掉帧。
+  static String shelfMarkerKey(String bookId) => 'ext_shelf:$bookId';
+  static String itemKey(String bookId) => 'ext_item:$bookId';
+
+  /// 目录指纹小键：打开阅读器时比对指纹判断目录未变，避免查
+  /// 数千章节行（Drift 行映射本身就是掉帧量级）。
+  static String tocKey(String bookId) => 'ext_toc:$bookId';
+
+  static String tocFingerprint(List<ExtensionChapter> chapters) {
+    var hash = 0x811c9dc5;
+    void mix(String s) {
+      for (final unit in s.codeUnits) {
+        hash ^= unit;
+        hash = (hash * 0x01000193) & 0xffffffff;
+      }
+      hash ^= 0x2f;
+      hash = (hash * 0x01000193) & 0xffffffff;
+    }
+
+    for (final c in chapters) {
+      mix(c.id);
+      mix(c.title);
+      mix(c.isVolume ? 'v' : 'c');
+    }
+    return '${chapters.length}:${hash.toRadixString(16)}';
+  }
+
   final Map<String, ExtensionRuntime> _runtimes = {};
+
+  /// ext_book 元数据内存缓存（fetchChapterText 每章打开都解码
+  /// 数百 KB 是阅读器打开掉帧之一）；upsert/remove 时失效。
+  final Map<String, Map<String, dynamic>> _metaCache = {};
   ExtensionUiHandler? uiHandler;
   void Function(ExtensionLogEntry)? onLog;
 
@@ -149,6 +182,29 @@ class ExtensionStore {
       _runtimes.remove(id)?.dispose();
       await repository.deleteSetting(_storageKey(id));
     }
+  }
+
+  /// 清除单个扩展的 Cookie（只清该扩展 ext_storage 里的
+  /// __cookies，不动其他扩展与全局）。运行时已创建时走
+  /// 运行时清内存缓存+落盘；未创建时直接改持久化存储。
+  /// 返回清除的站点（host）数。
+  Future<int> clearCookies(String id) async {
+    final runtime = _runtimes[id];
+    if (runtime != null) return runtime.clearCookies();
+    final raw = await repository.getSetting(_storageKey(id));
+    if (raw == null || raw.isEmpty) return 0;
+    Map<String, dynamic> store;
+    try {
+      store = (jsonDecode(raw) as Map).cast<String, dynamic>();
+    } catch (_) {
+      return 0;
+    }
+    final jar = store.remove('__cookies');
+    final count = jar is Map ? jar.length : 0;
+    if (jar != null) {
+      await repository.setSetting(_storageKey(id), jsonEncode(store));
+    }
+    return count;
   }
 
   /// 拖动排序持久化：按 orderedIds 重排，未提及的扩展保持原相对
@@ -577,19 +633,41 @@ class ExtensionStore {
     String? bookIdParam,
   }) async {
     final bookId = bookIdParam ?? shelfBookId(ext.config.id, item.id);
-    // 覆盖元数据前先读旧封面 URL，判断是否需要重新下载。
+    // 覆盖元数据前先读旧封面 URL，判断是否需要重新下载。只读
+    // 小 item 键，不解码含全部章节的 ext_book 大 meta。
     String? previousCover;
-    try {
-      final rawMeta = await repository.getSetting(bookMetaKey(bookId));
-      if (rawMeta != null) {
-        final meta = (jsonDecode(rawMeta) as Map).cast<String, dynamic>();
-        previousCover = (meta['item'] as Map?)?['cover'] as String?;
+    final itemJson = jsonEncode(item.toJson());
+    final previousItemJson = await repository.getSetting(itemKey(bookId));
+    if (previousItemJson != null) {
+      try {
+        final prev = (jsonDecode(previousItemJson) as Map)
+            .cast<String, dynamic>();
+        previousCover = prev['cover'] as String?;
+      } catch (_) {
+        previousCover = null;
       }
-    } catch (e) {
-      _log(ext.config.id, '旧扩展书元数据解析失败，封面将重新下载：$e');
     }
+    if (previousItemJson == null) {
+      // 旧数据无小 item 键：解码大 meta 一次取旧封面，之后走小键。
+      try {
+        final rawMeta = await repository.getSetting(bookMetaKey(bookId));
+        if (rawMeta != null) {
+          final meta = (jsonDecode(rawMeta) as Map).cast<String, dynamic>();
+          previousCover = (meta['item'] as Map?)?['cover'] as String?;
+        }
+      } catch (_) {
+        previousCover = null;
+      }
+    }
+    final itemChanged = previousItemJson != itemJson;
+    final previousMarker = await repository.getSetting(shelfMarkerKey(bookId));
+    final shelfChanged = previousMarker != (onShelf ? '1' : '0');
+    final fingerprint = tocFingerprint(chapters);
+    final storedFingerprint = await repository.getSetting(tocKey(bookId));
+    final bookExists = await repository.getBook(bookId) != null;
     final db = repository.db;
     final now = DateTime.now().millisecondsSinceEpoch;
+    var chaptersUnchanged = bookExists && storedFingerprint == fingerprint;
     await db.transaction(() async {
       await db
           .into(db.books)
@@ -604,6 +682,39 @@ class ExtensionStore {
               addedAt: now,
             ),
           );
+      // 目录未变（打开阅读器/目录的常态）跳过全量删+插：数千章
+      // 重写是打开掉帧主因。指纹命中直接跳过；无指纹的旧数据
+      // 查元列比对一次，之后走指纹。
+      if (chaptersUnchanged) return;
+      if (storedFingerprint != null) {
+        // 指纹不同即目录变化，不再逐行比对。
+      } else {
+        final metaQuery = db.selectOnly(db.chapters)
+          ..addColumns([
+            db.chapters.idx,
+            db.chapters.title,
+            db.chapters.locator,
+            db.chapters.kind,
+          ])
+          ..where(db.chapters.bookId.equals(bookId))
+          ..orderBy([OrderingTerm.asc(db.chapters.idx)]);
+        final existingMetas = await metaQuery.get();
+        chaptersUnchanged = existingMetas.length == chapters.length;
+        if (chaptersUnchanged) {
+          for (var i = 0; i < chapters.length; i++) {
+            final row = existingMetas[i];
+            final c = chapters[i];
+            if (row.read(db.chapters.locator) != c.id ||
+                row.read(db.chapters.title) != c.title ||
+                (row.read(db.chapters.kind) ?? 'chapter') !=
+                    (c.isVolume ? 'volume' : 'chapter')) {
+              chaptersUnchanged = false;
+              break;
+            }
+          }
+        }
+        if (chaptersUnchanged) return;
+      }
       // 刷新目录时保留已缓存正文（按 locator 对齐）
       final existing = await (db.select(
         db.chapters,
@@ -634,15 +745,29 @@ class ExtensionStore {
         }
       });
     });
-    await repository.setSetting(
-      bookMetaKey(bookId),
-      jsonEncode({
-        'extensionId': ext.config.id,
-        'onShelf': onShelf,
-        'item': item.toJson(),
-        'chapters': [for (final c in chapters) c.toJson()],
-      }),
-    );
+    // 大 meta 只在目录/item/成员资格变化时重编码落盘；小标记键
+    // 同步维护，listShelf/isOnShelf/详情走小键。
+    if (!chaptersUnchanged || itemChanged || shelfChanged) {
+      await repository.setSetting(
+        bookMetaKey(bookId),
+        jsonEncode({
+          'extensionId': ext.config.id,
+          'onShelf': onShelf,
+          'item': item.toJson(),
+          'chapters': [for (final c in chapters) c.toJson()],
+        }),
+      );
+      _metaCache.remove(bookId);
+    }
+    if (itemChanged) {
+      await repository.setSetting(itemKey(bookId), itemJson);
+    }
+    if (shelfChanged) {
+      await repository.setSetting(shelfMarkerKey(bookId), onShelf ? '1' : '0');
+    }
+    if (storedFingerprint != fingerprint) {
+      await repository.setSetting(tocKey(bookId), fingerprint);
+    }
     // 先建 runtime，封面失败日志才能落进扩展日志页可见的 runtime logs。
     runtimeFor(ext);
     final existingCoverId = (await repository.getBook(bookId))?.coverAssetId;
@@ -654,7 +779,9 @@ class ExtensionStore {
         title: item.title,
       );
     }
-    if (onShelf) {
+    // shelf.add 只在成员资格真正变为已入架时发；每次打开阅读器
+    // 都发既浪费 JS 执行也误导扩展。
+    if (onShelf && shelfChanged) {
       await runtimeFor(ext).emit('shelf.add', {'item': item.toJson()});
     }
     return bookId;
@@ -839,11 +966,16 @@ class ExtensionStore {
   Future<bool> isOnShelf(String extensionId, String itemId) async {
     final bookId = shelfBookId(extensionId, itemId);
     if (await repository.getBook(bookId) == null) return false;
+    // 小标记键优先，不解码含全部章节的大 meta。
+    final marker = await repository.getSetting(shelfMarkerKey(bookId));
+    if (marker != null) return marker == '1';
     try {
       final raw = await repository.getSetting(bookMetaKey(bookId));
       if (raw == null) return true; // 旧数据无标记视为已入架
       final meta = (jsonDecode(raw) as Map).cast<String, dynamic>();
-      return meta['onShelf'] != false;
+      final onShelf = meta['onShelf'] != false;
+      await repository.setSetting(shelfMarkerKey(bookId), onShelf ? '1' : '0');
+      return onShelf;
     } catch (_) {
       return true;
     }
@@ -862,17 +994,26 @@ class ExtensionStore {
     // 按前缀过滤删除（bookId 含 _ 等 LIKE 通配符，不用 LIKE 匹配）。
     final db = repository.db;
     final originalPrefix = 'chapter_original:$bookId:';
-    final settingRows = await db.select(db.appSettings).get();
+    // 只查 key 列：全表读 value 会把每本扩展书数百 KB 的 meta
+    // 一并拉进内存。
+    final keyQuery = db.selectOnly(db.appSettings)
+      ..addColumns([db.appSettings.key]);
+    final settingKeys = await keyQuery.get();
     final originalKeys = [
-      for (final row in settingRows)
-        if (row.key.startsWith(originalPrefix)) row.key,
+      for (final row in settingKeys)
+        if ((row.read(db.appSettings.key) ?? '').startsWith(originalPrefix))
+          row.read(db.appSettings.key)!,
     ];
     if (originalKeys.isNotEmpty) {
       await (db.delete(
         db.appSettings,
       )..where((t) => t.key.isIn(originalKeys))).go();
     }
+    _metaCache.remove(bookId);
     await repository.deleteSetting(bookMetaKey(bookId));
+    await repository.deleteSetting(shelfMarkerKey(bookId));
+    await repository.deleteSetting(itemKey(bookId));
+    await repository.deleteSetting(tocKey(bookId));
     // deleteBook 清书籍/章节（含正文缓存）/资产（封面）/进度/
     // 书签/划线/单书设置/统计秒数/分页缓存。
     await repository.deleteBook(bookId);
@@ -881,16 +1022,20 @@ class ExtensionStore {
   /// 阅读器打开扩展书章节时现取正文（repository 回调）。
   /// 返回正文纯文本；扩展不存在/失败抛明确错误。
   Future<String> fetchChapterText(String bookId, String chapterId) async {
-    final raw = await repository.getSetting(bookMetaKey(bookId));
     // 元数据缺失（旧版移除书架曾删元数据）时按 bookId 前缀
     // 匹配已安装扩展重建，不再报「已被删除/重新导入」。
-    Map<String, dynamic> meta;
-    try {
-      meta = raw == null
-          ? <String, dynamic>{}
-          : (jsonDecode(raw) as Map).cast<String, dynamic>();
-    } catch (_) {
-      meta = <String, dynamic>{};
+    // 解码结果内存缓存：meta 含全部章节，每章打开整包解码掉帧。
+    var meta = _metaCache[bookId];
+    if (meta == null) {
+      final raw = await repository.getSetting(bookMetaKey(bookId));
+      try {
+        meta = raw == null
+            ? <String, dynamic>{}
+            : (jsonDecode(raw) as Map).cast<String, dynamic>();
+      } catch (_) {
+        meta = <String, dynamic>{};
+      }
+      if (meta.isNotEmpty) _metaCache[bookId] = meta;
     }
     var extensionId = '${meta['extensionId'] ?? ''}';
     final items0 = await list();
