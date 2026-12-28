@@ -1243,6 +1243,9 @@ class _ExtensionHomePageState extends State<ExtensionHomePage> {
   /// 同一门控。
   final _scrolling = ValueNotifier<bool>(false);
 
+  /// 列表离开顶部后显示一键回顶钮，回到顶部隐藏。
+  final _showBackToTop = ValueNotifier<bool>(false);
+
   ExtensionStore get _store => _storeOf(context);
   InstalledExtension get ext => widget.extension;
 
@@ -1264,10 +1267,13 @@ class _ExtensionHomePageState extends State<ExtensionHomePage> {
     _scrollController.removeListener(_onScroll);
     _scrollController.dispose();
     _scrolling.dispose();
+    _showBackToTop.dispose();
     super.dispose();
   }
 
   void _onScroll() {
+    final show = _scrollController.hasClients && _scrollController.offset > 320;
+    if (_showBackToTop.value != show) _showBackToTop.value = show;
     if (_loading || !_hasMore) return;
     if (nearScrollBottom(_scrollController)) {
       _page++;
@@ -1350,13 +1356,10 @@ class _ExtensionHomePageState extends State<ExtensionHomePage> {
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
     final insets = MediaQuery.paddingOf(context);
-    final hasCategories = _leaves.isNotEmpty;
-    final hasLogin = _hasLogin;
-    // 悬浮层高度：顶距 8 + 返回/标题/搜索行 48
-    // (+ 间隔 10 + 分类/登录行 40) + 内容间隔 16。搜索为右上
-    // 圆钮，不再占一整行输入框；登录块在分类行右侧同高。
-    final topOffset =
-        insets.top + 8 + 48 + ((hasCategories || hasLogin) ? 10 + 40 : 0) + 16;
+    // 悬浮层高度：顶距 8 + 返回/标题/搜索行 48 + 内容间隔 16。
+    // 分类/登录行不在悬浮层内，作为列表首项随页面移动
+    // （用户 2026-12-28 定版）；搜索为右上圆钮。
+    final topOffset = insets.top + 8 + 48 + 16;
     final isDark = Theme.of(context).brightness == Brightness.dark;
     return Scaffold(
       backgroundColor: scheme.surface,
@@ -1477,99 +1480,118 @@ class _ExtensionHomePageState extends State<ExtensionHomePage> {
                         ],
                       ),
                     ),
-                    // 第二行：分类胶囊（Expanded，文字居中截断）+
-                    // 登录蓝块（同高 40）在其右侧，不与标题行重叠；
-                    // 无分类但有登录时右对齐只放登录块。
-                    if (hasCategories || hasLogin) ...[
-                      const SizedBox(height: 10),
-                      Row(
-                        children: [
-                          if (hasCategories)
-                            Expanded(
-                              child: Material(
-                                color: Colors.transparent,
-                                child: InkWell(
-                                  key: const ValueKey(
-                                    'extension-home-category',
-                                  ),
-                                  borderRadius: MoliRadius.pillBorder,
-                                  onTap: _pickCategory,
-                                  child: Container(
-                                    height: 40,
-                                    padding: const EdgeInsets.symmetric(
-                                      horizontal: 18,
-                                    ),
-                                    decoration: _pillDecoration(context),
-                                    child: Row(
-                                      mainAxisAlignment:
-                                          MainAxisAlignment.center,
-                                      children: [
-                                        Flexible(
-                                          child: Text(
-                                            '切换分类 · ${_selected?.path ?? ''}',
-                                            maxLines: 1,
-                                            overflow: TextOverflow.ellipsis,
-                                            textAlign: TextAlign.center,
-                                            style: const TextStyle(
-                                              fontSize: 13.5,
-                                              fontWeight: FontWeight.w600,
-                                            ),
-                                          ),
-                                        ),
-                                        const Icon(
-                                          Icons.keyboard_arrow_down_rounded,
-                                          size: 20,
-                                        ),
-                                      ],
-                                    ),
-                                  ),
-                                ),
-                              ),
-                            )
-                          else
-                            const Spacer(),
-                          if (hasLogin) ...[
-                            if (hasCategories) const SizedBox(width: 10),
-                            Material(
-                              color: scheme.primary,
-                              borderRadius: MoliRadius.pillBorder,
-                              elevation: 6,
-                              shadowColor: scheme.primary.withValues(
-                                alpha: 0.38,
-                              ),
-                              child: InkWell(
-                                key: const ValueKey('extension-home-login'),
-                                borderRadius: MoliRadius.pillBorder,
-                                onTap: _openLogin,
-                                child: SizedBox(
-                                  height: 40,
-                                  child: Padding(
-                                    padding: const EdgeInsets.symmetric(
-                                      horizontal: 18,
-                                    ),
-                                    child: Center(
-                                      child: Text(
-                                        '登录',
-                                        style: TextStyle(
-                                          fontSize: 15,
-                                          fontWeight: FontWeight.w700,
-                                          color: scheme.onPrimary,
-                                        ),
-                                      ),
-                                    ),
-                                  ),
-                                ),
-                              ),
-                            ),
-                          ],
-                        ],
-                      ),
-                    ],
                   ],
                 ),
               ),
             ),
           ),
+          // 一键回顶：列表不在顶部时出现，顶部隐藏。
+          Positioned(
+            right: 16,
+            bottom: insets.bottom + 24,
+            child: ValueListenableBuilder<bool>(
+              valueListenable: _showBackToTop,
+              builder: (context, show, _) => AnimatedOpacity(
+                opacity: show ? 1 : 0,
+                duration: const Duration(milliseconds: 180),
+                child: IgnorePointer(
+                  ignoring: !show,
+                  child: MoliFloatingButton(
+                    key: const ValueKey('extension-home-back-to-top'),
+                    icon: Icons.arrow_upward_rounded,
+                    tooltip: '回到顶部',
+                    onPressed: () => _scrollController.animateTo(
+                      0,
+                      duration: const Duration(milliseconds: 320),
+                      curve: Curves.easeOutCubic,
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  /// 分类/登录行：列表首项，随页面移动不固定。分类胶囊
+  /// Expanded 文字居中截断，登录蓝块同高 40 在其右侧；
+  /// 无分类但有登录时右对齐只放登录块。
+  Widget _categoryRow() {
+    final scheme = Theme.of(context).colorScheme;
+    final hasCategories = _leaves.isNotEmpty;
+    final hasLogin = _hasLogin;
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 16),
+      child: Row(
+        children: [
+          if (hasCategories)
+            Expanded(
+              child: Material(
+                color: Colors.transparent,
+                child: InkWell(
+                  key: const ValueKey('extension-home-category'),
+                  borderRadius: MoliRadius.pillBorder,
+                  onTap: _pickCategory,
+                  child: Container(
+                    height: 40,
+                    padding: const EdgeInsets.symmetric(horizontal: 18),
+                    decoration: _pillDecoration(context),
+                    child: Row(
+                      mainAxisAlignment: MainAxisAlignment.center,
+                      children: [
+                        Flexible(
+                          child: Text(
+                            '切换分类 · ${_selected?.path ?? ''}',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            textAlign: TextAlign.center,
+                            style: const TextStyle(
+                              fontSize: 13.5,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                        ),
+                        const Icon(Icons.keyboard_arrow_down_rounded, size: 20),
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+            )
+          else
+            const Spacer(),
+          if (hasLogin) ...[
+            if (hasCategories) const SizedBox(width: 10),
+            Material(
+              color: scheme.primary,
+              borderRadius: MoliRadius.pillBorder,
+              elevation: 6,
+              shadowColor: scheme.primary.withValues(alpha: 0.38),
+              child: InkWell(
+                key: const ValueKey('extension-home-login'),
+                borderRadius: MoliRadius.pillBorder,
+                onTap: _openLogin,
+                child: SizedBox(
+                  height: 40,
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(horizontal: 18),
+                    child: Center(
+                      child: Text(
+                        '登录',
+                        style: TextStyle(
+                          fontSize: 15,
+                          fontWeight: FontWeight.w700,
+                          color: scheme.onPrimary,
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ],
         ],
       ),
     );
@@ -1601,25 +1623,29 @@ class _ExtensionHomePageState extends State<ExtensionHomePage> {
   }
 
   Widget _buildList(double topOffset) {
-    // 非列表态仍在悬浮层下方居中（全幅后靠 top padding 定位）。
+    final hasHeader = _leaves.isNotEmpty || _hasLogin;
+    final bottomPad = MediaQuery.paddingOf(context).bottom + 40;
+    // 非列表态：分类行仍为列表首项随滚，状态块在其下。
+    Widget stateList(Widget child) => ListView(
+      controller: _scrollController,
+      padding: EdgeInsets.fromLTRB(16, topOffset, 16, bottomPad),
+      children: [
+        if (hasHeader) _categoryRow(),
+        SizedBox(height: 320, child: Center(child: child)),
+      ],
+    );
     if (_loading && _items.isEmpty) {
-      return Padding(
-        padding: EdgeInsets.only(top: topOffset),
-        child: const Center(child: CircularProgressIndicator()),
-      );
+      return stateList(const CircularProgressIndicator());
     }
     if (_error != null && _items.isEmpty) {
-      return Padding(
-        padding: EdgeInsets.only(top: topOffset),
-        child: _ErrorState(message: _error!, onRetry: () => _load(reset: true)),
+      return stateList(
+        _ErrorState(message: _error!, onRetry: () => _load(reset: true)),
       );
     }
     if (_items.isEmpty) {
-      return Padding(
-        padding: EdgeInsets.only(top: topOffset),
-        child: const Center(child: Text('该分类暂无内容')),
-      );
+      return stateList(const Text('该分类暂无内容'));
     }
+    final headerCount = hasHeader ? 1 : 0;
     return RefreshIndicator(
       onRefresh: () => _load(reset: true),
       // 列表全幅后刷新指示器默认停在顶部 40 处会被悬浮层盖住，
@@ -1627,18 +1653,15 @@ class _ExtensionHomePageState extends State<ExtensionHomePage> {
       displacement: topOffset + 8,
       child: ListView.builder(
         controller: _scrollController,
-        padding: EdgeInsets.fromLTRB(
-          16,
-          topOffset,
-          16,
-          MediaQuery.paddingOf(context).bottom + 40,
-        ),
-        itemCount: _items.length + 1,
+        padding: EdgeInsets.fromLTRB(16, topOffset, 16, bottomPad),
+        itemCount: headerCount + _items.length + 1,
         itemBuilder: (context, i) {
-          if (i == _items.length) {
+          if (hasHeader && i == 0) return _categoryRow();
+          final index = i - headerCount;
+          if (index == _items.length) {
             return AutoLoadFooter(loading: _loading, hasMore: _hasMore);
           }
-          final item = _items[i];
+          final item = _items[index];
           return ExtensionItemTile(
             item: item,
             onTap: () => Navigator.of(context).push(
@@ -2182,7 +2205,7 @@ class _ExtensionDetailPageState extends State<ExtensionDetailPage> {
       context: context,
       builder: (ctx) => AlertDialog(
         title: const Text('移除书架？'),
-        content: Text('《${_item.title}》将从书架移除，阅读进度与书签保留。'),
+        content: Text('《${_item.title}》将从书架移除，缓存、阅读进度、书签与划线一并删除，再进从头开始。'),
         actions: [
           TextButton(
             onPressed: () => Navigator.pop(ctx, false),
@@ -2202,7 +2225,11 @@ class _ExtensionDetailPageState extends State<ExtensionDetailPage> {
       await _store.removeFromShelf(ext.config.id, _item.id);
       await context.read<LibraryController>().reload();
       if (mounted) {
-        setState(() => _onShelf = false);
+        // 移除=删缓存：进度已清，详情回全新未入架态。
+        setState(() {
+          _onShelf = false;
+          _hasProgress = false;
+        });
         showMoliSnackBar(context, '已移除书架');
       }
     } catch (e) {

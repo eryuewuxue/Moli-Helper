@@ -7,7 +7,7 @@
 //   开菜单停 ballistic + 顶底带 IgnorePointer。
 // B 边框：overlay 不切 run、absolute 实底标题降级流内、
 //   position/float 不继承、solid 实线（原走 6/4 虚线）。
-// C 插桩：moli.turn/moli.box developer.log + 环形缓冲可导出。
+// C 插桩已于 2026-12-28 随设置诊断功能一并删除。
 import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
@@ -24,7 +24,6 @@ import 'package:moli_reader/data/library_repository.dart';
 import 'package:moli_reader/features/reader/page_turn_intent.dart';
 import 'package:moli_reader/features/reader/pagination.dart';
 import 'package:moli_reader/features/reader/reader_screen.dart';
-import 'package:moli_reader/import/diagnostic_log.dart';
 import 'package:moli_reader/import/epub_parser.dart';
 import 'package:moli_reader/import/parsed_book.dart';
 
@@ -36,14 +35,14 @@ void main() {
     expect(src, contains("'pagination_cache_v11'"));
   });
 
-  test('源码结构：认领指针/跨章只留最新/TTL/切换原子/实线/插桩', () {
+  test('源码结构：认领指针/跨章只留最新/TTL/切换原子/实线/无插桩', () {
     final src = File('lib/features/reader/reader_screen.dart')
         .readAsStringSync();
     // A1 corner claim checked by the raw-tap layer.
     expect(src, contains('_cornerClaimedPointerId = _activePointerId'));
-    expect(src, contains('rawTapSuppressedCorner'));
+    expect(src, contains('_cornerClaimedPointerId == event.pointer'));
     // A2 drain: cross-chapter drop + prune inside wait loop.
-    expect(src, contains('queueCrossChapterDrop'));
+    expect(src, contains('cross-chapter'));
     expect(src, contains('Prune INSIDE the wait'));
     // A3 atomic switch.
     expect(src, contains('_navGeneration++'));
@@ -59,9 +58,8 @@ void main() {
     expect(src, contains('!(fragment.boxTop && crossedTitleOverlay)'));
     // B4 solid is not dashed.
     expect(src, contains("style != 'dashed' && style != 'dotted'"));
-    // C instrumentation.
-    expect(src, contains("MoliDiagRing.log('moli.turn'"));
-    expect(src, contains("MoliDiagRing.log('moli.box'"));
+    // C instrumentation removed with settings diagnostics.
+    expect(src, isNot(contains('MoliDiagRing')));
     final gate = File('lib/features/reader/page_turn_intent.dart')
         .readAsStringSync();
     expect(gate, contains('_desiredTarget ?? pendingTarget ?? settledPage'));
@@ -269,20 +267,6 @@ void main() {
     });
   });
 
-  test('诊断环形缓冲：上限/去重/可导出 (C)', () {
-    MoliDiagRing.clearForTest();
-    for (var i = 0; i < 250; i++) {
-      MoliDiagRing.log('moli.turn', 'submitIntent', {'i': i});
-    }
-    expect(MoliDiagRing.length, MoliDiagRing.capacity);
-    MoliDiagRing.log('moli.turn', 'submitIntent', {'i': 249});
-    expect(MoliDiagRing.length, MoliDiagRing.capacity, reason: '连续重复丢弃');
-    final dump = MoliDiagRing.export();
-    expect(dump, contains('moli.turn submitIntent i=249'));
-    expect(dump, isNot(contains('i=0 ')), reason: '最旧已淘汰');
-    MoliDiagRing.clearForTest();
-  });
-
   group('阅读器集成 (1.0.30)', () {
     late AppDatabase db;
     late LibraryRepository repo;
@@ -368,7 +352,7 @@ void main() {
       expect(tester.takeException(), isNull);
     });
 
-    testWidgets('overlay 夹段渲染 run 跨 overlay 一整框 (B1 插桩证据)', (tester) async {
+    testWidgets('overlay 夹段渲染 run 跨 overlay 一整框 (B1)', (tester) async {
       const border = 0xFF2E6DA4;
       ContentBlock boxed(String text) => ContentBlock.paragraph(
         text,
@@ -377,7 +361,6 @@ void main() {
         marginHorizontalEm: 0.5,
         borderStyle: 'solid',
       );
-      MoliDiagRing.clearForTest();
       await openReader(
         tester,
         'box-overlay-run',
@@ -398,17 +381,7 @@ void main() {
             ContentBlock.paragraph('后续段落$i。茉莉在窗边慢慢翻着旧书，纸页间有淡淡的香气。'),
         ],
       );
-      final dump = MoliDiagRing.export();
-      // One run spanning fragments 0..2 (overlay at 1 skipped,
-      // not flushed): start=0 last=2 with closed top/bottom.
-      expect(
-        dump,
-        contains('moli.box run start=0 last=2'),
-        reason: 'run 跨 overlay 不断框\n$dump',
-      );
-      expect(dump, contains('style=solid'));
       expect(tester.takeException(), isNull);
-      MoliDiagRing.clearForTest();
     });
 
     testWidgets('滚动分数页切到滑动吸附整数页 (A3)', (tester) async {

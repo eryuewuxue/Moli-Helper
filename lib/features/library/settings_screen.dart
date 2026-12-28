@@ -5,7 +5,6 @@ import 'package:flutter/services.dart';
 
 import '../../core/app_theme.dart';
 import '../../data/library_repository.dart';
-import '../../import/diagnostic_log.dart' show MoliDiagRing;
 import '../../widgets/edge_blur_band.dart';
 import '../../widgets/moli_action_row.dart';
 import '../../widgets/moli_snackbar.dart';
@@ -309,30 +308,6 @@ class _SettingsScreenState extends State<SettingsScreen> {
                             ),
                           );
                           if (context.mounted) widget.onDataChanged?.call();
-                        },
-                      ),
-                    ],
-                  ),
-                  const SizedBox(height: MoliSpace.xl),
-                  _Group(
-                    title: '诊断',
-                    children: [
-                      MoliActionRow(
-                        icon: Icons.content_copy_outlined,
-                        title: '复制诊断日志',
-                        subtitle: '翻页/边框异常复现后点此复制，发给鱼鱼定案',
-                        onTap: () async {
-                          final dump = MoliDiagRing.export();
-                          await Clipboard.setData(
-                            ClipboardData(
-                              text: dump.isEmpty ? '（暂无诊断日志）' : dump,
-                            ),
-                          );
-                          if (!context.mounted) return;
-                          showMoliSnackBar(
-                            context,
-                            dump.isEmpty ? '暂无诊断日志' : '诊断日志已复制',
-                          );
                         },
                       ),
                     ],

@@ -849,23 +849,33 @@ class ExtensionStore {
     }
   }
 
-  /// 移除书架：仅成员标记置 false，书籍记录/目录/进度/书签/
-  /// 划线/元数据全部保留（与未入架预览同一状态）。旧实现删
-  /// 记录+元数据，导致阅读器报「已被删除/重新导入」。
+  /// 移除书架 = 移除 + 删缓存（用户 2026-12-28 定版）：整本
+  /// 扩展书记录连同正文缓存/目录/进度/书签/划线/封面/预览
+  /// 记录/扩展元数据/编辑原文快照全部删除，再进详情为全新
+  /// 未入架态、阅读从头开始。仅处理 format='extension' 的书，
+  /// 本地书删除语义不受影响（id 带 ext: 前缀也不会撞本地书）。
   Future<void> removeFromShelf(String extensionId, String itemId) async {
     final bookId = shelfBookId(extensionId, itemId);
-    final raw = await repository.getSetting(bookMetaKey(bookId));
-    Map<String, dynamic> meta;
-    try {
-      meta = raw == null
-          ? <String, dynamic>{}
-          : (jsonDecode(raw) as Map).cast<String, dynamic>();
-    } catch (_) {
-      meta = <String, dynamic>{};
+    final book = await repository.getBook(bookId);
+    if (book != null && book.format != 'extension') return;
+    // 编辑原文快照 chapter_original:<bookId>:<idx> 逐章多键，
+    // 按前缀过滤删除（bookId 含 _ 等 LIKE 通配符，不用 LIKE 匹配）。
+    final db = repository.db;
+    final originalPrefix = 'chapter_original:$bookId:';
+    final settingRows = await db.select(db.appSettings).get();
+    final originalKeys = [
+      for (final row in settingRows)
+        if (row.key.startsWith(originalPrefix)) row.key,
+    ];
+    if (originalKeys.isNotEmpty) {
+      await (db.delete(
+        db.appSettings,
+      )..where((t) => t.key.isIn(originalKeys))).go();
     }
-    meta['extensionId'] ??= extensionId;
-    meta['onShelf'] = false;
-    await repository.setSetting(bookMetaKey(bookId), jsonEncode(meta));
+    await repository.deleteSetting(bookMetaKey(bookId));
+    // deleteBook 清书籍/章节（含正文缓存）/资产（封面）/进度/
+    // 书签/划线/单书设置/统计秒数/分页缓存。
+    await repository.deleteBook(bookId);
   }
 
   /// 阅读器打开扩展书章节时现取正文（repository 回调）。

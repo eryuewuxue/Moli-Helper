@@ -23,7 +23,6 @@ import '../../core/volume_title.dart';
 import '../../core/reader_settings.dart';
 import '../../data/library_repository.dart';
 import '../../data/reading_stats.dart' show statsBookSecondsPrefix;
-import '../../import/diagnostic_log.dart' show MoliDiagRing;
 import '../../import/parsed_book.dart' show ParsedFont;
 import '../../import/woff2_decoder.dart';
 import '../../widgets/book_cover.dart';
@@ -1950,7 +1949,6 @@ class _ReaderScreenState extends State<ReaderScreen>
       _applySystemBars();
       return;
     }
-    _diagTurn('chrome', {'visible': visible});
     if (visible && _verticalTurn && _pageController.hasClients) {
       // Opening the menu stops scroll inertia (1.0.30): the
       // physics swap alone left an in-flight ballistic gliding
@@ -3259,10 +3257,6 @@ class _ReaderScreenState extends State<ReaderScreen>
       // in-flight continuation from the old mode discards
       // itself, then clear all residual intent in one go before
       // the settings setState below swaps the mode.
-      _diagTurn('modeSwitch', {
-        'from': _settings.pageTurnMode.name,
-        'to': next.pageTurnMode.name,
-      });
       _turnGate.bumpGeneration();
       _modeEpoch++;
       // 1.0.30 atomic switch: an in-flight chapter fetch from
@@ -3290,10 +3284,6 @@ class _ReaderScreenState extends State<ReaderScreen>
         final want = _controllerTargetForLocal(_pageIndex).toDouble();
         final have = _controllerPage;
         if (have != null && (have - want).abs() > 0.01) {
-          _diagTurn('modeSwitchPixelSnap', {
-            'have': have.toStringAsFixed(3),
-            'want': want,
-          });
           final position = _pageController.position;
           // ignore: deprecated_member_use
           position.jumpToWithoutSettling(
@@ -4834,7 +4824,6 @@ class _ReaderScreenState extends State<ReaderScreen>
     if ((target - startPage).abs() > 2.01 && _turnQueue.isEmpty) {
       final dir = target > startPage ? 1 : -1;
       startPage = (target - dir).toDouble();
-      _diagTurn('animateDistanceClamp', {'target': target});
       final position = _pageController.position;
       // ignore: deprecated_member_use
       position.jumpToWithoutSettling(
@@ -4844,11 +4833,6 @@ class _ReaderScreenState extends State<ReaderScreen>
       );
     }
     final distance = (target - startPage).abs();
-    _diagTurn('animate', {
-      'start': startPage.toStringAsFixed(3),
-      'target': target,
-      'distance': distance.toStringAsFixed(3),
-    });
     if (distance < 0.01) {
       _pendingTapTarget = null;
       _applyGlobalPage(target);
@@ -5005,30 +4989,6 @@ class _ReaderScreenState extends State<ReaderScreen>
   bool _rapidTurnBurst = false;
   Duration? _lastTurnRequestWall;
 
-  /// Turn instrumentation (1.0.30, diag §4): one line per key
-  /// event with the shared header, into developer.log
-  /// (moli.turn) + the exportable ring. Numbers/flags only.
-  void _diagTurn(String event, [Map<String, Object?> fields = const {}]) {
-    MoliDiagRing.log('moli.turn', event, {
-      'tMs': _tapClock.elapsedMilliseconds,
-      'mode': _turnMode.name,
-      'epoch': _modeEpoch,
-      'gateGen': _turnGate.generation,
-      'chapter': _chapterIndex,
-      'page': _pageIndex,
-      'ctrlPage': _controllerPage?.toStringAsFixed(3),
-      'pending': _pendingTapTarget,
-      'desired': _turnGate.desiredTarget,
-      'queue': _turnQueue.length,
-      'chrome': _chromeVisible,
-      'switching': _switchingChapter,
-      'snapshot': _turnFromSnapshot != null,
-      'boundary': _boundaryDragging,
-      'corner': _cornerDragActive,
-      ...fields,
-    });
-  }
-
   void _submitTurnIntent(
     int direction, {
     bool haptic = true,
@@ -5062,14 +5022,6 @@ class _ReaderScreenState extends State<ReaderScreen>
           _switchingChapter ||
           _turnFromSnapshot != null,
     );
-    _diagTurn('submitIntent', {
-      'source': source,
-      'intentId': intentId ?? _intentSeq << 2,
-      'dir': dir,
-      'accepted': intent.accepted,
-      'target': intent.target,
-      'crossing': intent.crossing,
-    });
     if (!intent.accepted) return;
     // Rapid-tap interrupt (1.0.25): a new tap during a tap-turn
     // animation retargets it immediately — current fractional
@@ -5178,7 +5130,6 @@ class _ReaderScreenState extends State<ReaderScreen>
       (c) => now - c.stamp > const Duration(milliseconds: 900),
     );
     if (_turnQueue.length != before) {
-      _diagTurn('queueExpire', {'dropped': before - _turnQueue.length});
       // Nothing left to consume the desired target: forget it
       // so the next intent bases on the settled page.
       if (_turnQueue.isEmpty && _pendingTapTarget == null) {
@@ -5195,7 +5146,6 @@ class _ReaderScreenState extends State<ReaderScreen>
       // the drain instead of stranding the credit until the
       // next tap plays both out together.
       _drainWakeRequested = true;
-      _diagTurn('drainBlocked');
       return;
     }
     _drainingTurns = true;
@@ -5203,7 +5153,6 @@ class _ReaderScreenState extends State<ReaderScreen>
     final token = ++_drainToken;
     final drainEpoch = _modeEpoch;
     var generation = _turnGate.generation;
-    _diagTurn('drainStart');
     try {
       while (_turnQueue.isNotEmpty &&
           mounted &&
@@ -5239,18 +5188,11 @@ class _ReaderScreenState extends State<ReaderScreen>
             _turnQueue.removeWhere(
               (c) => c.chapter != _chapterIndex && !identical(c, stale.last),
             );
-            _diagTurn('queueCrossChapterDrop', {'dropped': stale.length - 1});
           }
         }
         final credit = _turnQueue.removeAt(0);
         if (credit.epoch != _modeEpoch) continue;
         final direction = credit.direction;
-        _diagTurn('queueConsume', {
-          'dir': direction,
-          'target': credit.target,
-          'creditChapter': credit.chapter,
-          'ageMs': (_tapClock.elapsed - credit.stamp).inMilliseconds,
-        });
         if (_turnMode == PageTurnMode.simulation && direction < 0) {
           // Backward always unrolls from the top-left (1.0.24),
           // including auto/volume turns with no grab zone. The
@@ -5321,7 +5263,6 @@ class _ReaderScreenState extends State<ReaderScreen>
       }
     } finally {
       if (token == _drainToken) _drainingTurns = false;
-      _diagTurn('drainExit', {'wake': _drainWakeRequested});
       // Restart when credits remain AND this loop could not
       // have consumed them: a wake arrived during the loop, or
       // the epoch/generation moved under it (mode switch). The
@@ -6008,12 +5949,6 @@ class _ReaderScreenState extends State<ReaderScreen>
               ? null
               : _tapDedup.claimFallbackToken(fallbackIdentity))
         : _tapDedup.claimDetectorToken(local, stamp: _tapClock.elapsed);
-    _diagTurn('handleTap', {
-      'claim': claimToken,
-      'fromFallback': fromFallback,
-      'x': local.dx.round(),
-      'y': local.dy.round(),
-    });
     if (claimToken == null) return;
     if (_selectionActive) {
       _setSelection(null);
@@ -6591,7 +6526,6 @@ class _ReaderScreenState extends State<ReaderScreen>
     // must not ALSO deliver a raw tap.
     if (_cornerClaimedPointerId == event.pointer) {
       _cornerClaimedPointerId = null;
-      _diagTurn('rawTapSuppressedCorner', {'pointer': event.pointer});
       return;
     }
     if (_tapPointerId != event.pointer) return;
@@ -7204,7 +7138,6 @@ class _ReaderScreenState extends State<ReaderScreen>
     // Claim the pointer (1.0.30): its release belongs to the
     // corner alone; the raw-tap layer must not turn again.
     _cornerClaimedPointerId = _activePointerId;
-    _diagTurn('cornerGrab', {'dir': direction, 'pointer': _activePointerId});
     _cornerDragCorner = corner;
     // Grab point sits a little outside the finger so the corner
     // visibly lifts the moment the grab lands (progress ~0.02):
@@ -7365,11 +7298,6 @@ class _ReaderScreenState extends State<ReaderScreen>
     final completes =
         !cancelled &&
         curlReleaseCompletes(progress: progress, velocity: velocity);
-    _diagTurn('cornerFinish', {
-      'progress': progress.toStringAsFixed(3),
-      'completes': completes,
-      'boundary': boundary,
-    });
     if (boundary) {
       unawaited(_finishBoundaryDrag(0, forceCommit: completes));
       return;
@@ -12012,17 +11940,6 @@ class _PageContent extends StatelessWidget {
             // may be a zero-height overlay whose boxBottom
             // would wrongly close (or open) the frame.
             final last = fragments[runLast];
-            MoliDiagRing.log('moli.box', 'run', {
-              'start': runStart,
-              'last': runLast,
-              'end': endExclusive,
-              'top': runTop.toStringAsFixed(1),
-              'bottom': runBottom.toStringAsFixed(1),
-              'boxTop': first.boxTop,
-              'boxBottom': last.boxBottom,
-              'border': blocks[first.blockIndex].borderColorArgb,
-              'style': blocks[first.blockIndex].borderStyle,
-            });
             final block = blocks[first.blockIndex];
             // Every run incl. single-fragment (cross-page lone
             // fragment, image/divider box) paints here once.

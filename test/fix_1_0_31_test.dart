@@ -88,11 +88,11 @@ void main() {
     final src = File('lib/features/reader/reader_screen.dart')
         .readAsStringSync();
     expect(src, contains('wrapper is now IDENTICAL in every mode'));
-    expect(src, contains('modeSwitchPixelSnap'));
-    expect(src, contains('animateDistanceClamp'));
+    expect(src, contains('1.0.31 fail-closed: after a mode switch'));
+    expect(src, contains('jumpToWithoutSettling'));
   });
 
-  test('源码：蓝标题药丸/日志复制/缓存v7', () {
+  test('源码：蓝标题药丸/无诊断入口/缓存v7', () {
     final pag = File('lib/features/reader/pagination.dart').readAsStringSync();
     expect(pag, contains('Absolute box-title pill'));
     expect(pag, isNot(contains('isBoxTitleBar')));
@@ -102,8 +102,8 @@ void main() {
     expect(src, contains("'layout-v12'"));
     final settings = File('lib/features/library/settings_screen.dart')
         .readAsStringSync();
-    expect(settings, contains("title: '复制诊断日志'"));
-    expect(settings, contains('MoliDiagRing.export()'));
+    expect(settings, isNot(contains('复制诊断日志')));
+    expect(settings, isNot(contains('MoliDiagRing')));
   });
 
   test('源码：旁路改页清 desired、submit 传 hasBacklog', () {

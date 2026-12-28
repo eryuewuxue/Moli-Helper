@@ -320,8 +320,8 @@ class _BookDetailScreenState extends State<BookDetailScreen> {
   Future<void> _delete(BookShelfItem item) async {
     if (_busy) return;
     final controller = context.read<LibraryController>();
-    // 扩展书移除书架与扩展详情同一逻辑：只改成员标记，
-    // 记录/进度/书签保留，不删书。本地书仍走删除确认。
+    // 扩展书移除书架与扩展详情同一逻辑：移除+删缓存，
+    // 再进从头开始。本地书仍走删除确认。
     if (item.book.format == 'extension' &&
         _extStore != null &&
         _extInstalled != null &&
@@ -330,7 +330,7 @@ class _BookDetailScreenState extends State<BookDetailScreen> {
         context: context,
         builder: (ctx) => AlertDialog(
           title: const Text('移除书架？'),
-          content: Text('《${item.book.title}》将从书架移除，阅读进度与书签保留。'),
+          content: Text('《${item.book.title}》将从书架移除，缓存、阅读进度、书签与划线一并删除，再进从头开始。'),
           actions: [
             TextButton(
               onPressed: () => Navigator.pop(ctx, false),
