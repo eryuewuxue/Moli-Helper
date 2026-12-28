@@ -1091,9 +1091,14 @@ class AggregateEntryTile extends StatelessWidget {
                 width: 44,
                 height: 60,
                 child: item.cover == null
-                    ? const ColoredBox(
-                        color: Color(0xFFE8E2D5),
-                        child: Icon(Icons.menu_book_outlined),
+                    ? ColoredBox(
+                        color: Theme.of(context)
+                            .colorScheme
+                            .surfaceContainerHighest,
+                        child: Icon(
+                          Icons.menu_book_outlined,
+                          color: Theme.of(context).colorScheme.onSurfaceVariant,
+                        ),
                       )
                     : Image.network(
                         item.cover!,
@@ -1102,9 +1107,14 @@ class AggregateEntryTile extends StatelessWidget {
                         cacheWidth: 132,
                         cacheHeight: 180,
                         gaplessPlayback: true,
-                        errorBuilder: (_, _, _) => const ColoredBox(
-                          color: Color(0xFFE8E2D5),
-                          child: Icon(Icons.menu_book_outlined),
+                        errorBuilder: (ctx, _, _) => ColoredBox(
+                          color: Theme.of(ctx)
+                              .colorScheme
+                              .surfaceContainerHighest,
+                          child: Icon(
+                            Icons.menu_book_outlined,
+                            color: Theme.of(ctx).colorScheme.onSurfaceVariant,
+                          ),
                         ),
                       ),
               ),
@@ -1189,9 +1199,12 @@ class ExtensionItemTile extends StatelessWidget {
           width: 44,
           height: 60,
           child: item.cover == null
-              ? const ColoredBox(
-                  color: Color(0xFFE8E2D5),
-                  child: Icon(Icons.menu_book_outlined),
+              ? ColoredBox(
+                  color: Theme.of(context).colorScheme.surfaceContainerHighest,
+                  child: Icon(
+                    Icons.menu_book_outlined,
+                    color: Theme.of(context).colorScheme.onSurfaceVariant,
+                  ),
                 )
               : Image.network(
                   item.cover!,
@@ -1199,9 +1212,12 @@ class ExtensionItemTile extends StatelessWidget {
                   cacheWidth: 132,
                   cacheHeight: 180,
                   gaplessPlayback: true,
-                  errorBuilder: (_, _, _) => const ColoredBox(
-                    color: Color(0xFFE8E2D5),
-                    child: Icon(Icons.menu_book_outlined),
+                  errorBuilder: (ctx, _, _) => ColoredBox(
+                    color: Theme.of(ctx).colorScheme.surfaceContainerHighest,
+                    child: Icon(
+                      Icons.menu_book_outlined,
+                      color: Theme.of(ctx).colorScheme.onSurfaceVariant,
+                    ),
                   ),
                 ),
         ),
@@ -2614,10 +2630,17 @@ class _ExtensionDetailPageState extends State<ExtensionDetailPage> {
       moreKey: const ValueKey('extension-detail-more'),
       onMore: _showMore,
       children: [
-        if (_loadingDetail) ...[
-          const SizedBox(height: 16),
-          const LinearProgressIndicator(),
-        ],
+        AnimatedSize(
+          duration: const Duration(milliseconds: 200),
+          curve: Curves.easeOut,
+          alignment: Alignment.topCenter,
+          child: _loadingDetail
+              ? const Padding(
+                  padding: EdgeInsets.only(top: 16),
+                  child: LinearProgressIndicator(),
+                )
+              : const SizedBox.shrink(),
+        ),
         if (_detailError != null) ...[
           const SizedBox(height: 16),
           Text('详情补全失败：$_detailError', style: TextStyle(color: scheme.error)),
