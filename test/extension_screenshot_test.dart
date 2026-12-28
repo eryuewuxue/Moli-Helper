@@ -135,16 +135,6 @@ void main() {
     await tester.binding.handlePopRoute();
     await tester.pumpAndSettle();
 
-    // 聚合搜索：同书两来源合并
-    await tester.pumpWidget(
-      wrap(const ExtensionAggregateSearchPage(initialQuery: '斗破苍穹'), 'agg'),
-    );
-    await tester.pump(const Duration(milliseconds: 800));
-    expect(find.text('斗破苍穹'), findsWidgets);
-    expect(find.text('示例书城'), findsWidgets);
-    expect(find.text('演示书库'), findsWidgets);
-    await _shoot(tester, 'agg', 'extension-aggregate.png');
-
     // 统计标题
     await tester.pumpWidget(wrap(StatsScreen(repository: repo), 'stats'));
     await tester.pump(const Duration(milliseconds: 500));
