@@ -176,6 +176,8 @@ class ExtensionButton {
   );
 }
 
+bool _isScalar(Object? v) => v is String || v is num;
+
 class ExtensionItem {
   const ExtensionItem({
     required this.id,
@@ -208,7 +210,13 @@ class ExtensionItem {
     final json = raw.cast<String, dynamic>();
     final id = json['id'];
     final title = json['title'];
-    if (id == null || '$id'.isEmpty || title == null || '$title'.isEmpty) {
+    // id/title 必须是标量（字符串/数字）。扩展误把对象塞进 id 时
+    // 直接丢弃并由调用方记日志，不拼成 "{...}" 垃圾 id 静默传下去，
+    // 否则详情/目录拿到假 id 只会服务端 404，定位不到真因。
+    if (!_isScalar(id) ||
+        '$id'.isEmpty ||
+        !_isScalar(title) ||
+        '$title'.isEmpty) {
       return null;
     }
     final kind = json['kind'];
@@ -296,7 +304,7 @@ class ExtensionChapter {
   static ExtensionChapter? tryFromJson(Object? raw) {
     if (raw is! Map) return null;
     final json = raw.cast<String, dynamic>();
-    if (json['id'] == null || json['title'] == null) return null;
+    if (!_isScalar(json['id']) || !_isScalar(json['title'])) return null;
     return ExtensionChapter(
       id: '${json['id']}',
       title: '${json['title']}',
