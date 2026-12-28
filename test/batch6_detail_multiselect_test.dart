@@ -259,7 +259,7 @@ void main() {
     await tester.runAsync(() async {
       onShelf = await store.isOnShelf(ext.config.id, item.id);
     });
-    expect(onShelf, isTrue, reason: '目录打开前已按现有逻辑入架');
+    expect(onShelf, isFalse, reason: '目录/阅读只建预览记录，不自动入架');
     await tester.pumpAndSettle();
     await _shoot(tester, 'batch6-detail-extension-toc.png');
     // 选第 3 章进阅读器。

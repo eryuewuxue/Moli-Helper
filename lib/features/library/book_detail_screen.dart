@@ -320,6 +320,35 @@ class _BookDetailScreenState extends State<BookDetailScreen> {
   Future<void> _delete(BookShelfItem item) async {
     if (_busy) return;
     final controller = context.read<LibraryController>();
+    // 扩展书移除书架与扩展详情同一逻辑：只改成员标记，
+    // 记录/进度/书签保留，不删书。本地书仍走删除确认。
+    if (item.book.format == 'extension' &&
+        _extStore != null &&
+        _extInstalled != null &&
+        _extItem != null) {
+      final confirmed = await showMoliDialog<bool>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          title: const Text('移除书架？'),
+          content: Text('《${item.book.title}》将从书架移除，阅读进度与书签保留。'),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx, false),
+              child: const Text('取消'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.pop(ctx, true),
+              child: const Text('移除'),
+            ),
+          ],
+        ),
+      );
+      if (confirmed != true || !mounted) return;
+      await _extStore!.removeFromShelf(_extInstalled!.config.id, _extItem!.id);
+      await controller.reload();
+      if (mounted) Navigator.of(context).pop(true);
+      return;
+    }
     final confirmed = await confirmDeleteBook(context, item, stats: _stats);
     if (!confirmed || !mounted) return;
     setState(() => _busy = true);
@@ -858,71 +887,70 @@ class MoliBookDetailScaffold extends StatelessWidget {
         ),
       ],
       // 底栏：圆形书架键（阅读胶囊上方右侧）+ 目录胶囊 + 阅读胶囊。
-      bottomBar: Opacity(
-        opacity: busy ? 0.55 : 1,
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.end,
-          children: [
-            Semantics(
-              button: true,
-              label: onShelf ? '已在书架，点击移除' : '加入书架',
-              child: Material(
-                color: onShelf ? scheme.primary : scheme.surface,
-                shape: CircleBorder(
-                  side: BorderSide(
-                    color: onShelf ? scheme.primary : scheme.outlineVariant,
-                  ),
+      // busy 只禁用点击、不改透明度：旧 Opacity 0.55 跳变是
+      // 点目录/开始阅读时组件闪一下的根因。
+      bottomBar: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.end,
+        children: [
+          Semantics(
+            button: true,
+            label: onShelf ? '已在书架，点击移除' : '加入书架',
+            child: Material(
+              color: onShelf ? scheme.primary : scheme.surface,
+              shape: CircleBorder(
+                side: BorderSide(
+                  color: onShelf ? scheme.primary : scheme.outlineVariant,
                 ),
-                elevation: 6,
-                shadowColor: scheme.shadow.withValues(alpha: 0.25),
-                child: InkWell(
-                  key: shelfKey,
-                  customBorder: const CircleBorder(),
-                  onTap: busy ? null : onShelfTap,
-                  child: SizedBox(
-                    width: 52,
-                    height: 52,
-                    child: Icon(
-                      onShelf
-                          ? Icons.bookmark_rounded
-                          : Icons.bookmark_add_outlined,
-                      size: 24,
-                      color: onShelf ? scheme.onPrimary : scheme.onSurface,
-                    ),
+              ),
+              elevation: 6,
+              shadowColor: scheme.shadow.withValues(alpha: 0.25),
+              child: InkWell(
+                key: shelfKey,
+                customBorder: const CircleBorder(),
+                onTap: busy ? null : onShelfTap,
+                child: SizedBox(
+                  width: 52,
+                  height: 52,
+                  child: Icon(
+                    onShelf
+                        ? Icons.bookmark_rounded
+                        : Icons.bookmark_add_outlined,
+                    size: 24,
+                    color: onShelf ? scheme.onPrimary : scheme.onSurface,
                   ),
                 ),
               ),
             ),
-            const SizedBox(height: 10),
-            Row(
-              children: [
-                // 目录胶囊限宽、阅读胶囊占余宽；标签 Flexible 省略，
-                // 320dp 大字号不溢出（MoliFloatingButton 内 Row
-                // 非 Flexible，大字号会撑爆底栏）。
-                ConstrainedBox(
-                  constraints: const BoxConstraints(maxWidth: 150),
-                  child: _DetailBottomCapsule(
-                    key: tocKey,
-                    icon: Icons.list_rounded,
-                    label: '目录',
-                    onPressed: busy ? null : onToc,
-                  ),
+          ),
+          const SizedBox(height: 10),
+          Row(
+            children: [
+              // 目录胶囊限宽、阅读胶囊占余宽；标签 Flexible 省略，
+              // 320dp 大字号不溢出（MoliFloatingButton 内 Row
+              // 非 Flexible，大字号会撑爆底栏）。
+              ConstrainedBox(
+                constraints: const BoxConstraints(maxWidth: 150),
+                child: _DetailBottomCapsule(
+                  key: tocKey,
+                  icon: Icons.list_rounded,
+                  label: '目录',
+                  onPressed: busy ? null : onToc,
                 ),
-                const SizedBox(width: 12),
-                Expanded(
-                  child: _DetailBottomCapsule(
-                    key: readKey,
-                    icon: Icons.chrome_reader_mode_outlined,
-                    label: readLabel,
-                    filled: true,
-                    onPressed: busy ? null : onRead,
-                  ),
+              ),
+              const SizedBox(width: 12),
+              Expanded(
+                child: _DetailBottomCapsule(
+                  key: readKey,
+                  icon: Icons.chrome_reader_mode_outlined,
+                  label: readLabel,
+                  filled: true,
+                  onPressed: busy ? null : onRead,
                 ),
-              ],
-            ),
-          ],
-        ),
+              ),
+            ],
+          ),
+        ],
       ),
       // SingleChildScrollView 全构建：详情正文量级小（目录已走
       // 阅读器抽屉、无平铺章节），大字号下入口不因懒构建缺失。

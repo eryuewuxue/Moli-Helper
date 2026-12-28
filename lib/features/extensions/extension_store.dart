@@ -541,16 +541,42 @@ class ExtensionStore {
   static String shelfBookId(String extensionId, String itemId) =>
       'ext:$extensionId:$itemId';
 
-  /// 加入书架：写 books(format='extension') + chapters(locator=chapterId，
-  /// 正文为空打开时现取缓存) + ext_book 元数据，并下载 item.cover
-  /// 落库为封面（失败只记日志，不阻断入架）。已在书架则刷新目录；
-  /// 封面 URL 未变且已有封面时不重复下载。
+  /// 加入书架：统一模型下仅把成员标记 onShelf 置 true（记录
+  /// 与预览共用同一条路径），并下载封面落库。
   Future<String> addToShelf(
+    InstalledExtension ext,
+    ExtensionItem item,
+    List<ExtensionChapter> chapters,
+  ) => _upsertBook(ext, item, chapters, onShelf: true);
+
+  /// 未入架预览：建/刷新同一书籍记录供目录与阅读器使用，
+  /// onShelf 保持 false（已入架则保持 true），不进书架列表、
+  /// 不下载封面、不发 shelf.add。点开始阅读/目录走此路径，
+  /// 绝不自动入架。
+  Future<String> ensurePreviewBook(
     InstalledExtension ext,
     ExtensionItem item,
     List<ExtensionChapter> chapters,
   ) async {
     final bookId = shelfBookId(ext.config.id, item.id);
+    final keepShelf = await isOnShelf(ext.config.id, item.id);
+    return _upsertBook(
+      ext,
+      item,
+      chapters,
+      onShelf: keepShelf,
+      bookIdParam: bookId,
+    );
+  }
+
+  Future<String> _upsertBook(
+    InstalledExtension ext,
+    ExtensionItem item,
+    List<ExtensionChapter> chapters, {
+    required bool onShelf,
+    String? bookIdParam,
+  }) async {
+    final bookId = bookIdParam ?? shelfBookId(ext.config.id, item.id);
     // 覆盖元数据前先读旧封面 URL，判断是否需要重新下载。
     String? previousCover;
     try {
@@ -612,6 +638,7 @@ class ExtensionStore {
       bookMetaKey(bookId),
       jsonEncode({
         'extensionId': ext.config.id,
+        'onShelf': onShelf,
         'item': item.toJson(),
         'chapters': [for (final c in chapters) c.toJson()],
       }),
@@ -619,7 +646,7 @@ class ExtensionStore {
     // 先建 runtime，封面失败日志才能落进扩展日志页可见的 runtime logs。
     runtimeFor(ext);
     final existingCoverId = (await repository.getBook(bookId))?.coverAssetId;
-    if (existingCoverId == null || previousCover != item.cover) {
+    if (onShelf && (existingCoverId == null || previousCover != item.cover)) {
       await _fetchAndStoreCover(
         bookId: bookId,
         extensionId: ext.config.id,
@@ -627,7 +654,9 @@ class ExtensionStore {
         title: item.title,
       );
     }
-    await runtimeFor(ext).emit('shelf.add', {'item': item.toJson()});
+    if (onShelf) {
+      await runtimeFor(ext).emit('shelf.add', {'item': item.toJson()});
+    }
     return bookId;
   }
 
@@ -808,37 +837,86 @@ class ExtensionStore {
   }
 
   Future<bool> isOnShelf(String extensionId, String itemId) async {
-    final book = await repository.getBook(shelfBookId(extensionId, itemId));
-    return book != null;
+    final bookId = shelfBookId(extensionId, itemId);
+    if (await repository.getBook(bookId) == null) return false;
+    try {
+      final raw = await repository.getSetting(bookMetaKey(bookId));
+      if (raw == null) return true; // 旧数据无标记视为已入架
+      final meta = (jsonDecode(raw) as Map).cast<String, dynamic>();
+      return meta['onShelf'] != false;
+    } catch (_) {
+      return true;
+    }
   }
 
-  /// 移除书架：删扩展书及其进度/书签/划线（repository.deleteBook
-  /// 全套清理）与 ext_book 元数据。详情页圆形书架键切换用。
+  /// 移除书架：仅成员标记置 false，书籍记录/目录/进度/书签/
+  /// 划线/元数据全部保留（与未入架预览同一状态）。旧实现删
+  /// 记录+元数据，导致阅读器报「已被删除/重新导入」。
   Future<void> removeFromShelf(String extensionId, String itemId) async {
     final bookId = shelfBookId(extensionId, itemId);
-    await repository.deleteBook(bookId);
-    await repository.deleteSetting(bookMetaKey(bookId));
+    final raw = await repository.getSetting(bookMetaKey(bookId));
+    Map<String, dynamic> meta;
+    try {
+      meta = raw == null
+          ? <String, dynamic>{}
+          : (jsonDecode(raw) as Map).cast<String, dynamic>();
+    } catch (_) {
+      meta = <String, dynamic>{};
+    }
+    meta['extensionId'] ??= extensionId;
+    meta['onShelf'] = false;
+    await repository.setSetting(bookMetaKey(bookId), jsonEncode(meta));
   }
 
   /// 阅读器打开扩展书章节时现取正文（repository 回调）。
   /// 返回正文纯文本；扩展不存在/失败抛明确错误。
   Future<String> fetchChapterText(String bookId, String chapterId) async {
     final raw = await repository.getSetting(bookMetaKey(bookId));
-    if (raw == null) {
-      throw const ExtensionException('扩展书元数据丢失，请从发现页重新加入书架');
+    // 元数据缺失（旧版移除书架曾删元数据）时按 bookId 前缀
+    // 匹配已安装扩展重建，不再报「已被删除/重新导入」。
+    Map<String, dynamic> meta;
+    try {
+      meta = raw == null
+          ? <String, dynamic>{}
+          : (jsonDecode(raw) as Map).cast<String, dynamic>();
+    } catch (_) {
+      meta = <String, dynamic>{};
     }
-    final meta = (jsonDecode(raw) as Map).cast<String, dynamic>();
-    final extensionId = '${meta['extensionId']}';
-    final items = await list();
-    final ext = items.where((e) => e.config.id == extensionId).firstOrNull;
+    var extensionId = '${meta['extensionId'] ?? ''}';
+    final items0 = await list();
+    if (extensionId.isEmpty || extensionId == 'null') {
+      final match = items0
+          .where((e) => bookId.startsWith('ext:${e.config.id}:'))
+          .firstOrNull;
+      if (match == null) {
+        throw const ExtensionException('找不到这本书的扩展，请确认扩展仍已安装');
+      }
+      extensionId = match.config.id;
+    }
+    final ext = items0.where((e) => e.config.id == extensionId).firstOrNull;
     if (ext == null) {
       throw ExtensionException('扩展 $extensionId 已删除，无法打开正文');
     }
-    final item = ExtensionItem.decode(jsonEncode(meta['item']));
-    final chapters = [
+    final book = await repository.getBook(bookId);
+    final item =
+        ExtensionItem.tryFromJson(meta['item']) ??
+        ExtensionItem(
+          id: bookId.substring('ext:$extensionId:'.length),
+          title: book?.title ?? '',
+          author: book?.author,
+        );
+    var chapters = [
       for (final c in (meta['chapters'] as List? ?? const []))
         if (ExtensionChapter.tryFromJson(c) case final chapter?) chapter,
     ];
+    if (chapters.isEmpty) {
+      final metas = await repository.getChapterMetas(bookId);
+      chapters = [
+        for (final m in metas)
+          if (m.locator != null)
+            ExtensionChapter(id: m.locator!, title: m.title),
+      ];
+    }
     final chapter = chapters.where((c) => c.id == chapterId).firstOrNull;
     if (chapter == null) {
       throw ExtensionException('章节 $chapterId 不在目录中，请刷新目录');

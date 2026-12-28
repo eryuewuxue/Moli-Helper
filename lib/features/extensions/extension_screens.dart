@@ -1959,7 +1959,6 @@ class _ExtensionSearchPageState extends State<ExtensionSearchPage> {
           autofocus: true,
           textInputAction: TextInputAction.search,
           decoration: InputDecoration(
-            hintText: ext.config.searchPlaceholder ?? '搜书名或作者',
             filled: false,
             border: InputBorder.none,
             enabledBorder: InputBorder.none,
@@ -1993,8 +1992,6 @@ class _ExtensionSearchPageState extends State<ExtensionSearchPage> {
         padding: const EdgeInsets.all(16),
         children: [
           if (hot.isNotEmpty) ...[
-            const Text('热门搜索'),
-            const SizedBox(height: 12),
             Wrap(
               spacing: 8,
               children: [
@@ -2062,6 +2059,7 @@ class _ExtensionDetailPageState extends State<ExtensionDetailPage> {
   String? _detailError;
   String? _chaptersError;
   bool _onShelf = false;
+  bool _hasProgress = false;
   bool _busy = false;
 
   ExtensionStore get _store => _storeOf(context);
@@ -2095,8 +2093,16 @@ class _ExtensionDetailPageState extends State<ExtensionDetailPage> {
     }
     await _loadChapters();
     final onShelf = await _store.isOnShelf(ext.config.id, _item.id);
+    final progress = await _store.repository.getProgress(
+      ExtensionStore.shelfBookId(ext.config.id, _item.id),
+    );
     // 防竞态：加载期间用户已加入书架时，旧查询结果不得覆盖。
-    if (mounted) setState(() => _onShelf = _onShelf || onShelf);
+    if (mounted) {
+      setState(() {
+        _onShelf = _onShelf || onShelf;
+        _hasProgress = progress != null;
+      });
+    }
   }
 
   Future<void> _loadChapters() async {
@@ -2125,6 +2131,24 @@ class _ExtensionDetailPageState extends State<ExtensionDetailPage> {
     }
   }
 
+  /// 阅读/目录入口：只建预览记录，绝不自动入架（已入架
+  /// 则刷新同一记录）。加入书架只由圆形书架键/菜单触发。
+  Future<String?> _ensureBook() async {
+    if (_chapters.isEmpty) {
+      showMoliSnackBar(context, '目录还没加载出来');
+      return null;
+    }
+    _busy = true; // 内部守卫不 setState，避免底栏重建闪烁
+    try {
+      return await _store.ensurePreviewBook(ext, _item, _chapters);
+    } catch (e) {
+      if (mounted) showMoliSnackBar(context, '打开失败：$e');
+      return null;
+    } finally {
+      _busy = false;
+    }
+  }
+
   Future<String?> _ensureShelf() async {
     if (_chapters.isEmpty) {
       showMoliSnackBar(context, '目录还没加载出来');
@@ -2148,14 +2172,17 @@ class _ExtensionDetailPageState extends State<ExtensionDetailPage> {
     if (_busy) return;
     if (!_onShelf) {
       final id = await _ensureShelf();
-      if (id != null && mounted) showMoliSnackBar(context, '已加入书架');
+      if (id != null && mounted) {
+        await context.read<LibraryController>().reload();
+        if (mounted) showMoliSnackBar(context, '已加入书架');
+      }
       return;
     }
     final confirmed = await showMoliDialog<bool>(
       context: context,
       builder: (ctx) => AlertDialog(
         title: const Text('移除书架？'),
-        content: Text('《${_item.title}》将从书架移除，阅读进度一并清除。'),
+        content: Text('《${_item.title}》将从书架移除，阅读进度与书签保留。'),
         actions: [
           TextButton(
             onPressed: () => Navigator.pop(ctx, false),
@@ -2173,6 +2200,7 @@ class _ExtensionDetailPageState extends State<ExtensionDetailPage> {
     setState(() => _busy = true);
     try {
       await _store.removeFromShelf(ext.config.id, _item.id);
+      await context.read<LibraryController>().reload();
       if (mounted) {
         setState(() => _onShelf = false);
         showMoliSnackBar(context, '已移除书架');
@@ -2203,7 +2231,7 @@ class _ExtensionDetailPageState extends State<ExtensionDetailPage> {
     }
     _openingToc = true;
     try {
-      final bookId = await _ensureShelf();
+      final bookId = await _ensureBook();
       if (bookId == null || !mounted) return;
       final repository = context.read<LibraryController>().repository;
       final book = await repository.getBook(bookId);
@@ -2356,9 +2384,9 @@ class _ExtensionDetailPageState extends State<ExtensionDetailPage> {
     if (!mounted || action == null) return;
     switch (action) {
       case 'read':
-        // 已入架且有进度时按进度续读，否则走开始阅读（先入架）。
+        // 有进度时按进度续读（入架与否同一路径），否则从头读。
         final progress = shelfItem?.progress;
-        if (_onShelf && progress != null) {
+        if (progress != null) {
           final book = await controller.repository.getBook(shelfId);
           if (!mounted) return;
           if (book != null) {
@@ -2400,7 +2428,7 @@ class _ExtensionDetailPageState extends State<ExtensionDetailPage> {
   }
 
   Future<void> _openReader({int chapterIndex = 0}) async {
-    final bookId = await _ensureShelf();
+    final bookId = await _ensureBook();
     if (bookId == null || !mounted) return;
     final repository = context.read<LibraryController>().repository;
     final book = await repository.getBook(bookId);
@@ -2444,6 +2472,7 @@ class _ExtensionDetailPageState extends State<ExtensionDetailPage> {
           : Image.network(
               _item.cover!,
               fit: BoxFit.cover,
+              gaplessPlayback: true,
               errorBuilder: (_, _, _) => BookCover(
                 title: _item.title,
                 author: _item.author ?? '',
@@ -2474,7 +2503,7 @@ class _ExtensionDetailPageState extends State<ExtensionDetailPage> {
       tocKey: const ValueKey('extension-detail-toc'),
       onToc: _openToc,
       readKey: const ValueKey('extension-detail-read'),
-      readLabel: '开始阅读',
+      readLabel: _hasProgress ? '继续阅读' : '开始阅读',
       onRead: () => _openReader(),
       moreKey: const ValueKey('extension-detail-more'),
       onMore: _showMore,

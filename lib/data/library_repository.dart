@@ -216,7 +216,30 @@ class LibraryRepository {
   }
 
   Future<List<BookShelfItem>> listShelf() async {
-    final books = await db.select(db.books).get();
+    final allBooks = await db.select(db.books).get();
+    // 扩展书统一模型：书籍记录与书架成员资格分离。未入架预览
+    // 阅读也会建记录（同一阅读/进度/书签路径），但 ext_book
+    // 元数据 onShelf=false 的不进书架列表；旧元数据无该字段
+    // 视为已入架（兼容历史数据）。
+    final previewIds = <String>{};
+    if (allBooks.any((b) => b.format == 'extension')) {
+      final metas = await (db.select(
+        db.appSettings,
+      )..where((t) => t.key.like('ext_book:%'))).get();
+      for (final row in metas) {
+        try {
+          final meta = (jsonDecode(row.value) as Map).cast<String, dynamic>();
+          if (meta['onShelf'] == false) {
+            previewIds.add(row.key.substring('ext_book:'.length));
+          }
+        } catch (_) {
+          // 元数据损坏不隐藏书籍，避免书架凭空少书。
+        }
+      }
+    }
+    final books = allBooks
+        .where((b) => b.format != 'extension' || !previewIds.contains(b.id))
+        .toList();
     final progress = await db.select(db.readingProgresses).get();
     final byBook = {for (final p in progress) p.bookId: p};
     final items = books

@@ -79,12 +79,14 @@ class _MoliFloatingScaffoldState extends State<MoliFloatingScaffold> {
       body: Stack(
         children: [
           Positioned.fill(
+            key: const ValueKey('floating-body'),
             child: NotificationListener<ScrollNotification>(
               onNotification: _onScroll,
               child: widget.body,
             ),
           ),
           Positioned(
+            key: const ValueKey('floating-top-band'),
             top: 0,
             left: 0,
             right: 0,
@@ -104,6 +106,7 @@ class _MoliFloatingScaffoldState extends State<MoliFloatingScaffold> {
           // 键盘弹起时隐藏底模糊带，避免糊住键盘上方内容。
           if (!keyboardOpen)
             Positioned(
+              key: const ValueKey('floating-bottom-band'),
               left: 0,
               right: 0,
               bottom: 0,
@@ -120,7 +123,11 @@ class _MoliFloatingScaffoldState extends State<MoliFloatingScaffold> {
                 ),
               ),
             ),
+          // 稳定 key：底模糊带随键盘增删时，无 key 的 Stack
+          // 按位置对齐会把悬浮头（含搜索框）整棵销毁重建，
+          // 致聚合搜索键盘自关、单扩展搜索 autofocus 死循环。
           Positioned(
+            key: const ValueKey('floating-header'),
             top: insets.top + 8,
             left: 14,
             right: 14,
@@ -172,6 +179,7 @@ class _MoliFloatingScaffoldState extends State<MoliFloatingScaffold> {
           ),
           if (widget.bottomBar != null)
             Positioned(
+              key: const ValueKey('floating-bottom-bar'),
               left: 18,
               right: 18,
               bottom: insets.bottom + 14,
