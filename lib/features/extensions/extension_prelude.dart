@@ -55,6 +55,17 @@ function __moliCall(id, name, argsJson) {
     }
   })();
 }
+// 宿主取验证码图：走扩展 fetch（自动带本源 Cookie），返回 base64。
+async function __moliFetchBase64(url) {
+  var res = await fetch(url);
+  if (!res.ok) throw new Error('验证码图片请求失败 HTTP ' + res.status);
+  var buf = new Uint8Array(await res.arrayBuffer());
+  var bin = '';
+  for (var i = 0; i < buf.length; i += 0x8000) {
+    bin += String.fromCharCode.apply(null, buf.subarray(i, i + 0x8000));
+  }
+  return btoa(bin);
+}
 function __moliEmit(id, name, ctxJson) {
   (async function () {
     try {
@@ -863,11 +874,19 @@ var moli = {
     md5: function (s) { return __hostSync('crypto.md5', String(s)); },
     sha1: function (s) { return __hostSync('crypto.sha1', String(s)); },
     sha256: function (s) { return __hostSync('crypto.sha256', String(s)); },
+    hmacMd5: function (key, message) {
+      return __moliHost('crypto.hmacMd5', { key: String(key), message: String(message) });
+    },
+    hmacSha1: function (key, message) {
+      return __moliHost('crypto.hmacSha1', { key: String(key), message: String(message) });
+    },
     hmacSha256: function (key, message) {
       return __moliHost('crypto.hmacSha256', { key: String(key), message: String(message) });
     },
     aesEncrypt: function (o) { return __moliHost('crypto.aesEncrypt', o || {}); },
     aesDecrypt: function (o) { return __moliHost('crypto.aesDecrypt', o || {}); },
+    desEncrypt: function (o) { return __moliHost('crypto.desEncrypt', o || {}); },
+    desDecrypt: function (o) { return __moliHost('crypto.desDecrypt', o || {}); },
     base64Encode: function (s) { return __hostSync('crypto.base64Encode', String(s)); },
     base64Decode: function (s) { return __hostSync('crypto.base64Decode', String(s)); },
     hexEncode: function (s) { return __hostSync('crypto.hexEncode', String(s)); },

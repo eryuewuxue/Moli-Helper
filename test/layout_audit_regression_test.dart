@@ -223,7 +223,12 @@ void main() {
       '<div class="others"><p class="name"><img class="photo" alt="meng" '
       'src="avatar.png"/>光</p><div class="news"><p>就是字面意义上的真实。</p></div></div>',
       css:
-          'div.others{margin:1em} p.name{font-size:.65em;text-shadow:0 2px 2px #fff} '
+          // Generic p{margin:0} is the real book's rule: it must not
+          // erase the .others container inset (horizontal margins
+          // accumulate), or the avatar's -3em hang starts at the page
+          // edge and its left half paints off-screen.
+          'p{margin:0} div.others{margin:1em} '
+          'p.name{font-size:.65em;text-shadow:0 2px 2px #fff} '
           '.news{background:#f2f2f2;padding:.5em;margin-left:1em;margin-top:-.1em;'
           'border-radius:.5em;float:left} '
           'img.photo{margin-right:.5em;margin-left:-3em;width:12%;vertical-align:middle;clear:both}',
@@ -231,6 +236,9 @@ void main() {
     );
     final name = blocks.firstWhere((b) => b.text.contains('\uFFFC'));
     expect(name.text, '\uFFFC光');
+    expect(name.marginLeftEm, 1.0);
+    final bubble = blocks.firstWhere((b) => b.text.contains('就是字面意义'));
+    expect(bubble.marginLeftEm, 2.0);
     final span = name.spans.singleWhere((s) => s.style.inlineImage != null);
     expect(span.start, 0);
     expect(span.end, 1);
@@ -284,6 +292,36 @@ void main() {
     final painted = position.child as SizedBox;
     expect(painted.width, closeTo(29.952, 0.001));
   });
+
+  test(
+    'stored book without container inset caps avatar hang at page margin',
+    () {
+      // Books imported before horizontal margins accumulated stored the
+      // name block at marginLeftEm 0: the -3em avatar hang (-31.2dp at
+      // this size) exceeded the ~20dp page margin and the left half of
+      // the avatar painted off-screen. The hang is capped at the
+      // available inset; the slot advance grows instead.
+      final blocks = base.blocksOf(
+        '<p class="name"><img class="photo" alt="meng" src="avatar.png"/>光</p>',
+        css:
+            'p{margin:0} p.name{font-size:.65em} '
+            'img.photo{margin-right:.5em;margin-left:-3em;width:12%;'
+            'vertical-align:middle}',
+        extraFiles: {'avatar.png': base64Decode(_png1x1)},
+      );
+      final name = blocks.single;
+      expect(name.marginLeftEm, 0.0);
+      final built = _styles().buildSpan(name, 0, name.text.length);
+      final widget = (built.span as TextSpan).children!
+          .whereType<WidgetSpan>()
+          .single;
+      final slot = widget.child as SizedBox;
+      final stack = slot.child! as Stack;
+      final position = stack.children.single as Positioned;
+      expect(position.left, closeTo(-20.0, 0.001));
+      expect(slot.width, closeTo(29.952 - 20 + 5.2, 0.001));
+    },
+  );
 
   test(
     'opposite-side portrait keeps the original positive gap before its image',

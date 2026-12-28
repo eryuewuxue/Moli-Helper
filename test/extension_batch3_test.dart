@@ -207,7 +207,9 @@ void main() {
     late InstalledExtension extA;
     await tester.runAsync(() async {
       extA = await store.importScript(_script('com.demo.a', '示例书城'));
-      await store.importScript(_script('com.demo.b', '演示书库', marker: '乙'));
+      await store.importScript(
+        _script('com.demo.b', '这是一个名字特别特别长的演示书库扩展', marker: '乙'),
+      );
       await store.importScript(_script('com.demo.c', '第三书站', marker: '丙'));
       await SearchHistoryStore.instance.load(repo);
       await SearchHistoryStore.instance.add('斗破苍穹');
@@ -243,7 +245,26 @@ void main() {
       find.byKey(const ValueKey('extension-drag-com.demo.a')),
       findsOneWidget,
     );
+    // 名字只占一行：长名字横向滚动查看，不换行、不截断；
+    // 列表不显示类型/版本/描述信息行。
+    final nameScroll = find.byKey(
+      const ValueKey('extension-name-scroll-com.demo.b'),
+    );
+    expect(nameScroll, findsOneWidget);
+    expect(
+      tester.widget<SingleChildScrollView>(nameScroll).scrollDirection,
+      Axis.horizontal,
+    );
+    final nameText = tester.widget<Text>(
+      find.descendant(of: nameScroll, matching: find.byType(Text)),
+    );
+    expect(nameText.maxLines, 1);
+    expect(nameText.softWrap, isFalse);
+    expect(nameText.overflow, isNot(TextOverflow.ellipsis));
+    expect(find.textContaining('演示扩展'), findsNothing);
+    expect(find.textContaining('v1.0.0'), findsNothing);
     await _shoot(tester, 'disc', 'batch3-extension-page.png');
+    await _shoot(tester, 'disc', 'batch15-extension-list.png');
 
     // 拖动手柄换位置：把第一张拖到第二张下方，顺序持久化。
     final handle = find.byKey(const ValueKey('extension-drag-com.demo.a'));
@@ -284,11 +305,17 @@ void main() {
     await tester.tap(find.byKey(const ValueKey('extension-multi-select-all')));
     await tester.pumpAndSettle();
     expect(find.text('已选 3 个'), findsOneWidget);
-    // 停用所选后退出多选，三张卡都显示已停用。
+    // 停用所选后退出多选；列表只显示图标与名字（无类型/版本/
+    // 描述/已停用信息行），启停状态由开关呈现，三张卡开关全关。
     await tester.tap(find.byKey(const ValueKey('extension-multi-disable')));
     await tester.pumpAndSettle();
     expect(find.byKey(const ValueKey('extension-selection-bar')), findsNothing);
-    expect(find.textContaining('已停用'), findsNWidgets(3));
+    expect(find.textContaining('已停用'), findsNothing);
+    expect(find.textContaining('演示扩展'), findsNothing);
+    expect(find.textContaining('v1.0.0'), findsNothing);
+    final switches = tester.widgetList<Switch>(find.byType(Switch)).toList();
+    expect(switches, hasLength(3));
+    expect(switches.every((s) => !s.value), isTrue);
     // 重新多选 + 返回键退出多选（不退出页面）。
     await tester.longPress(
       find.byKey(const ValueKey('extension-card-com.demo.a')),
@@ -334,31 +361,42 @@ void main() {
     expect(find.textContaining('5/5 步通过'), findsOneWidget);
     expect(find.textContaining('✓ 搜索'), findsOneWidget);
     await _shoot(tester, 'term', 'batch3-terminal.png');
-    // 返回入口页，进编辑页改源码保存生效；改坏保存报错不落库。
+    // 返回入口页，进编辑向导（非模板：预览保留原源码）改源码保存生效；
+    // 改坏保存报错不落库。
     await tester.binding.handlePopRoute();
     await tester.pumpAndSettle();
     await tester.tap(
       find.byKey(const ValueKey('extension-terminal-open-edit')),
     );
     await tester.pumpAndSettle();
-    final sourceField = find.byKey(const ValueKey('extension-terminal-source'));
-    await tester.enterText(
-      sourceField,
-      _script('com.demo.a', '示例书城', marker: '改'),
+    expect(find.text('编辑扩展'), findsWidgets);
+    tester
+        .widget<ChoiceChip>(find.byKey(const ValueKey('wizard-step-8')))
+        .onSelected!(true);
+    await tester.pumpAndSettle();
+    expect(find.textContaining('第 9/9 步'), findsOneWidget);
+    expect(find.text('用原源码编辑'), findsOneWidget);
+    await tester.drag(find.byType(ListView).first, const Offset(0, -900));
+    await tester.pumpAndSettle();
+    await tester.drag(find.byType(ListView).first, const Offset(0, -900));
+    await tester.pumpAndSettle();
+    final sourceField = find.byType(TextField, skipOffstage: false).last;
+    await tester.ensureVisible(sourceField);
+    await tester.pumpAndSettle();
+    tester.widget<TextField>(sourceField).controller!.text = _script(
+      'com.demo.a',
+      '示例书城',
+      marker: '改',
     );
     await tester.pump();
-    expect(find.text('未保存'), findsOneWidget);
-    await tester.tap(find.byKey(const ValueKey('extension-terminal-save')));
+    await tester.tap(find.text('保存修改'));
     await tester.pumpAndSettle();
-    expect(find.text('源码已保存，立即生效'), findsOneWidget);
-    await tester.enterText(sourceField, 'var config = {');
+    expect(find.text('已保存修改，立即生效'), findsOneWidget);
+    tester.widget<TextField>(sourceField).controller!.text = 'var config = {';
     await tester.pump();
-    await tester.tap(find.byKey(const ValueKey('extension-terminal-save')));
+    await tester.tap(find.text('保存修改'));
     await tester.pumpAndSettle();
-    expect(
-      find.byKey(const ValueKey('extension-terminal-save-error')),
-      findsOneWidget,
-    );
+    expect(find.textContaining('保存失败'), findsOneWidget);
     final saved = await tester.runAsync(() => store.list());
     expect(
       saved!.firstWhere((e) => e.config.id == 'com.demo.a').script,

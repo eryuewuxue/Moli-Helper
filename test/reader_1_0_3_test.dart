@@ -86,7 +86,7 @@ void main() {
       expect(used, lessThanOrEqualTo(560.6));
     });
 
-    test('existing EPUB heading is not duplicated', () {
+    test('existing EPUB heading kept as-is, title not de-duplicated', () {
       final blocks = [
         const ContentBlock.heading('第一章 风从海上来', level: 1),
         ...body(),
@@ -98,7 +98,11 @@ void main() {
         maxHeight: 560,
         chapterTitle: '第一章 风从海上来',
       );
-      expect(pages.first.chapterTitle, isNull);
+      // No de-duplication (2026-12-28): synthetic title block shows
+      // and the source heading stays in the body fragments.
+      expect(pages.first.chapterTitle, '第一章 风从海上来');
+      expect(pages.first.chapterTitleHeight, greaterThan(0));
+      expect(pages.first.fragments.any((f) => f.blockIndex == 0), isTrue);
     });
 
     test('volume page is a single centred page before the chapter', () {

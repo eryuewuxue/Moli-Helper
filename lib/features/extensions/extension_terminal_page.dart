@@ -9,6 +9,8 @@ import '../../widgets/moli_sheet.dart';
 import '../../widgets/moli_snackbar.dart';
 import 'extension_models.dart';
 import 'extension_store.dart';
+import 'extension_template.dart';
+import 'extension_wizard_page.dart';
 
 /// 扩展终端入口页：调试与编辑源码分开为两个二级页面。
 class ExtensionTerminalPage extends StatefulWidget {
@@ -27,6 +29,15 @@ class ExtensionTerminalPage extends StatefulWidget {
 
 class _ExtensionTerminalPageState extends State<ExtensionTerminalPage> {
   late InstalledExtension _extension = widget.extension;
+
+  @override
+  void didUpdateWidget(ExtensionTerminalPage oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.extension.config.id != widget.extension.config.id ||
+        oldWidget.extension.script != widget.extension.script) {
+      _extension = widget.extension;
+    }
+  }
 
   /// 右上三点多功能抽屉（单这个源）：清除 Cookie。
   Future<void> _showMore() async {
@@ -68,10 +79,20 @@ class _ExtensionTerminalPageState extends State<ExtensionTerminalPage> {
   }
 
   Future<void> _openEdit() async {
+    // 编辑改为向导表单：模板扩展精确回填，非模板启发式回填并保留
+    // 原源码编辑路径（向导预览步可切换/手写）。
+    final (spec, exact) = wizardSpecFromScript(
+      _extension.script,
+      _extension.config,
+    );
     await Navigator.of(context).push(
       MoliPageRoute<void>(
-        builder: (_) =>
-            ExtensionSourceEditPage(extension: _extension, store: widget.store),
+        builder: (_) => ExtensionWizardPage(
+          initialSpec: spec,
+          editingId: _extension.config.id,
+          exactBackfill: exact,
+          originalScript: _extension.script,
+        ),
       ),
     );
     // 编辑页可能已保存新源码，返回后从 store 重读，避免调试用旧脚本。
@@ -149,9 +170,57 @@ class _ExtensionTerminalPageState extends State<ExtensionTerminalPage> {
           entry(
             key: const ValueKey('extension-terminal-open-edit'),
             icon: Icons.code_rounded,
-            title: '编辑源码',
+            title: '编辑扩展',
             onTap: _openEdit,
           ),
+          // 作者注释板块：config.note（兼容 comment）填了才显示。
+          if (config.note != null)
+            Card(
+              key: const ValueKey('extension-terminal-note'),
+              margin: const EdgeInsets.only(bottom: 12),
+              child: Padding(
+                padding: const EdgeInsets.fromLTRB(16, 14, 16, 16),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Row(
+                      children: [
+                        Icon(
+                          Icons.sticky_note_2_outlined,
+                          size: 19,
+                          color: scheme.primary,
+                        ),
+                        const SizedBox(width: 8),
+                        Text(
+                          '作者注释',
+                          style: MoliType.serif(
+                            fontSize: 16,
+                            fontWeight: FontWeight.w700,
+                            color: scheme.onSurface,
+                          ),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 10),
+                    // 边框高度随文字多少自适应，最低五行文字高
+                    // （14.5 字号 × 1.55 行高 × 5 行）。
+                    ConstrainedBox(
+                      constraints: const BoxConstraints(
+                        minHeight: 14.5 * 1.55 * 5,
+                      ),
+                      child: SelectableText(
+                        config.note!,
+                        style: TextStyle(
+                          fontSize: 14.5,
+                          height: 1.55,
+                          color: scheme.onSurfaceVariant,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
         ],
       ),
     );
@@ -407,169 +476,6 @@ class _ExtensionDebugPageState extends State<ExtensionDebugPage> {
                           ),
                         ),
                       ),
-              ),
-            ),
-          ],
-        ),
-      ),
-    );
-  }
-}
-
-/// 编辑源码二级页：保存前沙盒校验 config，失败报错不落库，
-/// 保存成功立即生效并把新扩展回传终端入口页。
-class ExtensionSourceEditPage extends StatefulWidget {
-  const ExtensionSourceEditPage({
-    super.key,
-    required this.extension,
-    required this.store,
-  });
-
-  final InstalledExtension extension;
-  final ExtensionStore store;
-
-  @override
-  State<ExtensionSourceEditPage> createState() =>
-      _ExtensionSourceEditPageState();
-}
-
-class _ExtensionSourceEditPageState extends State<ExtensionSourceEditPage> {
-  late InstalledExtension _extension;
-  late final TextEditingController _sourceController;
-  bool _saving = false;
-  String? _saveError;
-  bool _sourceDirty = false;
-
-  @override
-  void initState() {
-    super.initState();
-    _extension = widget.extension;
-    _sourceController = TextEditingController(text: _extension.script);
-    _sourceController.addListener(() {
-      final dirty = _sourceController.text != _extension.script;
-      if (dirty != _sourceDirty && mounted) {
-        setState(() => _sourceDirty = dirty);
-      }
-    });
-  }
-
-  @override
-  void dispose() {
-    _sourceController.dispose();
-    super.dispose();
-  }
-
-  Future<void> _saveSource() async {
-    if (_saving) return;
-    setState(() {
-      _saving = true;
-      _saveError = null;
-    });
-    try {
-      final updated = await widget.store.updateScript(
-        _extension.config.id,
-        _sourceController.text,
-      );
-      if (!mounted) return;
-      setState(() {
-        _extension = updated;
-        _sourceDirty = false;
-      });
-      showMoliSnackBar(context, '源码已保存，立即生效');
-    } catch (e) {
-      // 校验失败不落库，错误原文显示在编辑器上方。
-      if (mounted) setState(() => _saveError = '$e');
-    } finally {
-      if (mounted) setState(() => _saving = false);
-    }
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final scheme = Theme.of(context).colorScheme;
-    final mono = TextStyle(
-      fontFamily: 'monospace',
-      fontSize: 12.5,
-      height: 1.45,
-      color: scheme.onSurface,
-    );
-    return MoliFloatingScaffold(
-      title: '编辑源码',
-      trailing: [
-        MoliFloatingButton(
-          key: const ValueKey('extension-terminal-save'),
-          icon: Icons.save_rounded,
-          tooltip: '保存源码',
-          label: _saving ? '保存中' : '保存',
-          background: scheme.primary,
-          foreground: scheme.onPrimary,
-          onPressed: _saving ? null : _saveSource,
-        ),
-      ],
-      body: Padding(
-        padding: EdgeInsets.fromLTRB(
-          16,
-          MoliFloatingScaffold.topPadding(context),
-          16,
-          MoliFloatingScaffold.bottomPadding(context),
-        ),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            Row(
-              children: [
-                Text(
-                  '${_extension.config.name} · v${_extension.config.version}',
-                  style: MoliType.serif(
-                    fontSize: 16,
-                    fontWeight: FontWeight.w700,
-                    color: scheme.onSurface,
-                  ),
-                ),
-                if (_sourceDirty) ...[
-                  const SizedBox(width: 8),
-                  Text(
-                    '未保存',
-                    style: MoliType.sans(fontSize: 12, color: scheme.primary),
-                  ),
-                ],
-              ],
-            ),
-            if (_saveError != null) ...[
-              const SizedBox(height: 8),
-              Text(
-                _saveError!,
-                key: const ValueKey('extension-terminal-save-error'),
-                style: MoliType.sans(fontSize: 13, color: scheme.error),
-              ),
-            ],
-            const SizedBox(height: 8),
-            Expanded(
-              child: TextField(
-                key: const ValueKey('extension-terminal-source'),
-                controller: _sourceController,
-                expands: true,
-                maxLines: null,
-                minLines: null,
-                textAlignVertical: TextAlignVertical.top,
-                style: mono,
-                decoration: InputDecoration(
-                  filled: true,
-                  fillColor: scheme.surfaceContainerLow.withValues(alpha: 0.9),
-                  contentPadding: const EdgeInsets.all(12),
-                  border: OutlineInputBorder(
-                    borderRadius: BorderRadius.circular(14),
-                    borderSide: BorderSide(
-                      color: scheme.outlineVariant.withValues(alpha: 0.6),
-                    ),
-                  ),
-                  enabledBorder: OutlineInputBorder(
-                    borderRadius: BorderRadius.circular(14),
-                    borderSide: BorderSide(
-                      color: scheme.outlineVariant.withValues(alpha: 0.6),
-                    ),
-                  ),
-                ),
               ),
             ),
           ],

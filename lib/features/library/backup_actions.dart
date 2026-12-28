@@ -7,6 +7,7 @@ import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 
 import '../../core/app_theme.dart';
+import '../../core/picker_filters.dart';
 import '../../data/full_backup.dart';
 import '../../data/library_repository.dart';
 import '../../import/diagnostic_log.dart';
@@ -292,16 +293,7 @@ Future<void> showBackupSheet(
         Navigator.of(sheetContext).pop();
         XFile? file;
         try {
-          file = await openFile(
-            acceptedTypeGroups: const [
-              XTypeGroup(
-                label: '茉莉备份',
-                extensions: ['zip', 'json'],
-                mimeTypes: ['application/zip', 'application/json'],
-                uniformTypeIdentifiers: ['public.zip-archive', 'public.json'],
-              ),
-            ],
-          );
+          file = await openFile(acceptedTypeGroups: const [backupPickerGroup]);
         } catch (error) {
           logMoliDegradation(
             'backup restore file picker failed',

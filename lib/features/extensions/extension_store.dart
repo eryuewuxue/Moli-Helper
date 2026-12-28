@@ -404,9 +404,309 @@ class ExtensionStore {
   Future<List<ExtensionItem>> explore(
     InstalledExtension ext,
     String categoryId,
-    Map<String, String> filters,
+    Map<String, dynamic> filters,
     int page,
   ) => _items(ext, 'explore', [categoryId, filters, page]);
+
+  // ---- 声明式面板：筛选 / 登录 ----
+
+  /// 分类声明的筛选字段（分类 filters 优先，无则 config.filters）。
+  List<ExtensionPanelField> declaredFilters(
+    InstalledExtension ext,
+    String categoryId,
+  ) {
+    for (final c in ext.config.categories) {
+      for (final leaf in c.leaves) {
+        if (leaf.category.id == categoryId &&
+            leaf.category.filters.isNotEmpty) {
+          return leaf.category.filterFields;
+        }
+      }
+    }
+    return ExtensionPanelField.parseList(ext.config.filters);
+  }
+
+  /// 筛选字段：扩展实现 getFilters(categoryId, filters) 时动态返回
+  /// （选项可随已选值联动），未实现回退 config 声明。
+  Future<List<ExtensionPanelField>> getFilters(
+    InstalledExtension ext,
+    String categoryId,
+    Map<String, dynamic> filters,
+  ) async {
+    try {
+      final value = await runtimeFor(ext)
+          .call('getFilters', [categoryId, filters]);
+      final fields = ExtensionPanelField.parseList(value);
+      if (fields.isNotEmpty) return fields;
+      // 动态返回空数组 = 该分类明确无筛选，不回退声明。
+      if (value is List) return const [];
+      return declaredFilters(ext, categoryId);
+    } on ExtensionException catch (e) {
+      if (e.message.contains('未实现函数 getFilters')) {
+        return declaredFilters(ext, categoryId);
+      }
+      rethrow;
+    }
+  }
+
+  /// 筛选变更：先 emit filter.change（handler 可返回
+  /// {filters:[...]} 换字段表、{values:{...}} 合并值），
+  /// 再调 getFilters 刷新动态选项（联动）。返回新字段表与值。
+  Future<({List<ExtensionPanelField> fields, Map<String, dynamic> values})>
+  filterChanged(
+    InstalledExtension ext,
+    String categoryId,
+    String fieldId,
+    Map<String, dynamic> filters,
+  ) async {
+    var values = Map<String, dynamic>.of(filters);
+    List<ExtensionPanelField>? fields;
+    final result = await runtimeFor(ext).emit('filter.change', {
+      'categoryId': categoryId,
+      'fieldId': fieldId,
+      'value': values[fieldId],
+      'filters': values,
+    });
+    if (result is Map) {
+      if (result['values'] is Map) {
+        values = {
+          ...values,
+          ...(result['values'] as Map).cast<String, dynamic>(),
+        };
+      }
+      final parsed = ExtensionPanelField.parseList(result['filters']);
+      if (parsed.isNotEmpty) fields = parsed;
+    }
+    fields ??= await getFilters(ext, categoryId, values);
+    return (
+      fields: fields,
+      values: ExtensionPanelField.reconcile(fields, values),
+    );
+  }
+
+  /// 声明式首页：扩展实现 getHome(values) 时动态返回字段表
+  /// （数组，或 {fields:[...], values:{...}}），未实现回退
+  /// config.home 声明；两者皆无返回 null（保持分类行+列表）。
+  Future<({List<ExtensionPanelField> fields, Map<String, dynamic> values})?>
+  getHome(InstalledExtension ext, Map<String, dynamic> values) async {
+    final declared = ExtensionPanelField.parseList(ext.config.home);
+    try {
+      final result = await runtimeFor(ext).call('getHome', [values]);
+      final fields = ExtensionPanelField.parseList(result);
+      if (fields.isEmpty && result is! List && result is! Map) {
+        return declared.isEmpty
+            ? null
+            : (
+                fields: declared,
+                values: ExtensionPanelField.reconcile(declared, {
+                  ...ExtensionPanelField.defaultValues(declared),
+                  ...values,
+                }),
+              );
+      }
+      var merged = values;
+      if (result is Map && result['values'] is Map) {
+        merged = {
+          ...values,
+          ...(result['values'] as Map).cast<String, dynamic>(),
+        };
+      }
+      return (
+        fields: fields,
+        values: ExtensionPanelField.reconcile(fields, {
+          ...ExtensionPanelField.defaultValues(fields),
+          ...merged,
+        }),
+      );
+    } on ExtensionException catch (e) {
+      if (!e.message.contains('未实现函数 getHome')) rethrow;
+      if (declared.isEmpty) return null;
+      return (
+        fields: declared,
+        values: ExtensionPanelField.reconcile(declared, {
+          ...ExtensionPanelField.defaultValues(declared),
+          ...values,
+        }),
+      );
+    }
+  }
+
+  /// 首页下拉等字段变更：emit home.change（handler 可返回
+  /// {fields}/{values}/{categoryId}），再调 getHome 刷新动态表。
+  Future<
+    ({
+      List<ExtensionPanelField> fields,
+      Map<String, dynamic> values,
+      String? categoryId,
+    })
+  >
+  homeChanged(
+    InstalledExtension ext,
+    String fieldId,
+    Map<String, dynamic> values,
+  ) async {
+    var merged = Map<String, dynamic>.of(values);
+    List<ExtensionPanelField>? fields;
+    String? categoryId;
+    final result = await runtimeFor(ext).emit('home.change', {
+      'fieldId': fieldId,
+      'value': merged[fieldId],
+      'values': merged,
+      'fields': merged,
+    });
+    if (result is Map) {
+      if (result['values'] is Map) {
+        merged = {
+          ...merged,
+          ...(result['values'] as Map).cast<String, dynamic>(),
+        };
+      }
+      final parsed = ExtensionPanelField.parseList(result);
+      if (parsed.isNotEmpty) fields = parsed;
+      categoryId = result['categoryId']?.toString();
+    }
+    if (fields == null) {
+      final home = await getHome(ext, merged);
+      fields = home?.fields ?? const [];
+      if (home != null) merged = home.values;
+    }
+    return (
+      fields: fields,
+      values: ExtensionPanelField.reconcile(fields, merged),
+      categoryId: categoryId,
+    );
+  }
+
+  /// 面板按钮点击：emit 字段声明的 event（缺省 button.tap），
+  /// ctx 带 buttonId/id、place（home/filter/login）、当前字段值
+  /// values/fields 与字段声明 raw。handler 可返回
+  /// {message?, categoryId?, filters?, values?, fields?}。
+  Future<dynamic> panelButtonTap(
+    InstalledExtension ext,
+    ExtensionPanelField field,
+    Map<String, dynamic> values, {
+    required String place,
+    String? categoryId,
+  }) => runtimeFor(ext).emit(field.event, {
+    'buttonId': field.id,
+    'id': field.id,
+    'place': place,
+    if (categoryId != null) 'categoryId': categoryId,
+    'values': values,
+    'fields': values,
+    'field': field.raw,
+    ...values,
+  });
+
+  static String _filterValuesKey(String extId, String categoryId) =>
+      'ext_filters:$extId:$categoryId';
+
+  Future<Map<String, dynamic>> savedFilterValues(
+    InstalledExtension ext,
+    String categoryId,
+  ) async {
+    final raw = await repository.getSetting(
+      _filterValuesKey(ext.config.id, categoryId),
+    );
+    if (raw == null || raw.isEmpty) return {};
+    try {
+      return (jsonDecode(raw) as Map).cast<String, dynamic>();
+    } catch (_) {
+      return {};
+    }
+  }
+
+  Future<void> saveFilterValues(
+    InstalledExtension ext,
+    String categoryId,
+    Map<String, dynamic> values,
+  ) => repository.setSetting(
+    _filterValuesKey(ext.config.id, categoryId),
+    jsonEncode(values),
+  );
+
+  /// 登录态检查：emit login.check，handler 返回
+  /// {loggedIn:true/false, username?} 或布尔；无 handler 返回 null。
+  Future<({bool loggedIn, String? username})?> loginStatus(
+    InstalledExtension ext,
+  ) async {
+    final result = await runtimeFor(ext).emit('login.check', {});
+    if (result is bool) return (loggedIn: result, username: null);
+    if (result is Map && result['loggedIn'] is bool) {
+      return (
+        loggedIn: result['loggedIn'] as bool,
+        username: result['username']?.toString(),
+      );
+    }
+    return null;
+  }
+
+  /// 登出：emit login.logout，返回 handler 结果（可含 message）。
+  Future<dynamic> logout(InstalledExtension ext) =>
+      runtimeFor(ext).emit('login.logout', {});
+
+  /// 取动态验证码图片字节。优先级：扩展 getCaptcha(fieldId, values)
+  /// 返回 {base64|data|url} 或字符串（data URI / base64 / URL）；
+  /// 未实现且字段声明 url 时宿主经扩展 fetch 拉取（带本源 Cookie）。
+  Future<Uint8List> getCaptcha(
+    InstalledExtension ext,
+    Map<String, dynamic> field,
+    Map<String, dynamic> values,
+  ) async {
+    final fieldId = '${field['id'] ?? 'captcha'}';
+    dynamic result;
+    try {
+      result = await runtimeFor(ext).call('getCaptcha', [fieldId, values]);
+    } on ExtensionException catch (e) {
+      if (!e.message.contains('未实现函数 getCaptcha')) rethrow;
+      final url = field['url']?.toString() ?? '';
+      if (url.isEmpty) {
+        throw ExtensionException(
+          '验证码字段 $fieldId 未声明 url，扩展也未实现 getCaptcha',
+          extensionId: ext.config.id,
+        );
+      }
+      result = await runtimeFor(ext).call('__moliFetchBase64', [url]);
+    }
+    // getCaptcha 直接返回图片 URL 时同样经扩展 fetch 拉取带 Cookie。
+    final maybeUrl = result is String
+        ? result
+        : result is Map
+        ? result['url']?.toString()
+        : null;
+    if (maybeUrl != null &&
+        (maybeUrl.startsWith('http://') || maybeUrl.startsWith('https://'))) {
+      result = await runtimeFor(ext).call('__moliFetchBase64', [maybeUrl]);
+    }
+    final bytes = _captchaBytes(result);
+    if (bytes == null || bytes.isEmpty) {
+      throw ExtensionException(
+        'getCaptcha 未返回可用图片（须返回 base64/data URI/{base64|data|url}）',
+        extensionId: ext.config.id,
+      );
+    }
+    return bytes;
+  }
+
+  Uint8List? _captchaBytes(dynamic result) {
+    String? text;
+    if (result is String) {
+      text = result;
+    } else if (result is Map) {
+      text = (result['base64'] ?? result['data'] ?? result['url'])?.toString();
+    }
+    if (text == null || text.isEmpty) return null;
+    if (text.startsWith('data:')) {
+      final comma = text.indexOf(',');
+      if (comma < 0) return null;
+      text = text.substring(comma + 1);
+    }
+    try {
+      return base64Decode(text.replaceAll(RegExp(r'\s'), ''));
+    } catch (_) {
+      return null;
+    }
+  }
 
   Future<ExtensionItem> getDetail(
     InstalledExtension ext,

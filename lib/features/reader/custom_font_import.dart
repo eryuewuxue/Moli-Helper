@@ -6,6 +6,7 @@ import 'package:flutter/services.dart';
 import 'package:path_provider/path_provider.dart';
 
 import '../../core/reader_settings.dart';
+import '../../core/picker_filters.dart';
 import '../../import/woff2_decoder.dart';
 
 /// User-imported reading fonts (1.0.10): pick a ttf/otf from the
@@ -206,21 +207,7 @@ Future<List<String>> registerAllCustomFonts(
 /// Null = user cancelled. Throws [CustomFontImportException] with
 /// a user-facing message on any failure.
 Future<CustomReaderFont?> pickAndImportCustomFont() async {
-  final picked = await openFile(
-    acceptedTypeGroups: const [
-      XTypeGroup(
-        label: '字体文件',
-        extensions: ['ttf', 'otf', 'ttc', 'woff', 'woff2'],
-        mimeTypes: [
-          'font/ttf',
-          'font/otf',
-          'font/collection',
-          'font/woff',
-          'font/woff2',
-        ],
-      ),
-    ],
-  );
+  final picked = await openFile(acceptedTypeGroups: const [fontPickerGroup]);
   if (picked == null) return null;
   final length = await picked.length();
   if (length > maxCustomFontBytes) {

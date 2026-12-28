@@ -9,6 +9,7 @@ import 'package:flutter/foundation.dart';
 import 'package:path_provider/path_provider.dart';
 
 import '../../data/database.dart';
+import '../../core/picker_filters.dart';
 import '../../data/library_repository.dart';
 import '../../data/storage_migration.dart';
 import '../../core/image_format_support.dart';
@@ -847,16 +848,7 @@ class LibraryController extends ChangeNotifier {
         return outcomes;
       }
       final files = await openFiles(
-        acceptedTypeGroups: const [
-          XTypeGroup(
-            label: 'TXT / EPUB 电子书',
-            extensions: ['txt', 'epub'],
-            uniformTypeIdentifiers: [
-              'public.plain-text',
-              'org.idpf.epub-container',
-            ],
-          ),
-        ],
+        acceptedTypeGroups: const [bookPickerGroup],
       );
       if (files.isEmpty) return const [];
       final inputs = <ImportFileData>[];
@@ -1133,34 +1125,7 @@ class LibraryController extends ChangeNotifier {
   /// throws [CoverPickException] with a user-facing message for
   /// oversize/unreadable picks.
   Future<({Uint8List bytes, String mimeType})?> pickCoverImage() async {
-    final file = await openFile(
-      acceptedTypeGroups: const [
-        XTypeGroup(
-          label: '封面图片',
-          extensions: [
-            'jpg',
-            'jpeg',
-            'png',
-            'webp',
-            'gif',
-            'bmp',
-            'avif',
-            'heic',
-            'heif',
-          ],
-          mimeTypes: [
-            'image/jpeg',
-            'image/png',
-            'image/webp',
-            'image/gif',
-            'image/bmp',
-            'image/avif',
-            'image/heic',
-            'image/heif',
-          ],
-        ),
-      ],
-    );
+    final file = await openFile(acceptedTypeGroups: [imagePickerGroup('封面图片')]);
     if (file == null) return null;
     final length = await file.length();
     if (length > maxCoverPickBytes) {

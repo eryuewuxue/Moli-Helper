@@ -270,8 +270,9 @@ class ReaderPage {
   final List<PageFragment> fragments;
 
   /// Chapter title block painted at the top of the first page of a
-  /// chapter (1.0.3). Null on later pages, and null when the chapter's
-  /// own first heading already shows the title (no duplication).
+  /// chapter (1.0.3). Null on later pages. The body is shown as the
+  /// source has it, even when its first heading repeats the title
+  /// (no de-duplication, per user decision 2026-12-28).
   /// [chapterTitleHeight] is the exact height pagination reserved for
   /// it, so measuring and painting share one number.
   final String? chapterTitle;
@@ -1963,6 +1964,15 @@ class ReaderStyles {
     // into a WidgetSpan would make its child single-line and stop normal
     // wrapping inside the column (long cell text was clipped).
     bool ignoreRunVerticalAlign = false,
+    // How far an inline image may hang left of its slot (dp): the
+    // block's own left inset plus the page's left margin. Books stored
+    // before horizontal margins accumulated down the tree lost the
+    // container inset, so a chat avatar's -3em hang started at the
+    // page edge and its left half painted off-screen; capping the
+    // hang at the available inset keeps the whole avatar visible
+    // (the slot advance grows by the capped amount, so following
+    // text shifts right instead of being covered).
+    double inlineImageHangLimit = double.infinity,
     Widget Function(InlineImageData data, TextStyle style, Size size)?
     inlineImageBuilder,
   }) {
@@ -2133,7 +2143,10 @@ class ReaderStyles {
         // margins reserve space and negative left margins let a chat avatar
         // hang outside the column without moving the text after it. The
         // painted image keeps its width; only the placeholder advance changes.
-        final imageMarginLeft = (image.marginLeftEm ?? 0) * emNow;
+        final imageMarginLeft = math.max(
+          (image.marginLeftEm ?? 0) * emNow,
+          -inlineImageHangLimit,
+        );
         final imageMarginRight = (image.marginRightEm ?? 0) * emNow;
         final hasImageMargins = imageMarginLeft != 0 || imageMarginRight != 0;
         final slotWidth = hasImageMargins
@@ -2417,6 +2430,10 @@ class ReaderStyles {
       onLinkTap: onLinkTap,
       preserveDeclaredHeight: overlayDeclaredLineHeight(block),
       gridNormalize: isGridFlowText(block),
+      // Available left hang: this block's inset inside the content
+      // column plus the page's left margin (auto ≈ 20dp).
+      inlineImageHangLimit:
+          math.max(0.0, marginLeft(block)) + (settings.marginLeft ?? 20.0),
       inlineImageBuilder: inlineImageBuilder,
     );
   }
@@ -3309,37 +3326,12 @@ double _measureSpanWidth(
   return width;
 }
 
-/// Whether the chapter needs a synthetic title block: the title is
-/// non-empty and no early block already shows it (EPUB chapters often
-/// start with an <h1> identical to the chapter title; TXT chapters
-/// have the title line stripped at import, which is exactly the
-/// missing-heading bug this fixes).
+/// Whether the chapter needs a synthetic title block: whenever the
+/// title is non-empty. The body's own heading is never de-duplicated
+/// against it — the source is shown as-is (user decision 2026-12-28),
+/// so a chapter whose body starts with the same title shows both.
 bool chapterNeedsTitleBlock(List<ContentBlock> blocks, String? title) {
-  final wanted = title?.trim() ?? '';
-  if (wanted.isEmpty) return false;
-  String norm(String value) =>
-      value.replaceAll(RegExp(r'[\s\u3000]+'), '').toLowerCase();
-  final wantedNorm = norm(wanted);
-  var checked = 0;
-  for (final block in blocks) {
-    if (block.type == BlockType.image && block.imageRole == 'background') {
-      continue;
-    }
-    if (checked >= 3) break;
-    checked++;
-    final text = block.text.trim();
-    if (text.isEmpty) continue;
-    if (norm(text) == wantedNorm) return false;
-    // A first paragraph that literally begins with the title line
-    // (some TXT imports keep it) would duplicate the title block.
-    if (checked == 1 &&
-        block.type == BlockType.paragraph &&
-        norm(text).startsWith(wantedNorm) &&
-        text.length <= wanted.length + 4) {
-      return false;
-    }
-  }
-  return true;
+  return (title?.trim() ?? '').isNotEmpty;
 }
 
 /// Decode height bound for a page image (1.0.4): bounding only the

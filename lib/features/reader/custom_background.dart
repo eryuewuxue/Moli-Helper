@@ -9,6 +9,7 @@ import 'package:flutter/material.dart';
 import 'package:path_provider/path_provider.dart';
 
 import '../../core/image_format_support.dart';
+import '../../core/picker_filters.dart';
 import '../../core/reader_settings.dart';
 
 /// User-imported reading backgrounds (1.0.10, long-press 自定义）:
@@ -151,34 +152,7 @@ Future<CustomReaderBackground> saveCustomBackgroundBytes({
 /// Picks an image from the phone, stores it and samples luminance.
 /// Null = user cancelled.
 Future<CustomReaderBackground?> pickAndImportCustomBackground() async {
-  final picked = await openFile(
-    acceptedTypeGroups: const [
-      XTypeGroup(
-        label: '背景图片',
-        extensions: [
-          'jpg',
-          'jpeg',
-          'png',
-          'webp',
-          'gif',
-          'bmp',
-          'avif',
-          'heic',
-          'heif',
-        ],
-        mimeTypes: [
-          'image/jpeg',
-          'image/png',
-          'image/webp',
-          'image/gif',
-          'image/bmp',
-          'image/avif',
-          'image/heic',
-          'image/heif',
-        ],
-      ),
-    ],
-  );
+  final picked = await openFile(acceptedTypeGroups: [imagePickerGroup('背景图片')]);
   if (picked == null) return null;
   final length = await picked.length();
   if (length > maxCustomBackgroundBytes) {

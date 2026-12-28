@@ -2733,6 +2733,11 @@ _Ctx _ctxForElement(
   double? marginBottomEm;
   var marginRightEm = ctx.marginRightEm;
   var marginLeftEm = ctx.marginLeftEm;
+  // This element's own declared horizontal margins (before ancestor
+  // accumulation); duokan-bleed below needs to know whether a declared
+  // margin wins over the bleed.
+  double? ownMarginLeftEm;
+  double? ownMarginRightEm;
   var lineHeight = ctx.lineHeight;
   var backgroundAssetId = ctx.backgroundAssetId;
   var footnote = ctx.footnote;
@@ -3358,6 +3363,20 @@ _Ctx _ctxForElement(
       return em?.clamp(-4.0, 4.0);
     }
 
+    // Horizontal margins ACCUMULATE down the tree: the flat block model
+    // stamps a container's inset onto its leaves, so a child's own
+    // margin sits INSIDE that inset (CSS: content x = ancestor margins
+    // + own margin). Replacing instead dropped the container inset
+    // whenever a generic rule declared a margin — chat EPUBs declare
+    // `div.others{margin:1em}` around `p.name{margin:0}` whose avatar
+    // hangs at `margin-left:-3em`; with the 1em container inset lost,
+    // the avatar slot sat at the page edge and the negative margin
+    // pushed its left half off-screen (device screenshot). Vertical
+    // margins keep replace semantics (CSS margin collapsing).
+    // Absolutely/fixed positioned boxes are their own containing
+    // block: their declared margin does not add the ancestor inset.
+    final inheritedMarginLeftEm = marginLeftEm;
+    final inheritedMarginRightEm = marginRightEm;
     void acceptMarginSides({
       double? top,
       double? right,
@@ -3374,15 +3393,10 @@ _Ctx _ctxForElement(
         marginBottomEm = bottom.clamp(-4.0, 4.0);
         spaceAfterEm = bottom >= 0 ? bottom.clamp(0.0, 4.0) : null;
       }
-      if (right != null) marginRightEm = right.clamp(-4.0, 4.0);
-      if (left != null) marginLeftEm = left.clamp(-4.0, 4.0);
-      final horizontal = [
-        ?marginLeftEm,
-        ?marginRightEm,
-      ].map((v) => v.clamp(0.0, 3.0)).toList();
-      if (horizontal.isNotEmpty) {
-        marginHorizontalEm = horizontal.reduce((a, b) => a > b ? a : b);
-      }
+      // Longhand after shorthand overrides that side of the shorthand;
+      // accumulation onto the ancestor inset happens once, below.
+      if (right != null) ownMarginRightEm = right.clamp(-4.0, 4.0);
+      if (left != null) ownMarginLeftEm = left.clamp(-4.0, 4.0);
     }
 
     final margin = decls['margin'];
@@ -3401,6 +3415,30 @@ _Ctx _ctxForElement(
       bottom: marginSide(decls['margin-bottom']),
       left: marginSide(decls['margin-left']),
     );
+    final positionDecl = decls['position']?.trim().toLowerCase();
+    final ownContainingBlock =
+        positionDecl == 'absolute' || positionDecl == 'fixed';
+    if (ownMarginLeftEm != null) {
+      marginLeftEm =
+          ((ownContainingBlock ? 0.0 : (inheritedMarginLeftEm ?? 0.0)) +
+                  ownMarginLeftEm!)
+              .clamp(-4.0, 4.0);
+    }
+    if (ownMarginRightEm != null) {
+      marginRightEm =
+          ((ownContainingBlock ? 0.0 : (inheritedMarginRightEm ?? 0.0)) +
+                  ownMarginRightEm!)
+              .clamp(-4.0, 4.0);
+    }
+    if (ownMarginLeftEm != null || ownMarginRightEm != null) {
+      final horizontal = [
+        ?marginLeftEm,
+        ?marginRightEm,
+      ].map((v) => v.clamp(0.0, 3.0)).toList();
+      if (horizontal.isNotEmpty) {
+        marginHorizontalEm = horizontal.reduce((a, b) => a > b ? a : b);
+      }
+    }
     final floatValue = decls['float']?.trim().toLowerCase();
     if (floatValue == 'left' || floatValue == 'right') {
       floatSide = floatValue;
@@ -3680,10 +3718,12 @@ _Ctx _ctxForElement(
     // page margin. Declared margins win.
     final bleed = decls['duokan-bleed']?.trim().toLowerCase();
     if (bleed != null && bleed != 'none') {
-      if (bleed.contains('left') && marginLeftEm == null) {
+      // Bleed reaches the page edge: it overrides any accumulated
+      // ancestor inset, but a margin declared on this element wins.
+      if (bleed.contains('left') && ownMarginLeftEm == null) {
         marginLeftEm = -1.0;
       }
-      if (bleed.contains('right') && marginRightEm == null) {
+      if (bleed.contains('right') && ownMarginRightEm == null) {
         marginRightEm = -1.0;
       }
       if (bleed.contains('top') && marginTopEm == null) {

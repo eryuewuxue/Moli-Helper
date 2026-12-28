@@ -11,6 +11,7 @@ class ExtensionConfig {
     required this.type,
     this.author,
     this.description,
+    this.note,
     this.icon,
     this.homepage,
     this.permissions = const [],
@@ -18,6 +19,8 @@ class ExtensionConfig {
     this.searchPlaceholder,
     this.hotKeywords = const [],
     this.login,
+    this.filters = const [],
+    this.home = const [],
     this.buttons = const [],
     this.raw = const {},
   });
@@ -30,6 +33,10 @@ class ExtensionConfig {
   final String type;
   final String? author;
   final String? description;
+
+  /// 作者注释（config.note，兼容别名 comment）：多行文本，
+  /// 终端入口页显示注释板块；未填写（null/空白）不显示。
+  final String? note;
   final String? icon;
   final String? homepage;
   final List<String> permissions;
@@ -37,8 +44,17 @@ class ExtensionConfig {
   final String? searchPlaceholder;
   final List<String> hotKeywords;
 
-  /// 登录面板声明（第二期渲染，第一期预留字段原样保留）
+  /// 登录面板声明：{title, fields:[{id,type,label,...}], submitText}
+  /// type 含 text/password/select/switch/captcha（动态验证码）。
   final Map<String, dynamic>? login;
+
+  /// 全局筛选声明（分类未声明 filters 时用）；动态选项见 getFilters。
+  final List<Map<String, dynamic>> filters;
+
+  /// 声明式首页布局（按钮网格/下拉/分隔行字段表）；
+  /// 动态布局见 getHome(values)。为空且未实现 getHome 时
+  /// 保持分类行+列表首页。
+  final List<Map<String, dynamic>> home;
   final List<ExtensionButton> buttons;
   final Map<String, dynamic> raw;
 
@@ -63,6 +79,7 @@ class ExtensionConfig {
       type: type,
       author: json['author'] as String?,
       description: json['description'] as String?,
+      note: _noteText(json['note'] ?? json['comment']),
       icon: json['icon'] as String?,
       homepage: json['homepage'] as String?,
       permissions: _stringList(json['permissions']),
@@ -79,6 +96,14 @@ class ExtensionConfig {
       login: json['login'] is Map
           ? (json['login'] as Map).cast<String, dynamic>()
           : null,
+      filters: [
+        for (final f in (json['filters'] as List? ?? const []))
+          if (f is Map) f.cast<String, dynamic>(),
+      ],
+      home: [
+        for (final f in (json['home'] as List? ?? const []))
+          if (f is Map) f.cast<String, dynamic>(),
+      ],
       buttons: [
         for (final b in (json['buttons'] as List? ?? const []))
           if (b is Map) ExtensionButton.fromJson(b.cast<String, dynamic>()),
@@ -96,9 +121,21 @@ class ExtensionConfig {
           'type': type,
           if (author != null) 'author': author,
           if (description != null) 'description': description,
+          if (note != null) 'note': note,
           if (icon != null) 'icon': icon,
           'permissions': permissions,
         };
+}
+
+/// 作者注释归一化：字符串原样（去首尾空白），字符串数组按行拼接；
+/// 空白/其它类型视为未填写返回 null，终端不显示注释板块。
+String? _noteText(Object? v) {
+  final text = switch (v) {
+    String s => s.trim(),
+    List l => [for (final e in l) '$e'].join('\n').trim(),
+    _ => '',
+  };
+  return text.isEmpty ? null : text;
 }
 
 List<String> _stringList(Object? v) => [
@@ -117,8 +154,11 @@ class ExtensionCategory {
   final String title;
   final List<ExtensionCategory> children;
 
-  /// 筛选组原始声明（第二期面板渲染，第一期透传给 explore 的默认 filters）
+  /// 筛选组原始声明，面板渲染见 ExtensionPanelField。
   final List<Map<String, dynamic>> filters;
+
+  List<ExtensionPanelField> get filterFields =>
+      ExtensionPanelField.parseList(filters);
 
   static ExtensionCategory fromJson(Map<String, dynamic> json) =>
       ExtensionCategory(
@@ -144,13 +184,189 @@ class ExtensionCategory {
     ];
   }
 
-  Map<String, String> get defaultFilters => {
-    for (final f in filters)
-      if (f['id'] != null &&
-          f['options'] is List &&
-          (f['options'] as List).isNotEmpty)
-        '${f['id']}': '${((f['options'] as List).first as Map)['id']}',
-  };
+  Map<String, dynamic> get defaultFilters =>
+      ExtensionPanelField.defaultValues(filterFields);
+}
+
+/// 声明式面板字段（筛选与登录共用）。
+/// type: select（单选 chips）| dropdown（下拉单选，标签+值+箭头）|
+/// multi（多选）| switch | text | password | number | email | tel |
+/// textarea | captcha（动态验证码，仅登录）| button（按钮，row/weight
+/// 网格，点击 emit button.tap 带当前字段值；声明 categoryId 则进该
+/// 分类列表）| label | divider（分隔标题行）。
+/// options: [{id|value, title|label}] 或字符串数组。
+/// default/value 为默认值；dependsOn 声明依赖的字段 id（联动提示，
+/// 选项刷新由 getFilters/filter.change 动态返回）。
+/// 行/权重：row 相同的字段排同一行，行内按 weight 比例分宽
+/// （缺省 weight=1 等分；无 row 独占一行）。选项同理：
+/// option.row 相同排一行、option.weight 分宽。
+class ExtensionPanelField {
+  const ExtensionPanelField({
+    required this.id,
+    required this.title,
+    required this.type,
+    this.options = const [],
+    this.defaultValue,
+    this.required = false,
+    this.placeholder,
+    this.dependsOn,
+    this.weight = 1,
+    this.row,
+    this.raw = const {},
+  });
+  final String id;
+  final String title;
+  final String type;
+  final List<({String value, String label, double weight, String? row})>
+  options;
+  final dynamic defaultValue;
+  final bool required;
+  final String? placeholder;
+  final String? dependsOn;
+
+  /// 行内宽度权重（缺省 1 等分），与同 row 字段按比例分配。
+  final double weight;
+
+  /// 行标识：相同 row 的字段排同一行；null 独占一行。
+  final String? row;
+  final Map<String, dynamic> raw;
+
+  int get flex => (weight * 100).round().clamp(1, 100000);
+
+  bool get isMulti => type == 'multi' || raw['multiple'] == true;
+  bool get isSwitch => type == 'switch' || type == 'checkbox' || type == 'bool';
+  bool get isDropdown => type == 'dropdown';
+  bool get isSelect => type == 'select' || isMulti;
+  bool get isButton => type == 'button';
+  bool get isLabel => type == 'label' || type == 'divider';
+
+  /// 无值字段（按钮/分隔行不进 values/filters 对象）。
+  bool get isValueless => isButton || isLabel;
+
+  /// button 声明的跳转分类（点击进该分类列表，不 emit）。
+  String? get categoryId => (raw['categoryId'] ?? raw['category'])?.toString();
+
+  /// button 自定义事件名（缺省 button.tap）。
+  String get event => raw['event']?.toString() ?? 'button.tap';
+
+  static ExtensionPanelField? tryFromJson(Object? raw, [int index = 0]) {
+    if (raw is! Map) return null;
+    final json = raw.cast<String, dynamic>();
+    final id = '${json['id'] ?? json['name'] ?? json['key'] ?? ''}';
+    if (id.isEmpty) return null;
+    var type = '${json['type'] ?? 'text'}'.toLowerCase();
+    if (type == 'multiple' || type == 'multiselect') type = 'multi';
+    if (type == 'checkbox' || type == 'bool') type = 'switch';
+    return ExtensionPanelField(
+      id: id,
+      title: '${json['title'] ?? json['label'] ?? json['name'] ?? id}',
+      type: type,
+      options: [
+        for (final o in (json['options'] as List? ?? const []))
+          if (o is Map)
+            (
+              value:
+                  '${o['value'] ?? o['id'] ?? o['label'] ?? o['title'] ?? ''}',
+              label:
+                  '${o['label'] ?? o['title'] ?? o['value'] ?? o['id'] ?? ''}',
+              weight: (o['weight'] as num?)?.toDouble() ?? 1,
+              row: o['row']?.toString(),
+            )
+          else
+            (value: '$o', label: '$o', weight: 1.0, row: null),
+      ],
+      defaultValue: json.containsKey('default')
+          ? json['default']
+          : json['value'],
+      required: json['required'] == true,
+      placeholder: (json['placeholder'] ?? json['hint'])?.toString(),
+      dependsOn: json['dependsOn']?.toString(),
+      weight: (json['weight'] as num?)?.toDouble() ?? 1,
+      row: json['row']?.toString(),
+      raw: json,
+    );
+  }
+
+  static List<ExtensionPanelField> parseList(Object? raw) {
+    final list = raw is Map
+        ? (raw['filters'] ?? raw['fields'] ?? raw['home'])
+        : raw;
+    return [
+      for (var i = 0; i < (list as List? ?? const []).length; i++)
+        if (tryFromJson((list as List)[i], i) case final f?) f,
+    ];
+  }
+
+  /// 字段默认值：显式 default 优先；select 无 default 取首项
+  /// （兼容旧声明只给 options 的写法）；multi 取 []，switch 取 false。
+  dynamic get initialValue {
+    final d = defaultValue;
+    if (isMulti) {
+      if (d is List) return [for (final e in d) '$e'];
+      if (d != null && '$d'.isNotEmpty) return ['$d'];
+      return <String>[];
+    }
+    if (isSwitch) return d == true;
+    if (isValueless) return null;
+    if (type == 'select' || isDropdown) {
+      if (d != null && options.any((o) => o.value == '$d')) return '$d';
+      return options.isEmpty ? null : options.first.value;
+    }
+    return d?.toString() ?? '';
+  }
+
+  /// 按 row 分组：相同 row（且相邻声明顺序）排同一行，
+  /// 无 row 独占一行。返回行列表，行内按 weight 分宽。
+  static List<List<ExtensionPanelField>> rows(
+    List<ExtensionPanelField> fields,
+  ) {
+    final out = <List<ExtensionPanelField>>[];
+    for (final f in fields) {
+      if (f.row != null && out.isNotEmpty && out.last.first.row == f.row) {
+        out.last.add(f);
+      } else {
+        out.add([f]);
+      }
+    }
+    return out;
+  }
+
+  static Map<String, dynamic> defaultValues(List<ExtensionPanelField> fields) =>
+      {
+        for (final f in fields)
+          if (!f.isValueless) f.id: f.initialValue,
+      };
+
+  /// 把已有值对齐到新字段表：保留仍合法的选择，失效的回默认值
+  /// （动态选项联动刷新后不丢用户已选、也不留不存在的选项）。
+  static Map<String, dynamic> reconcile(
+    List<ExtensionPanelField> fields,
+    Map<String, dynamic> values,
+  ) {
+    final out = <String, dynamic>{};
+    for (final f in fields) {
+      if (f.isValueless) continue;
+      final v = values[f.id];
+      if (f.isMulti) {
+        final valid = f.options.map((o) => o.value).toSet();
+        out[f.id] = v is List
+            ? [
+                for (final e in v)
+                  if (valid.contains('$e')) '$e',
+              ]
+            : f.initialValue;
+      } else if (f.type == 'select' || f.isDropdown) {
+        out[f.id] = f.options.any((o) => o.value == '$v')
+            ? '$v'
+            : f.initialValue;
+      } else if (f.isSwitch) {
+        out[f.id] = v is bool ? v : f.initialValue;
+      } else {
+        out[f.id] = v?.toString() ?? f.initialValue;
+      }
+    }
+    return out;
+  }
 }
 
 class ExtensionButton {

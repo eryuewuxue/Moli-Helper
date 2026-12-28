@@ -1,11 +1,13 @@
 import 'dart:convert';
 
 import 'package:file_selector/file_selector.dart';
+import 'package:flutter_svg/flutter_svg.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:provider/provider.dart';
 
 import '../../core/app_theme.dart';
+import '../../core/picker_filters.dart';
 import '../../core/reader_settings.dart';
 import '../../data/library_repository.dart'
     show Book, BookDetailStats, BookShelfItem, ReadingProgress;
@@ -25,8 +27,10 @@ import '../reader/contents_sheet.dart';
 import '../reader/reader_screen.dart';
 import 'extension_aggregate.dart';
 import 'extension_models.dart';
+import 'extension_panels.dart';
 import 'extension_store.dart';
 import 'extension_terminal_page.dart';
+import 'extension_wizard_page.dart';
 
 ExtensionStore? _fallbackStore;
 
@@ -51,6 +55,11 @@ Future<bool> showMoliImportDrawer(
           label: '导入 JS 扩展',
           onTap: () => Navigator.pop(ctx, 'extension'),
         ),
+        MoliMenuItem(
+          icon: Icons.add_circle_outline_rounded,
+          label: '新建 JS 扩展',
+          onTap: () => Navigator.pop(ctx, 'create'),
+        ),
       ],
     ),
   );
@@ -60,7 +69,11 @@ Future<bool> showMoliImportDrawer(
     return false;
   }
   final imported = await Navigator.of(context).push<bool>(
-    MoliPageRoute<bool>(builder: (_) => const ExtensionImportPage()),
+    MoliPageRoute<bool>(
+      builder: (_) => action == 'create'
+          ? const ExtensionWizardPage()
+          : const ExtensionImportPage(),
+    ),
   );
   return imported == true;
 }
@@ -764,16 +777,13 @@ class _ExtensionDiscoverPageState extends State<ExtensionDiscoverPage> {
                 : config.name.characters.first,
           ),
         ),
-        title: Text(config.name),
-        subtitle: Text(
-          [
-            '书籍',
-            if (!ext.enabled) '已停用',
-            if (config.description != null) config.description!,
-            'v${config.version}',
-          ].join(' · '),
-          maxLines: 2,
-          overflow: TextOverflow.ellipsis,
+        // 列表只显示图标与名字；类型/版本/描述等信息不在此展示，
+        // 启停状态由右侧开关呈现。名字只占一行，长名字横向滑动
+        // 查看，不换行、不省略号截断。
+        title: SingleChildScrollView(
+          key: ValueKey('extension-name-scroll-${config.id}'),
+          scrollDirection: Axis.horizontal,
+          child: Text(config.name, maxLines: 1, softWrap: false),
         ),
         trailing: Row(
           mainAxisSize: MainAxisSize.min,
@@ -956,11 +966,19 @@ class _ExtensionImportPageState extends State<ExtensionImportPage> {
 
   Future<void> _importFromFile() async {
     final file = await openFile(
-      acceptedTypeGroups: const [
-        XTypeGroup(label: 'JS 扩展', extensions: ['js']),
-      ],
+      acceptedTypeGroups: const [extensionPickerGroup],
     );
     if (file == null) return;
+    // Picker shows every file (Android MIME filtering hid .js files
+    // and made folders look empty); validate the extension here.
+    final lower = file.name.toLowerCase();
+    if (!lower.endsWith('.js') &&
+        !lower.endsWith('.mjs') &&
+        !lower.endsWith('.txt')) {
+      if (!mounted) return;
+      showMoliSnackBar(context, '请选择 .js 扩展文件（${file.name} 不是）');
+      return;
+    }
     final script = await file.readAsString();
     await _doImport(() => _store.importScript(script));
   }
@@ -1263,6 +1281,20 @@ class _ExtensionHomePageState extends State<ExtensionHomePage> {
   final _scrollController = ScrollController();
   ({ExtensionCategory category, String path})? _selected;
 
+  /// 当前分类筛选字段（声明或 getFilters 动态）与已选值；
+  /// 值按扩展+分类持久化，explore 原样收到 filters 对象。
+  List<ExtensionPanelField> _filterFields = const [];
+  Map<String, dynamic> _filterValues = const {};
+  String? _filtersForCategory;
+  ({bool loggedIn, String? username})? _loginStatus;
+
+  /// 声明式首页（config.home / getHome）：非空时先渲染按钮网格页，
+  /// 点分类按钮进列表；无声明保持分类行+列表。
+  List<ExtensionPanelField> _homeFields = const [];
+  Map<String, dynamic> _homeValues = const {};
+  bool _showHome = false;
+  bool _homeBusy = false;
+
   /// 滚动中关边缘模糊带 blur（只留 tint），与 MoliFloatingScaffold
   /// 同一门控。
   final _scrolling = ValueNotifier<bool>(false);
@@ -1283,7 +1315,10 @@ class _ExtensionHomePageState extends State<ExtensionHomePage> {
     final leaves = _leaves;
     if (leaves.isNotEmpty) _selected = leaves.first;
     _scrollController.addListener(_onScroll);
-    WidgetsBinding.instance.addPostFrameCallback((_) => _load(reset: true));
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _initHome();
+      _refreshLoginStatus();
+    });
   }
 
   @override
@@ -1314,6 +1349,174 @@ class _ExtensionHomePageState extends State<ExtensionHomePage> {
     return false;
   }
 
+  Future<void> _initHome() async {
+    try {
+      final home = await _store.getHome(ext, const {});
+      if (!mounted) return;
+      if (home != null && home.fields.isNotEmpty) {
+        setState(() {
+          _homeFields = home.fields;
+          _homeValues = home.values;
+          _showHome = true;
+          _loading = false;
+        });
+        return;
+      }
+    } catch (e) {
+      if (mounted) showMoliSnackBar(context, '首页布局加载失败：$e');
+    }
+    if (mounted) _load(reset: true);
+  }
+
+  /// 进分类列表（首页按钮/下拉联动返回 categoryId 时）。
+  Future<void> _openCategory(
+    String categoryId, {
+    Map<String, dynamic>? filters,
+  }) async {
+    final leaf = _leaves.where((l) => l.category.id == categoryId);
+    setState(() {
+      _showHome = false;
+      if (leaf.isNotEmpty) _selected = leaf.first;
+      _filtersForCategory = null;
+      _filterFields = const [];
+      _filterValues = filters ?? const {};
+    });
+    if (filters != null) {
+      await _store.saveFilterValues(ext, categoryId, filters);
+    }
+    await _load(reset: true);
+  }
+
+  Future<void> _homeValueChanged(ExtensionPanelField f, dynamic v) async {
+    setState(() => _homeValues = {..._homeValues, f.id: v});
+    if (!f.isDropdown && !f.isSelect && !f.isSwitch) return;
+    try {
+      final result = await _store.homeChanged(ext, f.id, _homeValues);
+      if (!mounted) return;
+      setState(() {
+        if (result.fields.isNotEmpty) _homeFields = result.fields;
+        _homeValues = result.values;
+      });
+      if (result.categoryId != null) {
+        await _openCategory(result.categoryId!, filters: _homeValues);
+      }
+    } catch (e) {
+      if (mounted) showMoliSnackBar(context, '首页选项刷新失败：$e');
+    }
+  }
+
+  Future<void> _homeButton(ExtensionPanelField f) async {
+    if (_homeBusy) return;
+    final categoryId = f.categoryId;
+    if (categoryId != null && categoryId.isNotEmpty) {
+      final declared = f.raw['filters'];
+      await _openCategory(
+        categoryId,
+        filters: {
+          ..._homeValues,
+          if (declared is Map) ...declared.cast<String, dynamic>(),
+        },
+      );
+      return;
+    }
+    setState(() => _homeBusy = true);
+    try {
+      final result = await _store.panelButtonTap(
+        ext,
+        f,
+        _homeValues,
+        place: 'home',
+      );
+      if (!mounted) return;
+      if (result is Map) {
+        if (result['message'] != null) {
+          showMoliSnackBar(context, '${result['message']}');
+        }
+        final fields = ExtensionPanelField.parseList(result);
+        setState(() {
+          if (fields.isNotEmpty) _homeFields = fields;
+          if (result['values'] is Map) {
+            _homeValues = ExtensionPanelField.reconcile(_homeFields, {
+              ..._homeValues,
+              ...(result['values'] as Map).cast<String, dynamic>(),
+            });
+          }
+        });
+        final target = result['categoryId']?.toString();
+        if (target != null && target.isNotEmpty) {
+          await _openCategory(
+            target,
+            filters: {
+              ..._homeValues,
+              if (result['filters'] is Map)
+                ...(result['filters'] as Map).cast<String, dynamic>(),
+            },
+          );
+        }
+      }
+    } catch (e) {
+      if (mounted) showMoliSnackBar(context, '按钮执行失败：$e');
+    } finally {
+      if (mounted) setState(() => _homeBusy = false);
+    }
+  }
+
+  Widget _homeGrid(double topOffset) {
+    final bottomPad = MediaQuery.paddingOf(context).bottom + 40;
+    return ListView(
+      controller: _scrollController,
+      padding: EdgeInsets.fromLTRB(16, topOffset, 16, bottomPad),
+      children: [
+        if (_hasLogin)
+          Padding(
+            padding: const EdgeInsets.only(bottom: 12),
+            child: Row(
+              children: [
+                const Spacer(),
+                Material(
+                  color: Theme.of(context).colorScheme.primary,
+                  borderRadius: MoliRadius.pillBorder,
+                  elevation: 6,
+                  shadowColor: Theme.of(context).colorScheme.primary
+                      .withValues(alpha: 0.38),
+                  child: InkWell(
+                    key: const ValueKey('extension-home-login'),
+                    borderRadius: MoliRadius.pillBorder,
+                    onTap: _openLogin,
+                    child: SizedBox(
+                      height: 40,
+                      child: Padding(
+                        padding: const EdgeInsets.symmetric(horizontal: 18),
+                        child: Center(
+                          child: Text(
+                            _loginStatus?.loggedIn == true
+                                ? (_loginStatus!.username ?? '已登录')
+                                : '登录',
+                            style: TextStyle(
+                              fontSize: 15,
+                              fontWeight: FontWeight.w700,
+                              color: Theme.of(context).colorScheme.onPrimary,
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ExtensionPanelGrid(
+          fields: _homeFields,
+          values: _homeValues,
+          keyPrefix: 'extension-home-panel',
+          onValueChanged: _homeValueChanged,
+          onButton: _homeButton,
+        ),
+      ],
+    );
+  }
+
   Future<void> _load({required bool reset}) async {
     if (reset) {
       _page = 1;
@@ -1325,12 +1528,15 @@ class _ExtensionHomePageState extends State<ExtensionHomePage> {
     });
     try {
       final selected = _selected;
+      if (reset && selected != null) {
+        await _resolveFilters(selected.category.id);
+      }
       final items = selected == null
           ? await _store.search(ext, '', _page)
           : await _store.explore(
               ext,
               selected.category.id,
-              selected.category.defaultFilters,
+              _filterValues,
               _page,
             );
       if (!mounted) return;
@@ -1353,6 +1559,63 @@ class _ExtensionHomePageState extends State<ExtensionHomePage> {
     return login != null && login.isNotEmpty;
   }
 
+  /// 解析当前分类筛选：已保存值 + 声明默认值打底，getFilters
+  /// 动态字段覆盖；动态失败不阻断列表（回退声明并记入错误行外）。
+  Future<void> _resolveFilters(String categoryId) async {
+    if (_filtersForCategory == categoryId) return;
+    final declared = _store.declaredFilters(ext, categoryId);
+    var values = {
+      ...ExtensionPanelField.defaultValues(declared),
+      ...await _store.savedFilterValues(ext, categoryId),
+    };
+    var fields = declared;
+    try {
+      fields = await _store.getFilters(ext, categoryId, values);
+    } catch (_) {
+      fields = declared;
+    }
+    if (!mounted) return;
+    setState(() {
+      _filterFields = fields;
+      // 无筛选字段时保留带入值（如首页下拉值），explore 仍收到。
+      _filterValues = fields.isEmpty
+          ? values
+          : ExtensionPanelField.reconcile(fields, values);
+      _filtersForCategory = categoryId;
+    });
+  }
+
+  Future<void> _openFilters() async {
+    final selected = _selected;
+    if (selected == null) return;
+    await _resolveFilters(selected.category.id);
+    if (!mounted) return;
+    final values = await showMoliSheet<Map<String, dynamic>>(
+      context: context,
+      builder: (_) => ExtensionFilterSheet(
+        store: _store,
+        extension: ext,
+        categoryId: selected.category.id,
+        fields: _filterFields,
+        values: _filterValues,
+      ),
+    );
+    if (values == null || !mounted) return;
+    setState(() => _filterValues = values);
+    await _store.saveFilterValues(ext, selected.category.id, values);
+    await _load(reset: true);
+  }
+
+  Future<void> _refreshLoginStatus() async {
+    if (!_hasLogin) return;
+    try {
+      final status = await _store.loginStatus(ext);
+      if (mounted && status != null) setState(() => _loginStatus = status);
+    } catch (_) {
+      // 登录态检查失败不阻断发现页，点登录时再报。
+    }
+  }
+
   void _openSearch() => Navigator.of(context).push(
     MoliPageRoute<void>(builder: (_) => ExtensionSearchPage(extension: ext)),
   );
@@ -1362,7 +1625,10 @@ class _ExtensionHomePageState extends State<ExtensionHomePage> {
       context: context,
       builder: (_) => _ExtensionLoginSheet(store: _store, extension: ext),
     );
-    if (submitted == true && mounted) await _load(reset: true);
+    if (submitted == true && mounted) {
+      await _refreshLoginStatus();
+      await _load(reset: true);
+    }
   }
 
   /// 悬浮块统一外观：卡面 + 发丝边 + 悬浮阴影（与 MoliFloatingButton 一致）。
@@ -1546,10 +1812,36 @@ class _ExtensionHomePageState extends State<ExtensionHomePage> {
     final scheme = Theme.of(context).colorScheme;
     final hasCategories = _leaves.isNotEmpty;
     final hasLogin = _hasLogin;
+    final hasFilters = _filterFields.isNotEmpty;
     return Padding(
       padding: const EdgeInsets.only(bottom: 16),
       child: Row(
         children: [
+          if (_homeFields.isNotEmpty) ...[
+            Material(
+              color: Colors.transparent,
+              child: InkWell(
+                key: const ValueKey('extension-home-panel-back'),
+                borderRadius: MoliRadius.pillBorder,
+                onTap: () => setState(() => _showHome = true),
+                child: Container(
+                  height: 40,
+                  padding: const EdgeInsets.symmetric(horizontal: 16),
+                  decoration: _pillDecoration(context),
+                  child: const Center(
+                    child: Text(
+                      '首页',
+                      style: TextStyle(
+                        fontSize: 13.5,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+            const SizedBox(width: 10),
+          ],
           if (hasCategories)
             Expanded(
               child: Material(
@@ -1586,6 +1878,36 @@ class _ExtensionHomePageState extends State<ExtensionHomePage> {
             )
           else
             const Spacer(),
+          if (hasFilters) ...[
+            const SizedBox(width: 10),
+            Material(
+              color: Colors.transparent,
+              child: InkWell(
+                key: const ValueKey('extension-home-filter'),
+                borderRadius: MoliRadius.pillBorder,
+                onTap: _openFilters,
+                child: Container(
+                  height: 40,
+                  padding: const EdgeInsets.symmetric(horizontal: 16),
+                  decoration: _pillDecoration(context),
+                  child: const Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Icon(Icons.tune_rounded, size: 18),
+                      SizedBox(width: 4),
+                      Text(
+                        '筛选',
+                        style: TextStyle(
+                          fontSize: 13.5,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+          ],
           if (hasLogin) ...[
             if (hasCategories) const SizedBox(width: 10),
             Material(
@@ -1603,7 +1925,9 @@ class _ExtensionHomePageState extends State<ExtensionHomePage> {
                     padding: const EdgeInsets.symmetric(horizontal: 18),
                     child: Center(
                       child: Text(
-                        '登录',
+                        _loginStatus?.loggedIn == true
+                            ? (_loginStatus!.username ?? '已登录')
+                            : '登录',
                         style: TextStyle(
                           fontSize: 15,
                           fontWeight: FontWeight.w700,
@@ -1641,12 +1965,18 @@ class _ExtensionHomePageState extends State<ExtensionHomePage> {
           ),
         );
     if (picked != null && mounted) {
-      setState(() => _selected = picked);
+      setState(() {
+        _selected = picked;
+        _filtersForCategory = null;
+        _filterFields = const [];
+        _filterValues = const {};
+      });
       await _load(reset: true);
     }
   }
 
   Widget _buildList(double topOffset) {
+    if (_showHome && _homeFields.isNotEmpty) return _homeGrid(topOffset);
     final hasHeader = _leaves.isNotEmpty || _hasLogin;
     final bottomPad = MediaQuery.paddingOf(context).bottom + 40;
     // 非列表态：分类行仍为列表首项随滚，状态块在其下。
@@ -1716,14 +2046,21 @@ class _ExtensionLoginSheetState extends State<_ExtensionLoginSheet> {
   final _controllers = <String, TextEditingController>{};
   final _checks = <String, bool>{};
   final _selects = <String, String?>{};
+  final _captchaBytes = <String, Uint8List?>{};
+  final _captchaErrors = <String, String>{};
+  ({bool loggedIn, String? username})? _status;
   bool _busy = false;
 
   Map<String, dynamic> get _login => widget.extension.config.login ?? const {};
 
-  List<Map<String, dynamic>> get _fields => [
-    for (final f in (_login['fields'] as List? ?? const []))
-      if (f is Map) f.cast<String, dynamic>(),
-  ];
+  List<Map<String, dynamic>>? _fieldsOverride;
+
+  List<Map<String, dynamic>> get _fields =>
+      _fieldsOverride ??
+      [
+        for (final f in (_login['fields'] as List? ?? const []))
+          if (f is Map) f.cast<String, dynamic>(),
+      ];
 
   String _keyOf(Map<String, dynamic> f, int i) =>
       '${f['id'] ?? f['name'] ?? f['key'] ?? f['label'] ?? 'field$i'}';
@@ -1742,13 +2079,69 @@ class _ExtensionLoginSheetState extends State<_ExtensionLoginSheet> {
       switch (_typeOf(f)) {
         case 'checkbox' || 'switch' || 'bool':
           _checks[key] = f['default'] == true || f['value'] == true;
-        case 'select':
+        case 'select' || 'dropdown':
           _selects[key] = (f['default'] ?? f['value'])?.toString();
+        case 'button' || 'label' || 'divider':
+          break;
+        case 'captcha':
+          _controllers[key] = TextEditingController();
+          WidgetsBinding.instance.addPostFrameCallback(
+            (_) => _refreshCaptcha(f),
+          );
         default:
           _controllers[key] = TextEditingController(
             text: '${f['default'] ?? f['value'] ?? ''}',
           );
       }
+    }
+    _initPanel();
+  }
+
+  void _initPanel() {
+    widget.store
+        .loginStatus(widget.extension)
+        .then((status) {
+          if (mounted && status != null) setState(() => _status = status);
+        })
+        .catchError((_) {});
+  }
+
+  /// 动态验证码：点图/刷新钮重新向扩展取图（带本源 Cookie），
+  /// 失败在图位明示原因，可重试，不静默。
+  Future<void> _refreshCaptcha(Map<String, dynamic> f) async {
+    final key = _keyOf(f, 0);
+    try {
+      final bytes = await widget.store.getCaptcha(
+        widget.extension,
+        f,
+        _values(),
+      );
+      if (!mounted) return;
+      setState(() {
+        _captchaBytes[key] = bytes;
+        _captchaErrors.remove(key);
+      });
+    } catch (e) {
+      if (!mounted) return;
+      setState(() => _captchaErrors[key] = '$e');
+    }
+  }
+
+  Future<void> _logout() async {
+    if (_busy) return;
+    setState(() => _busy = true);
+    try {
+      final result = await widget.store.logout(widget.extension);
+      if (!mounted) return;
+      final message = result is Map && result['message'] != null
+          ? '${result['message']}'
+          : '已登出';
+      showMoliSnackBar(context, message);
+      Navigator.of(context).pop(true);
+    } catch (e) {
+      if (!mounted) return;
+      showMoliSnackBar(context, '登出失败：$e');
+      setState(() => _busy = false);
     }
   }
 
@@ -1766,6 +2159,9 @@ class _ExtensionLoginSheetState extends State<_ExtensionLoginSheet> {
     for (var i = 0; i < fields.length; i++) {
       final f = fields[i];
       final key = _keyOf(f, i);
+      if (const {'button', 'label', 'divider'}.contains(_typeOf(f))) {
+        continue;
+      }
       values[key] = switch (_typeOf(f)) {
         'checkbox' || 'switch' || 'bool' => _checks[key] ?? false,
         'select' => _selects[key],
@@ -1778,10 +2174,83 @@ class _ExtensionLoginSheetState extends State<_ExtensionLoginSheet> {
     return values;
   }
 
+  /// 登录面板按钮（注册/退出/切换线路等）：emit button.tap
+  /// （或字段声明 event），ctx.fields 为当前全部字段值。
+  /// handler 返回 {success:true,message} 关闭抽屉；
+  /// {fields:[...]} 换字段表；{message} 仅提示。
+  Future<void> _tapLoginButton(Map<String, dynamic> f) async {
+    if (_busy) return;
+    final field = ExtensionPanelField.tryFromJson(f);
+    if (field == null) return;
+    setState(() => _busy = true);
+    try {
+      final result = await widget.store.panelButtonTap(
+        widget.extension,
+        field,
+        _values(),
+        place: 'login',
+      );
+      if (!mounted) return;
+      if (result is Map) {
+        if (result['message'] != null) {
+          showMoliSnackBar(context, '${result['message']}');
+        }
+        if (result['fields'] is List) {
+          setState(() {
+            _fieldsOverride = [
+              for (final e in result['fields'] as List)
+                if (e is Map) e.cast<String, dynamic>(),
+            ];
+            for (var i = 0; i < _fields.length; i++) {
+              final nf = _fields[i];
+              final key = _keyOf(nf, i);
+              if (_typeOf(nf) == 'dropdown' || _typeOf(nf) == 'select') {
+                _selects[key] ??= (nf['default'] ?? nf['value'])?.toString();
+              } else if (!const {
+                'button',
+                'label',
+                'divider',
+                'switch',
+                'checkbox',
+                'bool',
+              }.contains(_typeOf(nf))) {
+                _controllers.putIfAbsent(
+                  key,
+                  () => TextEditingController(
+                    text: '${nf['default'] ?? nf['value'] ?? ''}',
+                  ),
+                );
+              }
+            }
+          });
+        }
+        if (result['success'] == true) {
+          Navigator.of(context).pop(true);
+          return;
+        }
+      }
+      setState(() => _busy = false);
+    } catch (e) {
+      if (!mounted) return;
+      showMoliSnackBar(context, '按钮执行失败：$e');
+      setState(() => _busy = false);
+    }
+  }
+
   Future<void> _submit() async {
     if (_busy) return;
-    setState(() => _busy = true);
     final values = _values();
+    final fields = _fields;
+    for (var i = 0; i < fields.length; i++) {
+      final f = fields[i];
+      if (f['required'] == true &&
+          values.containsKey(_keyOf(f, i)) &&
+          '${values[_keyOf(f, i)] ?? ''}'.trim().isEmpty) {
+        showMoliSnackBar(context, '请填写${_labelOf(f)}');
+        return;
+      }
+    }
+    setState(() => _busy = true);
     try {
       final result = await widget.store.runtimeFor(widget.extension).emit(
         'login.submit',
@@ -1794,6 +2263,10 @@ class _ExtensionLoginSheetState extends State<_ExtensionLoginSheet> {
             : '登录失败';
         showMoliSnackBar(context, message);
         setState(() => _busy = false);
+        // 登录失败动态码多半已失效，自动换一张。
+        for (final f in _fields) {
+          if (_typeOf(f) == 'captcha') _refreshCaptcha(f);
+        }
         return;
       }
       final message = result is Map && result['message'] != null
@@ -1813,9 +2286,26 @@ class _ExtensionLoginSheetState extends State<_ExtensionLoginSheet> {
     final label = _labelOf(f);
     final type = _typeOf(f);
     switch (type) {
+      case 'button' || 'label' || 'divider' || 'dropdown':
+        // 与首页/筛选同一网格规则：灰色圆角块、row/weight 分宽、
+        // 下拉标签+值+箭头。
+        final parsed = ExtensionPanelField.tryFromJson(f);
+        if (parsed == null) return const SizedBox.shrink();
+        return Padding(
+          padding: const EdgeInsets.fromLTRB(0, 6, 0, 6),
+          child: ExtensionPanelGrid(
+            fields: [parsed],
+            values: _values(),
+            keyPrefix: 'extension-login',
+            onValueChanged: (field, v) =>
+                setState(() => _selects[field.id] = v?.toString()),
+            onButton: (_) => _tapLoginButton(f),
+          ),
+        );
       case 'checkbox' || 'switch' || 'bool':
         return SwitchListTile(
           key: ValueKey('extension-login-field-$key'),
+          contentPadding: EdgeInsets.zero,
           title: Text(label),
           value: _checks[key] ?? false,
           onChanged: (v) => setState(() => _checks[key] = v),
@@ -1832,7 +2322,7 @@ class _ExtensionLoginSheetState extends State<_ExtensionLoginSheet> {
               (value: '$o', label: '$o'),
         ];
         return Padding(
-          padding: const EdgeInsets.fromLTRB(24, 6, 24, 6),
+          padding: const EdgeInsets.fromLTRB(0, 6, 0, 6),
           child: DropdownButtonFormField<String>(
             key: ValueKey('extension-login-field-$key'),
             initialValue: options.any((o) => o.value == _selects[key])
@@ -1846,29 +2336,140 @@ class _ExtensionLoginSheetState extends State<_ExtensionLoginSheet> {
             onChanged: (v) => setState(() => _selects[key] = v),
           ),
         );
-      default:
+      case 'captcha':
+        final bytes = _captchaBytes[key];
+        final error = _captchaErrors[key];
         return Padding(
-          padding: const EdgeInsets.fromLTRB(24, 6, 24, 6),
-          child: TextField(
-            key: ValueKey('extension-login-field-$key'),
-            controller: _controllers[key],
-            obscureText: type == 'password',
-            keyboardType: switch (type) {
-              'number' => TextInputType.number,
-              'email' => TextInputType.emailAddress,
-              'tel' || 'phone' => TextInputType.phone,
-              'textarea' => TextInputType.multiline,
-              _ => TextInputType.text,
-            },
-            minLines: type == 'textarea' ? 3 : 1,
-            maxLines: type == 'textarea' ? 6 : 1,
-            decoration: InputDecoration(
-              labelText: label,
-              hintText: (f['placeholder'] ?? f['hint'])?.toString(),
-            ),
+          padding: const EdgeInsets.fromLTRB(0, 6, 0, 6),
+          child: Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Expanded(
+                // 验证码行权重：输入框:图片缺省 2:1，
+                // 字段可声明 inputWeight/imageWeight 覆盖。
+                flex: (((f['inputWeight'] as num?)?.toDouble() ?? 2) * 100)
+                    .round()
+                    .clamp(1, 100000),
+                child: TextField(
+                  key: ValueKey('extension-login-field-$key'),
+                  controller: _controllers[key],
+                  decoration: InputDecoration(
+                    labelText: label.isEmpty ? '验证码' : label,
+                    hintText: (f['placeholder'] ?? f['hint'])?.toString(),
+                  ),
+                ),
+              ),
+              const SizedBox(width: 12),
+              Expanded(
+                flex: (((f['imageWeight'] as num?)?.toDouble() ?? 1) * 100)
+                    .round()
+                    .clamp(1, 100000),
+                child: InkWell(
+                  key: ValueKey('extension-login-captcha-$key'),
+                  onTap: () => _refreshCaptcha(f),
+                  child: Container(
+                    width: double.infinity,
+                    height: 52,
+                    alignment: Alignment.center,
+                    decoration: BoxDecoration(
+                      border: Border.all(
+                        color: Theme.of(context).colorScheme.outlineVariant,
+                      ),
+                      borderRadius: BorderRadius.circular(8),
+                    ),
+                    child: bytes != null
+                        ? (String.fromCharCodes(bytes.take(256))
+                                  .contains('<svg')
+                              ? SvgPicture.memory(
+                                  bytes,
+                                  width: double.infinity,
+                                  height: 52,
+                                  fit: BoxFit.contain,
+                                )
+                              : Image.memory(
+                                  bytes,
+                                  width: double.infinity,
+                                  height: 52,
+                                  fit: BoxFit.contain,
+                                  gaplessPlayback: true,
+                                ))
+                        : Padding(
+                            padding: const EdgeInsets.all(4),
+                            child: Text(
+                              error ?? '加载中…',
+                              maxLines: 3,
+                              overflow: TextOverflow.ellipsis,
+                              textAlign: TextAlign.center,
+                              style: const TextStyle(fontSize: 11),
+                            ),
+                          ),
+                  ),
+                ),
+              ),
+            ],
           ),
         );
+      default:
+        final labelColor = extensionPanelColor(f['labelColor']);
+        final field = TextField(
+          key: ValueKey('extension-login-field-$key'),
+          controller: _controllers[key],
+          obscureText: type == 'password',
+          keyboardType: switch (type) {
+            'number' => TextInputType.number,
+            'email' => TextInputType.emailAddress,
+            'tel' || 'phone' => TextInputType.phone,
+            'textarea' => TextInputType.multiline,
+            _ => TextInputType.text,
+          },
+          minLines: type == 'textarea' ? 3 : 1,
+          maxLines: type == 'textarea' ? 6 : 1,
+          decoration: InputDecoration(
+            labelText: labelColor == null ? label : null,
+            hintText: (f['placeholder'] ?? f['hint'])?.toString(),
+          ),
+        );
+        return Padding(
+          padding: const EdgeInsets.fromLTRB(0, 6, 0, 6),
+          child: labelColor == null
+              ? field
+              : Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    // 海阔式红字小标签在输入框上方（labelColor 声明）。
+                    Padding(
+                      padding: const EdgeInsets.only(left: 4, bottom: 4),
+                      child: Text(
+                        label,
+                        style: TextStyle(
+                          fontSize: 13,
+                          fontWeight: FontWeight.w600,
+                          color: labelColor,
+                        ),
+                      ),
+                    ),
+                    field,
+                  ],
+                ),
+        );
     }
+  }
+
+  List<List<Map<String, dynamic>>> _fieldRows(
+    List<Map<String, dynamic>> fields,
+  ) {
+    final out = <List<Map<String, dynamic>>>[];
+    for (final f in fields) {
+      final row = f['row']?.toString();
+      if (row != null &&
+          out.isNotEmpty &&
+          out.last.first['row']?.toString() == row) {
+        out.last.add(f);
+      } else {
+        out.add([f]);
+      }
+    }
+    return out;
   }
 
   @override
@@ -1884,6 +2485,24 @@ class _ExtensionLoginSheetState extends State<_ExtensionLoginSheet> {
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
             SheetHeading(title: '${_login['title'] ?? '登录'}'),
+            if (_status?.loggedIn == true)
+              Padding(
+                padding: const EdgeInsets.fromLTRB(24, 0, 24, 8),
+                child: Row(
+                  children: [
+                    Expanded(
+                      child: Text(
+                        '已登录${_status!.username != null ? '：${_status!.username}' : ''}',
+                      ),
+                    ),
+                    TextButton(
+                      key: const ValueKey('extension-login-logout'),
+                      onPressed: _busy ? null : _logout,
+                      child: const Text('登出'),
+                    ),
+                  ],
+                ),
+              ),
             Flexible(
               child: SingleChildScrollView(
                 child: Column(
@@ -1894,29 +2513,55 @@ class _ExtensionLoginSheetState extends State<_ExtensionLoginSheet> {
                         padding: EdgeInsets.fromLTRB(24, 0, 24, 8),
                         child: Text('该扩展未声明登录字段'),
                       ),
-                    for (var i = 0; i < fields.length; i++)
-                      _fieldWidget(fields[i], i),
+                    // 行权重：row 相同字段一行多放，按 weight 分宽
+                    // （缺省等分），无 row 独占一行。
+                    for (final row in _fieldRows(fields))
+                      Padding(
+                        padding: const EdgeInsets.symmetric(horizontal: 24),
+                        child: Row(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            for (var i = 0; i < row.length; i++) ...[
+                              if (i > 0) const SizedBox(width: 12),
+                              Expanded(
+                                flex:
+                                    (((row[i]['weight'] as num?)?.toDouble() ??
+                                                1) *
+                                            100)
+                                        .round()
+                                        .clamp(1, 100000),
+                                child: _fieldWidget(
+                                  row[i],
+                                  fields.indexOf(row[i]),
+                                ),
+                              ),
+                            ],
+                          ],
+                        ),
+                      ),
                   ],
                 ),
               ),
             ),
-            Padding(
-              padding: const EdgeInsets.fromLTRB(24, 14, 24, 16),
-              child: FilledButton(
-                key: const ValueKey('extension-login-submit'),
-                onPressed: _busy ? null : _submit,
-                style: FilledButton.styleFrom(minimumSize: const Size(0, 50)),
-                child: _busy
-                    ? const SizedBox(
-                        width: 20,
-                        height: 20,
-                        child: CircularProgressIndicator(strokeWidth: 2),
-                      )
-                    : Text(
-                        '${_login['submitText'] ?? _login['buttonText'] ?? '登录'}',
-                      ),
+            if (_login['submitText'] != null ||
+                !fields.any((f) => _typeOf(f) == 'button'))
+              Padding(
+                padding: const EdgeInsets.fromLTRB(24, 14, 24, 16),
+                child: FilledButton(
+                  key: const ValueKey('extension-login-submit'),
+                  onPressed: _busy ? null : _submit,
+                  style: FilledButton.styleFrom(minimumSize: const Size(0, 50)),
+                  child: _busy
+                      ? const SizedBox(
+                          width: 20,
+                          height: 20,
+                          child: CircularProgressIndicator(strokeWidth: 2),
+                        )
+                      : Text(
+                          '${_login['submitText'] ?? _login['buttonText'] ?? '登录'}',
+                        ),
+                ),
               ),
-            ),
           ],
         ),
       ),

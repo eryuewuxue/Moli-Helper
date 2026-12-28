@@ -23,7 +23,9 @@ const ttsMiniPlayerPosKey = 'tts_mini_player_pos_v1';
 /// 状态源复用 [TtsReadingController.instance]——它已在播放期间
 /// 以 450ms 轮询原生 TTS 状态并 notifyListeners，这里只监听，
 /// 不新增轮询。speaking / paused / preparing 时显示，停止、
-/// 完成、出错即消失；关闭按钮 = 停止播放。
+/// 完成、出错即消失；关闭按钮 = 停止播放。例外：在朗读页
+/// 点暂停后不显示（[TtsReadingController.miniPlayerHidden]），
+/// 在迷你条自身点暂停则保留浮窗。
 ///
 /// 挂载点是 shell（LibraryScreen）Stack：阅读/听书等推入页会
 /// 盖住 shell，迷你条随之不可见，回到根页（我的/发现/统计/
@@ -123,7 +125,9 @@ class _TtsMiniPlayerState extends State<TtsMiniPlayer> {
       builder: (context, _) {
         final controller = _controller;
         final book = controller.book;
-        if (book == null || !_visibleStates.contains(controller.state)) {
+        if (book == null ||
+            !_visibleStates.contains(controller.state) ||
+            controller.miniPlayerHidden) {
           return const SizedBox.shrink();
         }
         final size = MediaQuery.sizeOf(context);

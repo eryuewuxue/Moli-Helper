@@ -111,7 +111,8 @@ class _TtsScreenState extends State<TtsScreen> {
     final controller = _controller;
     if (controller.loading || controller.state == 'preparing') return;
     if (controller.isSpeaking) {
-      await controller.pause();
+      // 朗读页暂停：离开本页后不弹迷你播放条浮窗。
+      await controller.pause(fromTtsPage: true);
     } else if (controller.isPaused) {
       await controller.resume();
     } else if (controller.state == 'error') {
@@ -127,9 +128,11 @@ class _TtsScreenState extends State<TtsScreen> {
     final scheme = Theme.of(context).colorScheme;
     final dark = Theme.of(context).brightness == Brightness.dark;
     final insets = MediaQuery.paddingOf(context);
-    // Floating header (back circle + centred 朗读 capsule + stop
-    // capsule) over a top edge blur band; the gradient page scrolls
-    // underneath. Playback/speed/voice controls stay in flow.
+    // Floating header (back circle + centred 朗读 capsule) over a
+    // top edge blur band; the gradient page scrolls underneath.
+    // Playback/speed/voice controls stay in flow. No header stop
+    // button: pause/resume lives in the playback row, and stopping
+    // entirely is the mini player's close button.
     final topPadding = MoliFloatingScaffold.topPadding(context);
     final bottomPadding = insets.bottom + 24;
     return Scaffold(
@@ -257,8 +260,7 @@ class _TtsScreenState extends State<TtsScreen> {
   }
 
   /// Floating header row: back circle on the left, the 朗读 capsule
-  /// centred on the screen axis (it does not shift when the stop
-  /// capsule appears), stop capsule on the right while active.
+  /// centred on the screen axis.
   Widget _buildHeader(BuildContext context, MoliSemanticColors colors) {
     return Stack(
       children: [
@@ -288,19 +290,6 @@ class _TtsScreenState extends State<TtsScreen> {
             ),
           ),
         ),
-        if (_controller.isActive ||
-            _controller.state == 'loading' ||
-            _controller.state == 'completed')
-          Align(
-            alignment: Alignment.centerRight,
-            child: MoliFloatingButton(
-              icon: Icons.stop_circle_outlined,
-              tooltip: '停止',
-              label: '停止',
-              foreground: colors.accent,
-              onPressed: _controller.stop,
-            ),
-          ),
       ],
     );
   }

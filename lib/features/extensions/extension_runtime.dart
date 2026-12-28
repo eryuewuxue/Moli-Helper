@@ -394,25 +394,34 @@ class ExtensionRuntime {
         store.remove('${payload['key']}');
         await _persistStorage();
         return true;
+      case 'crypto.hmacMd5':
+      case 'crypto.hmacSha1':
       case 'crypto.hmacSha256':
         final hmac = crypto.Hmac(
-          crypto.sha256,
+          name == 'crypto.hmacMd5'
+              ? crypto.md5
+              : name == 'crypto.hmacSha1'
+              ? crypto.sha1
+              : crypto.sha256,
           utf8.encode('${payload['key']}'),
         );
         return hmac.convert(utf8.encode('${payload['message']}')).toString();
       case 'crypto.aesEncrypt':
       case 'crypto.aesDecrypt':
+      case 'crypto.desEncrypt':
+      case 'crypto.desDecrypt':
         // data/iv 为 base64，key 为 UTF-8 字符串，返回 base64。
         var dataB64 = '${payload['data'] ?? ''}';
         var ivB64 = '${payload['iv'] ?? ''}';
         if (payload['ivPrefix'] == true) {
-          // 密文前 16 字节为 IV（常见格式），宿主侧切分避免 JS 字节串损坏
+          // 密文前一分组为 IV（AES 16 字节/DES 8 字节），宿主侧切分
+          final block = name.startsWith('crypto.des') ? 8 : 16;
           final raw = base64Decode(dataB64);
-          if (raw.length <= 16) {
-            throw const ExtensionException('AES 密文过短，无法切分 IV');
+          if (raw.length <= block) {
+            throw const ExtensionException('密文过短，无法切分 IV');
           }
-          ivB64 = base64Encode(raw.sublist(0, 16));
-          dataB64 = base64Encode(raw.sublist(16));
+          ivB64 = base64Encode(raw.sublist(0, block));
+          dataB64 = base64Encode(raw.sublist(block));
         }
         final mode = '${payload['mode'] ?? 'CBC'}';
         final inputHex = base64Decode(dataB64)
@@ -424,9 +433,9 @@ class ExtensionRuntime {
                   .map((b) => b.toRadixString(16).padLeft(2, '0'))
                   .join();
         return MoliCrypto.symmetric(
-          'AES/$mode/PKCS5Padding',
+          '${name.startsWith('crypto.des') ? 'DES' : 'AES'}/$mode/PKCS5Padding',
           '${payload['key'] ?? ''}',
-          name == 'crypto.aesEncrypt',
+          name.endsWith('Encrypt'),
           'base64',
           inputHex,
           ivHex: ivHex,

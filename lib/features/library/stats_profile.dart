@@ -5,6 +5,7 @@ import 'dart:ui' as ui;
 import 'package:file_selector/file_selector.dart';
 import 'package:flutter/material.dart';
 
+import '../../core/picker_filters.dart';
 import '../../data/library_repository.dart';
 
 /// Reader profile shown on the statistics page: nickname + avatar,
@@ -284,34 +285,7 @@ class AvatarPickException implements Exception {
 /// [maxAvatarEdge] px and returns base64 PNG for settings
 /// storage. Null = user cancelled.
 Future<String?> pickAvatarImageBase64() async {
-  final file = await openFile(
-    acceptedTypeGroups: const [
-      XTypeGroup(
-        label: '头像图片',
-        extensions: [
-          'jpg',
-          'jpeg',
-          'png',
-          'webp',
-          'gif',
-          'bmp',
-          'avif',
-          'heic',
-          'heif',
-        ],
-        mimeTypes: [
-          'image/jpeg',
-          'image/png',
-          'image/webp',
-          'image/gif',
-          'image/bmp',
-          'image/avif',
-          'image/heic',
-          'image/heif',
-        ],
-      ),
-    ],
-  );
+  final file = await openFile(acceptedTypeGroups: [imagePickerGroup('头像图片')]);
   if (file == null) return null;
   final length = await file.length();
   if (length > maxAvatarPickBytes) {
