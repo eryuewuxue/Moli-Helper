@@ -316,6 +316,63 @@ class LibraryRepository {
     }
   }
 
+  static List<ContentBlock> _extensionTextBlocks(String text) => text
+      .split(RegExp(r'\n\s*\n|\n'))
+      .map((p) => p.trim())
+      .where((p) => p.isNotEmpty)
+      .map(ContentBlock.paragraph)
+      .toList();
+
+  /// Writes extension chapter text WITHOUT clearing the locator:
+  /// [replaceChapterContent] nulls it (local edit semantics), which
+  /// would make a later refresh unable to re-fetch this chapter.
+  Future<void> _storeExtensionChapterText(
+    String bookId,
+    int chapterIndex,
+    List<ContentBlock> blocks,
+  ) async {
+    final wordCount = blocks.fold<int>(
+      0,
+      (sum, block) =>
+          sum +
+          block.text.runes
+              .where((rune) => !String.fromCharCode(rune).trim().isEmpty)
+              .length,
+    );
+    final changed =
+        await (db.update(db.chapters)..where(
+              (t) => t.bookId.equals(bookId) & t.idx.equals(chapterIndex),
+            ))
+            .write(
+              ChaptersCompanion(
+                blocksJson: Value(encodeStoredChapterBlocks(blocks)),
+                wordCount: Value(wordCount),
+              ),
+            );
+    if (changed == 0) {
+      throw StateError('Chapter not found');
+    }
+  }
+
+  /// 扩展书刷新正文：重新向扩展拉取本章并落库（保留 locator，
+  /// 可反复刷新）。先拉取成功才覆盖缓存；拉取失败或返回空正文
+  /// 时抛错且旧缓存原样保留，不丢内容。
+  Future<void> refreshExtensionChapterContent(
+    Book book,
+    Chapter chapter,
+  ) async {
+    final fetcher = extensionChapterFetcher;
+    if (fetcher == null || chapter.locator == null) {
+      throw StateError('扩展引擎未就绪，无法刷新正文');
+    }
+    final text = await fetcher(book.id, chapter.locator!);
+    final blocks = _extensionTextBlocks(text);
+    if (blocks.isEmpty) {
+      throw StateError('扩展返回空正文，已保留原正文');
+    }
+    await _storeExtensionChapterText(book.id, chapter.idx, blocks);
+  }
+
   /// Loads chapter text plus only the images this chapter needs.
   ///
   /// Old (eager) books keep blocks and image blobs in SQLite. Large lazily
@@ -332,16 +389,11 @@ class LibraryRepository {
         throw StateError('扩展引擎未就绪，无法打开正文');
       }
       final text = await fetcher(book.id, chapter.locator!);
-      final blocks = text
-          .split(RegExp(r'\n\s*\n|\n'))
-          .map((p) => p.trim())
-          .where((p) => p.isNotEmpty)
-          .map(ContentBlock.paragraph)
-          .toList();
+      final blocks = _extensionTextBlocks(text);
       final effective = blocks.isEmpty
           ? const [ContentBlock.paragraph('（本章暂无正文）')]
           : blocks;
-      await replaceChapterContent(book.id, chapter.idx, effective);
+      await _storeExtensionChapterText(book.id, chapter.idx, effective);
       return LoadedChapterContent(
         blocks: effective,
         assets: const {},

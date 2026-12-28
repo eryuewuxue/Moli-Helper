@@ -8331,6 +8331,24 @@ class _ReaderScreenState extends State<ReaderScreen>
     setState(() => _refreshingPage = true);
     final started = DateTime.now();
     try {
+      // 扩展书：刷新必须重新向扩展拉正文覆盖 DB 缓存，否则只重读
+      // 缓存、乱码/旧文刷不掉。拉取失败保留旧正文并明确报错。
+      if (widget.book.format == 'extension') {
+        try {
+          final chapter = await widget.repository.getChapter(
+            widget.book.id,
+            _chapterIndex,
+          );
+          if (chapter == null) throw StateError('章节不存在');
+          await widget.repository.refreshExtensionChapterContent(
+            widget.book,
+            chapter,
+          );
+        } catch (e) {
+          if (mounted) _toast('刷新正文失败，已保留原正文：$e');
+          return;
+        }
+      }
       // 1.1.0: a refresh has to re-read the chapter from the repository.
       // Without dropping the content future (and the scroll-window splice)
       // _goToChapter handed back the same cached chapter, so the button
