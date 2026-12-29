@@ -225,6 +225,11 @@ class _LibraryScreenState extends State<LibraryScreen> {
     );
     if (!mounted) return;
     hideMoliSnackBar(context);
+    if (outcomes.length > 1 &&
+        outcomes.any((o) => o.status == ImportStatus.imported)) {
+      await _openFirstImported(controller, outcomes);
+      return;
+    }
     if (outcomes.length == 1) {
       final outcome = outcomes.single;
       if (outcome.status == ImportStatus.imported && outcome.bookId != null) {
@@ -252,7 +257,29 @@ class _LibraryScreenState extends State<LibraryScreen> {
     final controller = context.read<LibraryController>();
     final outcomes = await controller.pickAndImport();
     if (!mounted) return;
-    _announceOutcomes(outcomes);
+    await _openFirstImported(controller, outcomes);
+  }
+
+  /// 导入后自动进入：打开第一本成功导入的书（批量也只进第一本），
+  /// 返回书架后再报批量结果。没有成功导入时照常提示。
+  Future<void> _openFirstImported(
+    LibraryController controller,
+    List<ImportOutcome> outcomes,
+  ) async {
+    final first = outcomes
+        .where((o) => o.status == ImportStatus.imported && o.bookId != null)
+        .firstOrNull;
+    final item = first == null
+        ? null
+        : controller.allItems
+              .where((e) => e.book.id == first.bookId)
+              .firstOrNull;
+    if (item == null) {
+      _announceOutcomes(outcomes);
+      return;
+    }
+    await _openReader(item);
+    if (mounted && outcomes.length > 1) _announceOutcomes(outcomes);
   }
 
   /// 书架 +：与扩展页同一个导入抽屉（导入本地书籍 / 导入 JS 扩展）。
@@ -264,7 +291,7 @@ class _LibraryScreenState extends State<LibraryScreen> {
     final controller = context.read<LibraryController>();
     final outcomes = await controller.importSample();
     if (!mounted) return;
-    _announceOutcomes(outcomes);
+    await _openFirstImported(controller, outcomes);
   }
 
   void _announceOutcomes(List<ImportOutcome> outcomes) {
@@ -724,11 +751,17 @@ class _LibraryScreenState extends State<LibraryScreen> {
                                     },
                                   ),
                                 )
-                              else if (controller.layout == ShelfLayout.list)
+                              else if (controller.layout == ShelfLayout.list ||
+                                  controller.layout == ShelfLayout.compactList)
                                 _ShelfList(
                                   items: controller.visibleItems,
                                   coverFor: controller.coverFor,
                                   isPinned: controller.isPinned,
+                                  compact:
+                                      controller.layout ==
+                                      ShelfLayout.compactList,
+                                  showTitle: controller.showTitle,
+                                  showAuthor: controller.showAuthor,
                                   onOpen: _openReader,
                                   onDetail: _openDetail,
                                 )
@@ -737,6 +770,9 @@ class _LibraryScreenState extends State<LibraryScreen> {
                                   items: controller.visibleItems,
                                   coverFor: controller.coverFor,
                                   isPinned: controller.isPinned,
+                                  layout: controller.layout,
+                                  showTitle: controller.showTitle,
+                                  showAuthor: controller.showAuthor,
                                   onOpen: _openReader,
                                   onDetail: _openDetail,
                                 ),
@@ -1328,6 +1364,9 @@ class _ShelfGrid extends StatelessWidget {
     required this.items,
     required this.coverFor,
     required this.isPinned,
+    required this.layout,
+    required this.showTitle,
+    required this.showAuthor,
     required this.onOpen,
     required this.onDetail,
   });
@@ -1335,6 +1374,9 @@ class _ShelfGrid extends StatelessWidget {
   final List<BookShelfItem> items;
   final Uint8List? Function(BookShelfItem) coverFor;
   final bool Function(String bookId) isPinned;
+  final ShelfLayout layout;
+  final bool showTitle;
+  final bool showAuthor;
 
   /// Tap a book: read it. Long-press: detail page (1.0.10).
   final ValueChanged<BookShelfItem> onOpen;
@@ -1347,21 +1389,39 @@ class _ShelfGrid extends StatelessWidget {
       sliver: SliverLayoutBuilder(
         builder: (context, constraints) {
           final width = constraints.crossAxisExtent;
-          final columns = width < 420
-              ? 2
-              : width < 640
-              ? 3
-              : width < 840
-              ? 4
-              : width < 1050
-              ? 5
-              : 6;
-          final spacing = width < 520 ? 16.0 : 24.0;
+          // 五档排列：大封面 2 列 / 网格 3 列 / 紧凑网格 4 列（手机），
+          // 宽屏逐档加列。
+          final columns = switch (layout) {
+            ShelfLayout.large =>
+              width < 640
+                  ? 2
+                  : width < 1050
+                  ? 3
+                  : 4,
+            ShelfLayout.compact =>
+              width < 640
+                  ? 4
+                  : width < 1050
+                  ? 5
+                  : 7,
+            _ =>
+              width < 640
+                  ? 3
+                  : width < 1050
+                  ? 4
+                  : 6,
+          };
+          final spacing = layout == ShelfLayout.compact
+              ? 12.0
+              : width < 520
+              ? 16.0
+              : 24.0;
           final cellWidth = (width - spacing * (columns - 1)) / columns;
-          // Text block under the cover (2-line title + author row +
-          // progress) grows with the system font scale; a fixed 88dp
-          // allowance clipped/overflowed at large scales.
-          final textAllowance = 24 + MediaQuery.textScalerOf(context).scale(64);
+          // 封面下：进度条（上移贴封面）+ 可选书名/作者行，随字号缩放。
+          final textAllowance =
+              24 +
+              MediaQuery.textScalerOf(context)
+                  .scale((showTitle ? 24 : 0) + (showAuthor ? 20 : 0));
           final cellHeight = cellWidth * 1.5 + textAllowance;
           return SliverGrid(
             gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
@@ -1381,6 +1441,8 @@ class _ShelfGrid extends StatelessWidget {
                     item: item,
                     coverBytes: coverFor(item),
                     pinned: isPinned(item.book.id),
+                    showTitle: showTitle,
+                    showAuthor: showAuthor,
                     onOpen: () => onOpen(item),
                     onDetail: () => onDetail(item),
                   ),
@@ -1456,6 +1518,8 @@ class _BookCard extends StatefulWidget {
     required this.item,
     required this.coverBytes,
     required this.pinned,
+    required this.showTitle,
+    required this.showAuthor,
     required this.onOpen,
     required this.onDetail,
   });
@@ -1463,6 +1527,8 @@ class _BookCard extends StatefulWidget {
   final BookShelfItem item;
   final Uint8List? coverBytes;
   final bool pinned;
+  final bool showTitle;
+  final bool showAuthor;
 
   /// Tap anywhere on the book: open the reader (1.0.10).
   final VoidCallback onOpen;
@@ -1566,56 +1632,10 @@ class _BookCardState extends State<_BookCard> {
                         ),
                     ],
                   ),
-                  const SizedBox(height: MoliSpace.md),
-                  // Single-line title (1.0.18): a two-line title
-                  // squeezed the progress bar out of the fixed
-                  // card; ellipsis keeps bar + % always visible.
-                  Text(
-                    book.title,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: MoliType.serif(
-                      fontSize: 15,
-                      fontWeight: FontWeight.w600,
-                      color: scheme.onSurface,
-                      height: 1.36,
-                      letterSpacing: 0.3,
-                    ),
-                  ),
-                  const SizedBox(height: MoliSpace.xs),
-                  Row(
-                    children: [
-                      Expanded(
-                        child: Text(
-                          book.author,
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: MoliType.sans(
-                            fontSize: 12,
-                            color: scheme.onSurfaceVariant,
-                            letterSpacing: 0.3,
-                          ),
-                        ),
-                      ),
-                      const SizedBox(width: MoliSpace.sm),
-                      Text(
-                        status,
-                        style: MoliType.sans(
-                          fontSize: 11,
-                          fontWeight: FontWeight.w600,
-                          color: item.isFinished
-                              ? scheme.primary
-                              : scheme.onSurfaceVariant,
-                          letterSpacing: 0.3,
-                        ),
-                      ),
-                    ],
-                  ),
                   const SizedBox(height: MoliSpace.sm),
+                  // 进度条上移：贴封面下沿，书名上方。
                   ClipRRect(
                     borderRadius: BorderRadius.circular(4),
-                    // Static value, no per-card tween (120Hz audit:
-                    // fling-time rebuilds).
                     child: LinearProgressIndicator(
                       value: item.isUnread ? 0 : item.fraction,
                       minHeight: 4,
@@ -1625,6 +1645,65 @@ class _BookCardState extends State<_BookCard> {
                       valueColor: AlwaysStoppedAnimation(scheme.primary),
                     ),
                   ),
+                  if (widget.showTitle) ...[
+                    const SizedBox(height: MoliSpace.sm),
+                    Text(
+                      book.title,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: MoliType.serif(
+                        fontSize: 15,
+                        fontWeight: FontWeight.w600,
+                        color: scheme.onSurface,
+                        height: 1.36,
+                        letterSpacing: 0.3,
+                      ),
+                    ),
+                  ],
+                  if (widget.showAuthor) ...[
+                    const SizedBox(height: MoliSpace.xs),
+                    Row(
+                      children: [
+                        Expanded(
+                          child: Text(
+                            book.author,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: MoliType.sans(
+                              fontSize: 12,
+                              color: scheme.onSurfaceVariant,
+                              letterSpacing: 0.3,
+                            ),
+                          ),
+                        ),
+                        const SizedBox(width: MoliSpace.sm),
+                        Text(
+                          status,
+                          style: MoliType.sans(
+                            fontSize: 11,
+                            fontWeight: FontWeight.w600,
+                            color: item.isFinished
+                                ? scheme.primary
+                                : scheme.onSurfaceVariant,
+                            letterSpacing: 0.3,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ] else if (widget.showTitle) ...[
+                    const SizedBox(height: MoliSpace.xs),
+                    Text(
+                      status,
+                      style: MoliType.sans(
+                        fontSize: 11,
+                        fontWeight: FontWeight.w600,
+                        color: item.isFinished
+                            ? scheme.primary
+                            : scheme.onSurfaceVariant,
+                        letterSpacing: 0.3,
+                      ),
+                    ),
+                  ],
                 ],
               ),
             ),
@@ -1643,6 +1722,9 @@ class _ShelfList extends StatelessWidget {
     required this.items,
     required this.coverFor,
     required this.isPinned,
+    required this.compact,
+    required this.showTitle,
+    required this.showAuthor,
     required this.onOpen,
     required this.onDetail,
   });
@@ -1650,6 +1732,9 @@ class _ShelfList extends StatelessWidget {
   final List<BookShelfItem> items;
   final Uint8List? Function(BookShelfItem) coverFor;
   final bool Function(String bookId) isPinned;
+  final bool compact;
+  final bool showTitle;
+  final bool showAuthor;
   final ValueChanged<BookShelfItem> onOpen;
   final ValueChanged<BookShelfItem> onDetail;
 
@@ -1659,7 +1744,8 @@ class _ShelfList extends StatelessWidget {
       padding: const EdgeInsets.only(top: MoliSpace.xl),
       sliver: SliverList.separated(
         itemCount: items.length,
-        separatorBuilder: (_, _) => const SizedBox(height: MoliSpace.md),
+        separatorBuilder: (_, _) =>
+            SizedBox(height: compact ? MoliSpace.sm : MoliSpace.md),
         itemBuilder: (context, index) {
           final item = items[index];
           return RepaintBoundary(
@@ -1668,6 +1754,9 @@ class _ShelfList extends StatelessWidget {
               item: item,
               coverBytes: coverFor(item),
               pinned: isPinned(item.book.id),
+              compact: compact,
+              showTitle: showTitle,
+              showAuthor: showAuthor,
               onOpen: () => onOpen(item),
               onDetail: () => onDetail(item),
             ),
@@ -1684,6 +1773,9 @@ class _BookRow extends StatelessWidget {
     required this.item,
     required this.coverBytes,
     required this.pinned,
+    required this.compact,
+    required this.showTitle,
+    required this.showAuthor,
     required this.onOpen,
     required this.onDetail,
   });
@@ -1691,6 +1783,9 @@ class _BookRow extends StatelessWidget {
   final BookShelfItem item;
   final Uint8List? coverBytes;
   final bool pinned;
+  final bool compact;
+  final bool showTitle;
+  final bool showAuthor;
 
   /// Tap: read. Long-press: detail (1.0.10).
   final VoidCallback onOpen;
@@ -1721,7 +1816,7 @@ class _BookRow extends StatelessWidget {
             onTap: onOpen,
             onLongPress: onDetail,
             child: Container(
-              padding: const EdgeInsets.all(MoliSpace.md),
+              padding: EdgeInsets.all(compact ? MoliSpace.sm : MoliSpace.md),
               decoration: BoxDecoration(
                 borderRadius: MoliRadius.mediumBorder,
                 border: Border.all(color: semantic.hairline),
@@ -1730,8 +1825,8 @@ class _BookRow extends StatelessWidget {
                 crossAxisAlignment: CrossAxisAlignment.center,
                 children: [
                   SizedBox(
-                    width: 56,
-                    height: 84,
+                    width: compact ? 42 : 56,
+                    height: compact ? 63 : 84,
                     child: BookCover(
                       title: book.title,
                       author: book.author,
@@ -1747,42 +1842,34 @@ class _BookRow extends StatelessWidget {
                       mainAxisAlignment: MainAxisAlignment.center,
                       mainAxisSize: MainAxisSize.min,
                       children: [
-                        Row(
-                          children: [
-                            if (pinned) ...[
-                              Icon(
-                                Icons.push_pin_rounded,
-                                size: 14,
-                                color: scheme.primary,
-                              ),
-                              const SizedBox(width: MoliSpace.xs),
-                            ],
-                            Expanded(
-                              child: Text(
-                                book.title,
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: MoliType.serif(
-                                  fontSize: 16,
-                                  fontWeight: FontWeight.w600,
-                                  color: scheme.onSurface,
-                                  height: 1.35,
+                        if (showTitle)
+                          Row(
+                            children: [
+                              if (pinned) ...[
+                                Icon(
+                                  Icons.push_pin_rounded,
+                                  size: 14,
+                                  color: scheme.primary,
+                                ),
+                                const SizedBox(width: MoliSpace.xs),
+                              ],
+                              Expanded(
+                                child: Text(
+                                  book.title,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: MoliType.serif(
+                                    fontSize: compact ? 14.5 : 16,
+                                    fontWeight: FontWeight.w600,
+                                    color: scheme.onSurface,
+                                    height: 1.35,
+                                  ),
                                 ),
                               ),
-                            ),
-                          ],
-                        ),
-                        const SizedBox(height: MoliSpace.xs),
-                        Text(
-                          '${book.author} · $status',
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: MoliType.sans(
-                            fontSize: 12,
-                            color: scheme.onSurfaceVariant,
+                            ],
                           ),
-                        ),
                         const SizedBox(height: MoliSpace.sm),
+                        // 进度条上移：书名下方、作者上方。
                         ClipRRect(
                           borderRadius: BorderRadius.circular(4),
                           child: LinearProgressIndicator(
@@ -1792,6 +1879,16 @@ class _BookRow extends StatelessWidget {
                               alpha: 0.55,
                             ),
                             valueColor: AlwaysStoppedAnimation(scheme.primary),
+                          ),
+                        ),
+                        const SizedBox(height: MoliSpace.xs),
+                        Text(
+                          showAuthor ? '${book.author} · $status' : status,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: MoliType.sans(
+                            fontSize: 12,
+                            color: scheme.onSurfaceVariant,
                           ),
                         ),
                       ],

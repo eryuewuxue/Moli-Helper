@@ -277,17 +277,33 @@ class _ExtensionDiscoverPageState extends State<ExtensionDiscoverPage> {
       await showMoliImportDrawer(
         context,
         onImportBook: () async {
-          final outcomes = await context
-              .read<LibraryController>()
-              .pickAndImport();
+          final controller = context.read<LibraryController>();
+          final outcomes = await controller.pickAndImport();
           if (!mounted || outcomes.isEmpty) return;
-          final imported = outcomes
-              .where((o) => o.status.name == 'imported')
-              .length;
-          showMoliSnackBar(
-            context,
-            imported > 0 ? '已导入 $imported 本书' : '没有可导入的书籍',
-          );
+          // 导入后自动进入第一本（批量也只进第一本）。
+          final first = outcomes
+              .where((o) => o.status.name == 'imported' && o.bookId != null)
+              .firstOrNull;
+          final item = first == null
+              ? null
+              : controller.allItems
+                    .where((e) => e.book.id == first.bookId)
+                    .firstOrNull;
+          if (item != null) {
+            await Navigator.of(context).push(
+              MoliPageRoute<void>(
+                builder: (_) => ReaderScreen(
+                  book: item.book,
+                  repository: controller.repository,
+                  onReselectSource: () =>
+                      controller.rebindBookSource(item.book.id),
+                ),
+              ),
+            );
+            if (mounted) await controller.reload();
+            return;
+          }
+          showMoliSnackBar(context, '没有可导入的书籍');
         },
       );
     }

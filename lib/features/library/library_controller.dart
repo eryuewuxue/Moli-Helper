@@ -50,7 +50,17 @@ extension ShelfSortLabel on ShelfSort {
 }
 
 /// Shelf presentation (1.0.9), persisted in app_settings.
-enum ShelfLayout { grid, list }
+enum ShelfLayout { large, grid, compact, list, compactList }
+
+extension ShelfLayoutLabel on ShelfLayout {
+  String get label => switch (this) {
+    ShelfLayout.large => '大封面',
+    ShelfLayout.grid => '网格',
+    ShelfLayout.compact => '紧凑网格',
+    ShelfLayout.list => '列表',
+    ShelfLayout.compactList => '紧凑列表',
+  };
+}
 
 class LibraryController extends ChangeNotifier {
   LibraryController({required this.repository, required this.importService});
@@ -81,6 +91,8 @@ class LibraryController extends ChangeNotifier {
   ShelfFilter _filter = ShelfFilter.all;
   ShelfSort _sort = ShelfSort.recent;
   ShelfLayout _layout = ShelfLayout.grid;
+  bool _showTitle = true;
+  bool _showAuthor = true;
   Set<String> _pinnedIds = {};
   bool _prefsLoaded = false;
   String? _continueChapterTitle;
@@ -189,6 +201,8 @@ class LibraryController extends ChangeNotifier {
   ShelfFilter get filter => _filter;
   ShelfSort get sort => _sort;
   ShelfLayout get layout => _layout;
+  bool get showTitle => _showTitle;
+  bool get showAuthor => _showAuthor;
   bool isPinned(String bookId) => _pinnedIds.contains(bookId);
 
   /// Chapter the continue-reading card resumes in, loaded lazily
@@ -308,6 +322,8 @@ class LibraryController extends ChangeNotifier {
 
   static const _sortSettingKey = 'shelf_sort_v1';
   static const _layoutSettingKey = 'shelf_layout_v1';
+  static const _showTitleSettingKey = 'shelf_show_title_v1';
+  static const _showAuthorSettingKey = 'shelf_show_author_v1';
   static const _pinnedSettingKey = 'shelf_pinned_ids_v1';
   static const _groupsSettingKey = 'shelf_groups_v1';
   static const _bookGroupsSettingKey = 'shelf_book_groups_v1';
@@ -326,6 +342,9 @@ class LibraryController extends ChangeNotifier {
         (e) => e.name == layoutName,
         orElse: () => ShelfLayout.grid,
       );
+      _showTitle = await repository.getSetting(_showTitleSettingKey) != 'false';
+      _showAuthor =
+          await repository.getSetting(_showAuthorSettingKey) != 'false';
       final pinnedRaw = await repository.getSetting(_pinnedSettingKey);
       if (pinnedRaw != null && pinnedRaw.isNotEmpty) {
         final decoded = jsonDecode(pinnedRaw);
@@ -365,6 +384,20 @@ class LibraryController extends ChangeNotifier {
     _layout = value;
     notifyListeners();
     _persistSetting(_layoutSettingKey, value.name);
+  }
+
+  void setShowTitle(bool value) {
+    if (_showTitle == value) return;
+    _showTitle = value;
+    notifyListeners();
+    _persistSetting(_showTitleSettingKey, '$value');
+  }
+
+  void setShowAuthor(bool value) {
+    if (_showAuthor == value) return;
+    _showAuthor = value;
+    notifyListeners();
+    _persistSetting(_showAuthorSettingKey, '$value');
   }
 
   void togglePin(String bookId) {
@@ -986,6 +1019,50 @@ class LibraryController extends ChangeNotifier {
     // be retried by the reload below.
     _budgetSkippedCoverIds.clear();
     await reload();
+  }
+
+  /// 批量删除（书架管理多选）：逐本走同一安全删除路径，最后只
+  /// reload 一次。扩展书整本删缓存与记录，本地书删整本。
+  Future<void> deleteBooks(List<String> bookIds) async {
+    for (final bookId in bookIds) {
+      final coverAssetId = _items
+          .where((item) => item.book.id == bookId)
+          .map((item) => item.book.coverAssetId)
+          .firstOrNull;
+      final expectedAddedAt = _items
+          .where((item) => item.book.id == bookId)
+          .map((item) => item.book.addedAt)
+          .firstOrNull;
+      await importService.deleteBookSafely(
+        bookId,
+        expectedAddedAt: expectedAddedAt,
+      );
+      try {
+        await repository.deleteSetting('book_broken:$bookId');
+      } catch (_) {}
+      forgetRemovedBook(bookId);
+      if (coverAssetId != null &&
+          !_items.any(
+            (item) =>
+                item.book.id != bookId &&
+                item.book.coverAssetId == coverAssetId,
+          )) {
+        _removeCover(coverAssetId);
+      }
+    }
+    _budgetSkippedCoverIds.clear();
+    await reload();
+  }
+
+  /// 清理缓存（书架管理多选）：扩展书清正文缓存，保留书架与
+  /// 进度；本地书无正文缓存。返回清掉的章节数。
+  Future<int> clearBookCache(List<String> bookIds) async {
+    final cleared = await repository.clearExtensionChapterCache(bookIds);
+    for (final id in bookIds) {
+      ReaderScreen.clearBookCaches(id);
+    }
+    notifyListeners();
+    return cleared;
   }
 
   // -------------------------------------------------------------------

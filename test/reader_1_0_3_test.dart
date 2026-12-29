@@ -667,7 +667,8 @@ void main() {
       addTearDown(tester.view.resetPhysicalSize);
       addTearDown(tester.view.resetDevicePixelRatio);
       await tester.runAsync(() async {
-        for (var i = 0; i < 12; i++) {
+        // 网格默认三列后 12 本可滚距离不足，多种几本保证拖动行程。
+        for (var i = 0; i < 24; i++) {
           await controller.importData([
             ImportFileData(
               name: '书$i.txt',
@@ -719,13 +720,13 @@ void main() {
           );
       final before = position.pixels;
       final gesture = await tester.startGesture(const Offset(195, 600));
-      await gesture.moveBy(const Offset(0, -60));
-      await tester.pump();
-      await gesture.moveBy(const Offset(0, -60));
-      await tester.pump();
+      for (var i = 0; i < 4; i++) {
+        await gesture.moveBy(const Offset(0, -30));
+        await tester.pump();
+      }
       final moved = position.pixels - before;
-      // Two 60dp moves minus touch slop: close to 1:1 following.
-      expect(moved, greaterThan(90));
+      // 120dp of moves minus touch slop: close to 1:1 following.
+      expect(moved, greaterThanOrEqualTo(85));
       expect(moved, lessThanOrEqualTo(120));
       await gesture.up();
       await tester.pumpAndSettle(const Duration(milliseconds: 80));

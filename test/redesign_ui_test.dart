@@ -68,21 +68,23 @@ void main() {
     expect(find.byTooltip('搜索'), findsOneWidget);
     expect(find.byTooltip('书架工具'), findsOneWidget);
 
-    // The sort tag used to open a bare PopupMenu route that made the first
-    // tap look like a grey screen. It now uses the app's own sheet route.
-    await tester.tap(find.byKey(const ValueKey('shelf-sort-trigger')));
+    // 排序已移入书架布局页：书架筛选行不再有排序入口。
+    expect(find.byKey(const ValueKey('shelf-sort-trigger')), findsNothing);
+    await tester.tap(find.byTooltip('书架工具'));
+    await settle(tester);
+    await tester.tap(find.text('书架布局'));
     await settle(tester);
     expect(find.text('排序方式'), findsOneWidget);
     expect(find.byKey(const ValueKey('shelf-sort-title')), findsOneWidget);
     expect(tester.takeException(), isNull);
     await tester.tap(find.byKey(const ValueKey('shelf-sort-title')));
     await settle(tester);
-    expect(find.text('按书名'), findsOneWidget);
-    await tester.tap(find.byKey(const ValueKey('shelf-sort-trigger')));
-    await settle(tester);
+    expect(controller.sort, ShelfSort.title);
     await tester.tap(find.byKey(const ValueKey('shelf-sort-recent')));
     await settle(tester);
-    expect(find.text('最近阅读'), findsOneWidget);
+    expect(controller.sort, ShelfSort.recent);
+    Navigator.of(tester.element(find.text('书架布局').last)).pop();
+    await settle(tester);
 
     await tester.tap(find.byTooltip('搜索'));
     await settle(tester);

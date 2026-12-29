@@ -652,6 +652,23 @@ class LibraryRepository {
     await (db.delete(db.bookmarks)..where((t) => t.id.equals(id))).go();
   }
 
+  /// 清理扩展书正文缓存：只清已缓存章节正文，书架成员、目录、
+  /// 进度、书签、划线全部保留，下次打开重新拉取。本地书正文即
+  /// 本体，不在此列。返回清掉的章节数。
+  Future<int> clearExtensionChapterCache(List<String> bookIds) async {
+    if (bookIds.isEmpty) return 0;
+    final extIds = [
+      for (final id in bookIds)
+        if ((await getBook(id))?.format == 'extension') id,
+    ];
+    if (extIds.isEmpty) return 0;
+    return (db.update(
+      db.chapters,
+    )..where((t) => t.bookId.isIn(extIds) & t.blocksJson.isNotValue(''))).write(
+      const ChaptersCompanion(blocksJson: Value(''), wordCount: Value(0)),
+    );
+  }
+
   /// Deletes a book and everything attached to it. Serialised per
   /// book via [withBookLock]; pass [assumeLocked] when already inside
   /// that lock for this book.
