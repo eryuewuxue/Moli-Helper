@@ -28,7 +28,7 @@ import okhttp3.RequestBody.Companion.toRequestBody
  * 入参 method/url/headers/bodyBase64?/timeoutMs/followRedirects/
  * proxyHost?/proxyPort?/proxyType?(http|socks，手动或系统代理
  * 解析结果；缺省直连，TUN 型 VPN 仍在 IP 层接管)。
- * 返回 status/statusText/headers(name→全部取值)/bodyBase64/
+ * 返回 status/statusText/headers(name→全部取值)/bodyBytes（字节数组）/
  * url(重定向后)/redirected/engine。
  * Cookie 由 Dart jar 管理（请求头透传、set-cookie 原样返回），
  * 原生侧不做 cookie 存储。重定向含 https→http 跨协议
@@ -204,11 +204,10 @@ object ExtensionHttpChannel {
                     "status" to response.code,
                     "statusText" to response.message,
                     "headers" to responseHeaders,
-                    "bodyBase64" to if (bytes.isEmpty()) {
-                        ""
-                    } else {
-                        Base64.encodeToString(bytes, Base64.NO_WRAP)
-                    },
+                    // 直传字节数组（StandardMessageCodec → Dart
+                    // Uint8List）：旧 bodyBase64 每图数 MB 字符串
+                    // 编码+主线程解码，是漫画出图卡顿大头。
+                    "bodyBytes" to bytes,
                     "url" to finalUrl,
                     "redirected" to (finalUrl != url),
                     "engine" to "okhttp"

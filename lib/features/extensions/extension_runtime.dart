@@ -466,7 +466,78 @@ class ExtensionRuntime {
     }
   }
 
+  /// 宿主直取字节（漫画页/验证码）：Dart 侧直接走原生 OkHttp
+  /// 通道拿 Uint8List，不经 QuickJS、不拼 base64 字符串——旧
+  /// __moliFetchBase64 每图要 JS 拼二进制串+btoa+JSON 回传+
+  /// Dart 解码，数 MB 字符串在主线程/JS 线程反复拷贝，是条漫
+  /// 滚动中出图一顿的主因。Cookie/UA/代理与扩展 fetch 同一套。
+  Future<List<int>> fetchBytes(
+    String url, {
+    Map<String, String> headers = const {},
+  }) async {
+    if (!allowNetwork) {
+      throw const ExtensionException('导入校验阶段禁止网络请求');
+    }
+    final r = await _performHttp({
+      'method': 'GET',
+      'url': url,
+      'options': {'headers': headers},
+    });
+    if (r.response.status < 200 || r.response.status >= 300) {
+      throw ExtensionException('图片请求失败 HTTP ${r.response.status} $url');
+    }
+    return r.response.bodyBytes;
+  }
+
   Future<Map<String, dynamic>> _http(Map<String, dynamic> payload) async {
+    final r = await _performHttp(payload);
+    final response = r.response;
+    final bytes = response.bodyBytes;
+    final options =
+        (payload['options'] as Map?)?.cast<String, dynamic>() ??
+        const <String, dynamic>{};
+    final contentType = response.header('content-type') ?? '';
+    final charsetMatch = RegExp(
+      r'charset=([\w-]+)',
+      caseSensitive: false,
+    ).firstMatch(contentType);
+    final charset = (charsetMatch?.group(1) ?? 'utf-8').toLowerCase();
+    final text = (charset.contains('gbk') || charset.contains('gb2312'))
+        ? gbk.decode(bytes)
+        : utf8.decode(bytes, allowMalformed: true);
+    if (response.status >= 400) {
+      final excerpt = text.length > 8000
+          ? '${text.substring(0, 8000)}…（共 ${text.length} 字符，已截断）'
+          : text;
+      _log('HTTP ${response.status} 响应体：$excerpt');
+    }
+    return {
+      'status': response.status,
+      'statusText': response.statusText,
+      'headers': {
+        for (final entry in response.headers.entries)
+          entry.key: entry.value.join(', '),
+      },
+      'body': text,
+      if (options['wantBytes'] == true) 'bodyBase64': base64Encode(bytes),
+      'url': r.finalUrl.toString(),
+      'redirected': response.redirected,
+    };
+  }
+
+  Future<
+    ({
+      ExtensionHttpResponse response,
+      Uri finalUrl,
+      Uri url,
+      String method,
+      String userAgent,
+      ProxyRoute route,
+      Stopwatch sw,
+      List<String> cookieNames,
+    })
+  >
+  _performHttp(Map<String, dynamic> payload) async {
     final method = '${payload['method'] ?? 'GET'}'.toUpperCase();
     final url = Uri.parse('${payload['url']}');
     final options =
@@ -584,41 +655,22 @@ class ExtensionRuntime {
         store['__cookies'] = mutableJar;
         await _persistStorage();
       }
-      final contentType = response.header('content-type') ?? '';
-      final charsetMatch = RegExp(
-        r'charset=([\w-]+)',
-        caseSensitive: false,
-      ).firstMatch(contentType);
-      final charset = (charsetMatch?.group(1) ?? 'utf-8').toLowerCase();
-      final text = (charset.contains('gbk') || charset.contains('gb2312'))
-          ? gbk.decode(bytes)
-          : utf8.decode(bytes, allowMalformed: true);
       _log(
         'HTTP $method ${url.host}${url.path} → ${response.status} '
         '（${bytes.length} 字节，${sw.elapsedMilliseconds}ms，'
         '${response.engine}，${route.description}，UA: $userAgent'
         '${cookieNames.isEmpty ? '' : '，cookie: ${cookieNames.join(',')}'}）',
       );
-      if (response.status >= 400) {
-        // 错误响应体完整入诊断日志（上限 8000 字符）：403 挑战页
-        // （如 __cn_v）要看原文才能定位，旧日志只记状态码不够。
-        final excerpt = text.length > 8000
-            ? '${text.substring(0, 8000)}…（共 ${text.length} 字符，已截断）'
-            : text;
-        _log('HTTP ${response.status} 响应体：$excerpt');
-      }
-      return {
-        'status': response.status,
-        'statusText': response.statusText,
-        'headers': {
-          for (final entry in response.headers.entries)
-            entry.key: entry.value.join(', '),
-        },
-        'body': text,
-        if (options['wantBytes'] == true) 'bodyBase64': base64Encode(bytes),
-        'url': finalUrl.toString(),
-        'redirected': response.redirected,
-      };
+      return (
+        response: response,
+        finalUrl: finalUrl,
+        url: url,
+        method: method,
+        userAgent: userAgent,
+        route: route,
+        sw: sw,
+        cookieNames: cookieNames,
+      );
     } on TimeoutException {
       throw ExtensionException(
         'HTTP $method ${url.host}${url.path} 超时（${timeoutMs}ms，'

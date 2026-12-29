@@ -93,15 +93,27 @@ class ExtensionStore {
   /// 第三方打开导入也一样。
   final ValueNotifier<int> listRevision = ValueNotifier<int>(0);
 
+  /// 已解析扩展列表缓存：extensions_v1 含全部脚本（可达 MB
+  /// 级），旧逻辑每拉一页漫画图都整包 jsonDecode 一次在
+  /// 主线程，是滚动出图卡顿大头。_saveList 同步更新缓存。
+  List<InstalledExtension>? _listCache;
+
   Future<List<InstalledExtension>> list() async {
+    final cached = _listCache;
+    if (cached != null) return List.of(cached);
     final raw = await repository.getSetting(_listKey);
-    if (raw == null || raw.isEmpty) return const [];
+    if (raw == null || raw.isEmpty) {
+      _listCache = const [];
+      return const [];
+    }
     try {
       final decoded = jsonDecode(raw) as List;
-      return [
+      final items = [
         for (final e in decoded)
           if (e is Map) InstalledExtension.fromJson(e.cast<String, dynamic>()),
       ];
+      _listCache = items;
+      return List.of(items);
     } catch (_) {
       return const [];
     }
@@ -112,6 +124,7 @@ class ExtensionStore {
       _listKey,
       jsonEncode([for (final e in items) e.toJson()]),
     );
+    _listCache = List.of(items);
     listRevision.value++;
   }
 
@@ -671,7 +684,7 @@ class ExtensionStore {
           extensionId: ext.config.id,
         );
       }
-      result = await runtimeFor(ext).call('__moliFetchBase64', [url]);
+      return Uint8List.fromList(await runtimeFor(ext).fetchBytes(url));
     }
     // getCaptcha 直接返回图片 URL 时同样经扩展 fetch 拉取带 Cookie。
     final maybeUrl = result is String
@@ -681,7 +694,7 @@ class ExtensionStore {
         : null;
     if (maybeUrl != null &&
         (maybeUrl.startsWith('http://') || maybeUrl.startsWith('https://'))) {
-      result = await runtimeFor(ext).call('__moliFetchBase64', [maybeUrl]);
+      return Uint8List.fromList(await runtimeFor(ext).fetchBytes(maybeUrl));
     }
     final bytes = _captchaBytes(result);
     if (bytes == null || bytes.isEmpty) {
@@ -875,12 +888,15 @@ class ExtensionStore {
       if (comma < 0) throw const ExtensionException('图片 data URI 不合法');
       return decodeComicBase64(image.url.substring(comma + 1));
     }
-    final result = await runtimeFor(ext)
-        .call('__moliFetchBase64', [image.url, image.headers]);
-    if (result is! String || result.isEmpty) {
+    // 宿主直取字节：不经 QuickJS、不拼 base64（旧链路每图
+    // 数 MB 字符串 JS 拼串+btoa+JSON 回传+Dart 解码，滚动
+    // 出图一顿）。Cookie/UA/代理/headers 与扩展 fetch 同套。
+    final bytes = await runtimeFor(ext)
+        .fetchBytes(image.url, headers: image.headers);
+    if (bytes.isEmpty) {
       throw ExtensionException('漫画图片拉取失败：${image.url}');
     }
-    return decodeComicBase64(result);
+    return Uint8List.fromList(bytes);
   }
 
   /// 扩展书类型（book/comic）：小键优先，旧数据解码 meta，
@@ -1208,6 +1224,12 @@ class ExtensionStore {
         jsonEncode({
           'extensionId': ext.config.id,
           'type': ext.config.type,
+          // 来源地址：API 型章节只是 id 时，原文胶囊显
+          // homepage/baseUrl + 章节标识，不空白。
+          if (ext.config.homepage != null) 'homepage': ext.config.homepage,
+          if ((ext.config.raw['baseUrl'] ?? ext.config.raw['url']) != null)
+            'baseUrl': (ext.config.raw['baseUrl'] ?? ext.config.raw['url'])
+                .toString(),
           'onShelf': onShelf,
           'item': item.toJson(),
           'chapters': [for (final c in chapters) c.toJson()],
@@ -1593,6 +1615,24 @@ class ExtensionStore {
     return File('${bookDir.path}/${chapter}_${page}_$key.bin');
   }
 
+  DateTime? _lastComicTrim;
+  int _comicWritesSinceTrim = 0;
+
+  /// 清理限频：每 32 次写入或距上次 5 分钟才全目录扫描，
+  /// 不再每图扫一遍。
+  Future<void> _trimComicCacheThrottled() async {
+    _comicWritesSinceTrim++;
+    final last = _lastComicTrim;
+    if (_comicWritesSinceTrim < 32 &&
+        last != null &&
+        DateTime.now().difference(last) < const Duration(minutes: 5)) {
+      return;
+    }
+    _comicWritesSinceTrim = 0;
+    _lastComicTrim = DateTime.now();
+    await _trimComicCache();
+  }
+
   Future<void> _trimComicCache() async {
     try {
       final root = await _comicCacheRoot();
@@ -1663,10 +1703,10 @@ class ExtensionStore {
       if (await cacheFile.exists()) {
         final bytes = await cacheFile.readAsBytes();
         if (bytes.isNotEmpty) {
-          // 触碰 mtime 供 LRU 淘汰排序。
-          try {
-            await cacheFile.setLastModified(DateTime.now());
-          } catch (_) {}
+          // 触碰 mtime 供 LRU 淘汰排序（后台，不挡出图）。
+          unawaited(
+            cacheFile.setLastModified(DateTime.now()).catchError((Object _) {}),
+          );
           return bytes;
         }
       }
@@ -1681,11 +1721,16 @@ class ExtensionStore {
     }
     final bytes = await fetchComicImageBytes(ext, image);
     if (cacheFile != null && bytes.isNotEmpty) {
-      try {
-        await cacheFile.parent.create(recursive: true);
-        await cacheFile.writeAsBytes(bytes, flush: false);
-        await _trimComicCache();
-      } catch (_) {}
+      // 落盘+清理全后台：旧逻辑等写完再扫全目录算总量才
+      // 返回字节，出图被磁盘 IO 与目录遍历堵住。
+      final file = cacheFile;
+      unawaited(() async {
+        try {
+          await file.parent.create(recursive: true);
+          await file.writeAsBytes(bytes, flush: false);
+          await _trimComicCacheThrottled();
+        } catch (_) {}
+      }());
     }
     return bytes;
   }

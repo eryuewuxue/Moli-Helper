@@ -130,6 +130,7 @@ Future<Widget> buildReaderForBook({
       repository: repository,
       initialChapter: initialChapter,
       initialPage: initialBlock,
+      initialOffset: initialOffset,
     );
   }
   return ReaderScreen(
@@ -240,6 +241,7 @@ class ComicReaderScreen extends StatefulWidget {
     required this.repository,
     this.initialChapter,
     this.initialPage,
+    this.initialOffset,
     this.debugImages,
     this.debugImageBytes,
     this.debugHoldImages = false,
@@ -249,6 +251,9 @@ class ComicReaderScreen extends StatefulWidget {
   final LibraryRepository repository;
   final int? initialChapter;
   final int? initialPage;
+
+  /// 页内滚动位置（千分比，progress.charOffset 同口径）。
+  final int? initialOffset;
 
   /// 测试/截图注入：跳过扩展取图。
   final List<ComicImage>? debugImages;
@@ -334,8 +339,10 @@ class _ComicReaderScreenState extends State<ComicReaderScreen> {
 
   /// 文件头解析出的真实宽高比：占位预留高度、长图限解码宽。
   final Map<String, double> _aspectCache = {};
+  double? _typicalAspectCache;
   final Set<String> _prefetched = {};
   Timer? _prefetchTimer;
+  Timer? _nextChapterTimer;
   int _prefetchGen = 0;
 
   /// 连翻目标页：动画未落页时连续点按在此基础上累进，
@@ -352,6 +359,11 @@ class _ComicReaderScreenState extends State<ComicReaderScreen> {
   final Map<int, GlobalKey> _pageKeys = {};
   Timer? _saveTimer;
   bool _restoringScroll = false;
+
+  /// 当前页内滚动比例 0..1（存 progress.charOffset 千分比，
+  /// 退出重进恢复到页内位置，不只页顶）。
+  double _scrollFraction = 0;
+  bool _chapterLoadedOnce = false;
 
   ExtensionStore? get _store {
     try {
@@ -423,6 +435,9 @@ class _ComicReaderScreenState extends State<ComicReaderScreen> {
       cache.maximumSizeBytes = 192 << 20;
     }
     _scrollController.addListener(_onScroll);
+    _motionNotifier.addListener(() {
+      if (!_motionNotifier.value) _pumpFetchQueue();
+    });
     _applySystemBars();
     WidgetsBinding.instance.addPostFrameCallback((_) => _init());
   }
@@ -431,6 +446,7 @@ class _ComicReaderScreenState extends State<ComicReaderScreen> {
   void dispose() {
     _saveTimer?.cancel();
     _prefetchTimer?.cancel();
+    _nextChapterTimer?.cancel();
     _pageNotifier.dispose();
     _chromeNotifier.dispose();
     _overlayNotifier.dispose();
@@ -484,6 +500,13 @@ class _ComicReaderScreenState extends State<ComicReaderScreen> {
     final page =
         widget.initialPage ??
         (widget.initialChapter == null ? progress?.blockIndex ?? 0 : 0);
+    _scrollFraction =
+        ((widget.initialOffset ??
+                    (widget.initialChapter == null
+                        ? progress?.charOffset ?? 0
+                        : 0)) /
+                1000)
+            .clamp(0.0, 1.0);
     await widget.repository.touchBook(widget.book.id);
     await _loadChapter(chapter, page: page);
   }
@@ -512,6 +535,8 @@ class _ComicReaderScreenState extends State<ComicReaderScreen> {
     }
     // 预取就绪时直接换章不亮加载页（无缝衔接）。
     final seamless = prefetchedImages != null || widget.debugImages != null;
+    if (_chapterLoadedOnce && chapter != _chapter) _scrollFraction = 0;
+    _chapterLoadedOnce = true;
     setState(() {
       _chapter = chapter;
       _page = page;
@@ -567,18 +592,24 @@ class _ComicReaderScreenState extends State<ComicReaderScreen> {
           c.jumpToPage(_page);
         }
       });
-      if (_mode == 'scroll' && _page > 0) {
+      if (_mode == 'scroll' && (_page > 0 || _scrollFraction > 0)) {
         _restoringScroll = true;
-        WidgetsBinding.instance.addPostFrameCallback((_) {
-          _scrollToPage(_page);
-          _restoringScroll = false;
-        });
+        WidgetsBinding.instance.addPostFrameCallback(
+          (_) => _restoreScrollPosition(_page, _scrollFraction, 0),
+        );
       }
       _applySystemBars();
       _saveProgress();
       // 落页即预取邻页（取字节+预解码），翻过去时已就绪。
       _schedulePrefetch(_page, delay: const Duration(milliseconds: 60));
-      unawaited(_prefetchNextChapter());
+      // 下一章预取延后到阅读间隙：落章即拉首三图与当前章
+      // 出图/首滚抢带宽与解码。
+      _nextChapterTimer?.cancel();
+      _nextChapterTimer = Timer(const Duration(seconds: 2), () {
+        if (mounted && !_motionNotifier.value) {
+          unawaited(_prefetchNextChapter());
+        }
+      });
     } catch (e) {
       if (!mounted) return;
       setState(() {
@@ -603,6 +634,49 @@ class _ComicReaderScreenState extends State<ComicReaderScreen> {
     if (ctx != null) {
       Scrollable.ensureVisible(ctx, alignment: 0);
     }
+  }
+
+  /// 恢复条漫位置：目标页未构建（cacheExtent 外）时旧逻辑
+  /// ensureVisible 无 context 直接放弃、随即解除恢复标记，
+  /// 滚动监听把页码打回 0 并保存覆盖——退出重进从头。
+  /// 改估算高度先跳近、逐帧 ensureVisible 精确落位，落位
+  /// 前不解除标记（_onScroll 不改页码不保存）。
+  void _restoreScrollPosition(int page, double fraction, int attempt) {
+    if (!mounted || _mode != 'scroll') {
+      _restoringScroll = false;
+      return;
+    }
+    final ctx = _pageKeys[page]?.currentContext;
+    final box = ctx?.findRenderObject() as RenderBox?;
+    if (box != null && box.attached && _scrollController.hasClients) {
+      Scrollable.ensureVisible(ctx!, alignment: 0);
+      if (fraction > 0) {
+        final pos = _scrollController.position;
+        final target = (pos.pixels + box.size.height * fraction).clamp(
+          pos.minScrollExtent,
+          pos.maxScrollExtent,
+        );
+        _scrollController.jumpTo(target);
+      }
+      _lastScrollPixels = _scrollController.position.pixels;
+      _restoringScroll = false;
+      return;
+    }
+    if (attempt >= 12 || !_scrollController.hasClients) {
+      _restoringScroll = false;
+      return;
+    }
+    // 估算页高（屏宽/典型宽高比）跳到目标附近触发构建，
+    // 下一帧再精确落位。
+    final width = MediaQuery.sizeOf(context).width;
+    final estimated = page * width / _typicalAspect;
+    final pos = _scrollController.position;
+    _scrollController.jumpTo(
+      estimated.clamp(pos.minScrollExtent, pos.maxScrollExtent),
+    );
+    WidgetsBinding.instance.addPostFrameCallback(
+      (_) => _restoreScrollPosition(page, fraction, attempt + 1),
+    );
   }
 
   void _onScroll() {
@@ -633,10 +707,21 @@ class _ComicReaderScreenState extends State<ComicReaderScreen> {
         break;
       }
     }
+    // 页内比例：当前页顶越过视口顶的比例，退出重进恢复。
+    final currentBox =
+        _pageKeys[current]?.currentContext?.findRenderObject() as RenderBox?;
+    if (currentBox != null &&
+        currentBox.attached &&
+        currentBox.size.height > 0) {
+      final top = currentBox.localToGlobal(Offset.zero).dy;
+      _scrollFraction = (-top / currentBox.size.height).clamp(0.0, 1.0);
+    }
     if (current != _page) {
       _page = current;
       _scheduleSave();
       _schedulePrefetch(current, delay: const Duration(milliseconds: 300));
+    } else {
+      _scheduleSave();
     }
     // 条漫滚近底自动接下一章，不点按钮不确认。
     final pos = _scrollController.position;
@@ -651,7 +736,7 @@ class _ComicReaderScreenState extends State<ComicReaderScreen> {
 
   void _scheduleSave() {
     _saveTimer?.cancel();
-    _saveTimer = Timer(const Duration(milliseconds: 1500), _saveProgress);
+    _saveTimer = Timer(const Duration(milliseconds: 600), _saveProgress);
   }
 
   void _saveProgress() {
@@ -667,7 +752,7 @@ class _ComicReaderScreenState extends State<ComicReaderScreen> {
             bookId: widget.book.id,
             chapterIndex: _chapter,
             blockIndex: _page,
-            charOffset: 0,
+            charOffset: (_scrollFraction * 1000).round(),
             percent: fraction,
             finished: fraction >= 0.999,
           )
@@ -678,19 +763,27 @@ class _ComicReaderScreenState extends State<ComicReaderScreen> {
   void _recordAspect(String url, Uint8List bytes) {
     if (_aspectCache.containsKey(url)) return;
     final aspect = comicImageAspectFromBytes(bytes);
-    if (aspect != null) _aspectCache[url] = aspect;
+    if (aspect != null) {
+      _aspectCache[url] = aspect;
+      _typicalAspectCache = null;
+    }
   }
 
   /// 本章已取图宽高比中位数作占位默认：条漫同章图比例
   /// 高度一致，旧固定 0.72 与长条图（常 0.2~0.4）差数倍，
   /// 图片到手高度跳变、滚动位置被反复修正是不丝滑主因。
   double get _typicalAspect {
+    // 缓存中位数：旧逻辑每图 build 都全章收集+排序，
+    // 滚动构建帧上 O(n log n) 纯浪费。
+    final cached = _typicalAspectCache;
+    if (cached != null) return cached;
     final values = [
       for (final image in _images)
         if (_aspectCache[image.url] != null) _aspectCache[image.url]!,
     ]..sort();
-    if (values.isEmpty) return 0.72;
-    return values[values.length ~/ 2];
+    final value = values.isEmpty ? 0.72 : values[values.length ~/ 2];
+    _typicalAspectCache = value;
+    return value;
   }
 
   Future<Uint8List> _bytesFor(
@@ -734,6 +827,17 @@ class _ComicReaderScreenState extends State<ComicReaderScreen> {
             (_fetchQueue[best].index - _page).abs()) {
           best = i;
         }
+      }
+      // 滚动运动中只取可见窗口（当前页 -1..+2）：cacheExtent
+      // 预构建的远页取图/解码与滚动光栅抢帧，停稳再续
+      // （ScrollEnd 时 _pumpFetchQueue 恢复）。下一章预取
+      // index 在本章之外，同样等停稳。
+      if (_motionNotifier.value &&
+          _mode == 'scroll' &&
+          (_fetchQueue[best].chapter != _chapter ||
+              _fetchQueue[best].index < _page - 1 ||
+              _fetchQueue[best].index > _page + 2)) {
+        return;
       }
       final job = _fetchQueue.removeAt(best);
       _fetchActive++;
@@ -1076,30 +1180,110 @@ class _ComicReaderScreenState extends State<ComicReaderScreen> {
   int? _urlChapter;
   Future<String?>? _urlFuture;
 
-  /// 本章原文网址：locator 或元数据 extra.url，只认 http(s)。
+  /// 本章原文地址，永不空白：章节有 http(s) 网址（locator /
+  /// extra.url / 章节 id 本身）显网址；API 型扩展章节只是 id
+  /// 时显来源地址——扩展 homepage/baseUrl + 章节标识（extra
+  /// 里的接口地址优先）；连来源域名都没有时显扩展名/标识 +
+  /// 章节标识。胶囊与复制共用这一份。
   Future<String?> _resolveChapterUrl() async {
     final locator = _meta?.locator;
     if (locator != null && locator.startsWith('http')) return locator;
+    String? chapterId = (locator != null && locator.isNotEmpty)
+        ? locator
+        : null;
+    String? extensionId;
+    String? base;
     try {
       final raw = await widget.repository.getSetting(
         'ext_book:${widget.book.id}',
       );
       if (raw != null) {
         final meta = (jsonDecode(raw) as Map).cast<String, dynamic>();
-        final chapters = meta['chapters'] as List? ?? const [];
-        if (_chapter >= 0 && _chapter < chapters.length) {
-          final c = chapters[_chapter];
-          if (c is Map) {
-            final extra = c['extra'];
-            if (extra is Map && '${extra['url']}'.startsWith('http')) {
-              return '${extra['url']}';
-            }
-            if ('${c['id']}'.startsWith('http')) return '${c['id']}';
+        extensionId = meta['extensionId']?.toString();
+        for (final key in ['homepage', 'baseUrl', 'url']) {
+          final v = meta[key]?.toString();
+          if (v != null && v.startsWith('http')) {
+            base = v;
+            break;
           }
+        }
+        final chapters = meta['chapters'] as List? ?? const [];
+        // 按 locator 对齐章节（目录分批/卷行会让序号错位），
+        // 对不上再按序号。
+        Map? chapter;
+        for (final c in chapters) {
+          if (c is Map && chapterId != null && '${c['id']}' == chapterId) {
+            chapter = c;
+            break;
+          }
+        }
+        if (chapter == null &&
+            _chapter >= 0 &&
+            _chapter < chapters.length &&
+            chapters[_chapter] is Map) {
+          chapter = chapters[_chapter] as Map;
+        }
+        if (chapter != null) {
+          final extra = chapter['extra'];
+          if (extra is Map) {
+            for (final key in ['url', 'href', 'link', 'apiUrl', 'api']) {
+              final v = extra[key]?.toString();
+              if (v != null && v.startsWith('http')) return v;
+            }
+          }
+          final id = '${chapter['id'] ?? ''}';
+          if (id.startsWith('http')) return id;
+          if (id.isNotEmpty && id != 'null') chapterId ??= id;
+        }
+        final item = meta['item'];
+        if (item is Map) {
+          final extra = item['extra'];
+          if (extra is Map) {
+            for (final key in ['url', 'href', 'link']) {
+              final v = extra[key]?.toString();
+              if (v != null && v.startsWith('http')) {
+                base ??= v;
+                break;
+              }
+            }
+          }
+          final itemId = '${item['id'] ?? ''}';
+          if (itemId.startsWith('http')) base ??= itemId;
         }
       }
     } catch (_) {}
-    return null;
+    // 来源域名：已装扩展 config 的 homepage/baseUrl（旧书
+    // ext_book 元数据没存域名，靠这条兜底，不用重新导入）。
+    String? extensionName;
+    if (base == null || extensionId == null) {
+      try {
+        final exts = await _store?.list() ?? const [];
+        for (final ext in exts) {
+          if (extensionId != null && ext.config.id != extensionId) continue;
+          if (extensionId == null &&
+              !widget.book.id.startsWith('ext:${ext.config.id}:')) {
+            continue;
+          }
+          extensionId ??= ext.config.id;
+          extensionName = ext.config.name;
+          final rawBase =
+              ext.config.homepage ??
+              (ext.config.raw['baseUrl'] ?? ext.config.raw['url'])?.toString();
+          if (rawBase != null && rawBase.startsWith('http')) base ??= rawBase;
+          break;
+        }
+      } catch (_) {}
+    }
+    final chapterLabel = chapterId ?? _meta?.title ?? '第 ${_chapter + 1} 章';
+    if (base != null) {
+      final trimmed = base.replaceAll(RegExp(r'/+$'), '');
+      return '$trimmed · 章节 $chapterLabel';
+    }
+    final source = extensionName ?? extensionId;
+    if (source != null && source.isNotEmpty) {
+      return '来源：$source · 章节 $chapterLabel';
+    }
+    return '来源：${widget.book.title} · 章节 $chapterLabel';
   }
 
   Future<String?> _chapterUrlFuture() {
@@ -1118,7 +1302,14 @@ class _ComicReaderScreenState extends State<ComicReaderScreen> {
       return;
     }
     await Clipboard.setData(ClipboardData(text: url));
-    if (mounted) showMoliSnackBar(context, '章节网址已复制');
+    if (mounted) {
+      showMoliSnackBar(
+        context,
+        url.startsWith('http') && !url.contains(' · 章节 ')
+            ? '章节网址已复制'
+            : '来源地址已复制',
+      );
+    }
   }
 
   /// 刷新本章图片：清内存+落盘缓存后重新拉取。
@@ -1153,8 +1344,68 @@ class _ComicReaderScreenState extends State<ComicReaderScreen> {
     );
   }
 
+  /// 右上角竖三点「更多功能」只留加入/取消书签（当前章+页，
+  /// 与目录书签页签同一份数据）；进度条模式/翻页方式在
+  /// 底栏「设置」里，不重复。
+  Future<void> _openMoreMenu() async {
+    final bookmarks = await widget.repository.listBookmarks(widget.book.id);
+    if (!mounted) return;
+    final existing = bookmarks.where(
+      (b) => b.chapterIndex == _chapter && b.blockIndex == _page,
+    );
+    final bookmarked = existing.isNotEmpty;
+    await _withOverlay(
+      () => showMoliSheet<void>(
+        context: context,
+        builder: (ctx) => MoliMenuSheet(
+          title: '更多功能',
+          items: [
+            MoliMenuItem(
+              key: const ValueKey('comic-add-bookmark'),
+              icon: bookmarked
+                  ? Icons.bookmark_remove_outlined
+                  : Icons.bookmark_add_outlined,
+              label: bookmarked ? '取消书签' : '加入书签',
+              onTap: () {
+                Navigator.pop(ctx);
+                WidgetsBinding.instance.addPostFrameCallback((_) {
+                  if (mounted) {
+                    unawaited(
+                      _toggleBookmark(bookmarked ? existing.first : null),
+                    );
+                  }
+                });
+              },
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Future<void> _toggleBookmark(Bookmark? existing) async {
+    try {
+      if (existing != null) {
+        await widget.repository.deleteBookmark(existing.id);
+        if (mounted) showMoliSnackBar(context, '已取消书签');
+      } else {
+        await widget.repository.addBookmark(
+          bookId: widget.book.id,
+          chapterIndex: _chapter,
+          blockIndex: _page,
+          charOffset: 0,
+          chapterTitle: _meta?.title ?? widget.book.title,
+          excerpt: '第 ${_page + 1} 页',
+        );
+        if (mounted) showMoliSnackBar(context, '已加入书签');
+      }
+    } catch (_) {
+      if (mounted) showMoliSnackBar(context, '书签操作失败，请重试');
+    }
+  }
+
   /// 底栏「设置」抽屉：进度条显示页数/章节（与书籍阅读器
-  /// 同一偏好）、翻页方式两档，及书签/刷新/上下章。
+  /// 同一偏好）、翻页方式两档。
   Future<void> _openSettings() async {
     await _withOverlay(
       () => showMoliSheet<void>(
@@ -1846,6 +2097,9 @@ class _ComicReaderScreenState extends State<ComicReaderScreen> {
                 blurEnabled: blurOn,
               ),
             );
+        // 与书籍阅读器同边距：顶栏左右 14、底栏左右 16；
+        // 滑入幅度同阅读器（顶 -0.22 / 底 0.1，底栏组更高
+        // 时 0.35 会把底栏推出屏外点不到）。
         Widget bar({
           required bool fromTop,
           required double offset,
@@ -1853,10 +2107,10 @@ class _ComicReaderScreenState extends State<ComicReaderScreen> {
         }) => Positioned(
           top: fromTop ? offset : null,
           bottom: fromTop ? null : offset,
-          left: 14,
-          right: 14,
+          left: fromTop ? 14 : 16,
+          right: fromTop ? 14 : 16,
           child: AnimatedSlide(
-            offset: chrome ? Offset.zero : Offset(0, fromTop ? -0.35 : 0.35),
+            offset: chrome ? Offset.zero : Offset(0, fromTop ? -0.22 : 0.1),
             duration: const Duration(milliseconds: 220),
             curve: Curves.easeOutCubic,
             child: AnimatedOpacity(
@@ -1868,80 +2122,128 @@ class _ComicReaderScreenState extends State<ComicReaderScreen> {
           ),
         );
 
-        // 复制 | 原文网址 | 刷新（与书籍阅读器同一行设计）。
+        // 复制图标+原文地址同一胶囊：只有点复制按钮才复制，
+        // 网址文字可左右滑动看长地址，点网址框不复制；
+        // 刷新在胶囊右侧（与书籍阅读器同一行设计）。
         Widget urlRow() {
           return FutureBuilder<String?>(
             future: _chapterUrlFuture(),
             builder: (context, snapshot) {
               final url = snapshot.data;
               final hasUrl = url != null && url.isNotEmpty;
+              // 网址胶囊左右与顶部书名胶囊齐平（左侧留
+              // 48+8 对齐返回钮），高 36 与刷新钮同高。
               return Row(
+                crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  MoliFloatingButton(
-                    key: const ValueKey('comic-copy-url'),
-                    icon: Icons.content_copy_rounded,
-                    tooltip: '复制原文网址',
-                    onPressed: () => _copyChapterUrl(url),
-                  ),
+                  const SizedBox(width: 48),
                   const SizedBox(width: 8),
                   Expanded(
-                    child: Material(
-                      key: const ValueKey('comic-chapter-url'),
-                      color: semantic.card,
-                      shape: StadiumBorder(
-                        side: BorderSide(color: semantic.hairline, width: 0.8),
-                      ),
-                      clipBehavior: Clip.antiAlias,
-                      child: InkWell(
-                        onTap: () => _copyChapterUrl(url),
+                    // 高 36，与刷新钮同高。
+                    child: Padding(
+                      padding: EdgeInsets.zero,
+                      child: Material(
+                        key: const ValueKey('comic-chapter-url'),
+                        color: semantic.card,
+                        shape: StadiumBorder(
+                          side: BorderSide(
+                            color: semantic.hairline,
+                            width: 0.8,
+                          ),
+                        ),
+                        clipBehavior: Clip.antiAlias,
                         child: SizedBox(
-                          height: 48,
-                          child: Padding(
-                            padding: const EdgeInsets.symmetric(horizontal: 14),
-                            child: Row(
-                              mainAxisAlignment: MainAxisAlignment.center,
-                              children: [
-                                Icon(
-                                  Icons.link_rounded,
-                                  size: 15,
-                                  color: scheme.onSurfaceVariant,
-                                ),
-                                const SizedBox(width: 6),
-                                Flexible(
-                                  child: Text(
-                                    hasUrl ? url : '原文网址',
-                                    maxLines: 1,
-                                    overflow: TextOverflow.ellipsis,
-                                    textAlign: TextAlign.center,
-                                    style: TextStyle(
-                                      fontSize: 11.5,
+                          height: 36,
+                          child: Row(
+                            children: [
+                              const SizedBox(width: 4),
+                              Semantics(
+                                button: true,
+                                label: '复制原文地址',
+                                child: InkWell(
+                                  key: const ValueKey('comic-copy-url'),
+                                  onTap: () => _copyChapterUrl(url),
+                                  customBorder: const CircleBorder(),
+                                  child: SizedBox(
+                                    width: 38,
+                                    height: 36,
+                                    child: Icon(
+                                      Icons.content_copy_rounded,
+                                      size: 16,
                                       color: scheme.onSurfaceVariant,
-                                      height: 1.15,
                                     ),
                                   ),
                                 ),
-                              ],
-                            ),
+                              ),
+                              Expanded(
+                                // 点网址框不复制（吸收点击不关菜单），
+                                // 左右滑动看长地址。
+                                child: GestureDetector(
+                                  behavior: HitTestBehavior.opaque,
+                                  onTap: () {},
+                                  child: SingleChildScrollView(
+                                    key: const ValueKey(
+                                      'comic-chapter-url-scroll',
+                                    ),
+                                    scrollDirection: Axis.horizontal,
+                                    child: Padding(
+                                      padding: const EdgeInsets.only(right: 14),
+                                      child: SizedBox(
+                                        height: 36,
+                                        child: Align(
+                                          alignment: Alignment.centerLeft,
+                                          child: Text(
+                                            hasUrl ? url : '原文网址',
+                                            maxLines: 1,
+                                            softWrap: false,
+                                            style: TextStyle(
+                                              fontSize: 11.5,
+                                              color: scheme.onSurfaceVariant,
+                                              height: 1.15,
+                                            ),
+                                          ),
+                                        ),
+                                      ),
+                                    ),
+                                  ),
+                                ),
+                              ),
+                              Semantics(
+                                button: true,
+                                label: '刷新本章图片',
+                                child: InkWell(
+                                  key: const ValueKey('comic-refresh'),
+                                  onTap: _refreshChapterImages,
+                                  customBorder: const CircleBorder(),
+                                  child: SizedBox(
+                                    width: 38,
+                                    height: 36,
+                                    child: Icon(
+                                      Icons.refresh_rounded,
+                                      size: 18,
+                                      color: scheme.onSurfaceVariant,
+                                    ),
+                                  ),
+                                ),
+                              ),
+                              const SizedBox(width: 4),
+                            ],
                           ),
                         ),
                       ),
                     ),
                   ),
+                  // 右侧留 48+8，胶囊与顶部书名胶囊齐平同宽。
                   const SizedBox(width: 8),
-                  MoliFloatingButton(
-                    key: const ValueKey('comic-refresh'),
-                    icon: Icons.refresh_rounded,
-                    tooltip: '刷新本章图片',
-                    onPressed: _refreshChapterImages,
-                  ),
+                  const SizedBox(width: 48),
                 ],
               );
             },
           );
         }
 
-        // 顶栏控件卡：与书籍阅读器同一套——进度滑条（页数/
-        // 章节，设置里调）+ 自动亮度滑条。
+        // 控件卡：与书籍阅读器同一套同一位置——底栏上面，
+        // 进度滑条（页数/章节，设置里调）+ 自动亮度滑条。
         Widget controlsCard() {
           final chapterMode =
               _menuPrefs.progressBarMode == ReaderProgressBarMode.chapter;
@@ -1993,146 +2295,154 @@ class _ComicReaderScreenState extends State<ComicReaderScreen> {
             );
           }
 
-          return Container(
+          // 与书籍阅读器控件卡同构造（DecoratedBox+Padding，
+          // 边框不占高）：同高 102。
+          return DecoratedBox(
             key: const ValueKey('comic-menu-controls'),
-            padding: const EdgeInsets.fromLTRB(10, 4, 10, 2),
             decoration: BoxDecoration(
               color: semantic.card,
               borderRadius: BorderRadius.circular(22),
               border: Border.all(color: semantic.hairline, width: 0.8),
               boxShadow: MoliShadow.floating(Theme.of(context).brightness),
             ),
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                ValueListenableBuilder<double?>(
-                  valueListenable: _seekDragValue,
-                  builder: (context, seek, _) {
-                    final value =
-                        (seek ??
-                                (maxIndex == 0 ? 0.0 : currentIndex / maxIndex))
-                            .clamp(0.0, 1.0);
-                    final target = (value * maxIndex).round().clamp(
-                      0,
-                      maxIndex,
-                    );
-                    return Row(
-                      children: [
-                        chapterButton(
-                          Icons.chevron_left_rounded,
-                          '上一章',
-                          _adjacentChapter(-1) != null,
-                          () => _goChapter(-1),
-                        ),
-                        Expanded(
-                          child: SizedBox(
-                            height: 44,
-                            child: Slider(
-                              key: const ValueKey('comic-progress-slider'),
-                              value: value,
-                              min: 0,
-                              max: 1,
-                              divisions: maxIndex > 0 ? maxIndex : null,
-                              label: chapterMode
-                                  ? '${chapterIndices.isEmpty ? '' : _metas[chapterIndices[target]].title}，第 ${target + 1}/${chapterIndices.length} 章'
-                                  : '第 ${target + 1}/${_images.length} 页',
-                              onChanged: maxIndex == 0
-                                  ? null
-                                  : (v) => _seekDragValue.value = v,
-                              onChangeEnd: maxIndex == 0
-                                  ? null
-                                  : (v) {
-                                      _seekDragValue.value = null;
-                                      final t = (v * maxIndex).round().clamp(
-                                        0,
-                                        maxIndex,
-                                      );
-                                      if (chapterMode) {
-                                        final metaIndex = chapterIndices[t];
-                                        if (metaIndex != _chapter) {
-                                          unawaited(_loadChapter(metaIndex));
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(10, 4, 10, 2),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  ValueListenableBuilder<double?>(
+                    valueListenable: _seekDragValue,
+                    builder: (context, seek, _) {
+                      final value =
+                          (seek ??
+                                  (maxIndex == 0
+                                      ? 0.0
+                                      : currentIndex / maxIndex))
+                              .clamp(0.0, 1.0);
+                      final target = (value * maxIndex).round().clamp(
+                        0,
+                        maxIndex,
+                      );
+                      return Row(
+                        children: [
+                          chapterButton(
+                            Icons.chevron_left_rounded,
+                            '上一章',
+                            _adjacentChapter(-1) != null,
+                            () => _goChapter(-1),
+                          ),
+                          Expanded(
+                            child: SizedBox(
+                              height: 44,
+                              child: Slider(
+                                key: const ValueKey('comic-progress-slider'),
+                                value: value,
+                                min: 0,
+                                max: 1,
+                                divisions: maxIndex > 0 ? maxIndex : null,
+                                label: chapterMode
+                                    ? '${chapterIndices.isEmpty ? '' : _metas[chapterIndices[target]].title}，第 ${target + 1}/${chapterIndices.length} 章'
+                                    : '第 ${target + 1}/${_images.length} 页',
+                                onChanged: maxIndex == 0
+                                    ? null
+                                    : (v) => _seekDragValue.value = v,
+                                onChangeEnd: maxIndex == 0
+                                    ? null
+                                    : (v) {
+                                        _seekDragValue.value = null;
+                                        final t = (v * maxIndex).round().clamp(
+                                          0,
+                                          maxIndex,
+                                        );
+                                        if (chapterMode) {
+                                          final metaIndex = chapterIndices[t];
+                                          if (metaIndex != _chapter) {
+                                            unawaited(_loadChapter(metaIndex));
+                                          }
+                                        } else {
+                                          _seekToPage(t);
                                         }
-                                      } else {
-                                        _seekToPage(t);
-                                      }
-                                    },
+                                      },
+                              ),
                             ),
                           ),
-                        ),
-                        chapterButton(
-                          Icons.chevron_right_rounded,
-                          '下一章',
-                          _adjacentChapter(1) != null,
-                          () => _goChapter(1),
-                        ),
-                      ],
-                    );
-                  },
-                ),
-                ValueListenableBuilder<double?>(
-                  valueListenable: _brightnessDragValue,
-                  builder: (context, drag, _) {
-                    final manual =
-                        _readerSettings.brightnessMode ==
-                            ReaderBrightnessMode.manual ||
-                        drag != null;
-                    final shown = (drag ?? _readerSettings.brightnessValue)
-                        .clamp(0.0, 1.0);
-                    return Row(
-                      children: [
-                        Tooltip(
-                          message: manual ? '手动亮度，点按切换为跟随系统' : '跟随系统亮度，点按切换为手动',
-                          child: Semantics(
-                            button: true,
-                            selected: manual,
-                            label: manual ? '手动亮度' : '自动亮度',
-                            child: Material(
-                              color: manual
-                                  ? scheme.onSurface.withValues(alpha: 0.08)
-                                  : Colors.transparent,
-                              borderRadius: BorderRadius.circular(16),
-                              clipBehavior: Clip.antiAlias,
-                              child: InkWell(
-                                key: const ValueKey('comic-brightness-mode'),
-                                onTap: _toggleBrightnessMode,
-                                child: SizedBox(
-                                  width: 44,
-                                  height: 48,
-                                  child: Icon(
-                                    manual
-                                        ? Icons.brightness_medium_rounded
-                                        : Icons.brightness_auto_rounded,
-                                    size: 20,
-                                    color: manual
-                                        ? scheme.onSurface
-                                        : scheme.onSurfaceVariant,
+                          chapterButton(
+                            Icons.chevron_right_rounded,
+                            '下一章',
+                            _adjacentChapter(1) != null,
+                            () => _goChapter(1),
+                          ),
+                        ],
+                      );
+                    },
+                  ),
+                  ValueListenableBuilder<double?>(
+                    valueListenable: _brightnessDragValue,
+                    builder: (context, drag, _) {
+                      final manual =
+                          _readerSettings.brightnessMode ==
+                              ReaderBrightnessMode.manual ||
+                          drag != null;
+                      final shown = (drag ?? _readerSettings.brightnessValue)
+                          .clamp(0.0, 1.0);
+                      return Row(
+                        children: [
+                          Tooltip(
+                            message: manual
+                                ? '手动亮度，点按切换为跟随系统'
+                                : '跟随系统亮度，点按切换为手动',
+                            child: Semantics(
+                              button: true,
+                              selected: manual,
+                              label: manual ? '手动亮度' : '自动亮度',
+                              child: Material(
+                                color: manual
+                                    ? scheme.onSurface.withValues(alpha: 0.08)
+                                    : Colors.transparent,
+                                borderRadius: BorderRadius.circular(16),
+                                clipBehavior: Clip.antiAlias,
+                                child: InkWell(
+                                  key: const ValueKey('comic-brightness-mode'),
+                                  onTap: _toggleBrightnessMode,
+                                  child: SizedBox(
+                                    width: 44,
+                                    height: 48,
+                                    child: Icon(
+                                      manual
+                                          ? Icons.brightness_medium_rounded
+                                          : Icons.brightness_auto_rounded,
+                                      size: 20,
+                                      color: manual
+                                          ? scheme.onSurface
+                                          : scheme.onSurfaceVariant,
+                                    ),
                                   ),
                                 ),
                               ),
                             ),
                           ),
-                        ),
-                        Expanded(
-                          child: SizedBox(
-                            height: 44,
-                            child: Slider(
-                              key: const ValueKey('comic-brightness-slider'),
-                              value: shown,
-                              min: 0,
-                              max: 1,
-                              label: manual
-                                  ? '亮度 ${(shown * 100).round()}%'
-                                  : '拖动切换为手动亮度',
-                              onChanged: _onBrightnessDrag,
-                              onChangeEnd: _onBrightnessDragEnd,
+                          Expanded(
+                            child: SizedBox(
+                              height: 44,
+                              child: Slider(
+                                key: const ValueKey('comic-brightness-slider'),
+                                value: shown,
+                                min: 0,
+                                max: 1,
+                                label: manual
+                                    ? '亮度 ${(shown * 100).round()}%'
+                                    : '拖动切换为手动亮度',
+                                onChanged: _onBrightnessDrag,
+                                onChangeEnd: _onBrightnessDragEnd,
+                              ),
                             ),
                           ),
-                        ),
-                      ],
-                    );
-                  },
-                ),
-              ],
+                        ],
+                      );
+                    },
+                  ),
+                ],
+              ),
             ),
           );
         }
@@ -2157,7 +2467,7 @@ class _ComicReaderScreenState extends State<ComicReaderScreen> {
                   child: InkWell(
                     onTap: onTap,
                     child: SizedBox(
-                      height: 52,
+                      height: 48,
                       child: Column(
                         mainAxisAlignment: MainAxisAlignment.center,
                         children: [
@@ -2191,12 +2501,13 @@ class _ComicReaderScreenState extends State<ComicReaderScreen> {
             ignoring: !chrome,
             child: Stack(
               children: [
-                // 顶栏含控件卡，模糊带随之加高盖住整组。
-                band(fromTop: true, height: top + 340),
-                band(fromTop: false, height: bottom + 110),
+                // 顶栏只剩标题+网址行；控件卡在底栏上面，
+                // 底模糊带加高盖住控件卡+底栏整组。
+                band(fromTop: true, height: top + 150),
+                band(fromTop: false, height: bottom + 200),
                 bar(
                   fromTop: true,
-                  offset: top + 10,
+                  offset: top + 8,
                   child: Column(
                     mainAxisSize: MainAxisSize.min,
                     children: [
@@ -2207,11 +2518,11 @@ class _ComicReaderScreenState extends State<ComicReaderScreen> {
                             tooltip: '返回',
                             onPressed: () => Navigator.of(context).maybePop(),
                           ),
-                          const SizedBox(width: 10),
+                          const SizedBox(width: 8),
                           Expanded(
                             child: MoliFloatingCapsule(
                               key: const ValueKey('comic-title-capsule'),
-                              height: 56,
+                              height: 48,
                               alignment: Alignment.center,
                               child: Align(
                                 alignment: Alignment.center,
@@ -2259,63 +2570,74 @@ class _ComicReaderScreenState extends State<ComicReaderScreen> {
                               ),
                             ),
                           ),
-                          const SizedBox(width: 10),
+                          const SizedBox(width: 8),
                           MoliFloatingButton(
                             key: const ValueKey('comic-more-button'),
                             icon: Icons.more_vert_rounded,
                             tooltip: '更多功能',
-                            onPressed: _openSettings,
+                            onPressed: _openMoreMenu,
                           ),
                         ],
                       ),
                       const SizedBox(height: 8),
                       urlRow(),
-                      const SizedBox(height: 8),
-                      controlsCard(),
                     ],
                   ),
                 ),
                 bar(
                   fromTop: false,
-                  offset: bottom + 14,
-                  child: Container(
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 6,
-                      vertical: 4,
-                    ),
-                    decoration: BoxDecoration(
-                      color: semantic.card,
-                      borderRadius: BorderRadius.circular(999),
-                      border: Border.all(color: semantic.hairline, width: 0.8),
-                      boxShadow: MoliShadow.floating(
-                        Theme.of(context).brightness,
+                  offset: bottom + 8,
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      // 与书籍阅读器一致：进度+亮度控件卡在
+                      // 底栏上面（间隔 6），不在顶部。
+                      controlsCard(),
+                      const SizedBox(height: 6),
+                      Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 6,
+                          vertical: 4,
+                        ),
+                        decoration: BoxDecoration(
+                          color: semantic.card,
+                          borderRadius: BorderRadius.circular(999),
+                          border: Border.all(
+                            color: semantic.hairline,
+                            width: 0.8,
+                          ),
+                          boxShadow: MoliShadow.floating(
+                            Theme.of(context).brightness,
+                          ),
+                        ),
+                        child: Row(
+                          children: [
+                            bottomAction(
+                              key: const ValueKey('comic-bottom-contents'),
+                              icon: Icons.format_list_bulleted_rounded,
+                              label: '目录',
+                              onTap: _openContents,
+                            ),
+                            bottomAction(
+                              key: const ValueKey('comic-bottom-mode'),
+                              icon: _mode == 'scroll'
+                                  ? Icons.view_day_outlined
+                                  : Icons.menu_book_outlined,
+                              label: _mode == 'scroll' ? '条漫' : '翻页',
+                              onTap: () => _setMode(
+                                _mode == 'scroll' ? 'page' : 'scroll',
+                              ),
+                            ),
+                            bottomAction(
+                              key: const ValueKey('comic-menu-button'),
+                              icon: Icons.settings_outlined,
+                              label: '设置',
+                              onTap: _openSettings,
+                            ),
+                          ],
+                        ),
                       ),
-                    ),
-                    child: Row(
-                      children: [
-                        bottomAction(
-                          key: const ValueKey('comic-bottom-contents'),
-                          icon: Icons.format_list_bulleted_rounded,
-                          label: '目录',
-                          onTap: _openContents,
-                        ),
-                        bottomAction(
-                          key: const ValueKey('comic-bottom-mode'),
-                          icon: _mode == 'scroll'
-                              ? Icons.view_day_outlined
-                              : Icons.menu_book_outlined,
-                          label: _mode == 'scroll' ? '条漫' : '翻页',
-                          onTap: () =>
-                              _setMode(_mode == 'scroll' ? 'page' : 'scroll'),
-                        ),
-                        bottomAction(
-                          key: const ValueKey('comic-menu-button'),
-                          icon: Icons.settings_outlined,
-                          label: '设置',
-                          onTap: _openSettings,
-                        ),
-                      ],
-                    ),
+                    ],
                   ),
                 ),
               ],

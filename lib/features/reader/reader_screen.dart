@@ -8883,8 +8883,31 @@ class _ReaderScreenState extends State<ReaderScreen>
         }
       }
     }
-    if (url == null || !url.startsWith('http')) return null;
-    return url;
+    if (url != null && url.startsWith('http')) return url;
+    // API 型扩展章节只是 id：显来源地址（homepage/baseUrl +
+    // 章节标识），胶囊不空白，与漫画容器一致。
+    try {
+      final raw = await widget.repository.getSetting(
+        'ext_book:${widget.book.id}',
+      );
+      if (raw != null) {
+        final meta = (jsonDecode(raw) as Map).cast<String, dynamic>();
+        for (final key in ['homepage', 'baseUrl', 'url']) {
+          final base = meta[key]?.toString();
+          if (base != null && base.startsWith('http')) {
+            final chapterId = (locator != null && locator.isNotEmpty)
+                ? locator
+                : '${chapterIndex + 1}';
+            return '${base.replaceAll(RegExp(r'/+$'), '')} · 章节 $chapterId';
+          }
+        }
+        final extensionId = meta['extensionId']?.toString();
+        if (extensionId != null && extensionId.isNotEmpty) {
+          return '来源：$extensionId · 章节 ${locator ?? chapterIndex + 1}';
+        }
+      }
+    } catch (_) {}
+    return null;
   }
 
   /// 按章节缓存的解析 Future（见 [_chapterUrlFuture]）。
@@ -8900,7 +8923,7 @@ class _ReaderScreenState extends State<ReaderScreen>
     return _chapterUrlFuture!;
   }
 
-  /// 复制章节网址：胶囊点击直接传已解析的 [knownUrl]；更多菜单
+  /// 复制章节网址：复制按钮点击直接传已解析的 [knownUrl]；更多菜单
   /// 入口无参，强制重解析当前章。无网址/失败都 toast，不静默。
   Future<void> _copyChapterUrl([String? knownUrl]) async {
     try {
@@ -8919,8 +8942,9 @@ class _ReaderScreenState extends State<ReaderScreen>
     }
   }
 
-  /// 主菜单顶部栏正下方的章节原网址胶囊：截断显示当前章原
-  /// 网址 + 复制图标，点击复制。仅扩展书进树（调用处已判
+  /// 主菜单顶部栏正下方的章节原网址胶囊：显示当前章原
+  /// 网址 + 复制图标，只有复制按钮点击复制，网址可左右
+  /// 滑动、点网址框不复制。仅扩展书进树（调用处已判
   /// format），解析不到 http 网址（或解析失败）时占位为零；
   /// 显示/可点与否由外层 chrome 的透明度/IgnorePointer 统一
   /// 控制，即菜单展开才露面。固定 overlay 与 wholePageTurn
@@ -8940,21 +8964,19 @@ class _ReaderScreenState extends State<ReaderScreen>
         return Padding(
           padding: const EdgeInsets.fromLTRB(14, 8, 14, 0),
           child: Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              MoliFloatingButton(
-                key: const ValueKey('reader-copy-url'),
-                icon: Icons.content_copy_rounded,
-                tooltip: '复制原文网址',
-                onPressed: () => unawaited(_copyChapterUrl(url)),
-                background: palette.surface,
-                foreground: palette.text,
-                borderColor: border,
-              ),
+              // 复制图标+原文地址同一胶囊，只有复制按钮
+              // 点击复制，网址可左右滑动、点框不复制；
+              // 刷新在胶囊右侧（与漫画容器同一行设计）。左侧留
+              // 48+8 与顶部返回钮对齐，胶囊左右与顶部书名
+              // 胶囊齐平，高 36 与刷新钮同高。
+              const SizedBox(width: 48),
               const SizedBox(width: 8),
               Expanded(
-                child: Semantics(
-                  button: true,
-                  label: '复制章节网址',
+                // 高 36，与刷新钮同高。
+                child: Padding(
+                  padding: EdgeInsets.zero,
                   child: Material(
                     key: const ValueKey('reader-chapter-url'),
                     color: palette.surface,
@@ -8964,54 +8986,98 @@ class _ReaderScreenState extends State<ReaderScreen>
                     elevation: light ? 2 : 0,
                     shadowColor: Colors.black.withValues(alpha: 0.24),
                     clipBehavior: Clip.antiAlias,
-                    child: InkWell(
-                      onTap: () => unawaited(_copyChapterUrl(url)),
-                      splashColor: palette.text.withValues(alpha: 0.08),
-                      highlightColor: palette.text.withValues(alpha: 0.05),
-                      child: SizedBox(
-                        height: 48,
-                        child: Padding(
-                          padding: const EdgeInsets.symmetric(horizontal: 14),
-                          child: Row(
-                            mainAxisAlignment: MainAxisAlignment.center,
-                            children: [
-                              Icon(
-                                Icons.link_rounded,
-                                size: 15,
-                                color: palette.secondary,
+                    child: SizedBox(
+                      height: 36,
+                      child: Row(
+                        children: [
+                          const SizedBox(width: 4),
+                          Semantics(
+                            button: true,
+                            label: '复制原文地址',
+                            child: InkWell(
+                              key: const ValueKey('reader-copy-url'),
+                              onTap: () => unawaited(_copyChapterUrl(url)),
+                              splashColor: palette.text.withValues(alpha: 0.08),
+                              highlightColor: palette.text.withValues(
+                                alpha: 0.05,
                               ),
-                              const SizedBox(width: 6),
-                              Flexible(
-                                child: Text(
-                                  hasUrl ? url : '原文网址',
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                  textAlign: TextAlign.center,
-                                  style: MoliType.sans(
-                                    fontSize: 11.5,
-                                    color: palette.secondary,
-                                    height: 1.15,
+                              customBorder: const CircleBorder(),
+                              child: SizedBox(
+                                width: 38,
+                                height: 36,
+                                child: Icon(
+                                  Icons.content_copy_rounded,
+                                  size: 16,
+                                  color: palette.secondary,
+                                ),
+                              ),
+                            ),
+                          ),
+                          Expanded(
+                            // 点网址框不复制（吸收点击不关菜单），
+                            // 左右滑动看长地址。
+                            child: GestureDetector(
+                              behavior: HitTestBehavior.opaque,
+                              onTap: () {},
+                              child: SingleChildScrollView(
+                                key: const ValueKey(
+                                  'reader-chapter-url-scroll',
+                                ),
+                                scrollDirection: Axis.horizontal,
+                                child: Padding(
+                                  padding: const EdgeInsets.only(right: 14),
+                                  child: SizedBox(
+                                    height: 36,
+                                    child: Align(
+                                      alignment: Alignment.centerLeft,
+                                      child: Text(
+                                        hasUrl ? url : '原文网址',
+                                        maxLines: 1,
+                                        softWrap: false,
+                                        style: MoliType.sans(
+                                          fontSize: 11.5,
+                                          color: palette.secondary,
+                                          height: 1.15,
+                                        ),
+                                      ),
+                                    ),
                                   ),
                                 ),
                               ),
-                            ],
+                            ),
                           ),
-                        ),
+                          Semantics(
+                            button: true,
+                            label: '刷新页面',
+                            child: InkWell(
+                              key: const ValueKey('reader-refresh'),
+                              onTap: _refreshCurrentPage,
+                              splashColor: palette.text.withValues(alpha: 0.08),
+                              highlightColor: palette.text.withValues(
+                                alpha: 0.05,
+                              ),
+                              customBorder: const CircleBorder(),
+                              child: SizedBox(
+                                width: 38,
+                                height: 36,
+                                child: Icon(
+                                  Icons.refresh_rounded,
+                                  size: 18,
+                                  color: palette.secondary,
+                                ),
+                              ),
+                            ),
+                          ),
+                          const SizedBox(width: 4),
+                        ],
                       ),
                     ),
                   ),
                 ),
               ),
+              // 右侧留 48+8，胶囊与顶部书名胶囊齐平同宽。
               const SizedBox(width: 8),
-              MoliFloatingButton(
-                key: const ValueKey('reader-refresh'),
-                icon: Icons.refresh_rounded,
-                tooltip: '刷新页面',
-                onPressed: _refreshCurrentPage,
-                background: palette.surface,
-                foreground: palette.text,
-                borderColor: border,
-              ),
+              const SizedBox(width: 48),
             ],
           ),
         );

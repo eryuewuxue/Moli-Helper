@@ -149,7 +149,7 @@ void main() {
     expect(cpCenter.dy, greaterThan(titleCenter.dy));
     expect(find.byKey(const ValueKey('comic-title-scroll')), findsOneWidget);
 
-    // 顶栏控件卡：进度+亮度滑条、自动亮度钮、上下章。
+    // 底栏上面控件卡：进度+亮度滑条、自动亮度钮、上下章。
     expect(find.byKey(const ValueKey('comic-progress-slider')), findsOneWidget);
     expect(
       find.byKey(const ValueKey('comic-brightness-slider')),
@@ -294,6 +294,38 @@ void main() {
     expect(copyC.dx, lessThan(urlC.dx));
     expect(urlC.dx, lessThan(refreshC.dx));
     expect(find.text('原文网址'), findsOneWidget);
+    expect(
+      find.byKey(const ValueKey('reader-chapter-url-scroll')),
+      findsOneWidget,
+    );
+    // 胶囊同高同边距量高（与漫画 batch51 对照）：网址胶囊
+    // 48、控件卡 102、底栏 56；复制图标在胶囊内左侧。
+    final urlCapsule = tester.getRect(
+      find.byKey(const ValueKey('reader-chapter-url')),
+    );
+    final controls = tester.getRect(
+      find.byKey(const ValueKey('reader-menu-progress')),
+    );
+    final bottomBar = tester.getRect(
+      find.byKey(const ValueKey('reader-bottom-bar')),
+    );
+    expect(urlCapsule.height, 36);
+    expect(urlCapsule.width, 272); // 与顶部书名胶囊齐平
+    expect(urlCapsule.left, closeTo(70, 1));
+    expect(controls.height, 102);
+    expect(controls.left, closeTo(16, 1));
+    expect(bottomBar.height, greaterThan(56));
+    final refreshBtn = tester.getRect(
+      find.byKey(const ValueKey('reader-refresh')),
+    );
+    expect(refreshBtn.height, 36);
+    expect(refreshBtn.top, closeTo(urlCapsule.top, 1));
+    expect(refreshBtn.right, lessThan(urlCapsule.right));
+    final copyIcon = tester.getRect(
+      find.byKey(const ValueKey('reader-copy-url')),
+    );
+    expect(copyIcon.left, greaterThan(urlCapsule.left));
+    expect(copyIcon.right, lessThan(urlCapsule.right));
     await _shot(tester, 'batch49-reader-menu.png');
     await _teardown(tester);
   });

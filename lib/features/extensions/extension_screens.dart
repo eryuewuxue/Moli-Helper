@@ -357,9 +357,7 @@ class _ExtensionDiscoverPageState extends State<ExtensionDiscoverPage> {
           }
           setState(() {
             _extensions = items;
-            _selected.removeWhere(
-              (id) => !items.any((e) => e.config.id == id),
-            );
+            _selected.removeWhere((id) => !items.any((e) => e.config.id == id));
             _loading = false;
             _error = null;
           });
@@ -3616,7 +3614,10 @@ class _ExtensionDetailPageState extends State<ExtensionDetailPage> {
     }
   }
 
-  Future<void> _openReader({int chapterIndex = 0}) async {
+  /// 开始/继续阅读：不指定章节时不传 initialChapter，容器
+  /// 按已存进度恢复（预览/入架同一记录）；旧逻辑默认第 0
+  /// 章，退出重进从头且落章保存把进度覆盖回 0。
+  Future<void> _openReader({int? chapterIndex}) async {
     if (_chapters.isEmpty) {
       // 目录还没到：立即进占位页，目录+记录就绪后原位进容器，
       // 失败占位页原位重试，不卡在详情页等。
@@ -3649,7 +3650,18 @@ class _ExtensionDetailPageState extends State<ExtensionDetailPage> {
     final repository = context.read<LibraryController>().repository;
     final book = await repository.getBook(bookId);
     if (book == null || !mounted) return;
-    await _openReaderAt(book, chapterIndex);
+    if (chapterIndex == null) {
+      final progress = await repository.getProgress(bookId);
+      if (!mounted) return;
+      await _openReaderAt(
+        book,
+        progress?.chapterIndex ?? 0,
+        block: progress?.blockIndex,
+        offset: progress?.charOffset,
+      );
+    } else {
+      await _openReaderAt(book, chapterIndex);
+    }
   }
 
   Future<void> _tapButton(ExtensionButton button) async {

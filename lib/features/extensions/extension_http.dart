@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:flutter/services.dart';
 
@@ -20,7 +21,7 @@ import 'system_proxy.dart';
 /// 入参 {method, url, headers: Map, bodyBase64?,
 /// timeoutMs, followRedirects, proxyHost?, proxyPort?, proxyType?}
 /// 返回 {status, statusText, headers: Map（name→取值列表）,
-/// bodyBase64, url, redirected, engine}
+/// bodyBytes（字节数组）, url, redirected, engine}
 /// Cookie 由 Dart jar 管理：请求 Cookie 头透传，响应 set-cookie
 /// 从 headers 里收回 jar，原生侧不做 cookie 存储。
 class ExtensionHttpRequest {
@@ -117,12 +118,18 @@ class ExtensionHttpResponse {
         }
       });
     }
+    // 原生直传字节（Uint8List）优先；bodyBase64 为旧通道兼容。
+    final rawBytes = raw['bodyBytes'];
     final bodyBase64 = raw['bodyBase64'];
     return ExtensionHttpResponse(
       status: status,
       statusText: '${raw['statusText'] ?? ''}',
       headers: headers,
-      bodyBytes: bodyBase64 is String && bodyBase64.isNotEmpty
+      bodyBytes: rawBytes is Uint8List
+          ? rawBytes
+          : rawBytes is List
+          ? Uint8List.fromList(rawBytes.cast<int>())
+          : bodyBase64 is String && bodyBase64.isNotEmpty
           ? base64Decode(bodyBase64)
           : const [],
       url: Uri.parse('${raw['url'] ?? ''}'),
