@@ -12,6 +12,7 @@ import '../browser/browser_screen.dart';
 import 'backup_actions.dart';
 import 'import_dir.dart';
 import 'highlights_screen.dart';
+import 'root_nav.dart';
 import '../../widgets/moli_page_route.dart';
 
 /// Settings as a root page beside the shelf (1.0.6): the bottom bar
@@ -73,6 +74,10 @@ class _SettingsScreenState extends State<SettingsScreen> {
   ImportDirInfo? _importDir;
   bool _pickingImportDir = false;
 
+  /// True while a 导航栏 row is being dragged: the page scroll
+  /// locks so the drag reorders instead of scrolling the page.
+  bool _navDragging = false;
+
   /// Scroll/blur suspension, same pattern as the shelf and
   /// stats roots: the bands drop their backdrop passes while
   /// content moves and fade back [_blurReturnDelay] after it
@@ -123,6 +128,17 @@ class _SettingsScreenState extends State<SettingsScreen> {
     // 导入目录与外观并行读；通道缺失时 getImportDir 返回 null，
     // 副标题按「未设置」展示，不阻断设置页。
     final importDirFuture = getImportDir();
+    final navGeneration = RootNav.generation;
+    unawaited(() async {
+      try {
+        final stored = await widget.repository.getSetting(RootNav.settingKey);
+        if (mounted) {
+          RootNav.applyLoaded(RootNavConfig.decode(stored), navGeneration);
+        }
+      } catch (_) {
+        // Default bar stays; the group below still edits live.
+      }
+    }());
     try {
       final repo = widget.repository;
       final stored = await repo.getSetting(MoliAppearance.settingKey);
@@ -179,6 +195,25 @@ class _SettingsScreenState extends State<SettingsScreen> {
     });
   }
 
+  /// Serialises 导航栏 writes like appearance writes: rapid
+  /// reorder/toggle taps enqueue in order, superseded writes skip.
+  Future<void> _navWrites = Future<void>.value();
+
+  void _setNav(RootNavConfig next) {
+    RootNav.setConfig(next);
+    final generation = RootNav.generation;
+    _navWrites = _navWrites.then((_) async {
+      if (generation != RootNav.generation) return;
+      try {
+        await widget.repository.setSetting(RootNav.settingKey, next.encode());
+      } catch (_) {
+        if (mounted && generation == RootNav.generation) {
+          showMoliSnackBar(context, '导航栏保存失败，请重试。');
+        }
+      }
+    });
+  }
+
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
@@ -195,6 +230,9 @@ class _SettingsScreenState extends State<SettingsScreen> {
           NotificationListener<ScrollNotification>(
             onNotification: _onScroll,
             child: SingleChildScrollView(
+              physics: _navDragging
+                  ? const NeverScrollableScrollPhysics()
+                  : null,
               // Top padding and band heights match the 「我的」
               // shelf root (insets.top+74 content under a
               // insets.top+150 band, insets.bottom+110 below);
@@ -246,6 +284,21 @@ class _SettingsScreenState extends State<SettingsScreen> {
                                 onTap: () => _setAppearance(option),
                               ),
                           ],
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: MoliSpace.xl),
+                  _Group(
+                    title: '导航栏',
+                    children: [
+                      ValueListenableBuilder<RootNavConfig>(
+                        valueListenable: RootNav.config,
+                        builder: (context, nav, _) => _NavEditor(
+                          nav: nav,
+                          onChanged: _setNav,
+                          onDragLock: (locked) =>
+                              setState(() => _navDragging = locked),
                         ),
                       ),
                     ],
@@ -571,6 +624,183 @@ class _ChoiceRow extends StatelessWidget {
               ),
             ),
           ],
+        ],
+      ),
+    );
+  }
+}
+
+/// 设置 · 导航栏 editor: drag the handle to reorder the bottom
+/// bar, switch a tab off to hide it. 「我的」/「设置」 keep a locked
+/// switch — hiding either would strand the user. Hidden rows dim
+/// but keep their slot, so switching back on restores the place.
+///
+/// The drag is hand-rolled (raw pointer tracking on the handle +
+/// page-scroll lock) rather than ReorderableListView: nested
+/// inside the settings page scroll, the framework reorderable
+/// loses the gesture arena to the outer scrollable and the page
+/// scrolls instead of the row moving.
+class _NavEditor extends StatefulWidget {
+  const _NavEditor({
+    required this.nav,
+    required this.onChanged,
+    required this.onDragLock,
+  });
+
+  final RootNavConfig nav;
+  final ValueChanged<RootNavConfig> onChanged;
+  final ValueChanged<bool> onDragLock;
+
+  @override
+  State<_NavEditor> createState() => _NavEditorState();
+}
+
+class _NavEditorState extends State<_NavEditor> {
+  static const double _rowHeight = 64;
+
+  RootTab? _dragging;
+  int _dragStartIndex = 0;
+  double _dragStartY = 0;
+
+  void _onDragStart(RootTab tab, int index, double y) {
+    _dragging = tab;
+    _dragStartIndex = index;
+    _dragStartY = y;
+    widget.onDragLock(true);
+    setState(() {});
+  }
+
+  void _onDragMove(double y) {
+    final tab = _dragging;
+    if (tab == null) return;
+    final order = widget.nav.order;
+    final current = order.indexOf(tab);
+    final target = (_dragStartIndex + ((y - _dragStartY) / _rowHeight).round())
+        .clamp(0, order.length - 1);
+    if (target != current) {
+      widget.onChanged(widget.nav.reorder(current, target));
+    }
+  }
+
+  void _onDragEnd() {
+    if (_dragging == null) return;
+    _dragging = null;
+    widget.onDragLock(false);
+    setState(() {});
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    final semantic = MoliSemanticColors.of(context);
+    final nav = widget.nav;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Padding(
+          padding: const EdgeInsets.fromLTRB(
+            MoliSpace.lg,
+            MoliSpace.md,
+            MoliSpace.lg,
+            MoliSpace.xs,
+          ),
+          child: Text(
+            '拖动手柄排序，关闭后底栏不显示；「我的」「设置」不可关闭。',
+            style: MoliType.sans(
+              fontSize: 12.5,
+              height: 1.5,
+              color: scheme.onSurfaceVariant,
+            ),
+          ),
+        ),
+        const SizedBox(height: MoliSpace.sm),
+        for (var index = 0; index < nav.order.length; index++) ...[
+          if (index > 0)
+            Divider(
+              height: 1,
+              indent: MoliSpace.lg,
+              endIndent: MoliSpace.lg,
+              color: semantic.hairline,
+            ),
+          _row(context, nav.order[index], index),
+        ],
+        const SizedBox(height: MoliSpace.sm),
+      ],
+    );
+  }
+
+  Widget _row(BuildContext context, RootTab tab, int index) {
+    final scheme = Theme.of(context).colorScheme;
+    final semantic = MoliSemanticColors.of(context);
+    final visible = widget.nav.isVisible(tab);
+    final dragging = _dragging == tab;
+    return AnimatedContainer(
+      key: ValueKey('settings-nav-${tab.id}'),
+      duration: MoliMotion.fast,
+      curve: MoliMotion.curve,
+      height: _rowHeight,
+      color: dragging ? semantic.accentSoft : Colors.transparent,
+      padding: const EdgeInsets.symmetric(horizontal: MoliSpace.lg),
+      child: Row(
+        children: [
+          Icon(
+            tab.icon,
+            size: 22,
+            color: visible ? scheme.onSurfaceVariant : semantic.secondary,
+          ),
+          const SizedBox(width: MoliSpace.md),
+          Expanded(
+            child: Text(
+              tab.label,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: MoliType.sans(
+                fontSize: 15,
+                fontWeight: FontWeight.w500,
+                color: visible ? scheme.onSurface : semantic.secondary,
+              ),
+            ),
+          ),
+          if (!tab.canHide)
+            Padding(
+              padding: const EdgeInsets.only(right: MoliSpace.sm),
+              child: Icon(
+                Icons.lock_outline_rounded,
+                size: 16,
+                color: semantic.secondary,
+              ),
+            ),
+          Semantics(
+            label: '显示${tab.label}',
+            child: Switch(
+              key: ValueKey('settings-nav-switch-${tab.id}'),
+              value: visible,
+              onChanged: tab.canHide
+                  ? (value) =>
+                        widget.onChanged(widget.nav.setHidden(tab, !value))
+                  : null,
+            ),
+          ),
+          Listener(
+            behavior: HitTestBehavior.opaque,
+            onPointerDown: (event) =>
+                _onDragStart(tab, index, event.position.dy),
+            onPointerMove: (event) => _onDragMove(event.position.dy),
+            onPointerUp: (_) => _onDragEnd(),
+            onPointerCancel: (_) => _onDragEnd(),
+            child: Padding(
+              padding: const EdgeInsets.only(
+                left: MoliSpace.sm,
+                top: MoliSpace.md,
+                bottom: MoliSpace.md,
+              ),
+              child: Icon(
+                Icons.drag_handle_rounded,
+                size: 24,
+                color: dragging ? semantic.accent : semantic.secondary,
+              ),
+            ),
+          ),
         ],
       ),
     );

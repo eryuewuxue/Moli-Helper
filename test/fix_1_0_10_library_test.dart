@@ -263,7 +263,7 @@ void main() {
       await pumpApp(tester);
       expect(find.text('继续阅读  ·  CONTINUE'), findsOneWidget);
 
-      await tester.tap(find.text('设置'));
+      await tester.tap(find.byKey(const ValueKey('moli-bottom-bar-item-设置')));
       await tester.pump();
       // Past the outgoing quarter (112ms), well inside the
       // incoming 450ms: shelf opacity must already be 0 while
@@ -427,9 +427,10 @@ void main() {
 
     testWidgets('三档外观在，阅读板块与介绍段已移除，统计已独立成页', (tester) async {
       await pumpSettings(tester);
-      for (final text in ['设置', '外观', '跟随系统', '白天', '黑夜', '数据']) {
+      for (final text in ['外观', '导航栏', '跟随系统', '白天', '黑夜', '数据']) {
         expect(find.text(text), findsOneWidget, reason: text);
       }
+      expect(find.text('设置'), findsNWidgets(2)); // 标题 + 导航栏行
       // 阅读 group moved into the reader (B group); its switches
       // must not linger here.
       // 1.0.16: 阅读统计 is its own root page now, not a settings card.

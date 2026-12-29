@@ -24,6 +24,7 @@ import '../reader/tts_mini_player.dart';
 import 'book_detail_screen.dart';
 import 'book_file_picker.dart';
 import 'library_controller.dart';
+import 'root_nav.dart';
 import 'settings_screen.dart';
 import 'shelf_search_screen.dart';
 import 'shelf_tools.dart';
@@ -128,24 +129,64 @@ class _LibraryScreenState extends State<LibraryScreen> {
     return false; // observe only; never consume the notification
   }
 
-  /// Root tab: 0 = 我的， 1 = 统计， 2 = 设置 (1.0.16; statistics
-  /// was a settings card before). All pages stay mounted under
-  /// one always-visible bottom bar (1.0.6) — stats and settings
+  /// Current root page. All pages stay mounted under one
+  /// always-visible bottom bar (1.0.6) — extensions/stats/settings
   /// are sibling root pages, not pushed routes, so shelf
   /// scroll/search state survives a round trip. 1.0.9 cross-fades
-  /// between them (see _buildRootPages).
-  int _tab = 0;
+  /// between them (see _buildRootPages). Bar order/visibility is
+  /// the user's 设置 · 导航栏 choice ([RootNav]); this only tracks
+  /// which page is showing.
+  RootTab _tab = RootTab.mine;
 
   /// Tab whose fade has settled; the other page goes Offstage
   /// only then, so at rest the inactive page is truly offstage
   /// (no paint, no semantics, no finders) — IndexedStack's
   /// resting semantics, with both pages kept mounted so shelf
   /// scroll/search and settings state survive the switch.
-  int _settledTab = 0;
+  RootTab _settledTab = RootTab.mine;
 
-  void _switchTab(int tab) {
+  void _switchTab(RootTab tab) {
     if (tab == _tab) return;
     setState(() => _tab = tab);
+  }
+
+  void _onTabTap(RootTab tab) {
+    if (_tab != tab) {
+      _switchTab(tab);
+      return;
+    }
+    final scroller = switch (tab) {
+      RootTab.mine => _scrollController,
+      RootTab.stats => _statsScrollController,
+      _ => null,
+    };
+    if (scroller != null && scroller.hasClients) {
+      scroller.animateTo(
+        0,
+        duration: MoliMotion.normal,
+        curve: MoliMotion.curve,
+      );
+    }
+  }
+
+  /// 设置 · 导航栏 edits land here live: if the showing page was
+  /// just hidden, fall back to the first visible tab instead of
+  /// stranding the user on a page the bar no longer offers.
+  void _onRootNavChanged() {
+    if (!mounted) return;
+    final fallback = RootNav.config.value.fallbackFor(_tab);
+    if (fallback != _tab) _switchTab(fallback);
+  }
+
+  Future<void> _loadRootNav(LibraryController controller) async {
+    final generation = RootNav.generation;
+    try {
+      final stored = await controller.repository.getSetting(RootNav.settingKey);
+      if (!mounted) return;
+      RootNav.applyLoaded(RootNavConfig.decode(stored), generation);
+    } catch (_) {
+      // A broken settings read keeps the default bar; 设置 re-reads.
+    }
   }
 
   @override
@@ -154,6 +195,8 @@ class _LibraryScreenState extends State<LibraryScreen> {
     WidgetsBinding.instance.addPostFrameCallback((_) async {
       if (!mounted) return;
       final controller = context.read<LibraryController>();
+      RootNav.config.addListener(_onRootNavChanged);
+      unawaited(_loadRootNav(controller));
       await controller.init();
       // Disposed during init: never register the static native
       // listeners (they have no cancel API and would pin this
@@ -180,6 +223,7 @@ class _LibraryScreenState extends State<LibraryScreen> {
 
   @override
   void dispose() {
+    RootNav.config.removeListener(_onRootNavChanged);
     _routeAnimation?.removeListener(_onRouteAnimation);
     _routeSecondaryAnimation?.removeListener(_onRouteAnimation);
     _routeTransitioning.dispose();
@@ -400,65 +444,29 @@ class _LibraryScreenState extends State<LibraryScreen> {
             right: 0,
             bottom: 0,
             child: RepaintBoundary(
-              child: MoliBottomBar(
-                // Three root pages （我的/统计/设置）: keep the
-                // capsule compact and centred rather than full
-                // width. Global highlights/bookmarks live in 设置.
-                maxWidth: MoliSpace.rootBarMaxWidth,
-                items: [
-                  MoliBottomBarItem(
-                    icon: _tab == 0
-                        ? Icons.account_circle_rounded
-                        : Icons.account_circle_outlined,
-                    label: '我的',
-                    selected: _tab == 0,
-                    onTap: () {
-                      if (_tab != 0) {
-                        _switchTab(0);
-                      } else if (_scrollController.hasClients) {
-                        _scrollController.animateTo(
-                          0,
-                          duration: MoliMotion.normal,
-                          curve: MoliMotion.curve,
-                        );
-                      }
-                    },
+              // Bar order/visibility follows 设置 · 导航栏 live;
+              // the capsule stays compact and centred (fewer tabs
+              // just share the same width). Re-tapping 我的/统计
+              // scrolls that root page back to the top.
+              child: ValueListenableBuilder<RootNavConfig>(
+                valueListenable: RootNav.config,
+                builder: (context, nav, _) => MoliBottomBar(
+                  // ~85dp per tab: hiding tabs shrinks the capsule
+                  // instead of stretching the survivors.
+                  maxWidth: (85.0 * nav.visibleTabs.length).clamp(
+                    170.0,
+                    MoliSpace.rootBarMaxWidth,
                   ),
-                  MoliBottomBarItem(
-                    icon: _tab == 1
-                        ? Icons.extension_rounded
-                        : Icons.extension_outlined,
-                    label: '扩展',
-                    selected: _tab == 1,
-                    onTap: () => _switchTab(1),
-                  ),
-                  MoliBottomBarItem(
-                    icon: _tab == 2
-                        ? Icons.insights_rounded
-                        : Icons.insights_outlined,
-                    label: '统计',
-                    selected: _tab == 2,
-                    onTap: () {
-                      if (_tab != 2) {
-                        _switchTab(2);
-                      } else if (_statsScrollController.hasClients) {
-                        _statsScrollController.animateTo(
-                          0,
-                          duration: MoliMotion.normal,
-                          curve: MoliMotion.curve,
-                        );
-                      }
-                    },
-                  ),
-                  MoliBottomBarItem(
-                    icon: _tab == 3
-                        ? Icons.settings_rounded
-                        : Icons.settings_outlined,
-                    label: '设置',
-                    selected: _tab == 3,
-                    onTap: () => _switchTab(3),
-                  ),
-                ],
+                  items: [
+                    for (final tab in nav.visibleTabs)
+                      MoliBottomBarItem(
+                        icon: _tab == tab ? tab.selectedIcon : tab.icon,
+                        label: tab.label,
+                        selected: _tab == tab,
+                        onTap: () => _onTabTap(tab),
+                      ),
+                  ],
+                ),
               ),
             ),
           ),
@@ -497,26 +505,26 @@ class _LibraryScreenState extends State<LibraryScreen> {
       child: Stack(
         children: [
           _rootPage(
-            0,
+            RootTab.mine,
             KeyedSubtree(
               key: const ValueKey('root-shelf'),
               child: _buildShelf(context, controller),
             ),
           ),
           _rootPage(
-            1,
+            RootTab.extensions,
             KeyedSubtree(
               key: const ValueKey('root-discover'),
               // 扩展页搜索/+ 与「我的」页同一个搜索页面、同一个导入抽屉。
               child: ExtensionDiscoverPage(
-                active: _tab == 1,
+                active: _tab == RootTab.extensions,
                 onSearch: () async => _openShelfSearch(context),
                 onPlus: _openImportSheet,
               ),
             ),
           ),
           _rootPage(
-            2,
+            RootTab.stats,
             // Route-transition gate (1.0.16): a pushed page/sheet
             // covering the stats root suspends its bands for the
             // transition window, same as the shelf bands.
@@ -524,14 +532,16 @@ class _LibraryScreenState extends State<LibraryScreen> {
               listenable: _routeTransitioning,
               builder: (context, _) => StatsScreen(
                 key: const ValueKey('root-stats'),
-                active: _tab == 2,
+                active: _tab == RootTab.stats,
                 // Blur only at rest on the settled stats root,
                 // exactly as the shelf bands gate on tab 0.
                 blurEnabled:
-                    _tab == 2 && _settledTab == 2 && !_routeTransitioning.value,
+                    _tab == RootTab.stats &&
+                    _settledTab == RootTab.stats &&
+                    !_routeTransitioning.value,
                 repository: controller.repository,
                 scrollController: _statsScrollController,
-                onGoShelf: () => _switchTab(0),
+                onGoShelf: () => _switchTab(RootTab.mine),
                 // 时长列表点书：与书架点书同一路径进阅读器。
                 onOpenBook: (bookId) {
                   final item = controller.allItems
@@ -543,15 +553,17 @@ class _LibraryScreenState extends State<LibraryScreen> {
             ),
           ),
           _rootPage(
-            3,
+            RootTab.settings,
             // Same route-transition blur gate as the stats root.
             ListenableBuilder(
               listenable: _routeTransitioning,
               builder: (context, _) => SettingsScreen(
                 key: const ValueKey('root-settings'),
-                active: _tab == 3,
+                active: _tab == RootTab.settings,
                 blurEnabled:
-                    _tab == 3 && _settledTab == 3 && !_routeTransitioning.value,
+                    _tab == RootTab.settings &&
+                    _settledTab == RootTab.settings &&
+                    !_routeTransitioning.value,
                 repository: controller.repository,
                 onDataChanged: () => controller.reload(),
               ),
@@ -562,7 +574,7 @@ class _LibraryScreenState extends State<LibraryScreen> {
     );
   }
 
-  Widget _rootPage(int index, Widget child) {
+  Widget _rootPage(RootTab index, Widget child) {
     final active = _tab == index;
     return Positioned.fill(
       child: Offstage(
@@ -808,8 +820,8 @@ class _LibraryScreenState extends State<LibraryScreen> {
                       blurEnabled:
                           !_shelfScrolling.value &&
                           !_routeTransitioning.value &&
-                          _tab == 0 &&
-                          _settledTab == 0,
+                          _tab == RootTab.mine &&
+                          _settledTab == RootTab.mine,
                     ),
                   ),
                 ),
@@ -827,8 +839,8 @@ class _LibraryScreenState extends State<LibraryScreen> {
                       blurEnabled:
                           !_shelfScrolling.value &&
                           !_routeTransitioning.value &&
-                          _tab == 0 &&
-                          _settledTab == 0,
+                          _tab == RootTab.mine &&
+                          _settledTab == RootTab.mine,
                     ),
                   ),
                 ),

@@ -335,9 +335,10 @@ void main() {
       await repo.setSetting('stats_finished_books', '3');
       await pumpSettings(tester);
 
+      // 「设置」标题与导航栏行的「设置」同名，单独断言在下方。
       for (final text in [
-        '设置',
         '外观',
+        '导航栏',
         '数据',
         '关于茉莉阅读',
         '数据备份与恢复',
@@ -351,6 +352,7 @@ void main() {
       for (final gone in ['阅读统计', '1小时1分钟', '2小时2分钟', '3 本']) {
         expect(find.text(gone), findsNothing, reason: gone);
       }
+      expect(find.text('设置'), findsNWidgets(2));
       expect(find.textContaining('系统云备份已关闭'), findsOneWidget);
       // 1.0.10: 阅读辅助开关已移出设置页（进阅读器「阅读设置」面板）。
       expect(find.text('阅读时屏幕常亮'), findsNothing);
@@ -385,7 +387,7 @@ void main() {
 
     testWidgets('窄屏 320dp 大字体 2x 不溢出', (tester) async {
       await pumpSettings(tester, size: const Size(320, 700), textScale: 2);
-      expect(find.text('设置'), findsOneWidget);
+      expect(find.text('设置'), findsNWidgets(2));
       expect(tester.takeException(), isNull);
     });
   });

@@ -210,6 +210,7 @@ const backupSettingsWhitelist = <String>{
   'reader_menu_prefs_v1',
   'shelf_sort_v1',
   'shelf_layout_v1',
+  'root_nav_v1',
   'shelf_pinned_ids_v1',
 };
 
