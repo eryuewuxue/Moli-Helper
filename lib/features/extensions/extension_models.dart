@@ -263,9 +263,10 @@ class ExtensionCategory {
 /// options: [{id|value, title|label}] 或字符串数组。
 /// default/value 为默认值；dependsOn 声明依赖的字段 id（联动提示，
 /// 选项刷新由 getFilters/filter.change 动态返回）。
-/// 行/权重：row 相同的字段排同一行，行内按 weight 比例分宽
-/// （缺省 weight=1 等分；无 row 独占一行）。选项同理：
-/// option.row 相同排一行、option.weight 分宽。
+/// 行/权重：没写 row/weight 的字段默认两个一行等宽，最后落单
+/// 占满一行；写了 row 的同 row 一行、按 weight 分宽（缺省 1）。
+/// 选项同理：option 没写 row/weight 默认两个一行等宽、落单占满，
+/// 写了 option.row/option.weight 按声明。
 class ExtensionPanelField {
   const ExtensionPanelField({
     required this.id,
@@ -283,7 +284,9 @@ class ExtensionPanelField {
   final String id;
   final String title;
   final String type;
-  final List<({String value, String label, double weight, String? row})>
+  final List<
+    ({String value, String label, double weight, String? row, bool hasWeight})
+  >
   options;
   final dynamic defaultValue;
   final bool required;
@@ -293,8 +296,12 @@ class ExtensionPanelField {
   /// 行内宽度权重（缺省 1 等分），与同 row 字段按比例分配。
   final double weight;
 
-  /// 行标识：相同 row 的字段排同一行；null 独占一行。
+  /// 行标识：相同 row 的字段排同一行；null 且未写 weight 时
+  /// 与相邻同类字段默认两个一行等宽。
   final String? row;
+
+  /// 是否显式声明了 weight（区分缺省 1 与写了 weight:1）。
+  bool get hasDeclaredWeight => raw.containsKey('weight');
   final Map<String, dynamic> raw;
 
   int get flex => (weight * 100).round().clamp(1, 100000);
@@ -337,9 +344,16 @@ class ExtensionPanelField {
                   '${o['label'] ?? o['title'] ?? o['value'] ?? o['id'] ?? ''}',
               weight: (o['weight'] as num?)?.toDouble() ?? 1,
               row: o['row']?.toString(),
+              hasWeight: o.containsKey('weight'),
             )
           else
-            (value: '$o', label: '$o', weight: 1.0, row: null),
+            (
+              value: '$o',
+              label: '$o',
+              weight: 1.0,
+              row: null,
+              hasWeight: false,
+            ),
       ],
       defaultValue: json.containsKey('default')
           ? json['default']
@@ -381,15 +395,25 @@ class ExtensionPanelField {
     return d?.toString() ?? '';
   }
 
-  /// 按 row 分组：相同 row（且相邻声明顺序）排同一行，
-  /// 无 row 独占一行。返回行列表，行内按 weight 分宽。
+  /// 按行分组：写了 row 的相同 row（相邻声明顺序）排同一行、
+  /// 按 weight 分宽；没写 row/weight 的相邻字段默认两个一行
+  /// 等宽，最后落单的一个占满一行（行内只有一个 Expanded）。
+  /// 只写 weight 没写 row 的独占一行。
   static List<List<ExtensionPanelField>> rows(
     List<ExtensionPanelField> fields,
   ) {
     final out = <List<ExtensionPanelField>>[];
     for (final f in fields) {
-      if (f.row != null && out.isNotEmpty && out.last.first.row == f.row) {
-        out.last.add(f);
+      final last = out.isEmpty ? null : out.last;
+      if (f.row != null && last != null && last.first.row == f.row) {
+        last.add(f);
+      } else if (f.row == null &&
+          !f.hasDeclaredWeight &&
+          last != null &&
+          last.length == 1 &&
+          last.first.row == null &&
+          !last.first.hasDeclaredWeight) {
+        last.add(f);
       } else {
         out.add([f]);
       }

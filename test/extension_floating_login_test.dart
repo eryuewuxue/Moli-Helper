@@ -109,7 +109,8 @@ void main() {
     expect(find.byKey(const ValueKey('extension-home-search')), findsOneWidget);
     expect(find.byKey(const ValueKey('extension-home-login')), findsOneWidget);
     expect(find.text('登录'), findsOneWidget);
-    expect(find.textContaining('切换分类'), findsOneWidget);
+    expect(find.textContaining('切换分类'), findsNothing);
+    expect(find.text('热门'), findsOneWidget);
 
     await tester.tap(find.byKey(const ValueKey('extension-home-login')));
     await tester.pumpAndSettle();

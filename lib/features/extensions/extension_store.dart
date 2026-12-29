@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'dart:typed_data';
 
 import 'package:drift/drift.dart' show OrderingTerm, Value;
+import 'package:flutter/foundation.dart' show compute;
 
 import '../../core/content_block.dart';
 import '../../data/chapter_codec.dart';
@@ -16,6 +17,17 @@ import 'system_proxy.dart';
 /// 扩展存储与服务：扩展列表/脚本/storage/Cookie 持久化在 app_settings，
 /// 运行时按扩展缓存；加入书架的扩展书 format='extension'，
 /// 章节行 locator 存 chapterId，正文打开时现取并缓存进 chapters。
+/// 大图 base64 解码移后台 isolate：主线程同步解码数 MB
+/// 字符串会冻住光圈动画与滚动（光圈卡顿根源之一）。
+/// 小图直接解，避免 isolate 往返开销。
+Uint8List _decodeBase64Sync(String text) =>
+    base64Decode(text.replaceAll(RegExp(r'\s'), ''));
+
+Future<Uint8List> decodeComicBase64(String text) async {
+  if (text.length < 256 * 1024) return _decodeBase64Sync(text);
+  return compute(_decodeBase64Sync, text);
+}
+
 class ExtensionStore {
   ExtensionStore(this.repository);
 
@@ -87,7 +99,8 @@ class ExtensionStore {
     );
   }
 
-  /// 导入脚本：沙盒校验 config 与函数表，同 id 视为更新。
+  /// 导入脚本：沙盒校验 config 与函数表，同 id 视为覆盖更新，
+  /// 在扩展列表保持原位置不换位，启停状态与安装时间保留。
   Future<InstalledExtension> importScript(String script) async {
     if (script.trim().isEmpty) {
       throw const FormatException('扩展脚本为空');
@@ -113,16 +126,20 @@ class ExtensionStore {
       }
       if (candidate != config.id) config = config.withId(candidate);
     }
+    final oldIndex = items.indexWhere((e) => e.config.id == config.id);
+    final old = oldIndex < 0 ? null : items[oldIndex];
     final installed = InstalledExtension(
       config: config,
       script: script,
-      installedAt: DateTime.now().millisecondsSinceEpoch,
+      enabled: old?.enabled ?? true,
+      installedAt: old?.installedAt ?? DateTime.now().millisecondsSinceEpoch,
     );
-    final next = [
-      for (final e in items)
-        if (e.config.id != config.id) e,
-      installed,
-    ];
+    final next = oldIndex < 0
+        ? [...items, installed]
+        : [
+            for (var i = 0; i < items.length; i++)
+              i == oldIndex ? installed : items[i],
+          ];
     await _saveList(next);
     _runtimes.remove(config.id)?.dispose();
     return installed;
@@ -158,11 +175,58 @@ class ExtensionStore {
   }
 
   Future<InstalledExtension> importFromUrl(String url) async {
-    final response = await _fetchBytes(Uri.parse(url), timeoutMs: 60000);
+    final uri = Uri.tryParse(url.trim());
+    if (uri == null || (uri.scheme != 'http' && uri.scheme != 'https')) {
+      throw FormatException('链接不是 http/https 地址：$url');
+    }
+    final response = await _fetchBytes(uri, timeoutMs: 60000);
     if (response.status != 200) {
       throw FormatException('下载扩展失败：HTTP ${response.status}（$url）');
     }
     return importScript(utf8.decode(response.bodyBytes));
+  }
+
+  /// 多行链接拆分：每行一个链接，空行忽略。
+  static List<String> parseImportLinks(String text) => [
+    for (final line in text.split(RegExp(r'\r?\n')))
+      if (line.trim().isNotEmpty) line.trim(),
+  ];
+
+  /// 粘贴内容是否全是链接（每行一个 http/https）：是则按链接
+  /// 逐个导入，否则按扩展代码导入。
+  static bool isLinkList(String text) {
+    final lines = parseImportLinks(text);
+    return lines.isNotEmpty &&
+        lines.every((l) => l.startsWith('http://') || l.startsWith('https://'));
+  }
+
+  /// 依次导入多个链接：一个失败不阻断后面的，逐个返回
+  /// 成功扩展或失败原因供报告；同 id 覆盖保位（见 importScript）。
+  Future<List<({String url, InstalledExtension? extension, Object? error})>>
+  importFromUrls(
+    List<String> urls, {
+    Future<InstalledExtension> Function(String url)? importer,
+    void Function(
+      int index,
+      ({String url, InstalledExtension? extension, Object? error}) result,
+    )?
+    onResult,
+  }) async {
+    final results =
+        <({String url, InstalledExtension? extension, Object? error})>[];
+    for (var i = 0; i < urls.length; i++) {
+      final url = urls[i];
+      ({String url, InstalledExtension? extension, Object? error}) result;
+      try {
+        final ext = await (importer ?? importFromUrl)(url);
+        result = (url: url, extension: ext, error: null);
+      } catch (e) {
+        result = (url: url, extension: null, error: e);
+      }
+      results.add(result);
+      onResult?.call(i, result);
+    }
+    return results;
   }
 
   Future<void> setEnabled(String id, bool enabled) =>
@@ -741,16 +805,14 @@ class ExtensionStore {
     if (image.url.startsWith('data:')) {
       final comma = image.url.indexOf(',');
       if (comma < 0) throw const ExtensionException('图片 data URI 不合法');
-      return base64Decode(
-        image.url.substring(comma + 1).replaceAll(RegExp(r'\s'), ''),
-      );
+      return decodeComicBase64(image.url.substring(comma + 1));
     }
     final result = await runtimeFor(ext)
         .call('__moliFetchBase64', [image.url, image.headers]);
     if (result is! String || result.isEmpty) {
       throw ExtensionException('漫画图片拉取失败：${image.url}');
     }
-    return base64Decode(result);
+    return decodeComicBase64(result);
   }
 
   /// 扩展书类型（book/comic）：小键优先，旧数据解码 meta，

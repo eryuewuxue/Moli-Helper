@@ -112,9 +112,19 @@ void main() {
     expect(find.text('推荐流'), findsNothing);
     await _shot(tester, 'batch17-extension-home-list.png');
 
-    // 筛选抽屉：dropdown + button 混排保留。
-    await tester.tap(find.byKey(const ValueKey('extension-home-filter')));
+    // 点分类开分类+筛选同面板（无单独筛选按钮）：
+    // dropdown + button 混排保留，面板内可换分类。
+    expect(find.byKey(const ValueKey('extension-home-filter')), findsNothing);
+    await tester.tap(find.byKey(const ValueKey('extension-home-category')));
     await tester.pumpAndSettle();
+    expect(
+      find.byKey(const ValueKey('extension-filter-category-all')),
+      findsOneWidget,
+    );
+    expect(
+      find.byKey(const ValueKey('extension-filter-category-rank')),
+      findsOneWidget,
+    );
     expect(
       find.byKey(const ValueKey('extension-filter-dropdown-kind')),
       findsOneWidget,
@@ -124,6 +134,20 @@ void main() {
       findsOneWidget,
     );
     await _shot(tester, 'batch17-extension-filter-panel.png');
+    // 面板内换到无筛选分类：字段区提示未声明，换回字段恢复。
+    await tester.tap(
+      find.byKey(const ValueKey('extension-filter-category-rank')),
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('该分类未声明筛选'), findsOneWidget);
+    await tester.tap(
+      find.byKey(const ValueKey('extension-filter-category-all')),
+    );
+    await tester.pumpAndSettle();
+    expect(
+      find.byKey(const ValueKey('extension-filter-dropdown-kind')),
+      findsOneWidget,
+    );
     await tester.tap(find.byKey(const ValueKey('extension-filter-apply')));
     await tester.pumpAndSettle();
 

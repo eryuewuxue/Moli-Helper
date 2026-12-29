@@ -566,3 +566,97 @@ List<Rect> sanitizeSelectionBoxes(List<Rect> boxes) {
   ];
   return kept.isEmpty ? boxes : kept;
 }
+
+// ---------------------------------------------------------------------------
+// Selection read-aloud chunks
+//
+// The selection toolbar's 朗读 speaks only the selected text, in
+// place. Chunks carry their offsets in the selection text so the
+// reader can paint the chunk currently being spoken as a stronger
+// colour block and follow it across pages.
+// ---------------------------------------------------------------------------
+
+typedef SelectionSpeechChunk = ({String text, int start, int end});
+
+/// Splits [text] into speakable chunks on sentence boundaries,
+/// each at most [limit] UTF-16 units where possible, preserving
+/// the offset of every chunk in [text]. Whitespace-only spans
+/// are skipped; chunk text is trimmed but [SelectionSpeechChunk]
+/// offsets still cover the trimmed span exactly.
+List<SelectionSpeechChunk> splitSelectionSpeechChunks(
+  String text, {
+  int limit = 80,
+}) {
+  final chunks = <SelectionSpeechChunk>[];
+  var start = 0;
+  while (start < text.length) {
+    while (start < text.length && _isSpaceUnit(text.codeUnitAt(start))) {
+      start++;
+    }
+    if (start >= text.length) break;
+    var end = start;
+    var lastBreak = -1;
+    while (end < text.length && end - start < limit) {
+      final ch = text[end];
+      end++;
+      if (_sentenceEnders.contains(ch) || ch == '\n') {
+        // Absorb trailing closers / ender runs into this chunk.
+        while (end < text.length &&
+            (_sentenceEnders.contains(text[end]) ||
+                _closers.contains(text[end]))) {
+          end++;
+        }
+        lastBreak = end;
+        break;
+      }
+      if (ch == '，' || ch == ',' || ch == '、' || ch == ' ') {
+        lastBreak = end;
+      }
+    }
+    if (end >= text.length) {
+      end = text.length;
+    } else if (end - start >= limit && lastBreak > start) {
+      end = lastBreak;
+    }
+    var trimmedEnd = end;
+    while (trimmedEnd > start &&
+        _isSpaceUnit(text.codeUnitAt(trimmedEnd - 1))) {
+      trimmedEnd--;
+    }
+    if (trimmedEnd > start) {
+      chunks.add((
+        text: text.substring(start, trimmedEnd),
+        start: start,
+        end: trimmedEnd,
+      ));
+    }
+    start = end;
+  }
+  return chunks;
+}
+
+/// Maps an offset in [SelectionSpan.textOf] output back to a
+/// block anchor. Blocks join with a blank line in that output;
+/// offsets inside the separator map to the end of the block
+/// before it.
+SelectionAnchor anchorForSelectionTextOffset(
+  SelectionSpan span,
+  List<String> blockTexts,
+  int offset,
+) {
+  var remaining = offset;
+  for (var i = span.start.blockIndex; i <= span.end.blockIndex; i++) {
+    if (i < 0 || i >= blockTexts.length) continue;
+    final range = span.rangeInBlock(i, blockTexts[i].length);
+    if (range == null) continue;
+    final length = range.end - range.start;
+    if (remaining <= length) {
+      return SelectionAnchor(i, range.start + remaining);
+    }
+    remaining -= length;
+    // Blank-line separator between blocks in textOf output.
+    if (remaining < 2) return SelectionAnchor(i, range.end);
+    remaining -= 2;
+  }
+  return span.end;
+}

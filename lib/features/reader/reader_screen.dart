@@ -1140,6 +1140,33 @@ class _ReaderScreenState extends State<ReaderScreen>
   final ValueNotifier<bool> _draggingSelectionNotifier = ValueNotifier<bool>(
     false,
   );
+
+  /// Magnifier focal point while a handle (or the long-press
+  /// drag) is moving: caret + line height of the moving end.
+  final ValueNotifier<({Offset caret, double lineHeight})?>
+  _selectionMagnifierNotifier =
+      ValueNotifier<({Offset caret, double lineHeight})?>(null);
+
+  /// Cross-page selection drag state: while the finger holds
+  /// the top/bottom content edge, a dwell timer flips pages and
+  /// the moving end advances to the new page's edge, so a span
+  /// can grow across pages without releasing the handle.
+  Timer? _selectionEdgeTimer;
+  Offset? _selectionDragPoint;
+  bool _selectionDragMovingStart = false;
+  _ReaderLayout? _selectionDragLayout;
+  bool _selectionPageTurning = false;
+  Offset _selectionDragGrabOffset = Offset.zero;
+
+  /// Selection read-aloud state: the span being spoken, its
+  /// chunks (offsets in the selection text) and the chunk index
+  /// currently painted as the stronger progress block.
+  SelectionSpan? _selectionSpeechSpan;
+  List<SelectionSpeechChunk> _selectionSpeechChunks = const [];
+  final ValueNotifier<int?> _selectionSpeechChunkNotifier = ValueNotifier<int?>(
+    null,
+  );
+  bool get _selectionSpeechActive => _selectionSpeechSpan != null;
   _SelectionGeometryCache? _selectionGeometry;
 
   /// Last non-empty selection boxes + the page/signature they belong
@@ -1645,6 +1672,7 @@ class _ReaderScreenState extends State<ReaderScreen>
       });
     }
     MoliAppearance.mode.addListener(_onAppearanceChanged);
+    TtsReadingController.instance.addListener(_onSelectionSpeechChanged);
     _pageController.addListener(_notePageMotion);
     _chapterSlideController.addListener(_notePageMotion);
     _boundaryDispPx.addListener(_noteBoundaryMotion);
@@ -3173,8 +3201,16 @@ class _ReaderScreenState extends State<ReaderScreen>
     _readerChannel.setMethodCallHandler(null);
     _flushProgress();
     _flushSettings();
+    _selectionEdgeTimer?.cancel();
+    TtsReadingController.instance.removeListener(_onSelectionSpeechChanged);
+    if (_selectionSpeechActive &&
+        TtsReadingController.instance.isSelectionSpeech) {
+      unawaited(TtsReadingController.instance.stop());
+    }
     _selectionNotifier.dispose();
     _draggingSelectionNotifier.dispose();
+    _selectionMagnifierNotifier.dispose();
+    _selectionSpeechChunkNotifier.dispose();
     _selectionGeometry?.dispose();
     _selectionGeometry = null;
     _boundaryAnimController?.dispose();
@@ -6546,6 +6582,20 @@ class _ReaderScreenState extends State<ReaderScreen>
 
   void _onReadingPointerMove(PointerMoveEvent event) {
     if (event.pointer != _activePointerId) return;
+    // Cross-page selection: after an edge flip the handle's pan
+    // recognizer may have been cancelled by the page motion, so
+    // route moves here too (idempotent with the handle's own
+    // onDrag when both fire) — the endpoint keeps following.
+    if (_draggingSelectionNotifier.value && _selection != null) {
+      final layout = _selectionDragLayout ?? _lastLayout;
+      if (layout != null && _selectionDragPoint != null) {
+        _dragSelectionHandle(
+          event.position - _selectionDragGrabOffset,
+          layout,
+          startHandle: _selectionDragMovingStart,
+        );
+      }
+    }
     final downPos = _tapPointerDownPos;
     if (downPos != null) {
       final d = (event.position - downPos).distance;
@@ -6650,6 +6700,16 @@ class _ReaderScreenState extends State<ReaderScreen>
   }
 
   void _onReadingPointerUp(PointerUpEvent event) {
+    // A selection drag whose handle was remounted by an edge
+    // page flip may never see its pan end; the raw pointer up
+    // always lands here, so end the drag (menu returns,
+    // magnifier hides) instead of leaving it stuck.
+    if (_draggingSelectionNotifier.value &&
+        (event.pointer == _activePointerId ||
+            event.pointer == _longPressPointerId ||
+            _activePointerId == null)) {
+      _endSelectionDrag();
+    }
     if (event.pointer != _activePointerId) {
       _tapDedup.pointerUp(
         event.pointer,
@@ -6695,6 +6755,12 @@ class _ReaderScreenState extends State<ReaderScreen>
   }
 
   void _onReadingPointerCancel(PointerCancelEvent event) {
+    if (_draggingSelectionNotifier.value &&
+        (event.pointer == _activePointerId ||
+            event.pointer == _longPressPointerId ||
+            _activePointerId == null)) {
+      _endSelectionDrag();
+    }
     if (_cornerClaimedPointerId == event.pointer) {
       _cornerClaimedPointerId = null;
     }
@@ -6767,6 +6833,16 @@ class _ReaderScreenState extends State<ReaderScreen>
   /// visibility change); drag moves pass false and only the overlay
   /// rebuilds (1.0.5: no full-screen setState per drag event).
   void _setSelection(SelectionSpan? span, {bool rebuild = true}) {
+    if (_selectionSpeechActive && span != _selectionSpeechSpan) {
+      // Cancelling or changing the selection stops its speech.
+      unawaited(_stopSelectionSpeech());
+    }
+    if (span == null) {
+      _selectionEdgeTimer?.cancel();
+      _selectionEdgeTimer = null;
+      _selectionDragPoint = null;
+      _selectionMagnifierNotifier.value = null;
+    }
     _selection = span;
     _selectionNotifier.value = span;
     if (rebuild && mounted) {
@@ -6777,6 +6853,115 @@ class _ReaderScreenState extends State<ReaderScreen>
 
   void _setDraggingSelection(bool dragging) {
     _draggingSelectionNotifier.value = dragging;
+    if (!dragging) {
+      _selectionMagnifierNotifier.value = null;
+      _selectionEdgeTimer?.cancel();
+      _selectionEdgeTimer = null;
+      _selectionDragPoint = null;
+    }
+  }
+
+  /// Shows the magnifier over the moving endpoint.
+  void _updateSelectionMagnifier(
+    SelectionAnchor anchor,
+    _ReaderLayout layout,
+    Offset fallback,
+  ) {
+    final caret = _caretForAnchor(anchor, layout);
+    _selectionMagnifierNotifier.value =
+        caret ??
+        (
+          caret: _clampToContent(fallback, layout),
+          lineHeight: _settings.fontSize * _settings.lineHeight,
+        );
+  }
+
+  /// Edge dwell for cross-page selection: holding the finger in
+  /// the top/bottom content edge zone flips one page after a
+  /// short dwell, then re-arms while the finger stays there.
+  void _armSelectionEdgeTurn(
+    Offset point,
+    _ReaderLayout layout, {
+    required bool movingStart,
+  }) {
+    _selectionDragPoint = point;
+    _selectionDragMovingStart = movingStart;
+    _selectionDragLayout = layout;
+    final top = layout.topPad + layout.headerTotal;
+    final bottom = top + layout.contentHeight;
+    const edgeZone = 30.0;
+    final direction = point.dy >= bottom - edgeZone
+        ? 1
+        : point.dy <= top + edgeZone
+        ? -1
+        : 0;
+    if (direction == 0 || _selectionPageTurning) {
+      if (direction == 0) {
+        _selectionEdgeTimer?.cancel();
+        _selectionEdgeTimer = null;
+      }
+      return;
+    }
+    final target = _pageIndex + direction;
+    if (target < 0 || target >= _pages.length) return;
+    if (_selectionEdgeTimer?.isActive ?? false) return;
+    _selectionEdgeTimer = Timer(
+      const Duration(milliseconds: 520),
+      () => unawaited(_selectionEdgeTurn(direction)),
+    );
+  }
+
+  Future<void> _selectionEdgeTurn(int direction) async {
+    _selectionEdgeTimer = null;
+    if (!mounted ||
+        _selection == null ||
+        _selectionDragPoint == null ||
+        _selectionPageTurning) {
+      return;
+    }
+    final target = _pageIndex + direction;
+    if (target < 0 || target >= _pages.length) return;
+    _selectionPageTurning = true;
+    try {
+      await _animateToReaderPage(target);
+    } finally {
+      _selectionPageTurning = false;
+    }
+    if (!mounted || _selection == null || _selectionDragPoint == null) {
+      return;
+    }
+    // The moving end lands on the new page's far edge, so the
+    // span grows (or retreats) by the whole flipped page; the
+    // finger can then drag back into the page to fine-tune, or
+    // keep holding the edge to flip again.
+    final anchor = _pageEdgeAnchor(forward: direction > 0);
+    if (anchor != null) {
+      _queueSelectionMove(anchor, _selectionDragMovingStart);
+      final layout = _selectionDragLayout;
+      if (layout != null) {
+        _updateSelectionMagnifier(anchor, layout, _selectionDragPoint!);
+        _armSelectionEdgeTurn(
+          _selectionDragPoint!,
+          layout,
+          movingStart: _selectionDragMovingStart,
+        );
+      }
+    }
+  }
+
+  /// First (forward=false) or last (forward=true) selectable
+  /// anchor on the settled page.
+  SelectionAnchor? _pageEdgeAnchor({required bool forward}) {
+    if (_pages.isEmpty) return null;
+    final fragments = _pages[_pageIndex.clamp(0, _pages.length - 1)].fragments
+        .where(_isSelectableFragment)
+        .toList();
+    if (fragments.isEmpty) return null;
+    final fragment = forward ? fragments.last : fragments.first;
+    return SelectionAnchor(
+      fragment.blockIndex,
+      forward ? fragment.end : fragment.start,
+    );
   }
 
   /// Fragment tops on the current page, in screen coordinates. Uses
@@ -6978,7 +7163,16 @@ class _ReaderScreenState extends State<ReaderScreen>
       }
       final block = _blocks[fragment.blockIndex];
       if (anchor.offset == fragment.end && fragment.end < block.text.length) {
-        continue;
+        // Prefer the fragment that starts at this anchor on the
+        // same page; at a page edge there is none, and the end
+        // handle must still show so cross-page drags can land.
+        final continuesOnPage = _fragmentTops(layout).any(
+          (e) =>
+              e.fragment.blockIndex == anchor.blockIndex &&
+              e.fragment.start == anchor.offset &&
+              _isSelectableFragment(e.fragment),
+        );
+        if (continuesOnPage) continue;
       }
       final geom = _geometryEntry(layout, fragment, entry.top);
       final displayOffset = geom.built.displayOffsetForText(anchor.offset);
@@ -7094,17 +7288,60 @@ class _ReaderScreenState extends State<ReaderScreen>
                 ),
               ),
             ];
+            // Read-aloud progress: the chunk being spoken paints
+            // as a stronger block over the selection.
+            widgets.add(
+              Positioned.fill(
+                child: IgnorePointer(
+                  child: ValueListenableBuilder<int?>(
+                    valueListenable: _selectionSpeechChunkNotifier,
+                    builder: (context, chunkIndex, _) {
+                      final span = _selectionSpeechSpan;
+                      if (chunkIndex == null ||
+                          span == null ||
+                          chunkIndex < 0 ||
+                          chunkIndex >= _selectionSpeechChunks.length) {
+                        return const SizedBox.shrink();
+                      }
+                      final chunk = _selectionSpeechChunks[chunkIndex];
+                      final texts = [for (final b in _blocks) b.text];
+                      final chunkSpan = SelectionSpan(
+                        anchorForSelectionTextOffset(span, texts, chunk.start),
+                        anchorForSelectionTextOffset(span, texts, chunk.end),
+                      );
+                      return RepaintBoundary(
+                        child: CustomPaint(
+                          key: const ValueKey('selection-speech-progress'),
+                          painter: _SelectionOverlayPainter(
+                            boxes: _selectionBoxes(layout, chunkSpan),
+                            color: palette.accent.withValues(
+                              alpha: palette.isDark ? 0.62 : 0.50,
+                            ),
+                          ),
+                        ),
+                      );
+                    },
+                  ),
+                ),
+              ),
+            );
             Widget handle(
               ({Offset caret, double lineHeight}) caretInfo, {
               required bool isStart,
             }) {
               final left = (caretInfo.caret.dx - 24).clamp(0.0, width - 48);
-              final top = caretInfo.caret.dy + caretInfo.lineHeight - 14;
+              // The handle box covers the whole text line plus the
+              // knob below it, so the caret line paints exactly
+              // lineHeight tall, aligned with the glyphs.
+              final handleHeight = caretInfo.lineHeight + 40;
+              final top = (caretInfo.caret.dy - 6)
+                  .clamp(0.0, math.max(0.0, height - handleHeight))
+                  .toDouble();
               return Positioned(
                 left: left,
-                top: top.clamp(0.0, height - 48),
+                top: top,
                 width: 48,
-                height: 48,
+                height: handleHeight,
                 child: _SelectionHandle(
                   key: ValueKey(
                     isStart ? 'selection-handle-start' : 'selection-handle-end',
@@ -7112,7 +7349,12 @@ class _ReaderScreenState extends State<ReaderScreen>
                   color: palette.accent,
                   isStart: isStart,
                   lineHeight: caretInfo.lineHeight,
+                  lineTop: caretInfo.caret.dy - top,
                   caret: caretInfo.caret,
+                  onDragStart: (grabOffset) {
+                    _selectionDragGrabOffset = grabOffset;
+                    _selectionDragMovingStart = isStart;
+                  },
                   onDrag: (point) =>
                       _dragSelectionHandle(point, layout, startHandle: isStart),
                   onDragEnd: _endSelectionDrag,
@@ -7125,6 +7367,82 @@ class _ReaderScreenState extends State<ReaderScreen>
             }
             if (endCaret != null) {
               widgets.add(handle(endCaret, isStart: false));
+            }
+            if (dragging) {
+              widgets.add(
+                ValueListenableBuilder<({Offset caret, double lineHeight})?>(
+                  valueListenable: _selectionMagnifierNotifier,
+                  builder: (context, info, _) {
+                    if (info == null) return const SizedBox.shrink();
+                    const magnifierSize = Size(132, 58);
+                    final left = (info.caret.dx - magnifierSize.width / 2)
+                        .clamp(
+                          4.0,
+                          math.max(4.0, width - magnifierSize.width - 4),
+                        )
+                        .toDouble();
+                    var top = info.caret.dy - magnifierSize.height - 20;
+                    if (top < 4) {
+                      top = info.caret.dy + info.lineHeight + 36;
+                    }
+                    top = top
+                        .clamp(
+                          4.0,
+                          math.max(4.0, height - magnifierSize.height - 4),
+                        )
+                        .toDouble();
+                    final centre = Offset(
+                      left + magnifierSize.width / 2,
+                      top + magnifierSize.height / 2,
+                    );
+                    final focal = Offset(
+                      info.caret.dx,
+                      info.caret.dy + info.lineHeight / 2,
+                    );
+                    return Positioned(
+                      left: left,
+                      top: top,
+                      width: magnifierSize.width,
+                      height: magnifierSize.height,
+                      child: IgnorePointer(
+                        child: RawMagnifier(
+                          key: const ValueKey('selection-magnifier'),
+                          size: magnifierSize,
+                          magnificationScale: 1.6,
+                          focalPointOffset: focal - centre,
+                          decoration: MagnifierDecoration(
+                            shape: RoundedRectangleBorder(
+                              borderRadius: BorderRadius.circular(18),
+                              side: BorderSide(
+                                color: palette.accent.withValues(alpha: 0.65),
+                                width: 1.2,
+                              ),
+                            ),
+                            shadows: [
+                              BoxShadow(
+                                color: Colors.black.withValues(alpha: 0.22),
+                                blurRadius: 18,
+                                offset: const Offset(0, 6),
+                              ),
+                            ],
+                          ),
+                          clipBehavior: Clip.hardEdge,
+                          child: Center(
+                            child: Container(
+                              width: 2,
+                              height: 26,
+                              decoration: BoxDecoration(
+                                color: palette.accent,
+                                borderRadius: BorderRadius.circular(2),
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+                    );
+                  },
+                ),
+              );
             }
             if (!dragging && boxes.isNotEmpty) {
               const menuHeight = 168.0;
@@ -7145,6 +7463,8 @@ class _ReaderScreenState extends State<ReaderScreen>
                     onCopy: _copySelection,
                     onHighlight: _highlightSelection,
                     onNote: _noteSelection,
+                    onReadAloud: _toggleSelectionSpeech,
+                    isReadingAloud: _selectionSpeechActive,
                     onDefine: _defineSelection,
                     onSearch: () =>
                         _openBookSearch(initialQuery: _selectionText.trim()),
@@ -7372,6 +7692,7 @@ class _ReaderScreenState extends State<ReaderScreen>
     if (range.end <= range.start) return;
     HapticFeedback.mediumImpact();
     _setDraggingSelection(true);
+    _updateSelectionMagnifier(anchor, layout, local);
     _setSelection(
       SelectionSpan(
         SelectionAnchor(
@@ -7421,6 +7742,8 @@ class _ReaderScreenState extends State<ReaderScreen>
     );
     if (anchor == null) return;
     _queueSelectionMove(anchor, false);
+    _updateSelectionMagnifier(anchor, layout, local);
+    _armSelectionEdgeTurn(local, layout, movingStart: false);
   }
 
   void _handleLongPressEnd() {
@@ -7488,6 +7811,8 @@ class _ReaderScreenState extends State<ReaderScreen>
     if (anchor == null) return;
     _setDraggingSelection(true);
     _queueSelectionMove(anchor, startHandle);
+    _updateSelectionMagnifier(anchor, layout, point);
+    _armSelectionEdgeTurn(point, layout, movingStart: startHandle);
   }
 
   String get _selectionText {
@@ -7583,6 +7908,106 @@ class _ReaderScreenState extends State<ReaderScreen>
         defaultHighlightArgb,
         note: note.isEmpty ? null : note,
       );
+    }
+  }
+
+  /// 选区朗读: speaks only the selected text in place — no TTS
+  /// page, no mini player. The spoken chunk paints as a
+  /// stronger block and the page follows it across pages.
+  /// Tapping again (停止) or cancelling/changing the selection
+  /// stops it.
+  Future<void> _toggleSelectionSpeech() async {
+    if (_selectionSpeechActive) {
+      await _stopSelectionSpeech();
+      return;
+    }
+    final selection = _selection;
+    final text = _selectionText;
+    if (selection == null || text.trim().isEmpty) return;
+    final chunks = splitSelectionSpeechChunks(text);
+    if (chunks.isEmpty) return;
+    _selectionSpeechSpan = selection;
+    _selectionSpeechChunks = chunks;
+    _selectionSpeechChunkNotifier.value = 0;
+    _followSelectionSpeechChunk(0);
+    if (mounted) setState(() {});
+    try {
+      await TtsReadingController.instance.speakSelectionChunks(
+        repository: widget.repository,
+        book: widget.book,
+        title: _metas.isEmpty ? widget.book.title : _titleAt(_chapterIndex),
+        chunks: [for (final c in chunks) c.text],
+      );
+    } catch (error) {
+      if (mounted) {
+        _toast(userFacingErrorMessage(error, '朗读暂时不可用'));
+      }
+      await _stopSelectionSpeech();
+    }
+  }
+
+  Future<void> _stopSelectionSpeech() async {
+    if (!_selectionSpeechActive) return;
+    _selectionSpeechSpan = null;
+    _selectionSpeechChunks = const [];
+    _selectionSpeechChunkNotifier.value = null;
+    if (mounted) setState(() {});
+    if (TtsReadingController.instance.isSelectionSpeech) {
+      await TtsReadingController.instance.stop();
+    }
+  }
+
+  void _onSelectionSpeechChanged() {
+    if (!_selectionSpeechActive || !mounted) return;
+    final controller = TtsReadingController.instance;
+    if (!controller.isSelectionSpeech) {
+      // Stopped elsewhere (or replaced by chapter TTS).
+      _selectionSpeechSpan = null;
+      _selectionSpeechChunks = const [];
+      _selectionSpeechChunkNotifier.value = null;
+      setState(() {});
+      return;
+    }
+    if (controller.state == 'completed' || controller.state == 'error') {
+      final error = controller.error;
+      unawaited(_stopSelectionSpeech());
+      if (controller.state == 'error' && error.isNotEmpty) {
+        _toast(error);
+      }
+      return;
+    }
+    final index = controller.chunkIndex.clamp(
+      0,
+      _selectionSpeechChunks.length - 1,
+    );
+    if (_selectionSpeechChunkNotifier.value != index) {
+      _selectionSpeechChunkNotifier.value = index;
+      _followSelectionSpeechChunk(index);
+    }
+  }
+
+  /// Flips to the page holding the spoken chunk's start, so a
+  /// cross-page selection's progress block stays visible.
+  void _followSelectionSpeechChunk(int index) {
+    final span = _selectionSpeechSpan;
+    if (span == null || index >= _selectionSpeechChunks.length) return;
+    final texts = [for (final b in _blocks) b.text];
+    final anchor = anchorForSelectionTextOffset(
+      span,
+      texts,
+      _selectionSpeechChunks[index].start,
+    );
+    for (var i = 0; i < _pages.length; i++) {
+      final contains = _pages[i].fragments.any(
+        (f) =>
+            f.blockIndex == anchor.blockIndex &&
+            anchor.offset >= f.start &&
+            anchor.offset < f.end,
+      );
+      if (contains) {
+        if (i != _pageIndex) _jumpToReaderPage(i);
+        return;
+      }
     }
   }
 
@@ -10446,7 +10871,18 @@ class _ReaderScreenState extends State<ReaderScreen>
                 ),
               ),
               Positioned.fill(
-                child: _selectionLayer(layout, palette, width, height),
+                // The selection layer sits outside the reading
+                // Listener; wrap it so a handle drag whose pan
+                // recognizer was cancelled by an edge page flip
+                // still gets its move/up routed (cross-page
+                // selection keeps following and always ends).
+                child: Listener(
+                  behavior: HitTestBehavior.translucent,
+                  onPointerMove: _onReadingPointerMove,
+                  onPointerUp: _onReadingPointerUp,
+                  onPointerCancel: _onReadingPointerCancel,
+                  child: _selectionLayer(layout, palette, width, height),
+                ),
               ),
               // Spinner only when there is no current page to keep
               // showing while the next chapter loads, or while a
@@ -14178,7 +14614,9 @@ class _SelectionHandle extends StatefulWidget {
     required this.color,
     required this.isStart,
     required this.lineHeight,
+    required this.lineTop,
     required this.caret,
+    required this.onDragStart,
     required this.onDrag,
     required this.onDragEnd,
   });
@@ -14190,8 +14628,13 @@ class _SelectionHandle extends StatefulWidget {
   final bool isStart;
   final double lineHeight;
 
+  /// Y of the text line's top inside this handle's box; the
+  /// caret line paints from here for exactly [lineHeight].
+  final double lineTop;
+
   /// Caret position in reader (global) coordinates.
   final Offset caret;
+  final ValueChanged<Offset> onDragStart;
   final ValueChanged<Offset> onDrag;
   final VoidCallback onDragEnd;
 
@@ -14210,6 +14653,7 @@ class _SelectionHandleState extends State<_SelectionHandle> {
         behavior: HitTestBehavior.opaque,
         onPanStart: (details) {
           _grabOffset = details.globalPosition - widget.caret;
+          widget.onDragStart(_grabOffset);
         },
         onPanUpdate: (details) =>
             widget.onDrag(details.globalPosition - _grabOffset),
@@ -14219,9 +14663,9 @@ class _SelectionHandleState extends State<_SelectionHandle> {
           painter: _SelectionHandlePainter(
             isStart: widget.isStart,
             lineHeight: widget.lineHeight,
+            lineTop: widget.lineTop,
             color: widget.color,
           ),
-          size: const Size(48, 48),
         ),
       ),
     );
@@ -14232,27 +14676,33 @@ class _SelectionHandlePainter extends CustomPainter {
   const _SelectionHandlePainter({
     required this.isStart,
     required this.lineHeight,
+    required this.lineTop,
     required this.color,
   });
 
   final bool isStart;
   final double lineHeight;
+  final double lineTop;
   final Color color;
 
   @override
   void paint(Canvas canvas, Size size) {
     final paint = Paint()..color = color;
     final cx = size.width / 2;
-    // Caret line: from above the knob up through the text line.
+    // Caret line: exactly the text line's height, aligned with
+    // the glyphs (previously a fixed 20dp stub).
     canvas.drawRRect(
       RRect.fromRectAndRadius(
-        Rect.fromLTRB(cx - 1.1, 0, cx + 1.1, 20),
+        Rect.fromLTRB(cx - 1.1, lineTop, cx + 1.1, lineTop + lineHeight),
         const Radius.circular(2),
       ),
       paint,
     );
     // Droplet knob below the line, offset outward like system handles.
-    final knobCenter = Offset(cx + (isStart ? -5 : 5), 27);
+    final knobCenter = Offset(
+      cx + (isStart ? -5 : 5),
+      lineTop + lineHeight + 13,
+    );
     canvas.drawCircle(knobCenter, 10, paint);
     canvas.drawCircle(
       knobCenter,
@@ -14269,11 +14719,13 @@ class _SelectionHandlePainter extends CustomPainter {
   bool shouldRepaint(covariant _SelectionHandlePainter old) =>
       old.isStart != isStart ||
       old.lineHeight != lineHeight ||
+      old.lineTop != lineTop ||
       old.color != color;
 }
 
 /// Floating selection menu (1.0.4 redesign): primary actions first
-/// （复制/笔记/字典/搜本书）, then the five 划线 line colours with
+/// （复制/笔记/朗读/搜本书/字典， horizontally scrollable), then
+/// the five 划线 line colours with
 /// Range is adjusted with the drag handles only (1.0.5 removed the
 /// 整句/整段 expansion buttons).
 class _SelectionToolbar extends StatelessWidget {
@@ -14283,6 +14735,8 @@ class _SelectionToolbar extends StatelessWidget {
     required this.onCopy,
     required this.onHighlight,
     required this.onNote,
+    required this.onReadAloud,
+    required this.isReadingAloud,
     required this.onDefine,
     required this.onSearch,
     required this.onClose,
@@ -14293,6 +14747,8 @@ class _SelectionToolbar extends StatelessWidget {
   final VoidCallback onCopy;
   final ValueChanged<int> onHighlight;
   final VoidCallback onNote;
+  final VoidCallback onReadAloud;
+  final bool isReadingAloud;
   final VoidCallback onDefine;
   final VoidCallback onSearch;
   final VoidCallback onClose;
@@ -14397,29 +14853,55 @@ class _SelectionToolbar extends StatelessWidget {
                         ),
                       ],
                     ),
-                    Row(
-                      children: [
-                        Expanded(
-                          child: action(
-                            Icons.content_copy_rounded,
-                            '复制',
-                            onCopy,
+                    SingleChildScrollView(
+                      key: const ValueKey('selection-toolbar-actions'),
+                      scrollDirection: Axis.horizontal,
+                      child: Row(
+                        children: [
+                          SizedBox(
+                            width: 76,
+                            child: action(
+                              Icons.content_copy_rounded,
+                              '复制',
+                              onCopy,
+                            ),
                           ),
-                        ),
-                        Expanded(
-                          child: action(Icons.edit_note_rounded, '笔记', onNote),
-                        ),
-                        Expanded(
-                          child: action(
-                            Icons.menu_book_rounded,
-                            '字典',
-                            onDefine,
+                          SizedBox(
+                            width: 76,
+                            child: action(
+                              Icons.edit_note_rounded,
+                              '笔记',
+                              onNote,
+                            ),
                           ),
-                        ),
-                        Expanded(
-                          child: action(Icons.search_rounded, '搜本书', onSearch),
-                        ),
-                      ],
+                          SizedBox(
+                            width: 76,
+                            child: action(
+                              isReadingAloud
+                                  ? Icons.stop_circle_rounded
+                                  : Icons.volume_up_rounded,
+                              isReadingAloud ? '停止' : '朗读',
+                              onReadAloud,
+                            ),
+                          ),
+                          SizedBox(
+                            width: 76,
+                            child: action(
+                              Icons.search_rounded,
+                              '搜本书',
+                              onSearch,
+                            ),
+                          ),
+                          SizedBox(
+                            width: 76,
+                            child: action(
+                              Icons.menu_book_rounded,
+                              '字典',
+                              onDefine,
+                            ),
+                          ),
+                        ],
+                      ),
                     ),
                     Row(
                       mainAxisAlignment: MainAxisAlignment.center,

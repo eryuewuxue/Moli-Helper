@@ -1019,6 +1019,21 @@ class _ExtensionImportPageState extends State<ExtensionImportPage> {
   final _linkController = TextEditingController();
   final _pasteController = TextEditingController();
   bool _busy = false;
+
+  /// 当前导入来源（link/paste/file），按钮进度只显在该按钮上。
+  String? _busySource;
+  int _doneCount = 0;
+  int _totalCount = 0;
+
+  /// 原位导入结果：逐条 pending → 成功/失败，成功不自动返回，
+  /// 用户自己返回（返回带 true 刷新扩展列表）。
+  String? _resultSource;
+  List<
+    ({String label, InstalledExtension? extension, Object? error, bool pending})
+  >
+  _results = const [];
+  bool _importedAny = false;
+
   ExtensionStore get _store => _storeOf(context);
 
   @override
@@ -1028,22 +1043,96 @@ class _ExtensionImportPageState extends State<ExtensionImportPage> {
     super.dispose();
   }
 
-  Future<void> _doImport(Future<InstalledExtension> Function() action) async {
-    setState(() => _busy = true);
+  void _leave() {
+    if (_busy) return;
+    Navigator.of(context).pop(_importedAny ? true : null);
+  }
+
+  void _begin(String source, List<String> labels) {
+    setState(() {
+      _busy = true;
+      _busySource = source;
+      _doneCount = 0;
+      _totalCount = labels.length;
+      _resultSource = source;
+      _results = [
+        for (final label in labels)
+          (label: label, extension: null, error: null, pending: true),
+      ];
+    });
+  }
+
+  void _finishOne(int index, InstalledExtension? extension, Object? error) {
+    if (!mounted) return;
+    setState(() {
+      _results = [
+        for (var i = 0; i < _results.length; i++)
+          i == index
+              ? (
+                  label: _results[i].label,
+                  extension: extension,
+                  error: error,
+                  pending: false,
+                )
+              : _results[i],
+      ];
+      _doneCount++;
+      if (extension != null) _importedAny = true;
+    });
+  }
+
+  void _end() {
+    if (!mounted) return;
+    setState(() {
+      _busy = false;
+      _busySource = null;
+    });
+  }
+
+  /// 单个导入（文件/单链接/粘贴代码）：按钮显进度不灰，
+  /// 成功/失败原位显示，不自动返回。
+  Future<void> _doImport(
+    String source,
+    String label,
+    Future<InstalledExtension> Function() action,
+  ) async {
+    if (_busy) return;
+    _begin(source, [label]);
     try {
       final ext = await action();
-      if (!mounted) return;
-      showMoliSnackBar(context, '已导入扩展「${ext.config.name}」');
-      Navigator.of(context).pop(true);
+      _finishOne(0, ext, null);
     } catch (e) {
-      if (!mounted) return;
-      showMoliSnackBar(context, '导入失败：$e');
+      _finishOne(0, null, e);
     } finally {
-      if (mounted) setState(() => _busy = false);
+      _end();
+    }
+  }
+
+  /// 多个链接依次导入：逐条原位进度与成功/失败，用户自己返回。
+  Future<void> _doImportLinks(String source, List<String> urls) async {
+    if (_busy || urls.isEmpty) return;
+    if (urls.length == 1) {
+      await _doImport(
+        source,
+        urls.single,
+        () => _store.importFromUrl(urls.single),
+      );
+      return;
+    }
+    _begin(source, urls);
+    try {
+      await _store.importFromUrls(
+        urls,
+        onResult: (index, result) =>
+            _finishOne(index, result.extension, result.error),
+      );
+    } finally {
+      _end();
     }
   }
 
   Future<void> _importFromFile() async {
+    if (_busy) return;
     final file = await openFile(
       acceptedTypeGroups: const [extensionPickerGroup],
     );
@@ -1055,88 +1144,211 @@ class _ExtensionImportPageState extends State<ExtensionImportPage> {
         !lower.endsWith('.mjs') &&
         !lower.endsWith('.txt')) {
       if (!mounted) return;
-      showMoliSnackBar(context, '请选择 .js 扩展文件（${file.name} 不是）');
+      setState(() {
+        _resultSource = 'file';
+        _results = [
+          (
+            label: file.name,
+            extension: null,
+            error: '请选择 .js 扩展文件（${file.name} 不是）',
+            pending: false,
+          ),
+        ];
+      });
       return;
     }
     final script = await file.readAsString();
-    await _doImport(() => _store.importScript(script));
+    await _doImport('file', file.name, () => _store.importScript(script));
+  }
+
+  /// 确认按钮：导入中显光圈+进度且不灰（onPressed 非空保色，
+  /// 点击由 _busy 守卫忽略）。
+  Widget _confirmButton(String source, VoidCallback onTap) {
+    final active = _busy && _busySource == source;
+    return FilledButton.tonal(
+      key: ValueKey('extension-import-confirm-$source'),
+      onPressed: _busy ? () {} : onTap,
+      child: active
+          ? Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                const SizedBox(
+                  width: 18,
+                  height: 18,
+                  child: MoliSpinner(size: 18, strokeWidth: 2),
+                ),
+                const SizedBox(width: 8),
+                Text(_totalCount > 1 ? '导入中 $_doneCount/$_totalCount' : '导入中…'),
+              ],
+            )
+          : const Text('确认导入'),
+    );
+  }
+
+  /// 原位结果列表：pending 转圈，成功绿勾+扩展名，失败红叉+原因；
+  /// 完成行淡入上移。
+  Widget _resultsSection(String source) {
+    if (_resultSource != source || _results.isEmpty) {
+      return const SizedBox.shrink();
+    }
+    final scheme = Theme.of(context).colorScheme;
+    final okCount = _results.where((r) => r.extension != null).length;
+    return Padding(
+      padding: const EdgeInsets.only(top: 14),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(
+            _busy
+                ? '导入中 $_doneCount/${_results.length}'
+                : '导入完成：成功 $okCount / ${_results.length}',
+            style: const TextStyle(fontSize: 14, fontWeight: FontWeight.w700),
+          ),
+          const SizedBox(height: 8),
+          for (var i = 0; i < _results.length; i++)
+            TweenAnimationBuilder<double>(
+              key: ValueKey(
+                'extension-import-result-$source-$i-${_results[i].pending}',
+              ),
+              // pending 行立即可见，完成行淡入上移。
+              tween: Tween(begin: _results[i].pending ? 1 : 0, end: 1),
+              duration: Duration(milliseconds: _results[i].pending ? 0 : 300),
+              curve: Curves.easeOutCubic,
+              builder: (context, t, child) => Opacity(
+                opacity: t,
+                child: Transform.translate(
+                  offset: Offset(0, 8 * (1 - t)),
+                  child: child,
+                ),
+              ),
+              child: Padding(
+                padding: const EdgeInsets.only(bottom: 8),
+                child: Row(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    if (_results[i].pending)
+                      const SizedBox(
+                        width: 20,
+                        height: 20,
+                        child: MoliSpinner(size: 18, strokeWidth: 2),
+                      )
+                    else
+                      Icon(
+                        _results[i].extension != null
+                            ? Icons.check_circle_rounded
+                            : Icons.error_rounded,
+                        size: 20,
+                        color: _results[i].extension != null
+                            ? scheme.primary
+                            : scheme.error,
+                      ),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: Text(
+                        _results[i].pending
+                            ? '导入中…\n${_results[i].label}'
+                            : _results[i].extension != null
+                            ? '导入成功「${_results[i].extension!.config.name}」\n${_results[i].label}'
+                            : '导入失败：${_results[i].error}\n${_results[i].label}',
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+        ],
+      ),
+    );
   }
 
   @override
   Widget build(BuildContext context) {
-    return MoliFloatingScaffold(
-      title: '导入 JS 扩展',
-      body: ListView(
-        padding: EdgeInsets.fromLTRB(
-          18,
-          MoliFloatingScaffold.topPadding(context),
-          18,
-          MoliFloatingScaffold.bottomPadding(context),
-        ),
-        children: [
-          Card(
-            child: ListTile(
-              leading: const Icon(Icons.file_open_outlined),
-              title: const Text('从文件导入 .js'),
-              subtitle: const Text('选择扩展文件'),
-              trailing: const Icon(Icons.chevron_right_rounded),
-              onTap: _busy ? null : _importFromFile,
+    return PopScope(
+      canPop: false,
+      onPopInvokedWithResult: (didPop, _) {
+        if (!didPop) _leave();
+      },
+      child: MoliFloatingScaffold(
+        title: '导入 JS 扩展',
+        onBack: _leave,
+        body: ListView(
+          padding: EdgeInsets.fromLTRB(
+            18,
+            MoliFloatingScaffold.topPadding(context),
+            18,
+            MoliFloatingScaffold.bottomPadding(context),
+          ),
+          children: [
+            Card(
+              child: ListTile(
+                leading: const Icon(Icons.file_open_outlined),
+                title: const Text('从文件导入 .js'),
+                subtitle: const Text('选择扩展文件'),
+                trailing: _busy && _busySource == 'file'
+                    ? const SizedBox(
+                        width: 20,
+                        height: 20,
+                        child: MoliSpinner(size: 18, strokeWidth: 2),
+                      )
+                    : const Icon(Icons.chevron_right_rounded),
+                onTap: _busy ? () {} : _importFromFile,
+              ),
             ),
-          ),
-          const SizedBox(height: 20),
-          Text(
-            '从链接导入',
-            style: MoliType.serif(fontSize: 16, fontWeight: FontWeight.w700),
-          ),
-          const SizedBox(height: 8),
-          TextField(
-            controller: _linkController,
-            decoration: const InputDecoration(
-              hintText: 'https://…/extension.js',
-              border: OutlineInputBorder(),
-            ),
-          ),
-          const SizedBox(height: 10),
-          FilledButton.tonal(
-            onPressed: _busy
-                ? null
-                : () {
-                    final url = _linkController.text.trim();
-                    if (url.isEmpty) return;
-                    _doImport(() => _store.importFromUrl(url));
-                  },
-            child: const Text('确认导入'),
-          ),
-          const SizedBox(height: 24),
-          Text(
-            '粘贴代码导入',
-            style: MoliType.serif(fontSize: 16, fontWeight: FontWeight.w700),
-          ),
-          const SizedBox(height: 8),
-          TextField(
-            controller: _pasteController,
-            maxLines: 8,
-            decoration: const InputDecoration(
-              hintText: 'var config = {...}',
-              border: OutlineInputBorder(),
-            ),
-          ),
-          const SizedBox(height: 10),
-          FilledButton.tonal(
-            onPressed: _busy
-                ? null
-                : () {
-                    final script = _pasteController.text.trim();
-                    if (script.isEmpty) return;
-                    _doImport(() => _store.importScript(script));
-                  },
-            child: const Text('确认导入'),
-          ),
-          if (_busy) ...[
+            _resultsSection('file'),
             const SizedBox(height: 20),
-            const Center(child: MoliSpinner()),
+            Text(
+              '从链接导入',
+              style: MoliType.serif(fontSize: 16, fontWeight: FontWeight.w700),
+            ),
+            const SizedBox(height: 8),
+            TextField(
+              key: const ValueKey('extension-import-link'),
+              controller: _linkController,
+              maxLines: 4,
+              decoration: const InputDecoration(
+                hintText: '每行一个链接，可导入多个\nhttps://…/extension.js',
+                border: OutlineInputBorder(),
+              ),
+            ),
+            const SizedBox(height: 10),
+            _confirmButton('link', () {
+              final urls = ExtensionStore.parseImportLinks(
+                _linkController.text,
+              );
+              if (urls.isEmpty) return;
+              _doImportLinks('link', urls);
+            }),
+            _resultsSection('link'),
+            const SizedBox(height: 24),
+            Text(
+              '粘贴代码导入',
+              style: MoliType.serif(fontSize: 16, fontWeight: FontWeight.w700),
+            ),
+            const SizedBox(height: 8),
+            TextField(
+              key: const ValueKey('extension-import-paste'),
+              controller: _pasteController,
+              maxLines: 8,
+              decoration: const InputDecoration(
+                hintText: 'var config = {...}\n或每行一个链接，可导入多个',
+                border: OutlineInputBorder(),
+              ),
+            ),
+            const SizedBox(height: 10),
+            _confirmButton('paste', () {
+              final text = _pasteController.text.trim();
+              if (text.isEmpty) return;
+              // 粘贴全是链接（每行一个）按链接逐个导入，
+              // 否则按扩展代码导入。
+              if (ExtensionStore.isLinkList(text)) {
+                _doImportLinks('paste', ExtensionStore.parseImportLinks(text));
+              } else {
+                _doImport('paste', '粘贴代码', () => _store.importScript(text));
+              }
+            }),
+            _resultsSection('paste'),
           ],
-        ],
+        ),
       ),
     );
   }
@@ -1471,12 +1683,12 @@ class _ExtensionHomePageState extends State<ExtensionHomePage> {
     return login != null && login.isNotEmpty;
   }
 
-  /// 解析当前分类筛选：已保存值 + 声明默认值打底，getFilters
-  /// 动态字段覆盖；动态失败不阻断列表（回退声明并记入错误行外）。
-  Future<void> _resolveFilters(String categoryId) async {
-    if (_filtersForCategory == categoryId) return;
+  /// 解析某分类筛选（不改页面状态）：已保存值 + 声明默认值打底，
+  /// getFilters 动态字段覆盖；动态失败回退声明不阻断。
+  Future<({List<ExtensionPanelField> fields, Map<String, dynamic> values})>
+  _resolveFiltersFor(String categoryId) async {
     final declared = _store.declaredFilters(ext, categoryId);
-    var values = {
+    final values = {
       ...ExtensionPanelField.defaultValues(declared),
       ...await _store.savedFilterValues(ext, categoryId),
     };
@@ -1486,35 +1698,77 @@ class _ExtensionHomePageState extends State<ExtensionHomePage> {
     } catch (_) {
       fields = declared;
     }
+    return (
+      fields: fields,
+      // 无筛选字段时保留带入值（如首页下拉值），explore 仍收到。
+      values: fields.isEmpty
+          ? values
+          : ExtensionPanelField.reconcile(fields, values),
+    );
+  }
+
+  /// 解析当前分类筛选并落到页面状态。
+  Future<void> _resolveFilters(String categoryId) async {
+    if (_filtersForCategory == categoryId) return;
+    final resolved = await _resolveFiltersFor(categoryId);
     if (!mounted) return;
     setState(() {
-      _filterFields = fields;
-      // 无筛选字段时保留带入值（如首页下拉值），explore 仍收到。
-      _filterValues = fields.isEmpty
-          ? values
-          : ExtensionPanelField.reconcile(fields, values);
+      _filterFields = resolved.fields;
+      _filterValues = resolved.values;
       _filtersForCategory = categoryId;
     });
   }
 
-  Future<void> _openFilters() async {
+  /// 任一分类或全局声明了筛选字段（动态 getFilters 另行解析判定）。
+  bool get _hasDeclaredFilters =>
+      ext.config.filters.isNotEmpty ||
+      _leaves.any((leaf) => leaf.category.filters.isNotEmpty);
+
+  /// 点分类胶囊：有筛选时分类+筛选字段同面板，确定后一起生效；
+  /// 无筛选声明（且 getFilters 无字段）时照常只切换分类。
+  Future<void> _openCategoryPanel() async {
     final selected = _selected;
     if (selected == null) return;
     await _resolveFilters(selected.category.id);
     if (!mounted) return;
-    final values = await showMoliSheet<Map<String, dynamic>>(
-      context: context,
-      builder: (_) => ExtensionFilterSheet(
-        store: _store,
-        extension: ext,
-        categoryId: selected.category.id,
-        fields: _filterFields,
-        values: _filterValues,
-      ),
-    );
-    if (values == null || !mounted) return;
-    setState(() => _filterValues = values);
-    await _store.saveFilterValues(ext, selected.category.id, values);
+    if (!_hasDeclaredFilters && _filterFields.isEmpty) {
+      await _pickCategory();
+      return;
+    }
+    final result =
+        await showMoliSheet<
+          ({
+            String categoryId,
+            Map<String, dynamic> values,
+            List<ExtensionPanelField> fields,
+          })
+        >(
+          context: context,
+          builder: (_) => ExtensionFilterSheet(
+            store: _store,
+            extension: ext,
+            categoryId: selected.category.id,
+            fields: _filterFields,
+            values: _filterValues,
+            categories: [
+              for (final leaf in _leaves)
+                (id: leaf.category.id, label: leaf.path),
+            ],
+            onCategoryChanged: _resolveFiltersFor,
+          ),
+        );
+    if (result == null || !mounted) return;
+    final leaf = _leaves
+        .where((l) => l.category.id == result.categoryId)
+        .firstOrNull;
+    if (leaf == null) return;
+    setState(() {
+      _selected = leaf;
+      _filterFields = result.fields;
+      _filterValues = result.values;
+      _filtersForCategory = result.categoryId;
+    });
+    await _store.saveFilterValues(ext, result.categoryId, result.values);
     await _load(reset: true);
   }
 
@@ -1718,13 +1972,13 @@ class _ExtensionHomePageState extends State<ExtensionHomePage> {
   }
 
   /// 分类/登录行：列表首项，随页面移动不固定。分类胶囊
-  /// Expanded 文字居中截断，登录蓝块同高 40 在其右侧；
+  /// Expanded 文字居中截断（只显分类名，点开分类+筛选同面板，
+  /// 无单独筛选按钮），登录蓝块同高 40 在其右侧；
   /// 无分类但有登录时右对齐只放登录块。
   Widget _categoryRow() {
     final scheme = Theme.of(context).colorScheme;
     final hasCategories = _leaves.isNotEmpty;
     final hasLogin = _hasLogin;
-    final hasFilters = _filterFields.isNotEmpty;
     return Padding(
       padding: const EdgeInsets.only(bottom: 16),
       child: Row(
@@ -1736,7 +1990,7 @@ class _ExtensionHomePageState extends State<ExtensionHomePage> {
                 child: InkWell(
                   key: const ValueKey('extension-home-category'),
                   borderRadius: MoliRadius.pillBorder,
-                  onTap: _pickCategory,
+                  onTap: _openCategoryPanel,
                   child: Container(
                     height: 40,
                     padding: const EdgeInsets.symmetric(horizontal: 18),
@@ -1746,7 +2000,7 @@ class _ExtensionHomePageState extends State<ExtensionHomePage> {
                       children: [
                         Flexible(
                           child: Text(
-                            '切换分类 · ${_selected?.path ?? ''}',
+                            _selected?.path ?? '',
                             maxLines: 1,
                             overflow: TextOverflow.ellipsis,
                             textAlign: TextAlign.center,
@@ -1765,36 +2019,6 @@ class _ExtensionHomePageState extends State<ExtensionHomePage> {
             )
           else
             const Spacer(),
-          if (hasFilters) ...[
-            const SizedBox(width: 10),
-            Material(
-              color: Colors.transparent,
-              child: InkWell(
-                key: const ValueKey('extension-home-filter'),
-                borderRadius: MoliRadius.pillBorder,
-                onTap: _openFilters,
-                child: Container(
-                  height: 40,
-                  padding: const EdgeInsets.symmetric(horizontal: 16),
-                  decoration: _pillDecoration(context),
-                  child: const Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      Icon(Icons.tune_rounded, size: 18),
-                      SizedBox(width: 4),
-                      Text(
-                        '筛选',
-                        style: TextStyle(
-                          fontSize: 13.5,
-                          fontWeight: FontWeight.w600,
-                        ),
-                      ),
-                    ],
-                  ),
-                ),
-              ),
-            ),
-          ],
           if (hasLogin) ...[
             if (hasCategories) const SizedBox(width: 10),
             Material(
@@ -1842,7 +2066,7 @@ class _ExtensionHomePageState extends State<ExtensionHomePage> {
         await showMoliSheet<({ExtensionCategory category, String path})>(
           context: context,
           builder: (ctx) => MoliMenuSheet(
-            title: '切换分类',
+            title: '分类',
             items: [
               for (final leaf in _leaves)
                 MoliMenuItem(
@@ -2356,16 +2580,24 @@ class _ExtensionLoginSheetState extends State<_ExtensionLoginSheet> {
     }
   }
 
+  /// 登录字段分行与筛选面板同规则：没写 row/weight 默认两个
+  /// 一行等宽、落单占满一行；写了 row 同 row 一行按 weight 分宽。
   List<List<Map<String, dynamic>>> _fieldRows(
     List<Map<String, dynamic>> fields,
   ) {
     final out = <List<Map<String, dynamic>>>[];
     for (final f in fields) {
       final row = f['row']?.toString();
-      if (row != null &&
-          out.isNotEmpty &&
-          out.last.first['row']?.toString() == row) {
-        out.last.add(f);
+      final last = out.isEmpty ? null : out.last;
+      if (row != null && last != null && last.first['row']?.toString() == row) {
+        last.add(f);
+      } else if (row == null &&
+          !f.containsKey('weight') &&
+          last != null &&
+          last.length == 1 &&
+          last.first['row'] == null &&
+          !last.first.containsKey('weight')) {
+        last.add(f);
       } else {
         out.add([f]);
       }
@@ -2414,8 +2646,8 @@ class _ExtensionLoginSheetState extends State<_ExtensionLoginSheet> {
                         padding: EdgeInsets.fromLTRB(24, 0, 24, 8),
                         child: Text('该扩展未声明登录字段'),
                       ),
-                    // 行权重：row 相同字段一行多放，按 weight 分宽
-                    // （缺省等分），无 row 独占一行。
+                    // 行权重：没写 row/weight 默认两个一行等宽、
+                    // 落单占满；写了 row 同 row 一行按 weight 分宽。
                     for (final row in _fieldRows(fields))
                       Padding(
                         padding: const EdgeInsets.symmetric(horizontal: 24),

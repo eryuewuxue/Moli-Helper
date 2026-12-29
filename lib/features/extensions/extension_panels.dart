@@ -8,7 +8,11 @@ import 'extension_store.dart';
 
 /// 声明式筛选抽屉：select 单选 / multi 多选（chips）、switch、text。
 /// 选项变更即 emit filter.change + getFilters 刷新动态选项（联动），
-/// 确定后把 filters 对象交回调用方传 explore(categoryId, filters, page)。
+/// 确定后把分类与 filters 对象交回调用方传
+/// explore(categoryId, filters, page)。传入 [categories] 时分类选择
+/// 与筛选字段同面板（点分类胶囊直接开此面板，无单独筛选按钮）；
+/// 面板内换分类经 [onCategoryChanged] 解析该分类字段/已选值，
+/// 取消不改页面当前分类。
 class ExtensionFilterSheet extends StatefulWidget {
   const ExtensionFilterSheet({
     super.key,
@@ -17,6 +21,8 @@ class ExtensionFilterSheet extends StatefulWidget {
     required this.categoryId,
     required this.fields,
     required this.values,
+    this.categories = const [],
+    this.onCategoryChanged,
   });
   final ExtensionStore store;
   final InstalledExtension extension;
@@ -24,17 +30,88 @@ class ExtensionFilterSheet extends StatefulWidget {
   final List<ExtensionPanelField> fields;
   final Map<String, dynamic> values;
 
+  /// 同面板可选分类（id + 显示路径）；为空时只显筛选字段。
+  final List<({String id, String label})> categories;
+
+  /// 面板内换分类：返回该分类筛选字段与已选值。
+  final Future<
+    ({List<ExtensionPanelField> fields, Map<String, dynamic> values})
+  >
+  Function(String categoryId)?
+  onCategoryChanged;
+
   @override
   State<ExtensionFilterSheet> createState() => _ExtensionFilterSheetState();
 }
 
 class _ExtensionFilterSheetState extends State<ExtensionFilterSheet> {
+  late String _categoryId = widget.categoryId;
   late List<ExtensionPanelField> _fields = widget.fields;
   late Map<String, dynamic> _values = ExtensionPanelField.reconcile(
     widget.fields,
     widget.values,
   );
   bool _linking = false;
+  bool _switchingCategory = false;
+
+  bool get _busy => _linking || _switchingCategory;
+
+  /// 面板内换分类：解析新分类字段/值原位替换，失败保留原分类不静默。
+  Future<void> _selectCategory(String categoryId) async {
+    if (categoryId == _categoryId || _busy) return;
+    final resolve = widget.onCategoryChanged;
+    if (resolve == null) {
+      setState(() => _categoryId = categoryId);
+      return;
+    }
+    setState(() => _switchingCategory = true);
+    try {
+      final result = await resolve(categoryId);
+      if (!mounted) return;
+      setState(() {
+        _categoryId = categoryId;
+        _fields = result.fields;
+        _values = result.fields.isEmpty
+            ? result.values
+            : ExtensionPanelField.reconcile(result.fields, result.values);
+      });
+    } catch (e) {
+      if (mounted) showMoliSnackBar(context, '分类筛选加载失败：$e');
+    } finally {
+      if (mounted) setState(() => _switchingCategory = false);
+    }
+  }
+
+  Widget _categorySelector() {
+    final scheme = Theme.of(context).colorScheme;
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(24, 0, 24, 4),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          const Text(
+            '分类',
+            style: TextStyle(fontSize: 14, fontWeight: FontWeight.w700),
+          ),
+          const SizedBox(height: 8),
+          Wrap(
+            spacing: 8,
+            runSpacing: 8,
+            children: [
+              for (final c in widget.categories)
+                ChoiceChip(
+                  key: ValueKey('extension-filter-category-${c.id}'),
+                  label: Text(c.label),
+                  selected: c.id == _categoryId,
+                  selectedColor: scheme.primaryContainer,
+                  onSelected: _busy ? null : (_) => _selectCategory(c.id),
+                ),
+            ],
+          ),
+        ],
+      ),
+    );
+  }
 
   Map<String, dynamic> _collect() => Map<String, dynamic>.of(_values);
 
@@ -45,7 +122,7 @@ class _ExtensionFilterSheetState extends State<ExtensionFilterSheet> {
     try {
       final result = await widget.store.filterChanged(
         widget.extension,
-        widget.categoryId,
+        _categoryId,
         fieldId,
         _collect(),
       );
@@ -70,7 +147,7 @@ class _ExtensionFilterSheetState extends State<ExtensionFilterSheet> {
         f,
         _collect(),
         place: 'filter',
-        categoryId: widget.categoryId,
+        categoryId: _categoryId,
       );
       if (!mounted) return;
       if (result is Map) {
@@ -121,18 +198,34 @@ class _ExtensionFilterSheetState extends State<ExtensionFilterSheet> {
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
-            const SheetHeading(title: '筛选'),
+            SheetHeading(title: widget.categories.isEmpty ? '筛选' : '分类'),
             Flexible(
               child: SingleChildScrollView(
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.stretch,
                   children: [
-                    if (_fields.isEmpty)
+                    if (widget.categories.isNotEmpty) ...[
+                      _categorySelector(),
+                      const SizedBox(height: 12),
+                    ],
+                    if (_switchingCategory)
+                      const Padding(
+                        padding: EdgeInsets.fromLTRB(24, 8, 24, 8),
+                        child: Center(
+                          child: SizedBox(
+                            width: 22,
+                            height: 22,
+                            child: MoliSpinner(size: 20, strokeWidth: 2),
+                          ),
+                        ),
+                      )
+                    else if (_fields.isEmpty)
                       const Padding(
                         padding: EdgeInsets.fromLTRB(24, 0, 24, 8),
                         child: Text('该分类未声明筛选'),
-                      ),
-                    if (_fields.isNotEmpty) _rowsLayout(),
+                      )
+                    else
+                      _rowsLayout(),
                   ],
                 ),
               ),
@@ -143,7 +236,7 @@ class _ExtensionFilterSheetState extends State<ExtensionFilterSheet> {
                 children: [
                   OutlinedButton(
                     key: const ValueKey('extension-filter-reset'),
-                    onPressed: _linking
+                    onPressed: _busy
                         ? null
                         : () => setState(() {
                             _values = ExtensionPanelField.defaultValues(
@@ -159,13 +252,17 @@ class _ExtensionFilterSheetState extends State<ExtensionFilterSheet> {
                   Expanded(
                     child: FilledButton(
                       key: const ValueKey('extension-filter-apply'),
-                      onPressed: _linking
+                      onPressed: _busy
                           ? null
-                          : () => Navigator.of(context).pop(_collect()),
+                          : () => Navigator.of(context).pop((
+                              categoryId: _categoryId,
+                              values: _collect(),
+                              fields: _fields,
+                            )),
                       style: FilledButton.styleFrom(
                         minimumSize: const Size(0, 50),
                       ),
-                      child: _linking
+                      child: _busy
                           ? const SizedBox(
                               width: 20,
                               height: 20,
@@ -372,65 +469,101 @@ class _ExtensionPanelGridState extends State<ExtensionPanelGrid> {
     final selected = f.isMulti
         ? ((widget.values[f.id] as List?) ?? const []).map((e) => '$e').toSet()
         : <String>{if (widget.values[f.id] != null) '${widget.values[f.id]}'};
-    Widget chip(({String value, String label, double weight, String? row}) o) {
-      return ChoiceChip(
-        key: ValueKey('${widget.keyPrefix}-${f.id}-${o.value}'),
-        label: Text(o.label),
-        selected: selected.contains(o.value),
-        selectedColor: scheme.primaryContainer,
-        onSelected: (on) {
-          if (f.isMulti) {
-            final next = {...selected};
-            on ? next.add(o.value) : next.remove(o.value);
-            widget.onValueChanged(f, next.toList());
-          } else {
-            widget.onValueChanged(f, o.value);
-          }
-        },
+    Widget chip(
+      ({String value, String label, double weight, String? row, bool hasWeight})
+      o,
+    ) {
+      final isSelected = selected.contains(o.value);
+      // 自绘芯片铺满所在格（ChoiceChip 窄格会挤掉标签）：
+      // 默认两列等宽/落单占满/声明权重分宽都看得见，选中靠底色区分。
+      return Material(
+        color: isSelected
+            ? scheme.primaryContainer
+            : scheme.surfaceContainerLowest,
+        shape: StadiumBorder(
+          side: BorderSide(
+            color: isSelected ? scheme.primaryContainer : scheme.outlineVariant,
+          ),
+        ),
+        child: InkWell(
+          key: ValueKey('${widget.keyPrefix}-${f.id}-${o.value}'),
+          customBorder: const StadiumBorder(),
+          onTap: () {
+            if (f.isMulti) {
+              final next = {...selected};
+              isSelected ? next.remove(o.value) : next.add(o.value);
+              widget.onValueChanged(f, next.toList());
+            } else {
+              widget.onValueChanged(f, o.value);
+            }
+          },
+          child: Container(
+            height: 36,
+            alignment: Alignment.center,
+            padding: const EdgeInsets.symmetric(horizontal: 8),
+            child: Text(
+              o.label,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              textAlign: TextAlign.center,
+            ),
+          ),
+        ),
       );
     }
 
-    Widget options;
-    if (f.options.every((o) => o.row == null)) {
-      options = Wrap(
-        spacing: 8,
-        runSpacing: 8,
-        children: [for (final o in f.options) chip(o)],
-      );
-    } else {
-      final rows =
-          <List<({String value, String label, double weight, String? row})>>[];
-      for (final o in f.options) {
-        if (o.row != null && rows.isNotEmpty && rows.last.first.row == o.row) {
-          rows.last.add(o);
-        } else {
-          rows.add([o]);
-        }
+    // 选项行：没写 row/weight 默认两个一行等宽、落单占满一行；
+    // 写了 row 的同 row 一行按 weight 分宽。
+    final rows =
+        <
+          List<
+            ({
+              String value,
+              String label,
+              double weight,
+              String? row,
+              bool hasWeight,
+            })
+          >
+        >[];
+    for (final o in f.options) {
+      final last = rows.isEmpty ? null : rows.last;
+      if (o.row != null && last != null && last.first.row == o.row) {
+        last.add(o);
+      } else if (o.row == null &&
+          !o.hasWeight &&
+          last != null &&
+          last.length == 1 &&
+          last.first.row == null &&
+          !last.first.hasWeight) {
+        last.add(o);
+      } else {
+        rows.add([o]);
       }
-      options = Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          for (final row in rows)
-            Padding(
-              padding: const EdgeInsets.only(bottom: 8),
-              child: Row(
-                children: [
-                  for (var i = 0; i < row.length; i++) ...[
-                    if (i > 0) const SizedBox(width: 8),
-                    Expanded(
-                      flex: (row[i].weight * 100).round().clamp(1, 100000),
-                      child: SizedBox(
-                        width: double.infinity,
-                        child: chip(row[i]),
-                      ),
-                    ),
-                  ],
-                ],
-              ),
-            ),
-        ],
-      );
     }
+    final options = Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        for (final row in rows)
+          Padding(
+            padding: const EdgeInsets.only(bottom: 8),
+            child: Row(
+              children: [
+                for (var i = 0; i < row.length; i++) ...[
+                  if (i > 0) const SizedBox(width: 8),
+                  Expanded(
+                    flex: (row[i].weight * 100).round().clamp(1, 100000),
+                    child: SizedBox(
+                      width: double.infinity,
+                      child: chip(row[i]),
+                    ),
+                  ),
+                ],
+              ],
+            ),
+          ),
+      ],
+    );
     return Padding(
       padding: const EdgeInsets.fromLTRB(0, 8, 0, 4),
       child: Column(

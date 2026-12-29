@@ -239,6 +239,11 @@ class TtsReadingController extends ChangeNotifier {
   /// 在迷你条自身点暂停不置位，浮窗保留。恢复播放即清除。
   bool _miniPlayerSuppressed = false;
 
+  /// Selection read-aloud (选区朗读): speaks only the selected
+  /// chunks in place, never enters the TTS page, never shows the
+  /// mini player, and never advances to the next chapter.
+  bool _selectionSpeech = false;
+
   String state = 'idle';
   String chapterTitle = '';
   String error = '';
@@ -295,7 +300,9 @@ class TtsReadingController extends ChangeNotifier {
 
   /// 迷你播放条是否应隐藏：仅「朗读页暂停」时隐藏，
   /// 朗读中/准备中、迷你条自身暂停时照常显示。
-  bool get miniPlayerHidden => _miniPlayerSuppressed && state == 'paused';
+  bool get isSelectionSpeech => _selectionSpeech;
+  bool get miniPlayerHidden =>
+      _selectionSpeech || (_miniPlayerSuppressed && state == 'paused');
   bool get isActive =>
       const {'speaking', 'paused', 'preparing', 'loading'}.contains(state);
   String? get currentText => _chunkIndex >= 0 && _chunkIndex < _chunks.length
@@ -343,6 +350,7 @@ class TtsReadingController extends ChangeNotifier {
       _chapterSource = chapterSource;
     }
     _advancing = false;
+    _selectionSpeech = false;
     _miniPlayerSuppressed = false;
     _chunks = const [];
     _chunkIndex = 0;
@@ -572,6 +580,51 @@ class TtsReadingController extends ChangeNotifier {
     }
   }
 
+  /// Speaks [chunks] only (selection read-aloud). The reader
+  /// stays on the page and follows [chunkIndex] to paint the
+  /// spoken span; completion does not advance chapters and the
+  /// mini player stays hidden. Stopping is [stop].
+  Future<void> speakSelectionChunks({
+    required LibraryRepository repository,
+    required Book book,
+    required String title,
+    required List<String> chunks,
+  }) async {
+    if (_disposed || chunks.isEmpty) return;
+    final epoch = ++_epoch;
+    _stopPolling();
+    _pollingEpoch = null;
+    _repository = repository;
+    _book = book;
+    _chapterSource = null;
+    _chapters = const [];
+    _chapterPosition = 0;
+    _chunks = List.of(chunks);
+    _chunkIndex = 0;
+    _advancing = false;
+    _selectionSpeech = true;
+    _miniPlayerSuppressed = false;
+    autoNext = false;
+    chapterTitle = title;
+    loading = false;
+    error = '';
+    state = 'preparing';
+    voiceName = '';
+    notifyListeners();
+    try {
+      final savedSpeed = double.tryParse(
+        await repository.getSetting('tts_speed_v1') ?? '',
+      );
+      if (!_isCurrent(epoch)) return;
+      if (savedSpeed != null && savedSpeed >= 0.5 && savedSpeed <= 2.5) {
+        speed = savedSpeed;
+      }
+    } catch (_) {
+      // Saved speed is best-effort; default speed still speaks.
+    }
+    await _playCurrent(epoch);
+  }
+
   /// [fromTtsPage] 为 true 表示在朗读页暂停：之后离开朗读页
   /// 不弹迷你播放条。迷你条自身暂停传 false，浮窗保留。
   Future<void> pause({bool fromTtsPage = false}) async {
@@ -629,6 +682,7 @@ class TtsReadingController extends ChangeNotifier {
     _stopPolling();
     _pollingEpoch = null;
     _miniPlayerSuppressed = false;
+    _selectionSpeech = false;
     state = 'idle';
     _chunkIndex = 0;
     loading = false;
@@ -643,6 +697,12 @@ class TtsReadingController extends ChangeNotifier {
 
   Future<void> retry() async {
     if (_disposed) return;
+    if (_selectionSpeech) {
+      _epoch++;
+      _chunkIndex = 0;
+      await _playCurrent(_epoch);
+      return;
+    }
     loading = true;
     error = '';
     state = 'loading';

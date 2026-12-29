@@ -168,17 +168,20 @@ void main() {
     );
     for (var i = 0; i < 20; i++) {
       await tester.pump(const Duration(milliseconds: 100));
-      if (find
-          .byKey(const ValueKey('extension-home-filter'))
-          .evaluate()
-          .isNotEmpty) {
+      if (find.textContaining('筛选:').evaluate().isNotEmpty) {
         break;
       }
     }
-    expect(find.byKey(const ValueKey('extension-home-filter')), findsOneWidget);
-    await tester.tap(find.byKey(const ValueKey('extension-home-filter')));
+    // 无单独筛选按钮：点分类胶囊开分类+筛选同面板，登录保留。
+    expect(find.byKey(const ValueKey('extension-home-filter')), findsNothing);
+    expect(find.byKey(const ValueKey('extension-home-login')), findsOneWidget);
+    expect(find.textContaining('切换分类'), findsNothing);
+    await tester.tap(find.byKey(const ValueKey('extension-home-category')));
     await tester.pumpAndSettle();
-    expect(find.text('筛选'), findsWidgets);
+    expect(
+      find.byKey(const ValueKey('extension-filter-category-all')),
+      findsOneWidget,
+    );
     expect(
       find.byKey(const ValueKey('extension-filter-genre-dushi')),
       findsOneWidget,
