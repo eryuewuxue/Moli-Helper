@@ -361,42 +361,32 @@ void main() {
     expect(find.textContaining('5/5 步通过'), findsOneWidget);
     expect(find.textContaining('✓ 搜索'), findsOneWidget);
     await _shoot(tester, 'term', 'batch3-terminal.png');
-    // 返回入口页，进编辑向导（非模板：预览保留原源码）改源码保存生效；
-    // 改坏保存报错不落库。
+    // 返回入口页，进源码编辑页改源码保存生效；改坏保存报错不落库。
     await tester.binding.handlePopRoute();
     await tester.pumpAndSettle();
     await tester.tap(
       find.byKey(const ValueKey('extension-terminal-open-edit')),
     );
     await tester.pumpAndSettle();
-    expect(find.text('编辑扩展'), findsWidgets);
-    tester
-        .widget<ChoiceChip>(find.byKey(const ValueKey('wizard-step-7')))
-        .onSelected!(true);
-    await tester.pumpAndSettle();
-    expect(find.textContaining('预览 · 8/8'), findsOneWidget);
-    expect(find.text('用原源码编辑'), findsOneWidget);
-    await tester.drag(find.byType(ListView).first, const Offset(0, -900));
-    await tester.pumpAndSettle();
-    await tester.drag(find.byType(ListView).first, const Offset(0, -900));
-    await tester.pumpAndSettle();
-    final sourceField = find.byType(TextField, skipOffstage: false).last;
-    await tester.ensureVisible(sourceField);
-    await tester.pumpAndSettle();
+    expect(find.text('编辑源码'), findsWidgets);
+    final sourceField = find.byKey(const ValueKey('extension-terminal-source'));
     tester.widget<TextField>(sourceField).controller!.text = _script(
       'com.demo.a',
       '示例书城',
       marker: '改',
     );
     await tester.pump();
-    await tester.tap(find.text('保存修改'));
+    await tester.tap(find.byKey(const ValueKey('extension-terminal-save')));
     await tester.pumpAndSettle();
-    expect(find.text('已保存修改，立即生效'), findsOneWidget);
+    expect(find.text('源码已保存，立即生效'), findsOneWidget);
     tester.widget<TextField>(sourceField).controller!.text = 'var config = {';
     await tester.pump();
-    await tester.tap(find.text('保存修改'));
+    await tester.tap(find.byKey(const ValueKey('extension-terminal-save')));
     await tester.pumpAndSettle();
-    expect(find.textContaining('保存失败'), findsOneWidget);
+    expect(
+      find.byKey(const ValueKey('extension-terminal-save-error')),
+      findsOneWidget,
+    );
     final saved = await tester.runAsync(() => store.list());
     expect(
       saved!.firstWhere((e) => e.config.id == 'com.demo.a').script,

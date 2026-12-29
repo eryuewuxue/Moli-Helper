@@ -30,7 +30,6 @@ import 'extension_models.dart';
 import 'extension_panels.dart';
 import 'extension_store.dart';
 import 'extension_terminal_page.dart';
-import 'extension_wizard_page.dart';
 
 ExtensionStore? _fallbackStore;
 
@@ -55,11 +54,6 @@ Future<bool> showMoliImportDrawer(
           label: '导入 JS 扩展',
           onTap: () => Navigator.pop(ctx, 'extension'),
         ),
-        MoliMenuItem(
-          icon: Icons.add_circle_outline_rounded,
-          label: '新建 JS 扩展',
-          onTap: () => Navigator.pop(ctx, 'create'),
-        ),
       ],
     ),
   );
@@ -69,11 +63,7 @@ Future<bool> showMoliImportDrawer(
     return false;
   }
   final imported = await Navigator.of(context).push<bool>(
-    MoliPageRoute<bool>(
-      builder: (_) => action == 'create'
-          ? const ExtensionWizardPage()
-          : const ExtensionImportPage(),
-    ),
+    MoliPageRoute<bool>(builder: (_) => const ExtensionImportPage()),
   );
   return imported == true;
 }
@@ -772,7 +762,9 @@ class _ExtensionDiscoverPageState extends State<ExtensionDiscoverPage> {
         leading: CircleAvatar(
           backgroundColor: scheme.surfaceContainerHighest,
           child: Text(
-            (config.icon != null && config.icon!.length <= 2)
+            (config.icon != null &&
+                    config.icon!.isNotEmpty &&
+                    config.icon!.length <= 2)
                 ? config.icon!
                 : config.name.characters.first,
           ),

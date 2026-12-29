@@ -25,7 +25,7 @@ const exportSaveChannel = MethodChannel('com.moli.reader/native_files');
 /// a temp file (native side copies in chunks). Returns false when
 /// the user cancels; on copy failure the empty document the system
 /// created at pick time is removed before rethrowing.
-/// Also used by the extension wizard to export generated .js files.
+/// Also used to export .js files.
 Future<bool> saveBytesViaNativeSavePicker({
   required Uint8List bytes,
   required String fileName,

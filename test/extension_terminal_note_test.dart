@@ -11,9 +11,7 @@ import 'package:moli_reader/core/app_theme.dart';
 import 'package:moli_reader/data/database.dart';
 import 'package:moli_reader/data/library_repository.dart';
 import 'package:moli_reader/features/extensions/extension_models.dart';
-import 'package:moli_reader/features/extensions/extension_runtime.dart';
 import 'package:moli_reader/features/extensions/extension_store.dart';
-import 'package:moli_reader/features/extensions/extension_template.dart';
 import 'package:moli_reader/features/extensions/extension_terminal_page.dart';
 
 const _outDir = '/home/hatch/workspace/your_files/screenshots';
@@ -54,13 +52,6 @@ void main() {
     expect(ExtensionConfig.fromJson(base(['甲', '乙'])).note, '甲\n乙');
     expect(ExtensionConfig.fromJson(base('   ')).note, isNull);
     expect(ExtensionConfig.fromJson(base(null)).note, isNull);
-    // 模板生成带 note 且可提取；不填不生成 note 字段。
-    final spec = ExtensionTemplateSpec()..note = '使用说明\n第二行';
-    final src = generateExtensionSource(spec);
-    expect(ExtensionRuntime.extractConfig(src).note, '使用说明\n第二行');
-    final bare = generateExtensionSource(ExtensionTemplateSpec());
-    expect(bare, isNot(contains('note:')));
-    expect(ExtensionRuntime.extractConfig(bare).note, isNull);
   });
 
   testWidgets('终端页注释板块：有注释显示、无注释不显示（截图对比）', (tester) async {

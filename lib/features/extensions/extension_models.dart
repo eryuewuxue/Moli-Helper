@@ -22,15 +22,22 @@ class ExtensionConfig {
     this.filters = const [],
     this.buttons = const [],
     this.raw = const {},
+    this.idGenerated = false,
   });
 
   final String id;
+
+  /// id 是否为软件自动生成（config 未写 id）。生成规则见
+  /// [generateExtensionId]；已装扩展的 id 固定不变，编辑保存时
+  /// 未写 id 的脚本沿用原 id，不因改名漂移。
+  final bool idGenerated;
   final String name;
   final String version;
 
   /// book | comic | audio | video（第一期只运行 book，其余导入时明确报错）
   final String type;
   final String? author;
+
   final String? description;
 
   /// 作者注释（config.note，兼容别名 comment）：多行文本，
@@ -69,9 +76,21 @@ class ExtensionConfig {
       throw FormatException('扩展 config.type 不合法：$type');
     }
     final search = json['search'];
+    final name = req('name');
+    // config.id 可选：未写/空白时按名称+站点域名稳定自动生成，
+    // 同一扩展重复导入生成同一 id（视为更新）；写了则原样用。
+    final rawId = json['id'];
+    final explicitId = rawId is String ? rawId.trim() : '';
     return ExtensionConfig(
-      id: req('id'),
-      name: req('name'),
+      id: explicitId.isNotEmpty
+          ? explicitId
+          : generateExtensionId(
+              name: name,
+              homepage: json['homepage'] as String?,
+              baseUrl: (json['baseUrl'] ?? json['url']) as String?,
+            ),
+      idGenerated: explicitId.isEmpty,
+      name: name,
       version: req('version'),
       type: type,
       author: json['author'] as String?,
@@ -105,8 +124,31 @@ class ExtensionConfig {
     );
   }
 
+  /// 换 id 副本（导入冲突加后缀、编辑沿用原 id 时用）。
+  ExtensionConfig withId(String newId) => ExtensionConfig(
+    id: newId,
+    name: name,
+    version: version,
+    type: type,
+    author: author,
+    description: description,
+    note: note,
+    icon: icon,
+    homepage: homepage,
+    permissions: permissions,
+    categories: categories,
+    searchPlaceholder: searchPlaceholder,
+    hotKeywords: hotKeywords,
+    login: login,
+    filters: filters,
+    buttons: buttons,
+    raw: raw,
+    idGenerated: idGenerated,
+  );
+
   Map<String, dynamic> toJson() => raw.isNotEmpty
-      ? raw
+      // 自动生成的 id 写回持久化副本，重启/改名后 id 不漂移。
+      ? (idGenerated ? {...raw, 'id': id} : raw)
       : {
           'id': id,
           'name': name,
@@ -118,6 +160,35 @@ class ExtensionConfig {
           if (icon != null) 'icon': icon,
           'permissions': permissions,
         };
+}
+
+/// config 未写 id 时稳定自动生成：站点域名（homepage/baseUrl）
+/// 或名称英文部分作可读段，名称+域名 FNV-1a 哈希作区分段，
+/// 形如 `ext.example-com.1a2b3c4d`。同一扩展重复导入同 id
+/// （视为更新）；纯中文名无域名时可读段为 `ext`，靠哈希区分。
+String generateExtensionId({
+  required String name,
+  String? homepage,
+  String? baseUrl,
+}) {
+  String slug(String s) => s
+      .toLowerCase()
+      .replaceAll(RegExp(r'[^a-z0-9]+'), '-')
+      .replaceAll(RegExp(r'^-+|-+$'), '');
+  var host = '';
+  for (final u in [homepage, baseUrl]) {
+    if (u == null || u.trim().isEmpty) continue;
+    host = Uri.tryParse(u.trim())?.host ?? '';
+    if (host.isNotEmpty) break;
+  }
+  final readable = slug(host).isNotEmpty ? slug(host) : slug(name);
+  var hash = 0x811c9dc5;
+  for (final unit in '$name|$host'.codeUnits) {
+    hash ^= unit;
+    hash = (hash * 0x01000193) & 0xffffffff;
+  }
+  final tail = hash.toRadixString(16).padLeft(8, '0');
+  return readable.isEmpty ? 'ext.$tail' : 'ext.$readable.$tail';
 }
 
 /// 作者注释归一化：字符串原样（去首尾空白），字符串数组按行拼接；

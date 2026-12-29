@@ -9,8 +9,6 @@ import '../../widgets/moli_sheet.dart';
 import '../../widgets/moli_snackbar.dart';
 import 'extension_models.dart';
 import 'extension_store.dart';
-import 'extension_template.dart';
-import 'extension_wizard_page.dart';
 
 /// 扩展终端入口页：调试与编辑源码分开为两个二级页面。
 class ExtensionTerminalPage extends StatefulWidget {
@@ -79,20 +77,10 @@ class _ExtensionTerminalPageState extends State<ExtensionTerminalPage> {
   }
 
   Future<void> _openEdit() async {
-    // 编辑改为向导表单：模板扩展精确回填，非模板启发式回填并保留
-    // 原源码编辑路径（向导预览步可切换/手写）。
-    final (spec, exact) = wizardSpecFromScript(
-      _extension.script,
-      _extension.config,
-    );
     await Navigator.of(context).push(
       MoliPageRoute<void>(
-        builder: (_) => ExtensionWizardPage(
-          initialSpec: spec,
-          editingId: _extension.config.id,
-          exactBackfill: exact,
-          originalScript: _extension.script,
-        ),
+        builder: (_) =>
+            ExtensionSourceEditPage(extension: _extension, store: widget.store),
       ),
     );
     // 编辑页可能已保存新源码，返回后从 store 重读，避免调试用旧脚本。
@@ -170,7 +158,7 @@ class _ExtensionTerminalPageState extends State<ExtensionTerminalPage> {
           entry(
             key: const ValueKey('extension-terminal-open-edit'),
             icon: Icons.code_rounded,
-            title: '编辑扩展',
+            title: '编辑源码',
             onTap: _openEdit,
           ),
           // 作者注释板块：config.note（兼容 comment）填了才显示。
@@ -480,6 +468,355 @@ class _ExtensionDebugPageState extends State<ExtensionDebugPage> {
             ),
           ],
         ),
+      ),
+    );
+  }
+}
+
+/// 编辑源码二级页：保存前沙盒校验 config，失败报错不落库，
+/// 保存成功立即生效并把新扩展回传终端入口页。
+class ExtensionSourceEditPage extends StatefulWidget {
+  const ExtensionSourceEditPage({
+    super.key,
+    required this.extension,
+    required this.store,
+  });
+
+  final InstalledExtension extension;
+  final ExtensionStore store;
+
+  @override
+  State<ExtensionSourceEditPage> createState() =>
+      _ExtensionSourceEditPageState();
+}
+
+class _ExtensionSourceEditPageState extends State<ExtensionSourceEditPage> {
+  late InstalledExtension _extension;
+  late final TextEditingController _sourceController;
+  final _pageScroll = ScrollController();
+  bool _saving = false;
+  String? _saveError;
+  bool _sourceDirty = false;
+
+  /// 快速定位滚轮拖动中：显示行号/百分比气泡。
+  bool _draggingThumb = false;
+
+  int get _lineCount => '\n'.allMatches(_sourceController.text).length + 1;
+
+  @override
+  void initState() {
+    super.initState();
+    _extension = widget.extension;
+    _sourceController = TextEditingController(text: _extension.script);
+    _sourceController.addListener(() {
+      final dirty = _sourceController.text != _extension.script;
+      if (dirty != _sourceDirty && mounted) {
+        setState(() => _sourceDirty = dirty);
+      }
+    });
+    // 首帧后滚动位置才挂上，刷新一次让快速定位滚轮按可滚动范围显隐。
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) setState(() {});
+    });
+  }
+
+  @override
+  void dispose() {
+    _sourceController.dispose();
+    _pageScroll.dispose();
+    super.dispose();
+  }
+
+  /// 滚轮拖到轨道比例 [fraction] 处，整页同步跳转。
+  void _jumpToFraction(double fraction) {
+    if (!_pageScroll.hasClients) return;
+    final pos = _pageScroll.position;
+    if (!pos.hasContentDimensions || pos.maxScrollExtent <= 0) return;
+    _pageScroll.jumpTo(
+      (fraction.clamp(0.0, 1.0) * pos.maxScrollExtent).clamp(
+        pos.minScrollExtent,
+        pos.maxScrollExtent,
+      ),
+    );
+  }
+
+  Future<void> _saveSource() async {
+    if (_saving) return;
+    setState(() {
+      _saving = true;
+      _saveError = null;
+    });
+    try {
+      final updated = await widget.store.updateScript(
+        _extension.config.id,
+        _sourceController.text,
+      );
+      if (!mounted) return;
+      setState(() {
+        _extension = updated;
+        _sourceDirty = false;
+      });
+      showMoliSnackBar(context, '源码已保存，立即生效');
+    } catch (e) {
+      // 校验失败不落库，错误原文显示在编辑器上方。
+      if (mounted) setState(() => _saveError = '$e');
+    } finally {
+      if (mounted) setState(() => _saving = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    final mono = TextStyle(
+      fontFamily: 'monospace',
+      fontSize: 12.5,
+      height: 1.45,
+      color: scheme.onSurface,
+    );
+    return MoliFloatingScaffold(
+      title: '编辑源码',
+      trailing: [
+        MoliFloatingButton(
+          key: const ValueKey('extension-terminal-save'),
+          icon: Icons.save_rounded,
+          tooltip: '保存源码',
+          label: _saving ? '保存中' : '保存',
+          background: scheme.primary,
+          foreground: scheme.onPrimary,
+          onPressed: _saving ? null : _saveSource,
+        ),
+      ],
+      // 边框随行数撑高：整页滚动，输入框不固定高度、不内部滚动；
+      // 右侧快速定位滚轮拖拽按比例跳转长源码。
+      body: Stack(
+        children: [
+          ListView(
+            controller: _pageScroll,
+            padding: EdgeInsets.fromLTRB(
+              16,
+              MoliFloatingScaffold.topPadding(context),
+              // 右侧给快速定位滚轮留位，文字不被滚轮压住。
+              34,
+              MoliFloatingScaffold.bottomPadding(context),
+            ),
+            children: [
+              Row(
+                children: [
+                  Text(
+                    '${_extension.config.name} · v${_extension.config.version}',
+                    style: MoliType.serif(
+                      fontSize: 16,
+                      fontWeight: FontWeight.w700,
+                      color: scheme.onSurface,
+                    ),
+                  ),
+                  if (_sourceDirty) ...[
+                    const SizedBox(width: 8),
+                    Text(
+                      '未保存',
+                      style: MoliType.sans(fontSize: 12, color: scheme.primary),
+                    ),
+                  ],
+                ],
+              ),
+              if (_saveError != null) ...[
+                const SizedBox(height: 8),
+                Text(
+                  _saveError!,
+                  key: const ValueKey('extension-terminal-save-error'),
+                  style: MoliType.sans(fontSize: 13, color: scheme.error),
+                ),
+              ],
+              const SizedBox(height: 8),
+              TextField(
+                key: const ValueKey('extension-terminal-source'),
+                controller: _sourceController,
+                maxLines: null,
+                minLines: 12,
+                textAlignVertical: TextAlignVertical.top,
+                style: mono,
+                decoration: InputDecoration(
+                  filled: true,
+                  fillColor: scheme.surfaceContainerLow.withValues(alpha: 0.9),
+                  contentPadding: const EdgeInsets.all(12),
+                  border: OutlineInputBorder(
+                    borderRadius: BorderRadius.circular(14),
+                    borderSide: BorderSide(
+                      color: scheme.outlineVariant.withValues(alpha: 0.6),
+                    ),
+                  ),
+                  enabledBorder: OutlineInputBorder(
+                    borderRadius: BorderRadius.circular(14),
+                    borderSide: BorderSide(
+                      color: scheme.outlineVariant.withValues(alpha: 0.6),
+                    ),
+                  ),
+                ),
+              ),
+            ],
+          ),
+          _buildFastScrollThumb(context),
+        ],
+      ),
+    );
+  }
+
+  /// 右侧快速定位滚轮：轨道+拖拽手柄，与整页滚动联动；
+  /// 拖动时手柄左侧气泡显示约第几行与百分比。内容不超一屏不显示。
+  Widget _buildFastScrollThumb(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    return Positioned(
+      top: MoliFloatingScaffold.topPadding(context) + 36,
+      bottom: MoliFloatingScaffold.bottomPadding(context) + 8,
+      right: 2,
+      width: 150,
+      child: ListenableBuilder(
+        listenable: _pageScroll,
+        builder: (context, _) {
+          if (!_pageScroll.hasClients) return const SizedBox.shrink();
+          final pos = _pageScroll.position;
+          if (!pos.hasContentDimensions || pos.maxScrollExtent <= 0) {
+            return const SizedBox.shrink();
+          }
+          final fraction = (pos.pixels / pos.maxScrollExtent).clamp(0.0, 1.0);
+          final lines = _lineCount;
+          final line = (fraction * (lines - 1)).round() + 1;
+          return LayoutBuilder(
+            builder: (context, constraints) {
+              final trackH = constraints.maxHeight;
+              // 手柄高度按可见比例，夹在 40~96 之间好抓。
+              final viewportRatio =
+                  pos.viewportDimension /
+                  (pos.viewportDimension + pos.maxScrollExtent);
+              final thumbH = (trackH * viewportRatio).clamp(40.0, 96.0);
+              final thumbTop = fraction * (trackH - thumbH);
+              void handleAt(double localDy) {
+                // 点/拖轨道任意处：手柄中心对齐手指位置。
+                _jumpToFraction((localDy - thumbH / 2) / (trackH - thumbH));
+              }
+
+              return Stack(
+                clipBehavior: Clip.none,
+                children: [
+                  if (_draggingThumb)
+                    Positioned(
+                      top: (thumbTop + thumbH / 2 - 16).clamp(0.0, trackH - 32),
+                      right: 38,
+                      child: Container(
+                        key: const ValueKey('extension-source-scroll-bubble'),
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 10,
+                          vertical: 6,
+                        ),
+                        decoration: BoxDecoration(
+                          color: scheme.primary,
+                          borderRadius: BorderRadius.circular(999),
+                          boxShadow: [
+                            BoxShadow(
+                              color: scheme.shadow.withValues(alpha: 0.18),
+                              blurRadius: 10,
+                              offset: const Offset(0, 3),
+                            ),
+                          ],
+                        ),
+                        child: Text(
+                          '第 $line / $lines 行 · ${(fraction * 100).round()}%',
+                          style: MoliType.sans(
+                            fontSize: 12,
+                            fontWeight: FontWeight.w700,
+                            color: scheme.onPrimary,
+                          ),
+                        ),
+                      ),
+                    ),
+                  Positioned(
+                    top: 0,
+                    bottom: 0,
+                    right: 0,
+                    width: 32,
+                    child: Listener(
+                      // 松手/取消兜底清气泡（拖拽结束回调偶有不达）。
+                      onPointerUp: (_) {
+                        if (_draggingThumb) {
+                          setState(() => _draggingThumb = false);
+                        }
+                      },
+                      onPointerCancel: (_) {
+                        if (_draggingThumb) {
+                          setState(() => _draggingThumb = false);
+                        }
+                      },
+                      child: GestureDetector(
+                        key: const ValueKey('extension-source-fast-scroll'),
+                        behavior: HitTestBehavior.opaque,
+                        onTapDown: (d) => handleAt(d.localPosition.dy),
+                        onVerticalDragStart: (d) {
+                          setState(() => _draggingThumb = true);
+                          handleAt(d.localPosition.dy);
+                        },
+                        onVerticalDragUpdate: (d) =>
+                            handleAt(d.localPosition.dy),
+                        onVerticalDragEnd: (_) =>
+                            setState(() => _draggingThumb = false),
+                        onVerticalDragCancel: () =>
+                            setState(() => _draggingThumb = false),
+                        child: Stack(
+                          children: [
+                            // 轨道
+                            Positioned(
+                              top: 0,
+                              bottom: 0,
+                              right: 13,
+                              width: 4,
+                              child: DecoratedBox(
+                                decoration: BoxDecoration(
+                                  color: scheme.outlineVariant.withValues(
+                                    alpha: 0.45,
+                                  ),
+                                  borderRadius: BorderRadius.circular(999),
+                                ),
+                              ),
+                            ),
+                            // 手柄
+                            Positioned(
+                              top: thumbTop,
+                              right: _draggingThumb ? 6 : 9,
+                              width: _draggingThumb ? 18 : 12,
+                              height: thumbH,
+                              child: DecoratedBox(
+                                decoration: BoxDecoration(
+                                  color: scheme.primary.withValues(
+                                    alpha: _draggingThumb ? 1 : 0.75,
+                                  ),
+                                  borderRadius: BorderRadius.circular(999),
+                                  boxShadow: [
+                                    BoxShadow(
+                                      color: scheme.shadow.withValues(
+                                        alpha: 0.16,
+                                      ),
+                                      blurRadius: 6,
+                                      offset: const Offset(0, 2),
+                                    ),
+                                  ],
+                                ),
+                                child: Icon(
+                                  Icons.unfold_more_rounded,
+                                  size: 14,
+                                  color: scheme.onPrimary,
+                                ),
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                  ),
+                ],
+              );
+            },
+          );
+        },
       ),
     );
   }

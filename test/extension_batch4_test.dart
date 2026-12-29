@@ -140,7 +140,7 @@ void main() {
     );
     await tester.pump(const Duration(milliseconds: 300));
     expect(find.text('调试扩展'), findsOneWidget);
-    expect(find.text('编辑扩展'), findsOneWidget);
+    expect(find.text('编辑源码'), findsOneWidget);
     await _shoot(tester, 'term', 'batch4-terminal-hub.png');
 
     // 调试页：长日志面板可上下滚动。
@@ -187,9 +187,12 @@ void main() {
       find.byKey(const ValueKey('extension-terminal-open-edit')),
     );
     await tester.pumpAndSettle();
-    // 编辑入口进向导表单（顶部步骤自由切换）
-    expect(find.byKey(const ValueKey('wizard-step-0')), findsOneWidget);
-    expect(find.text('下一步'), findsNothing);
+    // 编辑入口进源码编辑页
+    expect(find.text('编辑源码'), findsWidgets);
+    expect(
+      find.byKey(const ValueKey('extension-terminal-source')),
+      findsOneWidget,
+    );
     await _shoot(tester, 'term', 'batch4-source-edit.png');
 
     // 扩展页多选整组移动：选 b、c，长按拖动整组下移，顺序持久化；

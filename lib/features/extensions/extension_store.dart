@@ -91,13 +91,24 @@ class ExtensionStore {
     if (script.length > 2 * 1024 * 1024) {
       throw const FormatException('扩展脚本超过 2MB 上限');
     }
-    final config = ExtensionRuntime.extractConfig(script);
+    var config = ExtensionRuntime.extractConfig(script);
     if (config.type != 'book') {
       throw FormatException(
         '扩展 ${config.name} 是 ${config.type} 类型，第一期只支持 book 类型',
       );
     }
     final items = await list();
+    // 自动生成 id 与已装的另一扩展撞车（同 id 不同名）时加后缀，
+    // 不覆盖对方；同名同 id 视为同一扩展更新。
+    if (config.idGenerated) {
+      final taken = {for (final e in items) e.config.id: e.config.name};
+      var candidate = config.id;
+      var n = 2;
+      while (taken.containsKey(candidate) && taken[candidate] != config.name) {
+        candidate = '${config.id}-${n++}';
+      }
+      if (candidate != config.id) config = config.withId(candidate);
+    }
     final installed = InstalledExtension(
       config: config,
       script: script,
@@ -231,8 +242,11 @@ class ExtensionStore {
     if (script.length > 2 * 1024 * 1024) {
       throw const FormatException('扩展脚本超过 2MB 上限，未保存');
     }
-    final config = ExtensionRuntime.extractConfig(script);
-    if (config.id != id) {
+    var config = ExtensionRuntime.extractConfig(script);
+    if (config.idGenerated) {
+      // 脚本未写 id：沿用已装 id，改名也不漂移。
+      config = config.withId(id);
+    } else if (config.id != id) {
       throw FormatException('config.id 不能修改（原 $id，新 ${config.id}），未保存');
     }
     if (config.type != 'book') {
