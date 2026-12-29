@@ -502,6 +502,7 @@ class _ExtensionSourceEditPageState extends State<ExtensionSourceEditPage> {
 
   /// 快速定位滚轮拖动中：显示行号/百分比气泡。
   bool _draggingThumb = false;
+  int? _thumbPointer;
 
   // 整页滚动手动接管：安卓编辑框的横向拖选手势带 eagerVictory，
   // 手指斜滑时横向漂移先过阈值就抢走手势，ListView 纵向滚动被拒，
@@ -521,7 +522,7 @@ class _ExtensionSourceEditPageState extends State<ExtensionSourceEditPage> {
     if (_dragPointer != null) return;
     // 右侧快速定位轨道区不接管，交给滚轮自身手势。
     final width = MediaQuery.sizeOf(context).width;
-    if (e.position.dx > width - 44) return;
+    if (e.position.dx > width - 52) return;
     _dragPointer = e.pointer;
     _dragStart = e.position;
     _dragLast = e.position;
@@ -821,7 +822,7 @@ class _ExtensionSourceEditPageState extends State<ExtensionSourceEditPage> {
                   if (_draggingThumb)
                     Positioned(
                       top: (thumbTop + thumbH / 2 - 16).clamp(0.0, trackH - 32),
-                      right: 38,
+                      right: 54,
                       child: Container(
                         key: const ValueKey('extension-source-scroll-bubble'),
                         padding: const EdgeInsets.symmetric(
@@ -853,81 +854,83 @@ class _ExtensionSourceEditPageState extends State<ExtensionSourceEditPage> {
                     top: 0,
                     bottom: 0,
                     right: 0,
-                    width: 32,
+                    // 命中区 48dp：真机手指比手柄宽，32dp 太窄难抓。
+                    width: 48,
                     child: Listener(
-                      // 松手/取消兜底清气泡（拖拽结束回调偶有不达）。
-                      onPointerUp: (_) {
-                        if (_draggingThumb) {
+                      key: const ValueKey('extension-source-fast-scroll'),
+                      behavior: HitTestBehavior.opaque,
+                      // 原始指针事件绕过手势竞技场：编辑框横向拖选
+                      // 带 eagerVictory，真机上会抢走滚轮的纵向拖拽
+                      // 识别器，表现为滚轮拖不动（合成测试测不出）。
+                      onPointerDown: (e) {
+                        _thumbPointer = e.pointer;
+                        setState(() => _draggingThumb = true);
+                        handleAt(e.localPosition.dy);
+                      },
+                      onPointerMove: (e) {
+                        if (e.pointer == _thumbPointer) {
+                          handleAt(e.localPosition.dy);
+                        }
+                      },
+                      onPointerUp: (e) {
+                        if (e.pointer == _thumbPointer) {
+                          _thumbPointer = null;
                           setState(() => _draggingThumb = false);
                         }
                       },
-                      onPointerCancel: (_) {
-                        if (_draggingThumb) {
+                      onPointerCancel: (e) {
+                        if (e.pointer == _thumbPointer) {
+                          _thumbPointer = null;
                           setState(() => _draggingThumb = false);
                         }
                       },
-                      child: GestureDetector(
-                        key: const ValueKey('extension-source-fast-scroll'),
-                        behavior: HitTestBehavior.opaque,
-                        onTapDown: (d) => handleAt(d.localPosition.dy),
-                        onVerticalDragStart: (d) {
-                          setState(() => _draggingThumb = true);
-                          handleAt(d.localPosition.dy);
-                        },
-                        onVerticalDragUpdate: (d) =>
-                            handleAt(d.localPosition.dy),
-                        onVerticalDragEnd: (_) =>
-                            setState(() => _draggingThumb = false),
-                        onVerticalDragCancel: () =>
-                            setState(() => _draggingThumb = false),
-                        child: Stack(
-                          children: [
-                            // 轨道
-                            Positioned(
-                              top: 0,
-                              bottom: 0,
-                              right: 13,
-                              width: 4,
-                              child: DecoratedBox(
-                                decoration: BoxDecoration(
-                                  color: scheme.outlineVariant.withValues(
-                                    alpha: 0.45,
-                                  ),
-                                  borderRadius: BorderRadius.circular(999),
+                      child: Stack(
+                        children: [
+                          // 轨道
+                          Positioned(
+                            top: 0,
+                            bottom: 0,
+                            right: 13,
+                            width: 4,
+                            child: DecoratedBox(
+                              decoration: BoxDecoration(
+                                color: scheme.outlineVariant.withValues(
+                                  alpha: 0.45,
                                 ),
+                                borderRadius: BorderRadius.circular(999),
                               ),
                             ),
-                            // 手柄
-                            Positioned(
-                              top: thumbTop,
-                              right: _draggingThumb ? 6 : 9,
-                              width: _draggingThumb ? 18 : 12,
-                              height: thumbH,
-                              child: DecoratedBox(
-                                decoration: BoxDecoration(
-                                  color: scheme.primary.withValues(
-                                    alpha: _draggingThumb ? 1 : 0.75,
-                                  ),
-                                  borderRadius: BorderRadius.circular(999),
-                                  boxShadow: [
-                                    BoxShadow(
-                                      color: scheme.shadow.withValues(
-                                        alpha: 0.16,
-                                      ),
-                                      blurRadius: 6,
-                                      offset: const Offset(0, 2),
+                          ),
+                          // 手柄
+                          Positioned(
+                            top: thumbTop,
+                            right: _draggingThumb ? 6 : 9,
+                            width: _draggingThumb ? 18 : 12,
+                            height: thumbH,
+                            child: DecoratedBox(
+                              decoration: BoxDecoration(
+                                color: scheme.primary.withValues(
+                                  alpha: _draggingThumb ? 1 : 0.75,
+                                ),
+                                borderRadius: BorderRadius.circular(999),
+                                boxShadow: [
+                                  BoxShadow(
+                                    color: scheme.shadow.withValues(
+                                      alpha: 0.16,
                                     ),
-                                  ],
-                                ),
-                                child: Icon(
-                                  Icons.unfold_more_rounded,
-                                  size: 14,
-                                  color: scheme.onPrimary,
-                                ),
+                                    blurRadius: 6,
+                                    offset: const Offset(0, 2),
+                                  ),
+                                ],
+                              ),
+                              child: Icon(
+                                Icons.unfold_more_rounded,
+                                size: 14,
+                                color: scheme.onPrimary,
                               ),
                             ),
-                          ],
-                        ),
+                          ),
+                        ],
                       ),
                     ),
                   ),

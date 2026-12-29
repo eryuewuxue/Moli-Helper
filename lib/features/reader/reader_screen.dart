@@ -9710,7 +9710,6 @@ class _ReaderScreenState extends State<ReaderScreen>
                                         ),
                                         title: widget.book.title,
                                         message: '正在打开…',
-                                        showSkeleton: true,
                                       ))
                               : NotificationListener<ScrollNotification>(
                                   onNotification: _onScrollNotification,
@@ -10479,7 +10478,6 @@ class _ReaderScreenState extends State<ReaderScreen>
                       title: _titleAt(_pendingChapterIndex!),
                       message: '正在加载这一章…',
                       error: _pendingChapterError,
-                      showSkeleton: true,
                       onRetry: () {
                         final target = _pendingChapterIndex!;
                         setState(() => _pendingChapterError = null);

@@ -127,23 +127,19 @@ void main() {
     await shot(tester, 'batch35-shelf-cold-start.png');
   });
 
-  testWidgets('占位页：光圈+骨架立即显示，失败原位重试', (tester) async {
+  testWidgets('占位页：光圈+标题+提示立即显示无骨架条，失败原位重试', (tester) async {
     setView(tester);
     var retries = 0;
     await tester.pumpWidget(
       app(
         Scaffold(
-          body: MoliLoadingPlaceholder(
-            title: '第3章 风起',
-            message: '正在加载这一章…',
-            showSkeleton: true,
-          ),
+          body: MoliLoadingPlaceholder(title: '第3章 风起', message: '正在加载这一章…'),
         ),
       ),
     );
     await tester.pump();
     expect(find.byKey(const ValueKey('moli-loading-spinner')), findsOneWidget);
-    expect(find.byKey(const ValueKey('moli-skeleton-list')), findsOneWidget);
+    expect(find.byKey(const ValueKey('moli-skeleton-list')), findsNothing);
     expect(find.text('第3章 风起'), findsOneWidget);
     await shot(tester, 'batch35-chapter-placeholder.png');
 
@@ -171,14 +167,10 @@ void main() {
     await controller.reload();
     final book = controller.allItems.single.book;
 
-    await tester.pumpWidget(
-      app(ReaderContainer(book: book, repository: repo)),
-    );
+    await tester.pumpWidget(app(ReaderContainer(book: book, repository: repo)));
     await tester.pump();
     // 第一帧是占位或已进阅读器，绝不空白卡在上一页。
-    final placeholder = find.byKey(
-      const ValueKey('reader-container-loading'),
-    );
+    final placeholder = find.byKey(const ValueKey('reader-container-loading'));
     final reader = find.byType(ReaderScreen);
     expect(
       placeholder.evaluate().isNotEmpty || reader.evaluate().isNotEmpty,

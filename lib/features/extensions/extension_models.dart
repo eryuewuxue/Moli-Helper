@@ -733,19 +733,182 @@ class ComicImage {
 /// comic getContent 契约归一化：接受
 /// `{images:[...]}` / `{pages:[...]}` / 直接数组，
 /// 元素为字符串 URL 或 `{url|src|image, headers?, referer?}`。
+/// 兼容扩展误返回 String：JSON 字符串（数组/对象/单 URL）、
+/// 单图片 URL、HTML 中 `<img src>`、换行/逗号分隔 URL 列表。
 /// 相对 URL 按 [base]（config.homepage/baseUrl）补全。
 /// 无法识别返回 null（调用方明确报错，不静默）。
-List<ComicImage>? parseComicImages(Object? value, {Uri? base}) {
+List<ComicImage>? parseComicImages(Object? value, {Uri? base}) =>
+    _parseComicImages(value, base: base, depth: 0);
+
+List<ComicImage>? _parseComicImages(
+  Object? value, {
+  Uri? base,
+  required int depth,
+}) {
+  if (depth > 3) return null;
+  if (value is String) return _parseComicImageString(value, base, depth);
   Object? list = value;
   if (value is Map) {
-    list = value['images'] ?? value['pages'] ?? value['list'];
+    list =
+        value['images'] ??
+        value['pages'] ??
+        value['list'] ??
+        value['content'] ??
+        value['html'] ??
+        value['text'] ??
+        value['data'];
+    // {url: "..."} 单图对象。
+    if (list == null) {
+      final single = ComicImage.tryFromJson(value, base: base);
+      return single == null ? null : [single];
+    }
+    if (list is String) return _parseComicImageString(list, base, depth + 1);
+    if (list is Map)
+      return _parseComicImages(list, base: base, depth: depth + 1);
   }
   if (list is! List) return null;
-  return [
-    for (final raw in list)
-      if (ComicImage.tryFromJson(raw, base: base) case final image?) image,
-  ];
+  final images = <ComicImage>[];
+  for (final raw in list) {
+    if (raw is String && raw.contains('<')) {
+      // 数组元素本身是 HTML 片段时展开其中图片。
+      final parsed = _parseComicImageString(raw, base, depth + 1);
+      if (parsed != null) {
+        images.addAll(parsed);
+        continue;
+      }
+    }
+    final image = ComicImage.tryFromJson(raw, base: base);
+    if (image != null) images.add(image);
+  }
+  return images;
 }
+
+List<ComicImage>? _parseComicImageString(String raw, Uri? base, int depth) {
+  final text = raw.trim();
+  if (text.isEmpty) return null;
+
+  // 1) JSON 字符串：'["a.jpg"]' / '{"images":[...]}' / '"a.jpg"'。
+  if (text.startsWith('[') || text.startsWith('{') || text.startsWith('"')) {
+    try {
+      final decoded = jsonDecode(text);
+      final parsed = _parseComicImages(decoded, base: base, depth: depth + 1);
+      if (parsed != null && parsed.isNotEmpty) return parsed;
+    } catch (_) {
+      // 不是合法 JSON，继续按其它形态尝试。
+    }
+  }
+
+  // 2) HTML：提取 <img> 的 src / data-src 等懒加载属性。
+  if (text.contains('<')) {
+    final fromHtml = _extractHtmlImages(text, base);
+    if (fromHtml.isNotEmpty) return fromHtml;
+  }
+
+  // 3) Markdown 图片 ![alt](url)。
+  final markdown = RegExp(r'!\[[^\]]*\]\(\s*([^)\s]+)[^)]*\)')
+      .allMatches(text)
+      .map((m) => m.group(1)!)
+      .where(_looksLikeImageUrl)
+      .toList();
+  if (markdown.isNotEmpty) {
+    return [
+      for (final url in markdown)
+        if (ComicImage.tryFromJson(url, base: base) case final image?) image,
+    ];
+  }
+
+  // 4) 换行/逗号/分号分隔的 URL 列表（每项都须像 URL，
+  // 避免把普通正文误判成图片；单 URL 自带逗号时不拆）。
+  final tokens = text
+      .split(RegExp(r'[\r\n,，;；]+'))
+      .map((t) => t.trim().replaceAll(RegExp(r'''^["'\[]+|["'\]]+$'''), ''))
+      .where((t) => t.isNotEmpty)
+      .toList();
+  if (tokens.length > 1 && tokens.every(_looksLikeImageUrl)) {
+    return [
+      for (final url in tokens)
+        if (ComicImage.tryFromJson(url, base: base) case final image?) image,
+    ];
+  }
+
+  // 5) 单图片 URL（绝对/协议相对/data:/相对路径）。
+  if (_looksLikeImageUrl(text)) {
+    final image = ComicImage.tryFromJson(text, base: base);
+    if (image != null) return [image];
+  }
+  return null;
+}
+
+bool _looksLikeImageUrl(String text) {
+  if (text.isEmpty || RegExp(r'[\s<>"]').hasMatch(text)) return false;
+  final lower = text.toLowerCase();
+  if (lower.startsWith('http://') ||
+      lower.startsWith('https://') ||
+      lower.startsWith('//') ||
+      lower.startsWith('data:image/')) {
+    return true;
+  }
+  // 相对路径：带目录分隔，或以图片扩展名结尾（可带 query）。
+  if (text.startsWith('/') || text.startsWith('./') || text.startsWith('../')) {
+    return true;
+  }
+  if (text.contains('/')) return true;
+  return RegExp(
+    r'\.(?:jpe?g|png|gif|webp|avif|bmp|svg)(?:[?#].*)?$',
+    caseSensitive: false,
+  ).hasMatch(text);
+}
+
+List<ComicImage> _extractHtmlImages(String html, Uri? base) {
+  final images = <ComicImage>[];
+  final seen = <String>{};
+  for (final tag in RegExp(
+    r'<img\b[^>]*>',
+    caseSensitive: false,
+  ).allMatches(html)) {
+    final attrs = <String, String>{};
+    for (final attr in RegExp(
+      r'''([\w-]+)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))''',
+    ).allMatches(tag.group(0)!)) {
+      attrs[attr.group(1)!.toLowerCase()] =
+          attr.group(2) ?? attr.group(3) ?? attr.group(4) ?? '';
+    }
+    // 懒加载属性优先于占位 src。
+    var url =
+        attrs['data-src'] ??
+        attrs['data-original'] ??
+        attrs['data-lazy-src'] ??
+        attrs['data-url'] ??
+        attrs['src'] ??
+        '';
+    if (url.isEmpty && attrs['srcset'] != null) {
+      url = attrs['srcset']!
+          .split(',')
+          .first
+          .trim()
+          .split(RegExp(r'\s+'))
+          .first;
+    }
+    url = _decodeHtmlEntities(url.trim());
+    if (url.isEmpty ||
+        url.toLowerCase().startsWith('javascript:') ||
+        !_looksLikeImageUrl(url)) {
+      continue;
+    }
+    final image = ComicImage.tryFromJson(url, base: base);
+    if (image != null && seen.add(image.url)) images.add(image);
+  }
+  return images;
+}
+
+String _decodeHtmlEntities(String text) => text
+    .replaceAll('&amp;', '&')
+    .replaceAll('&#38;', '&')
+    .replaceAll('&quot;', '"')
+    .replaceAll('&#39;', "'")
+    .replaceAll('&apos;', "'")
+    .replaceAll('&lt;', '<')
+    .replaceAll('&gt;', '>');
 
 class ExtensionException implements Exception {
   const ExtensionException(this.message, {this.extensionId, this.functionName});

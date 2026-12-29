@@ -21,6 +21,7 @@ class PickedBookFile {
     this.persistable = false,
     this.pending = false,
     this.referenceable = false,
+    this.kind = 'book',
   });
 
   final String name;
@@ -43,6 +44,11 @@ class PickedBookFile {
   /// are parsed into SQLite once and keep no copy either, but they do not
   /// need a long-lived URI grant.
   final bool referenceable;
+
+  /// 'book' | 'extension'（第三方打开 .js/.mjs 时为 extension，
+  /// path 指向应用内副本，Dart 确认后才导入）。
+  final String kind;
+  bool get isExtension => kind == 'extension';
 
   /// A pending candidate: a content:// URI awaiting automatic import.
   bool get isPending => pending && path.isEmpty && uri.isNotEmpty;
@@ -120,6 +126,7 @@ class NativeBookPicker {
     persistable: item['persistable'] == true,
     pending: item['pending'] == true,
     referenceable: item['referenceable'] == true,
+    kind: item['kind'] as String? ?? 'book',
   );
 
   /// Takes a persistable read grant for [uri] while importing. Returns

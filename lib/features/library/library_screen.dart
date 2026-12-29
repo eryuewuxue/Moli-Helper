@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io';
 import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
@@ -261,11 +262,33 @@ class _LibraryScreenState extends State<LibraryScreen> {
       return;
     }
     final controller = context.read<LibraryController>();
-    // No one-shot toast here: the shell's persistent import
-    // progress capsule （正在导入 i/n, touch-transparent) covers
-    // the whole import, however long a book takes (1.0.9).
+    // .js/.mjs 走扩展导入确认（不自动安装），书籍照常导入并
+    // 自动进入第一本；混合批次两路都处理。
+    final extensionFiles = batch.files.where((f) => f.isExtension).toList();
+    final bookFiles = batch.files.where((f) => !f.isExtension).toList();
+    for (final file in extensionFiles) {
+      if (!mounted) return;
+      try {
+        final script = await File(file.path).readAsString();
+        if (!mounted) return;
+        await showIncomingExtensionConfirm(
+          context,
+          fileName: file.name,
+          script: script,
+        );
+      } catch (e) {
+        if (mounted) {
+          showMoliSnackBar(context, '扩展文件「${file.name}」读取失败：$e');
+        }
+      } finally {
+        // 应用内副本用完即删，不留脚本残留。
+        unawaited(File(file.path).delete().catchError((_) => File(file.path)));
+      }
+    }
+    if (!mounted) return;
+    if (bookFiles.isEmpty && batch.failures.isEmpty) return;
     final outcomes = await controller.importNativeFiles(
-      batch.files,
+      bookFiles,
       failures: batch.failures,
     );
     if (!mounted) return;

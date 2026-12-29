@@ -132,6 +132,7 @@ class MainActivity : FlutterActivity() {
         private const val TAG = "MoliImport"
         private const val maxPickCount = 50
         private const val maxFileBytes = 600L * 1024 * 1024
+        private const val maxExtensionBytes = 2L * 1024 * 1024
         private const val maxBatchBytes = 2L * 1024 * 1024 * 1024
     }
 
@@ -1212,6 +1213,11 @@ class MainActivity : FlutterActivity() {
             lower.endsWith(".mobi") || lower.endsWith(".azw") ||
             lower.endsWith(".azw3")
 
+    // .txt stays a book (ambiguous); only .js/.mjs route to the
+    // extension import confirmation, never auto-installed.
+    private fun isExtensionFileName(lower: String): Boolean =
+        lower.endsWith(".js") || lower.endsWith(".mjs")
+
     /**
      * Some share targets hand out a display name without a suffix while
      * the intent MIME (or the provider's own type) still says what the
@@ -1219,7 +1225,8 @@ class MainActivity : FlutterActivity() {
      * suffix instead of rejecting the file as an unknown format.
      */
     private fun fileNameWithMimeFallback(displayName: String, mimeType: String?): String {
-        if (isSupportedBookFileName(displayName.lowercase())) return displayName
+        if (isSupportedBookFileName(displayName.lowercase()) ||
+            isExtensionFileName(displayName.lowercase())) return displayName
         val mime = mimeType?.lowercase().orEmpty()
         val suffix = when {
             mime.contains("epub") -> ".epub"
@@ -1227,6 +1234,7 @@ class MainActivity : FlutterActivity() {
             mime.contains("mobipocket") ||
                 mime.contains("x-mobi") ||
                 mime.contains("amazon.ebook") -> ".mobi"
+            mime.contains("javascript") -> ".js"
             mime.contains("markdown") -> ".md"
             mime.startsWith("text/") -> ".txt"
             else -> return displayName
@@ -1273,21 +1281,23 @@ class MainActivity : FlutterActivity() {
                     contentResolver.getType(uri) ?: fallbackMime
                 )
                 val lower = displayName.lowercase()
-                if (!isSupportedBookFileName(lower)) {
+                val isExtension = isExtensionFileName(lower)
+                if (!isExtension && !isSupportedBookFileName(lower)) {
                     fail(
                         displayName,
                         "unsupported",
-                        "「$displayName」不是支持的电子书格式，已跳过"
+                        "「$displayName」不是支持的电子书或 JS 扩展格式，已跳过"
                     )
                     continue
                 }
                 try {
                     val declaredSize = querySize(uri)
-                    if (declaredSize != null && declaredSize > maxFileBytes) {
+                    val cap = if (isExtension) maxExtensionBytes else maxFileBytes
+                    if (declaredSize != null && declaredSize > cap) {
                         fail(
                             displayName,
                             "too_large",
-                            "「$displayName」太大了（超过 ${maxFileBytes / (1024 * 1024)} MB），已跳过"
+                            "「$displayName」太大了（超过 ${cap / (1024 * 1024)} MB），已跳过"
                         )
                         continue
                     }
@@ -1329,6 +1339,7 @@ class MainActivity : FlutterActivity() {
                             // Only EPUB can stay referenced (read from
                             // the user's file chapter by chapter).
                             "referenceable" to isEpub,
+                            "kind" to if (isExtension) "extension" else "book",
                             "name" to displayName,
                             "size" to size
                         )
@@ -1888,7 +1899,8 @@ class MainActivity : FlutterActivity() {
                 "uri" to (parts.getOrNull(3) ?: ""),
                 "persistable" to (parts.getOrNull(4) == "1"),
                 "pending" to (parts.getOrNull(5) == "1"),
-                "referenceable" to (parts.getOrNull(6) == "1")
+                "referenceable" to (parts.getOrNull(6) == "1"),
+                "kind" to (parts.getOrNull(7) ?: "book")
             )
         }.toMutableList()
     }
@@ -1910,7 +1922,8 @@ class MainActivity : FlutterActivity() {
             val pending = if (entry["pending"] == true) "1" else "0"
             val referenceable = if (entry["referenceable"] == true) "1" else "0"
             "${flat(entry["path"])}\t${flat(entry["name"])}\t${entry["size"]}" +
-                "\t${flat(entry["uri"])}\t$persistable\t$pending\t$referenceable"
+                "\t${flat(entry["uri"])}\t$persistable\t$pending\t$referenceable" +
+                "\t${flat(entry["kind"] ?: "book")}"
         })
     }
 
@@ -1960,6 +1973,7 @@ class MainActivity : FlutterActivity() {
     private fun mimeForBookFileName(name: String): String {
         val lower = name.lowercase()
         return when {
+            lower.endsWith(".js") || lower.endsWith(".mjs") -> "text/javascript"
             lower.endsWith(".epub") -> "application/epub+zip"
             lower.endsWith(".txt") -> "text/plain"
             lower.endsWith(".md") || lower.endsWith(".markdown") ||
@@ -1992,7 +2006,8 @@ class MainActivity : FlutterActivity() {
      */
     private fun sanitizeIncomingName(displayName: String): String {
         var cleaned = safeName(displayName).trim().trimStart('.').trim()
-        if (!isSupportedBookFileName(cleaned.lowercase())) {
+        if (!isSupportedBookFileName(cleaned.lowercase()) &&
+            !isExtensionFileName(cleaned.lowercase())) {
             val ext = displayName.substringAfterLast('.', "")
                 .lowercase()
                 .filter { it.isLetterOrDigit() }
@@ -2071,7 +2086,8 @@ class MainActivity : FlutterActivity() {
         persistable: Boolean,
         referenceable: Boolean,
         name: String,
-        size: Long
+        size: Long,
+        kind: String = "book"
     ): Map<String, Any> = mapOf(
         "path" to path,
         "uri" to uri,
@@ -2079,7 +2095,8 @@ class MainActivity : FlutterActivity() {
         "pending" to false,
         "referenceable" to referenceable,
         "name" to name,
-        "size" to size
+        "size" to size,
+        "kind" to kind
     )
 
     /**
@@ -2223,6 +2240,35 @@ class MainActivity : FlutterActivity() {
         )
     }
 
+    /** Extension script copy awaiting Dart confirmation. IO only. */
+    private fun writeExtensionInternal(source: IncomingSource): Map<String, Any> {
+        val dir = File(filesDir, "incoming_extensions").apply { mkdirs() }
+        val sanitized = sanitizeIncomingName(source.displayName)
+        val dot = sanitized.lastIndexOf('.')
+        val stem = if (dot > 0) sanitized.substring(0, dot) else sanitized
+        val ext = if (dot > 0) sanitized.substring(dot) else ".js"
+        val destination = File(
+            dir, "${stem}_${UUID.randomUUID().toString().take(8)}$ext"
+        )
+        val total = try {
+            val copied = copyUriToFile(source.uri, destination, maxExtensionBytes)
+            if (copied <= 0L) throw IllegalStateException("来源文件为空或无法读取")
+            copied
+        } catch (error: Exception) {
+            destination.delete()
+            throw error
+        }
+        return incomingEntry(
+            path = destination.absolutePath,
+            uri = "",
+            persistable = false,
+            referenceable = false,
+            name = sanitized,
+            size = total,
+            kind = "extension"
+        )
+    }
+
     /**
      * Writes a whole third-party batch: straight into the default
      * import folder when [treeUri] is given, otherwise (no folder
@@ -2330,16 +2376,15 @@ class MainActivity : FlutterActivity() {
         intent.action = Intent.ACTION_MAIN
         intent.data = null
         intent.removeExtra(Intent.EXTRA_STREAM)
-        // content:// only (manifest already filters VIEW; SEND extras
-        // are not scheme-filtered, so re-check here). A file:// or
-        // http:// reference is never followed into the importer.
-        val contentUris = uris.filter { it.scheme == "content" }
+        // content:// (normal) and file:// (some file managers,
+        // ColorOS included) only; http:// is never followed.
+        val contentUris = uris.filter { it.scheme == "content" || it.scheme == "file" }
         if (contentUris.size < uris.size) {
-            toast("只支持通过文件管理器或分享打开的本地书籍文件")
+            toast("只支持通过文件管理器或分享打开的本地文件")
         }
         if (contentUris.isEmpty()) return
         if (contentUris.size > maxPickCount) {
-            toast("一次最多导入 $maxPickCount 本书，已只处理前 $maxPickCount 本")
+            toast("一次最多导入 $maxPickCount 个文件，已只处理前 $maxPickCount 个")
         }
         // VIEW / SEND grants are transient. Validate the sources,
         // then write them into the default import folder; only the
@@ -2354,15 +2399,37 @@ class MainActivity : FlutterActivity() {
                 runOnUiThread { toast(message) }
             },
             onDone = { picked, failures ->
-                val incoming = picked.mapNotNull { entry ->
-                    val uri = entry["uri"] as? String ?: return@mapNotNull null
-                    val name = entry["name"] as? String ?: return@mapNotNull null
-                    IncomingSource(
+                fun sourceOf(entry: Map<String, Any>): IncomingSource? {
+                    val uri = entry["uri"] as? String ?: return null
+                    val name = entry["name"] as? String ?: return null
+                    return IncomingSource(
                         uri = Uri.parse(uri),
                         displayName = name,
                         size = (entry["size"] as? Number)?.toLong() ?: 0L
                     )
                 }
+                val extensionSources = picked
+                    .filter { it["kind"] == "extension" }
+                    .mapNotNull { sourceOf(it) }
+                if (extensionSources.isNotEmpty()) {
+                    // Copy into app-private storage (2MB cap) and let
+                    // Dart ask for confirmation; never auto-install.
+                    val copied = ArrayList<Map<String, Any>>()
+                    for (source in extensionSources) {
+                        try {
+                            copied.add(writeExtensionInternal(source))
+                        } catch (error: Exception) {
+                            Log.w(TAG, "extension copy failed", error)
+                            runOnUiThread {
+                                toast("扩展文件「${source.displayName}」读取失败，已跳过")
+                            }
+                        }
+                    }
+                    if (copied.isNotEmpty()) deliverIncoming(copied)
+                }
+                val incoming = picked
+                    .filter { it["kind"] != "extension" }
+                    .mapNotNull { sourceOf(it) }
                 runOnUiThread {
                     failures.firstOrNull()?.let {
                         toast(it["error"] as? String ?: "所选文件无法导入")

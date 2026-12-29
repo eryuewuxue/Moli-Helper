@@ -31,6 +31,7 @@ import '../reader/reader_screen.dart';
 import 'extension_aggregate.dart';
 import 'extension_models.dart';
 import 'extension_panels.dart';
+import 'extension_runtime.dart';
 import 'extension_store.dart';
 import 'extension_terminal_page.dart';
 
@@ -69,6 +70,76 @@ Future<bool> showMoliImportDrawer(
     MoliPageRoute<bool>(builder: (_) => const ExtensionImportPage()),
   );
   return imported == true;
+}
+
+/// 第三方打开 .js/.mjs 的导入确认：先沙盒校验 config（导入阶段
+/// 禁网络），展示名称/类型/作者/版本/注释，用户确认才安装；
+/// 取消或校验失败都不导入。返回 true 表示已导入。
+Future<bool> showIncomingExtensionConfirm(
+  BuildContext context, {
+  required String fileName,
+  required String script,
+}) async {
+  final store = extensionStoreOf(context);
+  ExtensionConfig config;
+  try {
+    config = ExtensionRuntime.extractConfig(script);
+  } catch (e) {
+    if (context.mounted) {
+      showMoliSnackBar(context, '扩展文件「$fileName」校验失败：$e');
+    }
+    return false;
+  }
+  if (!context.mounted) return false;
+  final typeLabel = config.type == 'comic' ? '漫画' : '书籍';
+  final confirmed = await showMoliDialog<bool>(
+    context: context,
+    builder: (ctx) => AlertDialog(
+      title: const Text('导入 JS 扩展？'),
+      content: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(
+            '${config.icon ?? '🧩'} ${config.name}',
+            style: const TextStyle(fontSize: 17, fontWeight: FontWeight.w700),
+          ),
+          const SizedBox(height: 8),
+          Text('类型：$typeLabel · 版本 ${config.version}'),
+          if (config.author != null && config.author!.isNotEmpty)
+            Text('作者：${config.author}'),
+          Text('文件：$fileName'),
+          if (config.note != null && config.note!.trim().isNotEmpty) ...[
+            const SizedBox(height: 8),
+            Text(config.note!.trim()),
+          ],
+          const SizedBox(height: 12),
+          const Text('扩展会在茉莉内运行 JS 并可联网获取内容。只导入你信任来源的扩展。'),
+        ],
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.pop(ctx, false),
+          child: const Text('取消'),
+        ),
+        FilledButton(
+          onPressed: () => Navigator.pop(ctx, true),
+          child: const Text('确认导入'),
+        ),
+      ],
+    ),
+  );
+  if (confirmed != true || !context.mounted) return false;
+  try {
+    final ext = await store.importScript(script);
+    if (context.mounted) {
+      showMoliSnackBar(context, '已导入扩展「${ext.config.name}」');
+    }
+    return true;
+  } catch (e) {
+    if (context.mounted) showMoliSnackBar(context, '导入失败：$e');
+    return false;
+  }
 }
 
 /// 优先用 main 注入的 ExtensionStore；测试/嵌入场景无 provider 时
@@ -1034,7 +1105,7 @@ class _ExtensionImportPageState extends State<ExtensionImportPage> {
                     if (url.isEmpty) return;
                     _doImport(() => _store.importFromUrl(url));
                   },
-            child: const Text('下载并导入'),
+            child: const Text('确认导入'),
           ),
           const SizedBox(height: 24),
           Text(
@@ -1059,7 +1130,7 @@ class _ExtensionImportPageState extends State<ExtensionImportPage> {
                     if (script.isEmpty) return;
                     _doImport(() => _store.importScript(script));
                   },
-            child: const Text('导入粘贴的代码'),
+            child: const Text('确认导入'),
           ),
           if (_busy) ...[
             const SizedBox(height: 20),
@@ -2941,7 +3012,9 @@ class _ExtensionDetailPageState extends State<ExtensionDetailPage> {
   }
 
   Future<String?> _ensureShelf() async {
-    setState(() => _busy = true);
+    // 内部守卫不 setState：入架期间底栏目录/继续阅读不重建
+    // 不闪动，只有书架键在成功后原位变已加入。
+    _busy = true;
     try {
       await _awaitChapters();
       final bookId = await _store.addToShelf(ext, _item, _chapters);
@@ -2955,7 +3028,7 @@ class _ExtensionDetailPageState extends State<ExtensionDetailPage> {
       if (mounted) showMoliSnackBar(context, '加入书架失败：$e');
       return null;
     } finally {
-      if (mounted) setState(() => _busy = false);
+      _busy = false;
     }
   }
 
@@ -2966,7 +3039,8 @@ class _ExtensionDetailPageState extends State<ExtensionDetailPage> {
       final id = await _ensureShelf();
       if (id != null && mounted) {
         await context.read<LibraryController>().reload();
-        if (mounted) showMoliSnackBar(context, '已加入书架');
+        // 不弹「已加入书架」提示条：它浮在底栏上方盖住书架键，
+        // 书架键原位变对勾即反馈，底栏全程不动。
       }
       return;
     }
@@ -2989,7 +3063,7 @@ class _ExtensionDetailPageState extends State<ExtensionDetailPage> {
       ),
     );
     if (confirmed != true || !mounted) return;
-    setState(() => _busy = true);
+    _busy = true; // 同入架：内部守卫，底栏不闪动
     try {
       await _store.removeFromShelf(ext.config.id, _item.id);
       await context.read<LibraryController>().reload();
@@ -2999,12 +3073,12 @@ class _ExtensionDetailPageState extends State<ExtensionDetailPage> {
           _onShelf = false;
           _hasProgress = false;
         });
-        showMoliSnackBar(context, '已移除书架');
+        // 同入架：不弹提示条盖底栏，书架键原位变加号即反馈。
       }
     } catch (e) {
       if (mounted) showMoliSnackBar(context, '移除失败：$e');
     } finally {
-      if (mounted) setState(() => _busy = false);
+      _busy = false;
     }
   }
 

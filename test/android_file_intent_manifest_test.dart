@@ -37,6 +37,10 @@ void main() {
         'application/x-mobi8-ebook',
         'application/x-azw3',
         'application/octet-stream',
+        'text/javascript',
+        'application/javascript',
+        'application/x-javascript',
+        'text/x-javascript',
       ]) {
         expect(
           hasFilter('android.intent.action.VIEW', mime),
@@ -67,6 +71,8 @@ void main() {
       'application/x-mobipocket-ebook',
       'application/vnd.amazon.mobi8-ebook',
       'application/octet-stream',
+      'text/javascript',
+      'application/javascript',
     ]) {
       expect(
         filters.any(
@@ -104,5 +110,24 @@ void main() {
     for (final name in ['.md', '.markdown', '.mobi', '.azw', '.azw3']) {
       expect(native, contains('"$name"'));
     }
+  });
+  test('path patterns cover js/mjs and book formats, file scheme too', () {
+    for (final ext in ['js', 'mjs', 'md', 'mobi', 'azw3', 'txt', 'epub']) {
+      expect(manifest, contains(r'.*\\.' + ext), reason: ext);
+    }
+    expect(manifest, contains('android:scheme="file"'));
+    final native = File(
+      'android/app/src/main/kotlin/com/moli/reader/moli_reader/MainActivity.kt',
+    ).readAsStringSync();
+    expect(native, contains('isExtensionFileName'));
+    expect(
+      native,
+      contains('"kind" to if (isExtension) "extension" else "book"'),
+    );
+    // .txt stays a book, never routed to extension confirmation.
+    expect(
+      native,
+      isNot(contains('endsWith(".txt") || lower.endsWith(".js")')),
+    );
   });
 }

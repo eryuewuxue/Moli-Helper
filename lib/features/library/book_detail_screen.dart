@@ -1119,16 +1119,10 @@ class _DetailBottomCapsule extends StatelessWidget {
     final scheme = Theme.of(context).colorScheme;
     final semantic = MoliSemanticColors.of(context);
     final enabled = onPressed != null;
-    final background = filled
-        ? (enabled ? scheme.primary : scheme.surfaceContainerHighest)
-        : semantic.card;
-    final foreground = filled
-        ? (enabled
-              ? scheme.onPrimary
-              : scheme.onSurface.withValues(alpha: 0.38))
-        : (enabled
-              ? scheme.onSurface
-              : scheme.onSurface.withValues(alpha: 0.38));
+    // 禁用只拦点击、不改配色：入架/刷新等 busy 期间底栏
+    // 目录/继续阅读保持原样，不闪灰（状态原位更新）。
+    final background = filled ? scheme.primary : semantic.card;
+    final foreground = filled ? scheme.onPrimary : scheme.onSurface;
     return Semantics(
       button: true,
       enabled: enabled,

@@ -707,17 +707,23 @@ class ExtensionStore {
       value,
       base: baseText == null ? null : Uri.tryParse(baseText),
     );
-    if (images == null) {
-      throw ExtensionException(
-        'comic getContent 应返回 {images:[url...]} 或图片数组，'
-        '实际返回 ${value.runtimeType}',
-        extensionId: ext.config.id,
-        functionName: 'getContent',
+    if (images == null || images.isEmpty) {
+      // 失败时把返回前 200 字进调试日志并附在报错里，
+      // 方便定位扩展到底返回了什么，不静默吞错。
+      final rawText = value is String ? value : '$value';
+      final preview = rawText.length > 200
+          ? rawText.substring(0, 200)
+          : rawText;
+      _log(
+        ext.config.id,
+        'comic getContent 无法解析为图片列表'
+        '（实际返回 ${value.runtimeType}），返回前200字：$preview',
       );
-    }
-    if (images.isEmpty) {
       throw ExtensionException(
-        'comic getContent 返回 0 张图片',
+        images == null
+            ? 'comic getContent 应返回 {images:[url...]}、图片数组或图片 URL，'
+                  '实际返回 ${value.runtimeType}，返回前200字：$preview'
+            : 'comic getContent 返回 0 张图片，返回前200字：$preview',
         extensionId: ext.config.id,
         functionName: 'getContent',
       );

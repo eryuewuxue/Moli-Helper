@@ -4,7 +4,7 @@ import '../core/app_theme.dart';
 import 'moli_spinner.dart';
 
 /// 先导航后加载的统一占位：点到哪页立即进哪页，未加载内容
-/// 用光圈 + 骨架占位，视觉上不卡在上一页等数据。
+/// 用中间光圈+标题+提示占位，视觉上不卡在上一页等数据。
 ///
 /// 骨架块用主题色低透明度渐变，与茉莉悬浮卡片风格
 /// 一致；失败时原位显示错误与重试，不跳回上一页。
@@ -92,7 +92,6 @@ class MoliLoadingPlaceholder extends StatelessWidget {
     this.error,
     this.onRetry,
     this.onBack,
-    this.showSkeleton = false,
   });
 
   final String? title;
@@ -100,7 +99,6 @@ class MoliLoadingPlaceholder extends StatelessWidget {
   final String? error;
   final VoidCallback? onRetry;
   final VoidCallback? onBack;
-  final bool showSkeleton;
 
   @override
   Widget build(BuildContext context) {
@@ -168,19 +166,7 @@ class MoliLoadingPlaceholder extends StatelessWidget {
         ],
       ],
     );
-    if (showSkeleton && !failed) {
-      return Column(
-        children: [
-          const SizedBox(height: 110),
-          Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 36),
-            child: head,
-          ),
-          const SizedBox(height: 28),
-          const Expanded(child: MoliSkeletonList(rows: 5)),
-        ],
-      );
-    }
+    // 章节/页面占位只留中间光圈+标题+提示，不带骨架条。
     return Center(
       child: Padding(
         padding: const EdgeInsets.symmetric(horizontal: 36),
@@ -190,7 +176,7 @@ class MoliLoadingPlaceholder extends StatelessWidget {
   }
 }
 
-/// 先导航后加载占位页：立即进页亮光圈+骨架，[load] 完成原位
+/// 先导航后加载占位页：立即进页亮光圈+标题+提示，[load] 完成原位
 /// 换成目标页；失败原位报错重试/返回。代次守卫防旧结果串页。
 class MoliPendingLoaderPage extends StatefulWidget {
   const MoliPendingLoaderPage({
@@ -239,7 +225,6 @@ class _MoliPendingLoaderPageState extends State<MoliPendingLoaderPage> {
         title: widget.title,
         message: '正在加载…',
         error: _error?.toString(),
-        showSkeleton: true,
         onRetry: () {
           setState(() => _error = null);
           _run();
@@ -249,7 +234,7 @@ class _MoliPendingLoaderPageState extends State<MoliPendingLoaderPage> {
   }
 }
 
-/// 占位抽屉：目录等抽屉先打开亮骨架，内容到了原位替换。
+/// 占位抽屉：目录等抽屉先打开亮光圈+标题+提示，内容到了原位替换。
 class MoliPendingLoaderSheet extends StatefulWidget {
   const MoliPendingLoaderSheet({
     super.key,
@@ -298,7 +283,6 @@ class _MoliPendingLoaderSheetState extends State<MoliPendingLoaderSheet> {
         title: widget.title,
         message: '目录加载中…',
         error: _error?.toString(),
-        showSkeleton: true,
         onRetry: () {
           setState(() => _error = null);
           _run();
