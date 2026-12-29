@@ -88,11 +88,7 @@ class ShelfControls extends StatelessWidget {
 }
 
 class _ShelfPill extends StatelessWidget {
-  const _ShelfPill({
-    required this.label,
-    required this.selected,
-    this.onTap,
-  });
+  const _ShelfPill({required this.label, required this.selected, this.onTap});
 
   final String label;
   final bool selected;
@@ -619,13 +615,26 @@ class _ShelfLayoutSheet extends StatelessWidget {
       ),
     );
 
+    // 色块等宽等高：排列方式三列一排（第二排同宽左对齐），
+    // 排序方式两列一排，高度统一，图标与文字居中。
     Widget chip({
       required String label,
-      required IconData icon,
+      IconData? icon,
+      ShelfLayout? layoutGlyph,
       required bool selected,
       required VoidCallback onTap,
+      required double width,
+      bool tile = false,
       Key? key,
     }) {
+      final glyphColor = selected
+          ? scheme.onPrimaryContainer
+          : scheme.onSurfaceVariant;
+      final labelStyle = MoliType.sans(
+        fontSize: 13.5,
+        fontWeight: FontWeight.w700,
+        color: selected ? scheme.onPrimaryContainer : scheme.onSurface,
+      );
       return Semantics(
         button: true,
         selected: selected,
@@ -635,35 +644,43 @@ class _ShelfLayoutSheet extends StatelessWidget {
           color: selected
               ? scheme.primaryContainer
               : scheme.surfaceContainerHighest.withValues(alpha: 0.6),
-          borderRadius: BorderRadius.circular(999),
+          borderRadius: BorderRadius.circular(16),
           clipBehavior: Clip.antiAlias,
           child: InkWell(
             onTap: onTap,
-            child: Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
-              child: Row(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  Icon(
-                    icon,
-                    size: 17,
-                    color: selected
-                        ? scheme.onPrimaryContainer
-                        : scheme.onSurfaceVariant,
-                  ),
-                  const SizedBox(width: 6),
-                  Text(
-                    label,
-                    style: MoliType.sans(
-                      fontSize: 13.5,
-                      fontWeight: FontWeight.w700,
-                      color: selected
-                          ? scheme.onPrimaryContainer
-                          : scheme.onSurface,
-                    ),
-                  ),
-                ],
+            child: Container(
+              width: width,
+              height: tile ? 68 : 46,
+              decoration: BoxDecoration(
+                borderRadius: BorderRadius.circular(16),
+                border: Border.all(
+                  color: selected
+                      ? scheme.primary.withValues(alpha: 0.55)
+                      : Colors.transparent,
+                  width: 1.2,
+                ),
               ),
+              child: tile
+                  ? Column(
+                      mainAxisAlignment: MainAxisAlignment.center,
+                      children: [
+                        _LayoutGlyph(
+                          layout: layoutGlyph!,
+                          color: glyphColor,
+                          size: 24,
+                        ),
+                        const SizedBox(height: 7),
+                        Text(label, style: labelStyle, maxLines: 1),
+                      ],
+                    )
+                  : Row(
+                      mainAxisAlignment: MainAxisAlignment.center,
+                      children: [
+                        Icon(icon, size: 17, color: glyphColor),
+                        const SizedBox(width: 6),
+                        Text(label, style: labelStyle, maxLines: 1),
+                      ],
+                    ),
             ),
           ),
         ),
@@ -676,7 +693,7 @@ class _ShelfLayoutSheet extends StatelessWidget {
       required ValueChanged<bool> onChanged,
     }) {
       return Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 2),
+        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 2),
         child: Row(
           children: [
             Expanded(
@@ -699,80 +716,217 @@ class _ShelfLayoutSheet extends StatelessWidget {
       title: '书架布局',
       child: ListenableBuilder(
         listenable: controller,
-        builder: (context, _) => Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            sectionTitle('排列方式'),
-            Wrap(
-              spacing: 9,
-              runSpacing: 9,
+        builder: (context, _) => LayoutBuilder(
+          builder: (context, constraints) {
+            const gap = 9.0;
+            final tileWidth = (constraints.maxWidth - gap * 2) / 3;
+            final sortWidth = (constraints.maxWidth - gap) / 2;
+            return Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                chip(
-                  label: '大封面',
-                  icon: Icons.view_module_rounded,
-                  selected: controller.layout == ShelfLayout.large,
-                  onTap: () => controller.setLayout(ShelfLayout.large),
+                sectionTitle('排列方式'),
+                Wrap(
+                  spacing: 9,
+                  runSpacing: 9,
+                  children: [
+                    chip(
+                      label: '二列网格',
+                      layoutGlyph: ShelfLayout.large,
+                      width: tileWidth,
+                      tile: true,
+                      key: const ValueKey('shelf-layout-large'),
+                      selected: controller.layout == ShelfLayout.large,
+                      onTap: () => controller.setLayout(ShelfLayout.large),
+                    ),
+                    chip(
+                      label: '三列网格',
+                      layoutGlyph: ShelfLayout.grid,
+                      width: tileWidth,
+                      tile: true,
+                      key: const ValueKey('shelf-layout-grid'),
+                      selected: controller.layout == ShelfLayout.grid,
+                      onTap: () => controller.setLayout(ShelfLayout.grid),
+                    ),
+                    chip(
+                      label: '四列网格',
+                      layoutGlyph: ShelfLayout.compact,
+                      width: tileWidth,
+                      tile: true,
+                      key: const ValueKey('shelf-layout-compact'),
+                      selected: controller.layout == ShelfLayout.compact,
+                      onTap: () => controller.setLayout(ShelfLayout.compact),
+                    ),
+                    chip(
+                      label: '宽松列表',
+                      layoutGlyph: ShelfLayout.list,
+                      width: tileWidth,
+                      tile: true,
+                      key: const ValueKey('shelf-layout-list'),
+                      selected: controller.layout == ShelfLayout.list,
+                      onTap: () => controller.setLayout(ShelfLayout.list),
+                    ),
+                    chip(
+                      label: '紧凑列表',
+                      layoutGlyph: ShelfLayout.compactList,
+                      width: tileWidth,
+                      tile: true,
+                      key: const ValueKey('shelf-layout-compactList'),
+                      selected: controller.layout == ShelfLayout.compactList,
+                      onTap: () =>
+                          controller.setLayout(ShelfLayout.compactList),
+                    ),
+                  ],
                 ),
-                chip(
-                  label: '网格',
-                  icon: Icons.grid_view_rounded,
-                  selected: controller.layout == ShelfLayout.grid,
-                  onTap: () => controller.setLayout(ShelfLayout.grid),
+                sectionTitle('排序方式'),
+                Wrap(
+                  spacing: 9,
+                  runSpacing: 9,
+                  children: [
+                    for (final sort in ShelfSort.values)
+                      chip(
+                        key: ValueKey('shelf-sort-${sort.name}'),
+                        label: sort.label,
+                        icon: switch (sort) {
+                          ShelfSort.recent => Icons.history_rounded,
+                          ShelfSort.title => Icons.sort_by_alpha_rounded,
+                          ShelfSort.imported => Icons.download_done_rounded,
+                          ShelfSort.progress => Icons.trending_up_rounded,
+                        },
+                        width: sortWidth,
+                        selected: controller.sort == sort,
+                        onTap: () => controller.setSort(sort),
+                      ),
+                  ],
                 ),
-                chip(
-                  label: '紧凑网格',
-                  icon: Icons.apps_rounded,
-                  selected: controller.layout == ShelfLayout.compact,
-                  onTap: () => controller.setLayout(ShelfLayout.compact),
-                ),
-                chip(
-                  label: '列表',
-                  icon: Icons.view_list_rounded,
-                  selected: controller.layout == ShelfLayout.list,
-                  onTap: () => controller.setLayout(ShelfLayout.list),
-                ),
-                chip(
-                  label: '紧凑列表',
-                  icon: Icons.view_headline_rounded,
-                  selected: controller.layout == ShelfLayout.compactList,
-                  onTap: () => controller.setLayout(ShelfLayout.compactList),
-                ),
-              ],
-            ),
-            sectionTitle('排序方式'),
-            Wrap(
-              spacing: 9,
-              runSpacing: 9,
-              children: [
-                for (final sort in ShelfSort.values)
-                  chip(
-                    key: ValueKey('shelf-sort-${sort.name}'),
-                    label: sort.label,
-                    icon: switch (sort) {
-                      ShelfSort.recent => Icons.history_rounded,
-                      ShelfSort.title => Icons.sort_by_alpha_rounded,
-                      ShelfSort.imported => Icons.download_done_rounded,
-                      ShelfSort.progress => Icons.trending_up_rounded,
-                    },
-                    selected: controller.sort == sort,
-                    onTap: () => controller.setSort(sort),
+                sectionTitle('显示'),
+                Container(
+                  decoration: BoxDecoration(
+                    color: scheme.surfaceContainerHighest.withValues(
+                      alpha: 0.45,
+                    ),
+                    borderRadius: BorderRadius.circular(16),
                   ),
+                  padding: const EdgeInsets.symmetric(vertical: 4),
+                  child: Column(
+                    children: [
+                      switchRow(
+                        label: '显示书名',
+                        value: controller.showTitle,
+                        onChanged: controller.setShowTitle,
+                      ),
+                      Divider(
+                        height: 1,
+                        indent: 14,
+                        endIndent: 14,
+                        color: scheme.outlineVariant.withValues(alpha: 0.5),
+                      ),
+                      switchRow(
+                        label: '显示作者',
+                        value: controller.showAuthor,
+                        onChanged: controller.setShowAuthor,
+                      ),
+                    ],
+                  ),
+                ),
               ],
-            ),
-            sectionTitle('显示'),
-            switchRow(
-              label: '显示书名',
-              value: controller.showTitle,
-              onChanged: controller.setShowTitle,
-            ),
-            switchRow(
-              label: '显示作者',
-              value: controller.showAuthor,
-              onChanged: controller.setShowAuthor,
-            ),
-          ],
+            );
+          },
         ),
       ),
     );
   }
+}
+
+/// 排列方式自绘图标：格子列数与实际布局一致
+/// （二列网格 / 三列网格 / 四列网格），
+/// 宽松列表 3 行大行高 / 紧凑列表 4 行小行高。
+class _LayoutGlyph extends StatelessWidget {
+  const _LayoutGlyph({
+    required this.layout,
+    required this.color,
+    this.size = 18,
+  });
+
+  final ShelfLayout layout;
+  final Color color;
+  final double size;
+
+  @override
+  Widget build(BuildContext context) {
+    return SizedBox(
+      width: size,
+      height: size,
+      child: CustomPaint(painter: _LayoutGlyphPainter(layout, color)),
+    );
+  }
+}
+
+class _LayoutGlyphPainter extends CustomPainter {
+  const _LayoutGlyphPainter(this.layout, this.color);
+
+  final ShelfLayout layout;
+  final Color color;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final paint = Paint()..color = color;
+    void cell(double x, double y, double w, double h) {
+      canvas.drawRRect(
+        RRect.fromRectAndRadius(
+          Rect.fromLTWH(x, y, w, h),
+          Radius.circular(w > 4 ? 1.6 : 1),
+        ),
+        paint,
+      );
+    }
+
+    void grid(int cols) {
+      const gap = 2.0;
+      final w = (size.width - gap * (cols - 1)) / cols;
+      final rows = cols;
+      final h = (size.height - gap * (rows - 1)) / rows;
+      for (var r = 0; r < rows; r++) {
+        for (var c = 0; c < cols; c++) {
+          cell(c * (w + gap), r * (h + gap), w, h);
+        }
+      }
+    }
+
+    void list(int rows, double coverW) {
+      const gap = 2.0;
+      final h = (size.height - gap * (rows - 1)) / rows;
+      for (var r = 0; r < rows; r++) {
+        final y = r * (h + gap);
+        cell(0, y, coverW, h);
+        // 右侧两行文字线（紧凑档一行即可辨认行数）
+        final lineH = rows == 3 ? 1.8 : 1.5;
+        cell(coverW + 2.5, y + h * 0.18, size.width - coverW - 2.5, lineH);
+        if (rows == 3) {
+          cell(
+            coverW + 2.5,
+            y + h * 0.58,
+            (size.width - coverW - 2.5) * 0.65,
+            lineH,
+          );
+        }
+      }
+    }
+
+    switch (layout) {
+      case ShelfLayout.large:
+        grid(2);
+      case ShelfLayout.grid:
+        grid(3);
+      case ShelfLayout.compact:
+        grid(4);
+      case ShelfLayout.list:
+        list(3, 5);
+      case ShelfLayout.compactList:
+        list(4, 4);
+    }
+  }
+
+  @override
+  bool shouldRepaint(_LayoutGlyphPainter old) =>
+      old.layout != layout || old.color != color;
 }

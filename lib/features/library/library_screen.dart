@@ -1389,7 +1389,7 @@ class _ShelfGrid extends StatelessWidget {
       sliver: SliverLayoutBuilder(
         builder: (context, constraints) {
           final width = constraints.crossAxisExtent;
-          // 五档排列：大封面 2 列 / 网格 3 列 / 紧凑网格 4 列（手机），
+          // 五档排列：二列网格 / 三列网格 / 四列网格（手机），
           // 宽屏逐档加列。
           final columns = switch (layout) {
             ShelfLayout.large =>

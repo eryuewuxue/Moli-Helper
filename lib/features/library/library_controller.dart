@@ -54,10 +54,10 @@ enum ShelfLayout { large, grid, compact, list, compactList }
 
 extension ShelfLayoutLabel on ShelfLayout {
   String get label => switch (this) {
-    ShelfLayout.large => '大封面',
-    ShelfLayout.grid => '网格',
-    ShelfLayout.compact => '紧凑网格',
-    ShelfLayout.list => '列表',
+    ShelfLayout.large => '二列网格',
+    ShelfLayout.grid => '三列网格',
+    ShelfLayout.compact => '四列网格',
+    ShelfLayout.list => '宽松列表',
     ShelfLayout.compactList => '紧凑列表',
   };
 }

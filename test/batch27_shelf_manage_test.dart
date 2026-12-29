@@ -195,15 +195,35 @@ void main() {
     await tester.pumpAndSettle();
     await tester.tap(find.text('书架布局'));
     await tester.pumpAndSettle();
-    for (final label in ['大封面', '网格', '紧凑网格', '列表', '紧凑列表']) {
+    for (final label in ['二列网格', '三列网格', '四列网格', '宽松列表', '紧凑列表']) {
       expect(find.text(label), findsOneWidget);
     }
     expect(find.text('排序方式'), findsOneWidget);
     expect(find.text('显示书名'), findsOneWidget);
     expect(find.text('显示作者'), findsOneWidget);
-    await shot(tester, 'batch27-shelf-layout.png');
+    for (final name in ['large', 'grid', 'compact', 'list', 'compactList']) {
+      expect(find.byKey(ValueKey('shelf-layout-$name')), findsOneWidget);
+    }
+    // 五档色块等宽等高，排序色块等宽等高。
+    final layoutSizes = [
+      for (final name in ['large', 'grid', 'compact', 'list', 'compactList'])
+        tester.getSize(find.byKey(ValueKey('shelf-layout-$name'))),
+    ];
+    for (final size in layoutSizes) {
+      expect(size.width, closeTo(layoutSizes.first.width, 0.01));
+      expect(size.height, closeTo(layoutSizes.first.height, 0.01));
+    }
+    final sortSizes = [
+      for (final name in ['recent', 'title', 'imported', 'progress'])
+        tester.getSize(find.byKey(ValueKey('shelf-sort-$name'))),
+    ];
+    for (final size in sortSizes) {
+      expect(size.width, closeTo(sortSizes.first.width, 0.01));
+      expect(size.height, closeTo(sortSizes.first.height, 0.01));
+    }
+    await shot(tester, 'batch31-shelf-layout-names.png');
 
-    await tester.tap(find.text('紧凑网格'));
+    await tester.tap(find.text('四列网格'));
     await tester.pump();
     expect(controller.layout, ShelfLayout.compact);
     await tester.tap(find.byKey(const ValueKey('shelf-sort-title')));
