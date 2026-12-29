@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 
 import '../../widgets/moli_sheet.dart';
+import '../../widgets/moli_spinner.dart';
 import '../../widgets/moli_snackbar.dart';
 import 'extension_models.dart';
 import 'extension_store.dart';
@@ -168,7 +169,7 @@ class _ExtensionFilterSheetState extends State<ExtensionFilterSheet> {
                           ? const SizedBox(
                               width: 20,
                               height: 20,
-                              child: CircularProgressIndicator(strokeWidth: 2),
+                              child: MoliSpinner(size: 20, strokeWidth: 2),
                             )
                           : const Text('确定'),
                     ),

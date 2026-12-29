@@ -16,14 +16,17 @@ import '../library/search_history.dart';
 import '../library/shelf_search_screen.dart';
 import '../library/shelf_tools.dart' show ShelfRoundAction;
 import '../../widgets/book_cover.dart';
+import '../../widgets/moli_spinner.dart';
 import '../../widgets/edge_blur_band.dart';
 import '../../widgets/floating_button.dart';
 import '../../widgets/moli_dialog.dart';
 import '../../widgets/moli_floating_page.dart';
+import '../../widgets/moli_loading.dart';
 import '../../widgets/moli_page_route.dart';
 import '../../widgets/moli_sheet.dart';
 import '../../widgets/moli_snackbar.dart';
 import '../reader/contents_sheet.dart';
+import '../reader/comic_reader_screen.dart';
 import '../reader/reader_screen.dart';
 import 'extension_aggregate.dart';
 import 'extension_models.dart';
@@ -648,10 +651,7 @@ class _ExtensionDiscoverPageState extends State<ExtensionDiscoverPage> {
   Widget _buildBodySliver() {
     if (_loading) {
       return const SliverToBoxAdapter(
-        child: Padding(
-          padding: EdgeInsets.only(top: 80),
-          child: Center(child: CircularProgressIndicator()),
-        ),
+        child: SizedBox(height: 640, child: MoliSkeletonList(rows: 6)),
       );
     }
     if (_error != null) {
@@ -1063,7 +1063,7 @@ class _ExtensionImportPageState extends State<ExtensionImportPage> {
           ),
           if (_busy) ...[
             const SizedBox(height: 20),
-            const Center(child: CircularProgressIndicator()),
+            const Center(child: MoliSpinner()),
           ],
         ],
       ),
@@ -1261,7 +1261,7 @@ class AutoLoadFooter extends StatelessWidget {
           ? const SizedBox(
               width: 22,
               height: 22,
-              child: CircularProgressIndicator(strokeWidth: 2),
+              child: MoliSpinner(size: 20, strokeWidth: 2),
             )
           : Text(hasMore ? '' : '没有更多了'),
     ),
@@ -1283,6 +1283,9 @@ class ExtensionHomePage extends StatefulWidget {
 class _ExtensionHomePageState extends State<ExtensionHomePage> {
   List<ExtensionItem> _items = const [];
   bool _loading = true;
+
+  /// 代次守卫：快速切分类/筛选时旧请求结果直接丢弃，不串页。
+  int _loadGeneration = 0;
   String? _error;
   int _page = 1;
   bool _hasMore = true;
@@ -1351,35 +1354,40 @@ class _ExtensionHomePageState extends State<ExtensionHomePage> {
   }
 
   Future<void> _load({required bool reset}) async {
+    final generation = ++_loadGeneration;
+    final page = reset ? 1 : _page;
     if (reset) {
       _page = 1;
       _hasMore = true;
     }
+    // 点到哪类立即进哪类：旧列表清掉亮骨架，不等新数据才切换。
     setState(() {
       _loading = true;
       _error = null;
+      if (reset) _items = const [];
     });
     try {
       final selected = _selected;
       if (reset && selected != null) {
         await _resolveFilters(selected.category.id);
+        if (!mounted || generation != _loadGeneration) return;
       }
       final items = selected == null
-          ? await _store.search(ext, '', _page)
+          ? await _store.search(ext, '', page)
           : await _store.explore(
               ext,
               selected.category.id,
               _filterValues,
-              _page,
+              page,
             );
-      if (!mounted) return;
+      if (!mounted || generation != _loadGeneration) return;
       setState(() {
         _items = reset ? items : [..._items, ...items];
         _hasMore = items.isNotEmpty;
         _loading = false;
       });
     } catch (e) {
-      if (!mounted) return;
+      if (!mounted || generation != _loadGeneration) return;
       setState(() {
         _loading = false;
         _error = '$e';
@@ -1801,7 +1809,17 @@ class _ExtensionHomePageState extends State<ExtensionHomePage> {
       ],
     );
     if (_loading && _items.isEmpty) {
-      return stateList(const CircularProgressIndicator());
+      return ListView(
+        controller: _scrollController,
+        padding: EdgeInsets.fromLTRB(16, topOffset, 16, bottomPad),
+        children: [
+          if (hasHeader) _categoryRow(),
+          const SizedBox(
+            height: 560,
+            child: MoliSkeletonList(rows: 6, padding: EdgeInsets.zero),
+          ),
+        ],
+      );
     }
     if (_error != null && _items.isEmpty) {
       return stateList(
@@ -2367,7 +2385,7 @@ class _ExtensionLoginSheetState extends State<_ExtensionLoginSheet> {
                       ? const SizedBox(
                           width: 20,
                           height: 20,
-                          child: CircularProgressIndicator(strokeWidth: 2),
+                          child: MoliSpinner(size: 20, strokeWidth: 2),
                         )
                       : Text(
                           '${_login['submitText'] ?? _login['buttonText'] ?? '登录'}',
@@ -2395,6 +2413,9 @@ class _ExtensionSearchPageState extends State<ExtensionSearchPage> {
   final _controller = TextEditingController();
   List<ExtensionItem> _items = const [];
   bool _loading = false;
+
+  /// 代次守卫：连搜/清除时旧结果丢弃，不串页。
+  int _searchGeneration = 0;
   String? _error;
   String _key = '';
   String _query = '';
@@ -2460,6 +2481,7 @@ class _ExtensionSearchPageState extends State<ExtensionSearchPage> {
   }
 
   Future<void> _search({required bool reset}) async {
+    final generation = ++_searchGeneration;
     if (reset) {
       _key = _controller.text.trim();
       _page = 1;
@@ -2470,20 +2492,24 @@ class _ExtensionSearchPageState extends State<ExtensionSearchPage> {
       }
     }
     if (_key.isEmpty) return;
+    final key = _key;
+    final page = _page;
+    // 提交立即亮骨架，旧结果不清屏等待。
     setState(() {
       _loading = true;
       _error = null;
+      if (reset) _items = const [];
     });
     try {
-      final items = await _store.search(ext, _key, _page);
-      if (!mounted) return;
+      final items = await _store.search(ext, key, page);
+      if (!mounted || generation != _searchGeneration) return;
       setState(() {
         _items = reset ? items : [..._items, ...items];
         _hasMore = items.isNotEmpty;
         _loading = false;
       });
     } catch (e) {
-      if (!mounted) return;
+      if (!mounted || generation != _searchGeneration) return;
       setState(() {
         _loading = false;
         _error = '$e';
@@ -2513,6 +2539,8 @@ class _ExtensionSearchPageState extends State<ExtensionSearchPage> {
                     onPressed: () {
                       _controller.clear();
                       setState(() {
+                        _searchGeneration++;
+                        _loading = false;
                         _query = '';
                         _key = '';
                         _items = const [];
@@ -2698,7 +2726,10 @@ class _ExtensionSearchPageState extends State<ExtensionSearchPage> {
 
   Widget _buildBody() {
     if (_loading && _items.isEmpty) {
-      return const Center(child: CircularProgressIndicator());
+      return Padding(
+        padding: EdgeInsets.only(top: MoliFloatingScaffold.topPadding(context)),
+        child: const MoliSkeletonList(rows: 6),
+      );
     }
     if (_error != null && _items.isEmpty) {
       return _ErrorState(message: _error!, onRetry: () => _search(reset: true));
@@ -2794,6 +2825,11 @@ class _ExtensionDetailPageState extends State<ExtensionDetailPage> {
   bool _hasProgress = false;
   bool _busy = false;
 
+  /// 在飞的目录请求：开始阅读/目录/入架点到时加入等待，
+  /// 不再 toast 拦下；代次守卫防旧目录覆盖新目录。
+  Future<void>? _chaptersFuture;
+  int _chaptersGeneration = 0;
+
   ExtensionStore get _store => _storeOf(context);
   InstalledExtension get ext => widget.extension;
 
@@ -2840,43 +2876,63 @@ class _ExtensionDetailPageState extends State<ExtensionDetailPage> {
     }
   }
 
-  Future<void> _loadChapters() async {
+  Future<void> _loadChapters() {
+    final generation = ++_chaptersGeneration;
     setState(() {
       _loadingChapters = true;
       _chaptersError = null;
     });
-    try {
-      final chapters = await _store.getChapters(ext, _item);
-      if (!mounted) return;
-      setState(() {
-        _chapters = chapters;
-        _loadingChapters = false;
-      });
-      await _store.runtimeFor(ext).emit('chapters.loaded', {
-        'item': _item.toJson(),
-        'count': chapters.length,
-        'complete': true,
-      });
-    } catch (e) {
-      if (!mounted) return;
-      setState(() {
-        _loadingChapters = false;
-        _chaptersError = '$e';
-      });
+    final future = () async {
+      try {
+        final chapters = await _store.getChapters(ext, _item);
+        if (!mounted || generation != _chaptersGeneration) return;
+        setState(() {
+          _chapters = chapters;
+          _loadingChapters = false;
+        });
+        await _store.runtimeFor(ext).emit('chapters.loaded', {
+          'item': _item.toJson(),
+          'count': chapters.length,
+          'complete': true,
+        });
+      } catch (e) {
+        if (!mounted || generation != _chaptersGeneration) return;
+        setState(() {
+          _loadingChapters = false;
+          _chaptersError = '$e';
+        });
+        rethrow;
+      }
+    }();
+    _chaptersFuture = future;
+    // 无人加入等待时不产生未处理异常；加入者仍能收到错误。
+    future.ignore();
+    return future;
+  }
+
+  /// 等目录就绪：已加载直接过，在飞加入等待，失败/为空重试一次。
+  Future<void> _awaitChapters() async {
+    if (_chapters.isNotEmpty) return;
+    final inFlight = _chaptersFuture;
+    if (_loadingChapters && inFlight != null) {
+      await inFlight;
+    } else {
+      await _loadChapters();
+    }
+    if (_chapters.isEmpty) {
+      throw StateError(_chaptersError ?? '目录还没加载出来');
     }
   }
 
   /// 阅读/目录入口：只建预览记录，绝不自动入架（已入架
   /// 则刷新同一记录）。加入书架只由圆形书架键/菜单触发。
-  Future<String?> _ensureBook() async {
-    if (_chapters.isEmpty) {
-      showMoliSnackBar(context, '目录还没加载出来');
-      return null;
-    }
+  Future<String?> _ensureBook({bool quiet = false}) async {
     _busy = true; // 内部守卫不 setState，避免底栏重建闪烁
     try {
+      await _awaitChapters();
       return await _store.ensurePreviewBook(ext, _item, _chapters);
     } catch (e) {
+      if (quiet) rethrow;
       if (mounted) showMoliSnackBar(context, '打开失败：$e');
       return null;
     } finally {
@@ -2885,12 +2941,9 @@ class _ExtensionDetailPageState extends State<ExtensionDetailPage> {
   }
 
   Future<String?> _ensureShelf() async {
-    if (_chapters.isEmpty) {
-      showMoliSnackBar(context, '目录还没加载出来');
-      return null;
-    }
     setState(() => _busy = true);
     try {
+      await _awaitChapters();
       final bookId = await _store.addToShelf(ext, _item, _chapters);
       if (mounted) {
         setState(() {
@@ -2962,29 +3015,34 @@ class _ExtensionDetailPageState extends State<ExtensionDetailPage> {
   /// 同一组件）。未入架时先按现有入架逻辑加入书架再开目录，
   /// 选章直接进阅读器对应章。
   Future<void> _openToc({int initialTab = 0}) async {
-    if (_busy || _openingToc) return;
-    if (_loadingChapters) {
-      showMoliSnackBar(context, '目录加载中…');
-      return;
-    }
-    if (_chapters.isEmpty) {
-      showMoliSnackBar(context, _chaptersError ?? '目录还没加载出来');
-      if (_chaptersError != null) await _loadChapters();
-      return;
-    }
+    if (_openingToc) return;
     _openingToc = true;
     try {
-      final bookId = await _ensureBook();
-      if (bookId == null || !mounted) return;
-      final repository = context.read<LibraryController>().repository;
+      // 先打开目录抽屉亮骨架，目录/记录在抽屉内加载，
+      // 不再等加载完才弹抽屉或 toast 拦下。
+      await showMoliSheet<void>(
+        context: context,
+        builder: (_) => MoliPendingLoaderSheet(
+          title: _item.title,
+          load: () => _buildTocSheet(initialTab),
+        ),
+      );
+    } finally {
+      _openingToc = false;
+    }
+  }
+
+  Future<Widget> _buildTocSheet(int initialTab) async {
+    final repository = context.read<LibraryController>().repository;
+    {
+      final bookId = await _ensureBook(quiet: true);
+      if (bookId == null) throw StateError('打开失败');
       final book = await repository.getBook(bookId);
-      if (book == null || !mounted) return;
+      if (book == null) throw StateError('这本书暂无目录');
       final metas = await repository.getChapterMetas(bookId);
       final progress = await repository.getProgress(bookId);
-      if (!mounted || ModalRoute.of(context)?.isCurrent != true) return;
       if (metas.isEmpty) {
-        showMoliSnackBar(context, '这本书暂无目录');
-        return;
+        throw StateError('这本书暂无目录');
       }
       String titleAt(int index) {
         if (index < 0 || index >= metas.length) return book.title;
@@ -2995,55 +3053,49 @@ class _ExtensionDetailPageState extends State<ExtensionDetailPage> {
       final readerSettings = ReaderSettings.decode(
         await repository.getSetting('reader_settings'),
       );
-      if (!mounted || ModalRoute.of(context)?.isCurrent != true) return;
-      await showMoliSheet<void>(
-        context: context,
-        builder: (_) => ContentsSheet(
-          initialTab: initialTab,
-          tocDescending: readerSettings.tocDescending,
-          onTocOrderChanged: (descending) {
-            () async {
-              final current = ReaderSettings.decode(
-                await repository.getSetting('reader_settings'),
-              );
-              await repository.setSetting(
-                'reader_settings',
-                current.copyWith(tocDescending: descending).encode(),
-              );
-            }();
-          },
-          metas: metas,
-          currentIndex: progress?.chapterIndex ?? -1,
-          repository: repository,
-          book: book,
-          chapterTitleAt: titleAt,
-          onSelectChapter: (chapter) {
-            if (mounted) _openReaderAt(book, chapter);
-          },
-          onSelectBookmark: (b) {
-            if (mounted) {
-              _openReaderAt(
-                book,
-                b.chapterIndex,
-                block: b.blockIndex,
-                offset: b.charOffset,
-              );
-            }
-          },
-          onSelectHighlight: (h) {
-            if (mounted) {
-              _openReaderAt(
-                book,
-                h.chapterIndex,
-                block: h.blockIndex,
-                offset: h.startOffset,
-              );
-            }
-          },
-        ),
+      return ContentsSheet(
+        initialTab: initialTab,
+        tocDescending: readerSettings.tocDescending,
+        onTocOrderChanged: (descending) {
+          () async {
+            final current = ReaderSettings.decode(
+              await repository.getSetting('reader_settings'),
+            );
+            await repository.setSetting(
+              'reader_settings',
+              current.copyWith(tocDescending: descending).encode(),
+            );
+          }();
+        },
+        metas: metas,
+        currentIndex: progress?.chapterIndex ?? -1,
+        repository: repository,
+        book: book,
+        chapterTitleAt: titleAt,
+        onSelectChapter: (chapter) {
+          if (mounted) _openReaderAt(book, chapter);
+        },
+        onSelectBookmark: (b) {
+          if (mounted) {
+            _openReaderAt(
+              book,
+              b.chapterIndex,
+              block: b.blockIndex,
+              offset: b.charOffset,
+            );
+          }
+        },
+        onSelectHighlight: (h) {
+          if (mounted) {
+            _openReaderAt(
+              book,
+              h.chapterIndex,
+              block: h.blockIndex,
+              offset: h.startOffset,
+            );
+          }
+        },
       );
-    } finally {
-      _openingToc = false;
     }
   }
 
@@ -3056,7 +3108,7 @@ class _ExtensionDetailPageState extends State<ExtensionDetailPage> {
     final controller = context.read<LibraryController>();
     await Navigator.of(context).push(
       MoliPageRoute<void>(
-        builder: (_) => ReaderScreen(
+        builder: (_) => ReaderContainer(
           book: book,
           repository: controller.repository,
           initialChapter: chapterIndex,
@@ -3139,6 +3191,33 @@ class _ExtensionDetailPageState extends State<ExtensionDetailPage> {
   }
 
   Future<void> _openReader({int chapterIndex = 0}) async {
+    if (_chapters.isEmpty) {
+      // 目录还没到：立即进占位页，目录+记录就绪后原位进容器，
+      // 失败占位页原位重试，不卡在详情页等。
+      final controller = context.read<LibraryController>();
+      await Navigator.of(context).push(
+        MoliPageRoute<void>(
+          builder: (_) => MoliPendingLoaderPage(
+            title: _item.title,
+            load: () async {
+              final bookId = await _ensureBook(quiet: true);
+              if (bookId == null) throw StateError('打开失败');
+              final book = await controller.repository.getBook(bookId);
+              if (book == null) throw StateError('打开失败');
+              return ReaderContainer(
+                book: book,
+                repository: controller.repository,
+                initialChapter: chapterIndex,
+              );
+            },
+          ),
+        ),
+      );
+      try {
+        await controller.reload();
+      } catch (_) {}
+      return;
+    }
     final bookId = await _ensureBook();
     if (bookId == null || !mounted) return;
     final repository = context.read<LibraryController>().repository;
@@ -3231,7 +3310,13 @@ class _ExtensionDetailPageState extends State<ExtensionDetailPage> {
           child: _loadingDetail
               ? const Padding(
                   padding: EdgeInsets.only(top: 16),
-                  child: LinearProgressIndicator(),
+                  child: Column(
+                    children: [
+                      MoliSkeletonBlock(width: 220, height: 13),
+                      SizedBox(height: 8),
+                      MoliSkeletonBlock(width: 160, height: 13),
+                    ],
+                  ),
                 )
               : const SizedBox.shrink(),
         ),
@@ -3286,7 +3371,7 @@ class _ExtensionDetailPageState extends State<ExtensionDetailPage> {
               SizedBox(
                 width: 18,
                 height: 18,
-                child: CircularProgressIndicator(strokeWidth: 2),
+                child: MoliSpinner(size: 20, strokeWidth: 2),
               ),
               SizedBox(width: 10),
               Text('目录加载中…'),

@@ -317,37 +317,38 @@ void main() {
       await settle(tester);
     }
 
-    testWidgets('cold start: no spinner flash, straight to saved page', (
-      tester,
-    ) async {
-      tester.view.physicalSize = const Size(390, 844);
-      tester.view.devicePixelRatio = 1.0;
-      addTearDown(tester.view.resetPhysicalSize);
-      addTearDown(tester.view.resetDevicePixelRatio);
-      await tester.runAsync(() async {
-        await repo.insertParsedBook(
-          ParsedBook(
-            id: 'cold',
-            title: '茉莉测试书',
-            author: '作者',
-            format: 'txt',
-            fileName: 'test.txt',
-            chapters: [chapter(0, '第一章', 12)],
+    testWidgets(
+      'cold start: spinner placeholder immediately, then saved page',
+      (tester) async {
+        tester.view.physicalSize = const Size(390, 844);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(tester.view.resetPhysicalSize);
+        addTearDown(tester.view.resetDevicePixelRatio);
+        await tester.runAsync(() async {
+          await repo.insertParsedBook(
+            ParsedBook(
+              id: 'cold',
+              title: '茉莉测试书',
+              author: '作者',
+              format: 'txt',
+              fileName: 'test.txt',
+              chapters: [chapter(0, '第一章', 12)],
+            ),
+          );
+        });
+        final book = await repo.getBook('cold');
+        await tester.pumpWidget(
+          MaterialApp(
+            home: ReaderScreen(key: UniqueKey(), book: book!, repository: repo),
           ),
         );
-      });
-      final book = await repo.getBook('cold');
-      await tester.pumpWidget(
-        MaterialApp(
-          home: ReaderScreen(key: UniqueKey(), book: book!, repository: repo),
-        ),
-      );
-      // First frame: palette background, no spinner.
-      expect(find.byType(MoliSpinner), findsNothing);
-      await settle(tester);
-      expect(find.textContaining('标记0-0'), findsWidgets);
-      expect(find.byType(MoliSpinner), findsNothing);
-    });
+        // First frame: 先导航后加载，光圈+骨架占位立即显示。
+        expect(find.byType(MoliSpinner), findsOneWidget);
+        await settle(tester);
+        expect(find.textContaining('标记0-0'), findsWidgets);
+        expect(find.byType(MoliSpinner), findsNothing);
+      },
+    );
 
     testWidgets(
       'menu shows progress + brightness sliders, no remaining labels',

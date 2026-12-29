@@ -3,6 +3,7 @@ import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
 
+import '../../widgets/moli_loading.dart';
 import '../../widgets/moli_spinner.dart';
 
 import 'package:flutter/services.dart';
@@ -19,7 +20,7 @@ import '../../widgets/moli_bottom_bar.dart';
 import '../../widgets/moli_mark.dart';
 import '../../widgets/moli_snackbar.dart';
 import '../extensions/extension_screens.dart';
-import '../reader/reader_screen.dart';
+import '../reader/comic_reader_screen.dart';
 import '../reader/tts_mini_player.dart';
 import 'book_detail_screen.dart';
 import 'book_file_picker.dart';
@@ -375,10 +376,7 @@ class _LibraryScreenState extends State<LibraryScreen> {
     // An import toast must not linger over the reader's first page.
     hideMoliSnackBar(context);
     final route = MoliPageRoute<void>(
-      // Cover bytes are not passed: the reader never displays them,
-      // and holding the original artwork for the whole reading
-      // session wastes memory (1.0.5 audit).
-      builder: (_) => ReaderScreen(
+      builder: (_) => ReaderContainer(
         book: item.book,
         repository: controller.repository,
         onReselectSource: () => controller.rebindBookSource(item.book.id),
@@ -2313,37 +2311,11 @@ class _LoadingView extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final scheme = Theme.of(context).colorScheme;
-    return Padding(
-      padding: const EdgeInsets.only(top: 120),
-      child: Center(
-        child: Column(
-          children: [
-            const MoliMark(size: 48),
-            const SizedBox(height: 20),
-            SizedBox(
-              width: 18,
-              height: 18,
-              child: MoliSpinner(
-                strokeWidth: 1.6,
-                color: scheme.onSurface.withValues(alpha: 0.7),
-              ),
-            ),
-            const SizedBox(height: 16),
-            Semantics(
-              liveRegion: true,
-              child: Text(
-                '正在整理书架…',
-                style: MoliType.serif(
-                  fontSize: 15,
-                  color: scheme.onSurfaceVariant,
-                  letterSpacing: 0.8,
-                ),
-              ),
-            ),
-          ],
-        ),
-      ),
+    // 冷启动已预热，正常不走这里；兜底时骨架网格占位，
+    // 不整页空白等数据。
+    return const SizedBox(
+      height: 640,
+      child: MoliSkeletonList(rows: 6, padding: EdgeInsets.only(top: 24)),
     );
   }
 }

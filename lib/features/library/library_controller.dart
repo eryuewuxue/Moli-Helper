@@ -332,20 +332,25 @@ class LibraryController extends ChangeNotifier {
     if (_prefsLoaded) return;
     _prefsLoaded = true;
     try {
-      final sortName = await repository.getSetting(_sortSettingKey);
+      // 五个偏好键并行读，冷启动不等串行往返。
+      final values = await Future.wait([
+        repository.getSetting(_sortSettingKey),
+        repository.getSetting(_layoutSettingKey),
+        repository.getSetting(_showTitleSettingKey),
+        repository.getSetting(_showAuthorSettingKey),
+        repository.getSetting(_pinnedSettingKey),
+      ]);
       _sort = ShelfSort.values.firstWhere(
-        (e) => e.name == sortName,
+        (e) => e.name == values[0],
         orElse: () => ShelfSort.recent,
       );
-      final layoutName = await repository.getSetting(_layoutSettingKey);
       _layout = ShelfLayout.values.firstWhere(
-        (e) => e.name == layoutName,
+        (e) => e.name == values[1],
         orElse: () => ShelfLayout.grid,
       );
-      _showTitle = await repository.getSetting(_showTitleSettingKey) != 'false';
-      _showAuthor =
-          await repository.getSetting(_showAuthorSettingKey) != 'false';
-      final pinnedRaw = await repository.getSetting(_pinnedSettingKey);
+      _showTitle = values[2] != 'false';
+      _showAuthor = values[3] != 'false';
+      final pinnedRaw = values[4];
       if (pinnedRaw != null && pinnedRaw.isNotEmpty) {
         final decoded = jsonDecode(pinnedRaw);
         if (decoded is List) {
@@ -435,8 +440,21 @@ class LibraryController extends ChangeNotifier {
 
   bool _reconciled = false;
 
+  bool _preloaded = false;
+
+  /// 冷启动预热（main 在 runApp 前调用）：偏好+书架列表+进度+
+  /// 头部封面一次备齐，首帧直接出列表，不出现加载页。
+  /// 封面只预热头部 24 本，其余进书架后后台补齐。
+  Future<void> preload() async {
+    await reload(coverLimit: 24);
+    await _loadContinueChapter();
+    _preloaded = true;
+    // 剩余封面后台继续补，不挡首帧。
+    unawaited(_loadMissingCovers(_reloadGeneration));
+  }
+
   Future<void> init() async {
-    await reload(showSpinner: true);
+    if (!_preloaded) await reload(showSpinner: true);
     // Bad-book reconciliation (#3) runs after the first shelf paint
     // and never blocks it: broken marks / orphan cleanup land in the
     // background, then the shelf refreshes quietly if anything
@@ -488,7 +506,7 @@ class LibraryController extends ChangeNotifier {
     }
   }
 
-  Future<void> reload({bool showSpinner = false}) async {
+  Future<void> reload({bool showSpinner = false, int? coverLimit}) async {
     await _loadShelfPrefs();
     final generation = ++_reloadGeneration;
     if (showSpinner) {
@@ -521,7 +539,7 @@ class LibraryController extends ChangeNotifier {
       return;
     }
     unawaited(_loadContinueChapter());
-    await _loadMissingCovers(generation);
+    await _loadMissingCovers(generation, limit: coverLimit);
   }
 
   bool _isCurrent(int generation) =>
@@ -1205,14 +1223,17 @@ class LibraryController extends ChangeNotifier {
   /// after each chunk so artwork fills in progressively. A stale
   /// [generation] (a newer reload/refresh started meanwhile) abandons
   /// the load without touching the newer state.
-  Future<void> _loadMissingCovers(int generation) async {
-    final wanted = <int>[
+  Future<void> _loadMissingCovers(int generation, {int? limit}) async {
+    var wanted = <int>[
       for (final item in _items)
         if (item.book.coverAssetId != null &&
             !_coverBytes.containsKey(item.book.coverAssetId) &&
             !_budgetSkippedCoverIds.contains(item.book.coverAssetId))
           item.book.coverAssetId!,
     ];
+    if (limit != null && wanted.length > limit) {
+      wanted = wanted.sublist(0, limit);
+    }
     if (wanted.isEmpty) return;
     // Covers loaded in this batch sit nearer the shelf head than any
     // later one, so they are protected from eviction within the batch.

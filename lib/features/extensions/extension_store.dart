@@ -35,6 +35,10 @@ class ExtensionStore {
   /// 数千章节行（Drift 行映射本身就是掉帧量级）。
   static String tocKey(String bookId) => 'ext_toc:$bookId';
 
+  /// 扩展类型小键（book/comic）：打开时决定进哪个容器，
+  /// 详情骨架全类型统一、只是容器不同。
+  static String typeKey(String bookId) => 'ext_type:$bookId';
+
   static String tocFingerprint(List<ExtensionChapter> chapters) {
     var hash = 0x811c9dc5;
     void mix(String s) {
@@ -92,9 +96,9 @@ class ExtensionStore {
       throw const FormatException('扩展脚本超过 2MB 上限');
     }
     var config = ExtensionRuntime.extractConfig(script);
-    if (config.type != 'book') {
+    if (config.type != 'book' && config.type != 'comic') {
       throw FormatException(
-        '扩展 ${config.name} 是 ${config.type} 类型，第一期只支持 book 类型',
+        '扩展 ${config.name} 是 ${config.type} 类型，当前只支持 book/comic 类型',
       );
     }
     final items = await list();
@@ -249,9 +253,9 @@ class ExtensionStore {
     } else if (config.id != id) {
       throw FormatException('config.id 不能修改（原 $id，新 ${config.id}），未保存');
     }
-    if (config.type != 'book') {
+    if (config.type != 'book' && config.type != 'comic') {
       throw FormatException(
-        '扩展 ${config.name} 是 ${config.type} 类型，第一期只支持 book 类型，未保存',
+        '扩展 ${config.name} 是 ${config.type} 类型，当前只支持 book/comic 类型，未保存',
       );
     }
     final items = await list();
@@ -370,7 +374,7 @@ class ExtensionStore {
 
   // ---- 聚合搜索 ----
 
-  /// 跨已启用书籍扩展同时搜，谁先返回谁先合并进快照回调；
+  /// 跨已启用书籍/漫画扩展同时搜，谁先返回谁先合并进快照回调；
   /// 单个扩展失败不拖垮整体，错误按扩展名收集回传。
   /// 返回全部完成后的合并列表。
   Future<List<AggregateEntry>> aggregateSearch(
@@ -389,7 +393,7 @@ class ExtensionStore {
         .where(
           (e) =>
               e.enabled &&
-              e.config.type == 'book' &&
+              (e.config.type == 'book' || e.config.type == 'comic') &&
               (onlyExtensionIds == null ||
                   onlyExtensionIds.contains(e.config.id)),
         )
@@ -684,6 +688,92 @@ class ExtensionStore {
     );
   }
 
+  /// comic getContent：返回图片列表（契约见 parseComicImages）。
+  Future<List<ComicImage>> getComicImages(
+    InstalledExtension ext,
+    ExtensionChapter chapter,
+    ExtensionItem item,
+  ) async {
+    final runtime = runtimeFor(ext);
+    final value = await runtime.call('getContent', [
+      chapter.toJson(),
+      item.toJson(),
+      null,
+    ]);
+    final baseText =
+        ext.config.homepage ??
+        (ext.config.raw['baseUrl'] ?? ext.config.raw['url'])?.toString();
+    final images = parseComicImages(
+      value,
+      base: baseText == null ? null : Uri.tryParse(baseText),
+    );
+    if (images == null) {
+      throw ExtensionException(
+        'comic getContent 应返回 {images:[url...]} 或图片数组，'
+        '实际返回 ${value.runtimeType}',
+        extensionId: ext.config.id,
+        functionName: 'getContent',
+      );
+    }
+    if (images.isEmpty) {
+      throw ExtensionException(
+        'comic getContent 返回 0 张图片',
+        extensionId: ext.config.id,
+        functionName: 'getContent',
+      );
+    }
+    return images;
+  }
+
+  /// 拉一页漫画图字节：经扩展 fetch（原生 OkHttp 优先、系统
+  /// 代理、本源 Cookie jar、默认浏览器 UA），图片自带
+  /// headers（Referer/UA 等）显式优先。data: URI 直接解码。
+  Future<Uint8List> fetchComicImageBytes(
+    InstalledExtension ext,
+    ComicImage image,
+  ) async {
+    if (image.url.startsWith('data:')) {
+      final comma = image.url.indexOf(',');
+      if (comma < 0) throw const ExtensionException('图片 data URI 不合法');
+      return base64Decode(
+        image.url.substring(comma + 1).replaceAll(RegExp(r'\s'), ''),
+      );
+    }
+    final result = await runtimeFor(ext)
+        .call('__moliFetchBase64', [image.url, image.headers]);
+    if (result is! String || result.isEmpty) {
+      throw ExtensionException('漫画图片拉取失败：${image.url}');
+    }
+    return base64Decode(result);
+  }
+
+  /// 扩展书类型（book/comic）：小键优先，旧数据解码 meta，
+  /// 再按 bookId 前缀匹配已装扩展；判不出按 book。
+  Future<String> bookType(String bookId) async {
+    final marked = await repository.getSetting(typeKey(bookId));
+    if (marked != null && marked.isNotEmpty) return marked;
+    try {
+      final raw = await repository.getSetting(bookMetaKey(bookId));
+      if (raw != null) {
+        final meta = (jsonDecode(raw) as Map).cast<String, dynamic>();
+        final type = meta['type']?.toString();
+        if (type != null && type.isNotEmpty) {
+          await repository.setSetting(typeKey(bookId), type);
+          return type;
+        }
+        final extId = meta['extensionId']?.toString();
+        final ext = (await list())
+            .where((e) => e.config.id == extId)
+            .firstOrNull;
+        if (ext != null) return ext.config.type;
+      }
+    } catch (_) {}
+    final match = (await list())
+        .where((e) => bookId.startsWith('ext:${e.config.id}:'))
+        .firstOrNull;
+    return match?.config.type ?? 'book';
+  }
+
   // ---- 终端调试（全链） ----
 
   /// 终端页全链调试：搜索 → 发现 → 详情 → 目录 → 正文，逐行回调
@@ -796,15 +886,23 @@ class ExtensionStore {
       if (firstChapter == null) {
         onLine('－ 正文 getContent 跳过：目录为空或只有卷标题');
       } else {
-        await step(
-          '正文 getContent(「${firstChapter.title}」)',
-          () => getContent(ext, firstChapter, detail ?? item),
-          (text) {
-            final preview = text.replaceAll(RegExp(r'\s+'), ' ').trim();
-            return '正文 ${text.length} 字：'
-                '${preview.length > 80 ? '${preview.substring(0, 80)}…' : preview}';
-          },
-        );
+        if (ext.config.type == 'comic') {
+          await step(
+            '正文 getContent(「${firstChapter.title}」)',
+            () => getComicImages(ext, firstChapter, detail ?? item),
+            (images) => '漫画 ${images.length} 页，首图 ${images.first.url}',
+          );
+        } else {
+          await step(
+            '正文 getContent(「${firstChapter.title}」)',
+            () => getContent(ext, firstChapter, detail ?? item),
+            (text) {
+              final preview = text.replaceAll(RegExp(r'\s+'), ' ').trim();
+              return '正文 ${text.length} 字：'
+                  '${preview.length > 80 ? '${preview.substring(0, 80)}…' : preview}';
+            },
+          );
+        }
       }
     }
 
@@ -973,6 +1071,7 @@ class ExtensionStore {
         bookMetaKey(bookId),
         jsonEncode({
           'extensionId': ext.config.id,
+          'type': ext.config.type,
           'onShelf': onShelf,
           'item': item.toJson(),
           'chapters': [for (final c in chapters) c.toJson()],
@@ -989,6 +1088,7 @@ class ExtensionStore {
     if (storedFingerprint != fingerprint) {
       await repository.setSetting(tocKey(bookId), fingerprint);
     }
+    await repository.setSetting(typeKey(bookId), ext.config.type);
     // 先建 runtime，封面失败日志才能落进扩展日志页可见的 runtime logs。
     runtimeFor(ext);
     final existingCoverId = (await repository.getBook(bookId))?.coverAssetId;
@@ -1235,17 +1335,18 @@ class ExtensionStore {
     await repository.deleteSetting(shelfMarkerKey(bookId));
     await repository.deleteSetting(itemKey(bookId));
     await repository.deleteSetting(tocKey(bookId));
+    await repository.deleteSetting(typeKey(bookId));
     // deleteBook 清书籍/章节（含正文缓存）/资产（封面）/进度/
     // 书签/划线/单书设置/统计秒数/分页缓存。
     await repository.deleteBook(bookId);
   }
 
-  /// 阅读器打开扩展书章节时现取正文（repository 回调）。
-  /// 返回正文纯文本；扩展不存在/失败抛明确错误。
-  Future<String> fetchChapterText(String bookId, String chapterId) async {
-    // 元数据缺失（旧版移除书架曾删元数据）时按 bookId 前缀
-    // 匹配已安装扩展重建，不再报「已被删除/重新导入」。
-    // 解码结果内存缓存：meta 含全部章节，每章打开整包解码掉帧。
+  /// 解析扩展书上下文（扩展/item/chapter），正文与漫画共用。
+  /// 元数据缺失时按 bookId 前缀匹配已安装扩展重建。
+  Future<
+    ({InstalledExtension ext, ExtensionItem item, ExtensionChapter chapter})
+  >
+  _resolveChapter(String bookId, String chapterId) async {
     var meta = _metaCache[bookId];
     if (meta == null) {
       final raw = await repository.getSetting(bookMetaKey(bookId));
@@ -1297,12 +1398,46 @@ class ExtensionStore {
     if (chapter == null) {
       throw ExtensionException('章节 $chapterId 不在目录中，请刷新目录');
     }
-    final text = await getContent(ext, chapter, item);
-    await runtimeFor(ext).emit('chapter.open', {
-      'item': item.toJson(),
-      'chapter': chapter.toJson(),
+    return (ext: ext, item: item, chapter: chapter);
+  }
+
+  /// 阅读器打开扩展书章节时现取正文（repository 回调）。
+  Future<String> fetchChapterText(String bookId, String chapterId) async {
+    final ctx = await _resolveChapter(bookId, chapterId);
+    final text = await getContent(ctx.ext, ctx.chapter, ctx.item);
+    await runtimeFor(ctx.ext).emit('chapter.open', {
+      'item': ctx.item.toJson(),
+      'chapter': ctx.chapter.toJson(),
     });
     return text;
+  }
+
+  /// 漫画容器打开章节时现取图片列表。
+  Future<List<ComicImage>> fetchChapterImages(
+    String bookId,
+    String chapterId,
+  ) async {
+    final ctx = await _resolveChapter(bookId, chapterId);
+    final images = await getComicImages(ctx.ext, ctx.chapter, ctx.item);
+    await runtimeFor(ctx.ext).emit('chapter.open', {
+      'item': ctx.item.toJson(),
+      'chapter': ctx.chapter.toJson(),
+    });
+    return images;
+  }
+
+  /// 按 bookId 拉一页漫画图（定位扩展后走 fetchComicImageBytes）。
+  Future<Uint8List> fetchComicImageByBook(
+    String bookId,
+    ComicImage image,
+  ) async {
+    final ext = (await list())
+        .where((e) => bookId.startsWith('ext:${e.config.id}:'))
+        .firstOrNull;
+    if (ext == null) {
+      throw const ExtensionException('找不到这本漫画的扩展，请确认扩展仍已安装');
+    }
+    return fetchComicImageBytes(ext, image);
   }
 }
 

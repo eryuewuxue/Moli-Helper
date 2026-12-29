@@ -114,13 +114,21 @@ void main() {
     await tester.pump(const Duration(milliseconds: 200));
 
     expect(find.text('导航栏'), findsOneWidget);
-    // 我的/设置开关禁用，扩展/统计可用。
+    // 我的/设置不可关闭：没有开关、也没有锁图标；扩展/统计有开关。
     for (final id in ['mine', 'settings']) {
-      final sw = tester.widget<Switch>(
+      expect(
         find.byKey(ValueKey('settings-nav-switch-$id')),
+        findsNothing,
+        reason: id,
       );
-      expect(sw.onChanged, isNull, reason: id);
-      expect(sw.value, isTrue);
+    }
+    expect(find.byIcon(Icons.lock_outline_rounded), findsNothing);
+    for (final id in ['extensions', 'stats']) {
+      expect(
+        find.byKey(ValueKey('settings-nav-switch-$id')),
+        findsOneWidget,
+        reason: id,
+      );
     }
     await shot(tester, 'batch32-settings-nav.png');
 

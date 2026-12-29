@@ -362,7 +362,14 @@ void main() {
 
       Future<void> openToc() async {
         await tester.tap(find.byKey(const ValueKey('detail-toc-button')));
-        await tester.pumpAndSettle();
+        for (var i = 0; i < 40; i++) {
+          await tester.runAsync(
+            () => Future<void>.delayed(const Duration(milliseconds: 100)),
+          );
+          await tester.pump(const Duration(milliseconds: 100));
+          if (find.byType(ContentsSheet).evaluate().isNotEmpty) break;
+        }
+        await tester.pump(const Duration(milliseconds: 400));
         // Same component as the reader, four tabs (1.0.22).
         expect(find.byType(ContentsSheet), findsOneWidget);
         expect(find.text('目录'), findsWidgets);

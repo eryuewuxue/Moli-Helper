@@ -4,6 +4,7 @@ import 'package:flutter/services.dart';
 
 import '../../core/app_theme.dart';
 import '../../widgets/floating_button.dart';
+import '../../widgets/moli_spinner.dart';
 import '../../widgets/moli_floating_page.dart';
 import '../../widgets/moli_page_route.dart';
 import '../../widgets/moli_sheet.dart';
@@ -374,7 +375,7 @@ class _ExtensionDebugPageState extends State<ExtensionDebugPage> {
                       ? const SizedBox(
                           width: 16,
                           height: 16,
-                          child: CircularProgressIndicator(strokeWidth: 2),
+                          child: MoliSpinner(size: 20, strokeWidth: 2),
                         )
                       : const Icon(Icons.play_arrow_rounded, size: 19),
                   label: Text(_running ? '调试中' : '开始调试'),

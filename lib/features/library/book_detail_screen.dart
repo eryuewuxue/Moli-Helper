@@ -13,11 +13,13 @@ import '../../data/library_repository.dart';
 import '../extensions/extension_models.dart';
 import '../extensions/extension_store.dart';
 import '../reader/contents_sheet.dart';
+import '../reader/comic_reader_screen.dart';
 import '../reader/reader_screen.dart';
 import '../../widgets/book_cover.dart';
 import '../../widgets/moli_floating_page.dart';
 import '../../widgets/floating_button.dart';
 import '../../widgets/moli_dialog.dart';
+import '../../widgets/moli_loading.dart';
 import '../../widgets/moli_sheet.dart';
 import '../../widgets/moli_snackbar.dart';
 import 'library_controller.dart';
@@ -507,103 +509,79 @@ class _BookDetailScreenState extends State<BookDetailScreen> {
   Future<void> _openToc(BookShelfItem item, {int initialTab = 0}) async {
     if (_busy || _openingToc) return;
     final controller = context.read<LibraryController>();
-    // Internal guard only, no setState: toggling it rebuilt the
-    // page and disabled-styled the capsules for one frame —
-    // the 目录 tap flash (1.0.17 device report).
     _openingToc = true;
-    final List<ChapterMeta> metas;
+    // 先开抽屉后加载：目录骨架占位，内容到了原位替换；
+    // 不再等 metas 读完才出抽屉（点哪进哪）。
     try {
-      metas = await controller.repository.getChapterMetas(item.book.id);
-    } catch (_) {
-      _openingToc = false;
-      if (mounted) {
-        showMoliSnackBar(context, '目录读取失败，请重试。');
-      }
-      return;
-    }
-    _openingToc = false;
-    if (!mounted) return;
-    // The user may have left (or opened the reader) while the
-    // metas loaded; never stack the sheet over another page.
-    if (ModalRoute.of(context)?.isCurrent != true) return;
-    if (metas.isEmpty) {
-      showMoliSnackBar(context, '这本书暂无目录');
-      return;
-    }
-    // 1.0.17: the reader's own ContentsSheet verbatim
-    // (目录|书签|划线|笔记) — same component, style and
-    // features as inside the reader; picks open the reader at
-    // the chapter / bookmark / highlight anchor.
-    String titleAt(int index) {
-      if (index < 0 || index >= metas.length) return item.book.title;
-      final title = metas[index].title.trim();
-      return title.isEmpty ? item.book.title : title;
-    }
+      await showMoliSheet<void>(
+        context: context,
+        builder: (_) => MoliPendingLoaderSheet(
+          title: item.book.title,
+          load: () async {
+            final metas = await controller.repository.getChapterMetas(
+              item.book.id,
+            );
+            if (metas.isEmpty) throw StateError('这本书暂无目录');
+            String titleAt(int index) {
+              if (index < 0 || index >= metas.length) return item.book.title;
+              final title = metas[index].title.trim();
+              return title.isEmpty ? item.book.title : title;
+            }
 
-    final readerSettings = ReaderSettings.decode(
-      await controller.repository.getSetting('reader_settings'),
-    );
-    if (!mounted || ModalRoute.of(context)?.isCurrent != true) return;
-    await showMoliSheet<void>(
-      context: context,
-      builder: (_) => ContentsSheet(
-        initialTab: initialTab,
-        tocDescending: readerSettings.tocDescending,
-        onTocOrderChanged: (descending) {
-          // Persist through the same reader_settings JSON the
-          // reader uses (1.0.33), re-reading first so a toggle
-          // here never reverts typography changed meanwhile.
-          () async {
-            final current = ReaderSettings.decode(
+            final readerSettings = ReaderSettings.decode(
               await controller.repository.getSetting('reader_settings'),
             );
-            await controller.repository.setSetting(
-              'reader_settings',
-              current.copyWith(tocDescending: descending).encode(),
+            return ContentsSheet(
+              initialTab: initialTab,
+              tocDescending: readerSettings.tocDescending,
+              onTocOrderChanged: (descending) {
+                () async {
+                  final current = ReaderSettings.decode(
+                    await controller.repository.getSetting('reader_settings'),
+                  );
+                  await controller.repository.setSetting(
+                    'reader_settings',
+                    current.copyWith(tocDescending: descending).encode(),
+                  );
+                }();
+              },
+              metas: metas,
+              currentIndex: item.progress?.chapterIndex ?? -1,
+              repository: controller.repository,
+              book: item.book,
+              chapterTitleAt: titleAt,
+              onSelectChapter: (chapter) {
+                if (mounted) _openReaderAtChapter(item, chapter);
+              },
+              onSelectBookmark: (b) {
+                if (mounted) {
+                  _openReaderAtChapter(
+                    item,
+                    b.chapterIndex,
+                    block: b.blockIndex,
+                    offset: b.charOffset,
+                  );
+                }
+              },
+              onSelectHighlight: (h) {
+                if (mounted) {
+                  _openReaderAtChapter(
+                    item,
+                    h.chapterIndex,
+                    block: h.blockIndex,
+                    offset: h.startOffset,
+                  );
+                }
+              },
             );
-          }();
-        },
-        metas: metas,
-        // Unread books highlight nothing: chapter 0 is not yet
-        // "current" just because it is first.
-        currentIndex: item.progress?.chapterIndex ?? -1,
-        repository: controller.repository,
-        book: item.book,
-        chapterTitleAt: titleAt,
-        onSelectChapter: (chapter) {
-          if (mounted) _openReaderAtChapter(item, chapter);
-        },
-        onSelectBookmark: (b) {
-          if (mounted) {
-            _openReaderAtChapter(
-              item,
-              b.chapterIndex,
-              block: b.blockIndex,
-              offset: b.charOffset,
-            );
-          }
-        },
-        onSelectHighlight: (h) {
-          if (mounted) {
-            _openReaderAtChapter(
-              item,
-              h.chapterIndex,
-              block: h.blockIndex,
-              offset: h.startOffset,
-            );
-          }
-        },
-      ),
-    );
+          },
+        ),
+      );
+    } finally {
+      _openingToc = false;
+    }
   }
 
-  /// Chapter pick from 目录: hand it to the caller's reader entry
-  /// when wired, else open the reader here exactly like the
-  /// shelf does from this page — plain push (one framework
-  /// transition, back returns to this detail page), `initialChapter`
-  /// positioning, rebind-source hook, and a shelf reload once
-  /// the reader closes so progress is fresh. The controller is
-  /// captured before this page is covered.
   Future<void> _openReaderAtChapter(
     BookShelfItem item,
     int chapter, {
@@ -617,9 +595,10 @@ class _BookDetailScreenState extends State<BookDetailScreen> {
     }
     final controller = context.read<LibraryController>();
     hideMoliSnackBar(context);
+    // 先导航后加载：立即进容器占位，类型解析在页内完成。
     await Navigator.of(context).push<void>(
       MoliPageRoute<void>(
-        builder: (_) => ReaderScreen(
+        builder: (_) => ReaderContainer(
           book: item.book,
           repository: controller.repository,
           initialChapter: chapter,

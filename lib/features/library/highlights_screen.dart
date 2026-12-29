@@ -2,7 +2,7 @@ import 'dart:typed_data' show Uint8List;
 
 import 'package:flutter/material.dart';
 
-import '../../widgets/moli_spinner.dart';
+import '../../widgets/moli_loading.dart';
 
 import '../../core/app_theme.dart';
 import '../../core/highlight_colors.dart';
@@ -432,11 +432,9 @@ class _HighlightsScreenState extends State<HighlightsScreen> {
     final scheme = Theme.of(context).colorScheme;
     final visible = _visibleFor(notesOnly);
     return _loading
-        ? Center(
-            child: Semantics(
-              label: '正在加载划线与笔记',
-              child: ExcludeSemantics(child: MoliSpinner()),
-            ),
+        ? Padding(
+            padding: EdgeInsets.only(top: topPadding),
+            child: const MoliSkeletonList(rows: 6),
           )
         : _loadError != null
         ? Center(

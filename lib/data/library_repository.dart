@@ -216,7 +216,13 @@ class LibraryRepository {
   }
 
   Future<List<BookShelfItem>> listShelf() async {
-    final allBooks = await db.select(db.books).get();
+    // 书/进度/成员标记三查并行，冷启动少两轮串行往返。
+    final booksFuture = db.select(db.books).get();
+    final progressFuture = db.select(db.readingProgresses).get();
+    final markersFuture = (db.select(
+      db.appSettings,
+    )..where((t) => t.key.like('ext_shelf:%'))).get();
+    final allBooks = await booksFuture;
     // 扩展书统一模型：书籍记录与书架成员资格分离。未入架预览
     // 阅读也会建记录（同一阅读/进度/书签路径），但 ext_book
     // 元数据 onShelf=false 的不进书架列表；旧元数据无该字段
@@ -228,9 +234,7 @@ class LibraryRepository {
       // 时逐本 jsonDecode 只为读 onShelf 是掉帧主因之一。改读
       // 小标记键 ext_shelf:<bookId>（ExtensionStore 维护）；无标记
       // 的旧数据才解码一次并回填标记，之后不再解码。
-      final markers = await (db.select(
-        db.appSettings,
-      )..where((t) => t.key.like('ext_shelf:%'))).get();
+      final markers = await markersFuture;
       final marked = <String, bool>{};
       for (final row in markers) {
         marked[row.key.substring('ext_shelf:'.length)] = row.value == '1';
@@ -258,7 +262,7 @@ class LibraryRepository {
     final books = allBooks
         .where((b) => b.format != 'extension' || !previewIds.contains(b.id))
         .toList();
-    final progress = await db.select(db.readingProgresses).get();
+    final progress = await progressFuture;
     final byBook = {for (final p in progress) p.bookId: p};
     final items = books
         .map((b) => BookShelfItem(book: b, progress: byBook[b.id]))
@@ -383,6 +387,24 @@ class LibraryRepository {
     if (changed == 0) {
       throw StateError('Chapter not found');
     }
+  }
+
+  /// 写扩展章节缓存（漫画图片列表 JSON 等）不清空 locator，
+  /// 清理缓存/移除书架走既有路径一并清掉。
+  Future<void> storeExtensionChapterCache(
+    String bookId,
+    int chapterIndex,
+    String payload,
+    int wordCount,
+  ) async {
+    await (db.update(db.chapters)
+          ..where((t) => t.bookId.equals(bookId) & t.idx.equals(chapterIndex)))
+        .write(
+          ChaptersCompanion(
+            blocksJson: Value(payload),
+            wordCount: Value(wordCount),
+          ),
+        );
   }
 
   /// 扩展书刷新正文：重新向扩展拉取本章并落库（保留 locator，

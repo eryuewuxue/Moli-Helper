@@ -55,10 +55,11 @@ function __moliCall(id, name, argsJson) {
     }
   })();
 }
-// 宿主取验证码图：走扩展 fetch（自动带本源 Cookie），返回 base64。
-async function __moliFetchBase64(url) {
-  var res = await fetch(url);
-  if (!res.ok) throw new Error('验证码图片请求失败 HTTP ' + res.status);
+// 宿主取图（验证码/漫画页）：走扩展 fetch（自动带本源 Cookie，
+// headers 显式 Referer/UA 优先），返回 base64。
+async function __moliFetchBase64(url, headers) {
+  var res = await fetch(url, headers ? { headers: headers } : undefined);
+  if (!res.ok) throw new Error('图片请求失败 HTTP ' + res.status + ' ' + url);
   var buf = new Uint8Array(await res.arrayBuffer());
   var bin = '';
   for (var i = 0; i < buf.length; i += 0x8000) {

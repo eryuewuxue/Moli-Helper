@@ -4,6 +4,7 @@ import 'package:provider/provider.dart';
 import '../../core/app_theme.dart';
 import '../../data/library_repository.dart';
 import '../../widgets/book_cover.dart';
+import '../../widgets/moli_loading.dart';
 import '../../widgets/floating_button.dart';
 import '../../widgets/moli_floating_page.dart';
 import '../../widgets/moli_page_route.dart';
@@ -12,7 +13,7 @@ import '../../widgets/moli_snackbar.dart';
 import '../extensions/extension_aggregate.dart';
 import '../extensions/extension_models.dart';
 import '../extensions/extension_screens.dart';
-import '../reader/reader_screen.dart';
+import '../reader/comic_reader_screen.dart';
 import 'library_controller.dart';
 import 'search_history.dart';
 
@@ -116,9 +117,13 @@ class _ShelfSearchScreenState extends State<ShelfSearchScreen> {
 
   Future<void> _loadKnownExtensions() async {
     try {
-      final list = (await extensionStoreOf(
-        context,
-      ).list()).where((e) => e.enabled && e.config.type == 'book').toList();
+      final list = (await extensionStoreOf(context).list())
+          .where(
+            (e) =>
+                e.enabled &&
+                (e.config.type == 'book' || e.config.type == 'comic'),
+          )
+          .toList();
       if (mounted) setState(() => _knownExtensions = list);
     } catch (_) {
       // 范围抽屉打开时还会再读并报错，这里不打扰。
@@ -201,9 +206,13 @@ class _ShelfSearchScreenState extends State<ShelfSearchScreen> {
   Future<void> _pickScope() async {
     var extensions = const <InstalledExtension>[];
     try {
-      extensions = (await extensionStoreOf(
-        context,
-      ).list()).where((e) => e.enabled && e.config.type == 'book').toList();
+      extensions = (await extensionStoreOf(context).list())
+          .where(
+            (e) =>
+                e.enabled &&
+                (e.config.type == 'book' || e.config.type == 'comic'),
+          )
+          .toList();
     } catch (e) {
       if (mounted) showMoliSnackBar(context, '扩展列表读取失败：$e');
     }
@@ -250,12 +259,12 @@ class _ShelfSearchScreenState extends State<ShelfSearchScreen> {
     await SearchHistoryStore.instance.removeMany(selected);
   }
 
-  void _open(BookShelfItem item, LibraryController controller) {
+  Future<void> _open(BookShelfItem item, LibraryController controller) async {
     SearchHistoryStore.instance.add(_queryController.text);
-    Navigator.of(context).push(
+    await Navigator.of(context).push(
       MoliPageRoute<void>(
         builder: (_) =>
-            ReaderScreen(book: item.book, repository: controller.repository),
+            ReaderContainer(book: item.book, repository: controller.repository),
       ),
     );
   }
@@ -582,9 +591,9 @@ class _ShelfSearchScreenState extends State<ShelfSearchScreen> {
                 ),
               )
             else if (_extSearching && _extEntries.isEmpty)
-              const Padding(
-                padding: EdgeInsets.symmetric(vertical: 24),
-                child: Center(child: CircularProgressIndicator()),
+              const SizedBox(
+                height: 420,
+                child: MoliSkeletonList(rows: 4, padding: EdgeInsets.zero),
               )
             else if (_extEntries.isEmpty)
               Padding(

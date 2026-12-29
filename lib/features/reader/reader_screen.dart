@@ -7,6 +7,7 @@ import 'package:flutter/foundation.dart' show listEquals;
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 
+import '../../widgets/moli_loading.dart';
 import '../../widgets/moli_spinner.dart';
 
 import 'package:flutter/scheduler.dart' show SchedulerBinding, SchedulerPhase;
@@ -831,11 +832,8 @@ class _ReaderScreenState extends State<ReaderScreen>
   /// ignore repeat taps instead of firing another reload.
   bool _refreshingPage = false;
 
-  /// Cold start: the loading spinner only appears if opening actually
-  /// takes a while, so a fast open goes straight to the saved page
-  /// with no spinner flash (1.0.9).
-  bool _showLoadingSpinner = false;
-  Timer? _loadingSpinnerTimer;
+  /// 先导航后加载：进阅读器立即显示光圈+骨架占位，不再等
+  /// 600ms 才出光圈（旧逻辑慢开时整页空白像卡住）。
 
   // Reading statistics (write side only; display is the settings
   // group's page). Elapsed foreground time is banked on lifecycle
@@ -906,6 +904,15 @@ class _ReaderScreenState extends State<ReaderScreen>
 
   bool _loading = true;
   bool _switchingChapter = false;
+
+  /// 章节占位页：点到哪章立即切到该章占位（标题+光圈+骨架），
+  /// 正文加载完原位替换；失败原位重试/返回，不卡在旧页等。
+  /// 目录/菜单/滑条跳转立即显示；翻页跨章先给快章一个短窗口
+  /// 走原转场，超过 140ms 还没加载完才亮占位，边界拖拽不打断手势。
+  int? _pendingChapterIndex;
+  String? _pendingChapterError;
+  bool _pendingChapterVisible = false;
+  Timer? _pendingChapterTimer;
   String? _error;
   // Entering a book opens the clean reading page. A single tap in the centre
   // summons the floating frosted menu bars; it never pushes the text around.
@@ -1643,9 +1650,6 @@ class _ReaderScreenState extends State<ReaderScreen>
     _boundaryDispPx.addListener(_noteBoundaryMotion);
     _readerChannel.setMethodCallHandler(_onReaderChannelCall);
     _syncInfoClock(refreshNow: true);
-    _loadingSpinnerTimer = Timer(const Duration(milliseconds: 600), () {
-      if (mounted && _loading) setState(() => _showLoadingSpinner = true);
-    });
     _bootstrap();
   }
 
@@ -1802,10 +1806,8 @@ class _ReaderScreenState extends State<ReaderScreen>
       );
     }
     if (!mounted) return;
-    _loadingSpinnerTimer?.cancel();
     setState(() {
       _loading = false;
-      _showLoadingSpinner = false;
     });
     if (_error == null) {
       // After the first frame with the saved page: channel pushes and
@@ -3143,7 +3145,7 @@ class _ReaderScreenState extends State<ReaderScreen>
     _infoClockTimer?.cancel();
     _sleepTimer?.cancel();
     _keepOnTimer?.cancel();
-    _loadingSpinnerTimer?.cancel();
+    _pendingChapterTimer?.cancel();
     _statsTimer?.cancel();
     _sessionPersistTimer?.cancel();
     _brightnessThrottleTimer?.cancel();
@@ -5330,11 +5332,17 @@ class _ReaderScreenState extends State<ReaderScreen>
     _turnGate.clearDesiredTarget();
     if (_switchingChapter) {
       // Latest intent wins; executed when the current switch settles.
+      // 占位页标题同步切到最新目标，旧加载结果由 generation 丢弃。
       _pendingChapterNav = (
         index: index,
         landing: landing,
         directJump: directJump,
       );
+      setState(() {
+        _pendingChapterIndex = index;
+        _pendingChapterError = null;
+        if (directJump || keepChrome) _pendingChapterVisible = true;
+      });
       return;
     }
     // Vertical long scroll (1.0.21): a chapter already spliced
@@ -5380,8 +5388,24 @@ class _ReaderScreenState extends State<ReaderScreen>
         : (landing.kind == _LandingKind.lastPage ? -1 : 1);
     final snapshot = _snapshotCurrentPage();
     _chapterSlideDirection = direction;
+    _pendingChapterTimer?.cancel();
+    final showPlaceholderNow =
+        (directJump || keepChrome) && transitionStart <= 0;
+    if (!showPlaceholderNow && transitionStart <= 0) {
+      _pendingChapterTimer = Timer(const Duration(milliseconds: 140), () {
+        if (mounted &&
+            _switchingChapter &&
+            _pendingChapterIndex == index &&
+            !_pendingChapterVisible) {
+          setState(() => _pendingChapterVisible = true);
+        }
+      });
+    }
     setState(() {
       _switchingChapter = true;
+      _pendingChapterIndex = index;
+      _pendingChapterError = null;
+      _pendingChapterVisible = showPlaceholderNow;
       _cancelPageTurnAnimation(syncPage: false);
       _chapterSlideController.stop();
       _turnFromSnapshot = null;
@@ -5498,6 +5522,10 @@ class _ReaderScreenState extends State<ReaderScreen>
         if (!keepChrome) _chromeVisible = false;
         _recalculatePercent();
         _switchingChapter = false;
+        _pendingChapterTimer?.cancel();
+        _pendingChapterIndex = null;
+        _pendingChapterError = null;
+        _pendingChapterVisible = false;
         if (animate) {
           _turnFromSnapshot = snapshot;
           _chapterSlideController.value = effectiveStart.clamp(0.0, 0.98);
@@ -5572,12 +5600,21 @@ class _ReaderScreenState extends State<ReaderScreen>
       }
     } catch (error) {
       if (!mounted || generation != _navGeneration) return;
+      _pendingChapterTimer?.cancel();
+      final message = userFacingErrorMessage(error, '这一章暂时打不开，请稍后重试。');
       setState(() {
         _switchingChapter = false;
         _turnFromSnapshot = null;
+        if (_pendingChapterVisible && _pendingChapterIndex == index) {
+          // 占位页原位报错：重试/返回都在这一页，不跳回旧页。
+          _pendingChapterError = message;
+        } else {
+          _pendingChapterIndex = null;
+          _pendingChapterVisible = false;
+        }
       });
       if (_boundaryDragging) unawaited(_revertBoundaryDrag());
-      _toast(userFacingErrorMessage(error, '这一章暂时打不开，请稍后重试。'));
+      if (_pendingChapterError == null) _toast(message);
     } finally {
       if (mounted && generation == _navGeneration) {
         final pending = _pendingChapterNav;
@@ -9652,13 +9689,29 @@ class _ReaderScreenState extends State<ReaderScreen>
                           // no spinner at all unless opening is slow
                           // enough to need one (1.0.9).
                           final Widget base = !ready
-                              ? (_showLoadingSpinner
-                                    ? Center(
-                                        child: ReaderPageRefreshIndicator(
-                                          palette: palette,
+                              ? (_error != null
+                                    ? MoliLoadingPlaceholder(
+                                        key: const ValueKey(
+                                          'reader-open-error',
                                         ),
+                                        title: widget.book.title,
+                                        error: _error,
+                                        onRetry: () {
+                                          setState(() {
+                                            _error = null;
+                                            _loading = true;
+                                          });
+                                          _bootstrap();
+                                        },
                                       )
-                                    : const SizedBox.shrink())
+                                    : MoliLoadingPlaceholder(
+                                        key: const ValueKey(
+                                          'reader-open-loading',
+                                        ),
+                                        title: widget.book.title,
+                                        message: '正在打开…',
+                                        showSkeleton: true,
+                                      ))
                               : NotificationListener<ScrollNotification>(
                                   onNotification: _onScrollNotification,
                                   child: ScrollConfiguration(
@@ -10414,6 +10467,29 @@ class _ReaderScreenState extends State<ReaderScreen>
                           color: palette.secondary,
                         ),
                       ),
+                    ),
+                  ),
+                ),
+              if (_pendingChapterVisible && _pendingChapterIndex != null)
+                Positioned.fill(
+                  child: ColoredBox(
+                    color: palette.background,
+                    child: MoliLoadingPlaceholder(
+                      key: const ValueKey('reader-chapter-placeholder'),
+                      title: _titleAt(_pendingChapterIndex!),
+                      message: '正在加载这一章…',
+                      error: _pendingChapterError,
+                      showSkeleton: true,
+                      onRetry: () {
+                        final target = _pendingChapterIndex!;
+                        setState(() => _pendingChapterError = null);
+                        unawaited(_goToChapter(target, directJump: true));
+                      },
+                      onBack: () => setState(() {
+                        _pendingChapterIndex = null;
+                        _pendingChapterError = null;
+                        _pendingChapterVisible = false;
+                      }),
                     ),
                   ),
                 ),

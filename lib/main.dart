@@ -60,8 +60,23 @@ Future<void> main() async {
     repository: repository,
     importService: ImportService(repository),
   );
-  await MoliColorStore.instance.load(repository);
-  await SearchHistoryStore.instance.load(repository);
+  // 冷启动预热：书架列表/封面/进度/偏好与颜色、搜索历史、
+  // 欢迎标记并行备齐，首帧直接出书架，不出现加载页。
+  // 超时兜底：数据库异常慢时也不把用户困在启动画面，
+  // 书架页骨架占位接管（reload 代次守卫防旧结果覆盖）。
+  var onboardingDone = false;
+  try {
+    await Future.wait([
+      controller.preload(),
+      MoliColorStore.instance.load(repository),
+      SearchHistoryStore.instance.load(repository),
+      repository.getSetting(onboardingCompletedKey).then((v) {
+        onboardingDone = v == '1';
+      }),
+    ]).timeout(const Duration(seconds: 4));
+  } catch (error) {
+    debugPrint('[startup] shelf preload deferred: $error');
+  }
   // Cold-start predictive back (1.0.21): after cold start
   // only the reader previewed; detail/drawer got preview
   // only after entering+leaving the reader once. 1.0.18
@@ -97,8 +112,7 @@ Future<void> main() async {
       ],
       child: MoliApp(
         // 首次启动欢迎流程标记存现有 app_settings 表（与 reader_settings 同表）。
-        onboardingCompleted: () async =>
-            await repository.getSetting(onboardingCompletedKey) == '1',
+        onboardingCompleted: () async => onboardingDone,
         onOnboardingCompleted: () =>
             repository.setSetting(onboardingCompletedKey, '1'),
       ),

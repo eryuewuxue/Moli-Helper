@@ -34,7 +34,9 @@ class ExtensionConfig {
   final String name;
   final String version;
 
-  /// book | comic | audio | video（第一期只运行 book，其余导入时明确报错）
+  /// book | comic | audio | video（book/comic 已落地容器，
+  /// audio/video 导入时明确报错）。详情页骨架全类型统一，
+  /// 只是开始阅读进入的容器不同。
   final String type;
   final String? author;
 
@@ -673,6 +675,76 @@ class InstalledExtension {
         enabled: json['enabled'] != false,
         installedAt: (json['installedAt'] as num?)?.toInt() ?? 0,
       );
+}
+
+/// 漫画一页图片：url + 可选请求头（Referer/UA/Cookie 等，
+/// 软件经扩展 fetch 拉取，自动带本源 Cookie 与默认 UA，
+/// headers 显式值优先）。
+class ComicImage {
+  const ComicImage({required this.url, this.headers = const {}});
+  final String url;
+  final Map<String, String> headers;
+
+  Map<String, dynamic> toJson() => {
+    'url': url,
+    if (headers.isNotEmpty) 'headers': headers,
+  };
+
+  static ComicImage? tryFromJson(Object? raw, {Uri? base}) {
+    String? url;
+    var headers = const <String, String>{};
+    if (raw is String) {
+      url = raw.trim();
+    } else if (raw is Map) {
+      final json = raw.cast<String, dynamic>();
+      url = (json['url'] ?? json['src'] ?? json['image'] ?? json['img'])
+          ?.toString()
+          .trim();
+      final h = json['headers'];
+      if (h is Map) {
+        headers = {
+          for (final e in h.entries)
+            if (e.value != null) '${e.key}': '${e.value}',
+        };
+      }
+      // 顶层 referer/userAgent 简写并入 headers。
+      final referer = json['referer'] ?? json['referrer'];
+      if (referer != null &&
+          !headers.keys.any((k) => k.toLowerCase() == 'referer')) {
+        headers = {...headers, 'Referer': '$referer'};
+      }
+      final ua = json['userAgent'] ?? json['ua'];
+      if (ua != null &&
+          !headers.keys.any((k) => k.toLowerCase() == 'user-agent')) {
+        headers = {...headers, 'User-Agent': '$ua'};
+      }
+    }
+    if (url == null || url.isEmpty) return null;
+    if (base != null &&
+        !url.startsWith('http://') &&
+        !url.startsWith('https://') &&
+        !url.startsWith('data:')) {
+      url = base.resolve(url).toString();
+    }
+    return ComicImage(url: url, headers: headers);
+  }
+}
+
+/// comic getContent 契约归一化：接受
+/// `{images:[...]}` / `{pages:[...]}` / 直接数组，
+/// 元素为字符串 URL 或 `{url|src|image, headers?, referer?}`。
+/// 相对 URL 按 [base]（config.homepage/baseUrl）补全。
+/// 无法识别返回 null（调用方明确报错，不静默）。
+List<ComicImage>? parseComicImages(Object? value, {Uri? base}) {
+  Object? list = value;
+  if (value is Map) {
+    list = value['images'] ?? value['pages'] ?? value['list'];
+  }
+  if (list is! List) return null;
+  return [
+    for (final raw in list)
+      if (ComicImage.tryFromJson(raw, base: base) case final image?) image,
+  ];
 }
 
 class ExtensionException implements Exception {

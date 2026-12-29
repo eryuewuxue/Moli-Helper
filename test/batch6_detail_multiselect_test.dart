@@ -219,11 +219,23 @@ void main() {
 
     // 本地目录同样走阅读器 ContentsSheet。
     await tester.tap(find.byKey(const ValueKey('detail-toc-button')));
-    await tester.pumpAndSettle();
+    for (var i = 0; i < 40; i++) {
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 100)),
+      );
+      await tester.pump(const Duration(milliseconds: 100));
+      if (find.byType(ContentsSheet).evaluate().isNotEmpty) break;
+    }
+    for (var i = 0; i < 10; i++) {
+      await tester.pump(const Duration(milliseconds: 100));
+    }
     expect(find.byType(ContentsSheet), findsOneWidget);
     expect(find.text('章节标题第13回'), findsWidgets);
-    await tester.tapAt(const Offset(200, 60));
-    await tester.pumpAndSettle();
+    tester.state<NavigatorState>(find.byType(Navigator).first).pop();
+    // 占位光圈无限动画，pumpAndSettle 永不结束，固定时长等关闭动画。
+    for (var i = 0; i < 10; i++) {
+      await tester.pump(const Duration(milliseconds: 100));
+    }
     expect(find.byType(ContentsSheet), findsNothing);
 
     // ---- 扩展目录：未入架点目录 -> 入架 + 阅读器目录抽屉选章 ----
@@ -261,11 +273,22 @@ void main() {
       onShelf = await store.isOnShelf(ext.config.id, item.id);
     });
     expect(onShelf, isFalse, reason: '目录/阅读只建预览记录，不自动入架');
-    await tester.pumpAndSettle();
+    for (var i = 0; i < 10; i++) {
+      await tester.pump(const Duration(milliseconds: 100));
+    }
     await _shoot(tester, 'batch6-detail-extension-toc.png');
     // 选第 3 章进阅读器。
     await tester.tap(find.text('章节标题第3回'));
-    await tester.pumpAndSettle(const Duration(milliseconds: 100));
+    for (var i = 0; i < 30; i++) {
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 100)),
+      );
+      await tester.pump(const Duration(milliseconds: 100));
+      if (find.byType(ReaderScreen).evaluate().isNotEmpty) break;
+    }
+    for (var i = 0; i < 10; i++) {
+      await tester.pump(const Duration(milliseconds: 100));
+    }
     final reader = tester.widget<ReaderScreen>(find.byType(ReaderScreen));
     expect(reader.initialChapter, 2);
     expect(tester.takeException(), isNull);
