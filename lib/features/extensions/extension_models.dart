@@ -466,6 +466,7 @@ class ExtensionItem {
     this.cover,
     this.intro,
     this.kind,
+    this.tags = const [],
     this.latest,
     this.wordCount,
     this.score,
@@ -478,6 +479,10 @@ class ExtensionItem {
   final String? cover;
   final String? intro;
   final String? kind;
+
+  /// 分类/标签（扩展 tags/tag/category/categories 归一化；详情页
+  /// 居中胶囊显示，空则不显示不占位）。
+  final List<String> tags;
   final String? latest;
   final int? wordCount;
   final double? score;
@@ -500,6 +505,28 @@ class ExtensionItem {
       return null;
     }
     final kind = json['kind'];
+    List<String> parseTags(Object? v) {
+      if (v is List) {
+        return [
+          for (final e in v)
+            if ('$e'.trim().isNotEmpty) '$e'.trim(),
+        ];
+      }
+      if (v is String && v.trim().isNotEmpty) {
+        return [
+          for (final e in v.split(RegExp(r'[,，、·/]')))
+            if (e.trim().isNotEmpty) e.trim(),
+        ];
+      }
+      return const [];
+    }
+
+    final tags = <String>{
+      ...parseTags(json['tags']),
+      ...parseTags(json['tag']),
+      ...parseTags(json['categories']),
+      ...parseTags(json['category']),
+    }.toList();
     return ExtensionItem(
       id: '$id',
       title: '$title',
@@ -507,6 +534,7 @@ class ExtensionItem {
       cover: json['cover'] as String?,
       intro: json['intro'] as String?,
       kind: kind is List ? kind.join(' · ') : kind as String?,
+      tags: tags,
       latest: json['latest'] as String?,
       wordCount: (json['wordCount'] as num?)?.toInt(),
       score: (json['score'] as num?)?.toDouble(),
@@ -534,6 +562,7 @@ class ExtensionItem {
     cover: other.cover ?? cover,
     intro: other.intro ?? intro,
     kind: other.kind ?? kind,
+    tags: other.tags.isNotEmpty ? other.tags : tags,
     latest: other.latest ?? latest,
     wordCount: other.wordCount ?? wordCount,
     score: other.score ?? score,
@@ -548,6 +577,7 @@ class ExtensionItem {
     if (cover != null) 'cover': cover,
     if (intro != null) 'intro': intro,
     if (kind != null) 'kind': kind,
+    if (tags.isNotEmpty) 'tags': tags,
     if (latest != null) 'latest': latest,
     if (wordCount != null) 'wordCount': wordCount,
     if (score != null) 'score': score,

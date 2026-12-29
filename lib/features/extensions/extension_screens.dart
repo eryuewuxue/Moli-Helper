@@ -9,8 +9,7 @@ import 'package:provider/provider.dart';
 import '../../core/app_theme.dart';
 import '../../core/picker_filters.dart';
 import '../../core/reader_settings.dart';
-import '../../data/library_repository.dart'
-    show Book, BookDetailStats, BookShelfItem, ReadingProgress;
+import '../../data/library_repository.dart' show Book;
 import '../library/book_detail_screen.dart';
 import '../library/library_controller.dart';
 import '../library/shelf_search_screen.dart';
@@ -2550,12 +2549,6 @@ class _ExtensionDetailPageState extends State<ExtensionDetailPage> {
   bool _hasProgress = false;
   bool _busy = false;
 
-  /// 本地书籍记录（预览/已入架）与统计：与书架详情同源，
-  /// 阅读进度/书籍档案分区两入口显示一致。无记录时为空。
-  Book? _shelfBook;
-  BookDetailStats? _stats;
-  ReadingProgress? _progress;
-
   ExtensionStore get _store => _storeOf(context);
   InstalledExtension get ext => widget.extension;
 
@@ -2590,26 +2583,14 @@ class _ExtensionDetailPageState extends State<ExtensionDetailPage> {
     final shelfId = ExtensionStore.shelfBookId(ext.config.id, _item.id);
     final onShelfFuture = _store.isOnShelf(ext.config.id, _item.id);
     final progressFuture = _store.repository.getProgress(shelfId);
-    final bookFuture = _store.repository.getBook(shelfId);
-    final statsFuture = _store.repository.bookDetailStats(shelfId);
     await _loadChapters();
     final onShelf = await onShelfFuture;
     final progress = await progressFuture;
-    final shelfBook = await bookFuture;
-    BookDetailStats? stats;
-    try {
-      stats = await statsFuture;
-    } catch (_) {
-      stats = null;
-    }
     // 防竞态：加载期间用户已加入书架时，旧查询结果不得覆盖。
     if (mounted) {
       setState(() {
         _onShelf = _onShelf || onShelf;
         _hasProgress = progress != null;
-        _shelfBook = shelfBook;
-        _stats = stats;
-        _progress = progress;
       });
     }
   }
@@ -2666,18 +2647,9 @@ class _ExtensionDetailPageState extends State<ExtensionDetailPage> {
     setState(() => _busy = true);
     try {
       final bookId = await _store.addToShelf(ext, _item, _chapters);
-      final shelfBook = await _store.repository.getBook(bookId);
-      BookDetailStats? stats;
-      try {
-        stats = await _store.repository.bookDetailStats(bookId);
-      } catch (_) {
-        stats = null;
-      }
       if (mounted) {
         setState(() {
           _onShelf = true;
-          _shelfBook = shelfBook;
-          _stats = stats;
         });
       }
       return bookId;
@@ -2728,9 +2700,6 @@ class _ExtensionDetailPageState extends State<ExtensionDetailPage> {
         setState(() {
           _onShelf = false;
           _hasProgress = false;
-          _shelfBook = null;
-          _stats = null;
-          _progress = null;
         });
         showMoliSnackBar(context, '已移除书架');
       }
@@ -2969,9 +2938,9 @@ class _ExtensionDetailPageState extends State<ExtensionDetailPage> {
           : Image.network(
               _item.cover!,
               fit: BoxFit.cover,
-              // 详情封面 96×132，按 3x 限解码。
-              cacheWidth: 288,
-              cacheHeight: 396,
+              // 详情封面 124×170，按 3x 限解码。
+              cacheWidth: 372,
+              cacheHeight: 510,
               gaplessPlayback: true,
               errorBuilder: (_, _, _) => BookCover(
                 title: _item.title,
@@ -2981,21 +2950,23 @@ class _ExtensionDetailPageState extends State<ExtensionDetailPage> {
               ),
             ),
       title: _item.title,
-      metaLines: [
-        [
-          if (_item.author != null) _item.author!,
-          if (_item.kind != null) _item.kind!,
-          if (_item.wordCount != null)
-            '${(_item.wordCount! / 10000).toStringAsFixed(1)}万字',
-          if (_item.score != null) '${_item.score}分',
-        ].join(' · '),
-        [
-          if (_item.latest != null) '最新：${_item.latest}',
-          if (!_loadingChapters && _chapters.isNotEmpty)
-            '共 ${_chapters.where((c) => !c.isVolume).length} 章',
-        ].join(' · '),
+      author: _item.author,
+      tags: <String>{
+        if (_item.kind != null && _item.kind!.isNotEmpty) _item.kind!,
+        ..._item.tags,
+      }.toList(),
+      metaItems: [
+        if (_item.wordCount != null)
+          '${(_item.wordCount! / 10000).toStringAsFixed(1)}万字',
+        if (_item.score != null) '${_item.score}分',
+        if (_item.latest != null) '最新：${_item.latest}',
+        if (!_loadingChapters && _chapters.isNotEmpty)
+          '共 ${_chapters.where((c) => !c.isVolume).length} 章',
       ],
       sourceLine: '来源：${ext.config.name}',
+      intro: (_item.intro != null && _item.intro!.isNotEmpty)
+          ? _item.intro
+          : null,
       busy: _busy,
       onShelf: _onShelf,
       shelfKey: const ValueKey('extension-detail-add-shelf'),
@@ -3021,15 +2992,16 @@ class _ExtensionDetailPageState extends State<ExtensionDetailPage> {
         ),
         if (_detailError != null) ...[
           const SizedBox(height: 16),
-          Text('详情补全失败：$_detailError', style: TextStyle(color: scheme.error)),
-        ],
-        if (_item.intro != null && _item.intro!.isNotEmpty) ...[
-          const SizedBox(height: 16),
-          Text(_item.intro!, style: const TextStyle(height: 1.6)),
+          Text(
+            '详情补全失败：$_detailError',
+            textAlign: TextAlign.center,
+            style: TextStyle(color: scheme.error),
+          ),
         ],
         if (buttons.isNotEmpty) ...[
           const SizedBox(height: 20),
           Wrap(
+            alignment: WrapAlignment.center,
             spacing: 8,
             runSpacing: 8,
             children: [
@@ -3064,6 +3036,7 @@ class _ExtensionDetailPageState extends State<ExtensionDetailPage> {
         if (_loadingChapters) ...[
           const SizedBox(height: 24),
           const Row(
+            mainAxisAlignment: MainAxisAlignment.center,
             children: [
               SizedBox(
                 width: 18,
@@ -3080,8 +3053,9 @@ class _ExtensionDetailPageState extends State<ExtensionDetailPage> {
         ] else if (_chapters.isEmpty) ...[
           const SizedBox(height: 24),
           Row(
+            mainAxisAlignment: MainAxisAlignment.center,
             children: [
-              const Expanded(child: Text('暂无目录')),
+              const Text('暂无目录'),
               IconButton(
                 icon: const Icon(Icons.refresh_rounded),
                 tooltip: '刷新目录',
@@ -3090,50 +3064,42 @@ class _ExtensionDetailPageState extends State<ExtensionDetailPage> {
             ],
           ),
         ],
-        // 与书架详情同一分区：有本地记录（已入架/预览）时
-        // 阅读进度 + 查看书签/编辑书籍 + 书籍档案，任何入口
-        // 打开显示一致；未入架无记录时不显示（书架亦无此书）。
-        if (_shelfBook != null) ...[
-          MoliDetailProgressSection(
-            item: BookShelfItem(book: _shelfBook!, progress: _progress),
-            stats: _stats,
+        // 与书架详情一致：已入架时显示查看书签/编辑书籍行。
+        if (_onShelf) ...[
+          const SizedBox(height: 20),
+          Wrap(
+            alignment: WrapAlignment.center,
+            spacing: 8,
+            runSpacing: 8,
+            children: [
+              OutlinedButton.icon(
+                key: const ValueKey('detail-bookmarks-link'),
+                onPressed: _busy ? null : () => _openToc(initialTab: 1),
+                icon: const Icon(Icons.bookmark_border_rounded, size: 18),
+                label: const Text('查看书签'),
+              ),
+              OutlinedButton.icon(
+                key: const ValueKey('detail-edit-link'),
+                onPressed: _busy
+                    ? null
+                    : () async {
+                        final controller = context.read<LibraryController>();
+                        final shelfId = ExtensionStore.shelfBookId(
+                          ext.config.id,
+                          _item.id,
+                        );
+                        final item = controller.allItems
+                            .where((e) => e.book.id == shelfId)
+                            .firstOrNull;
+                        if (item != null) {
+                          await showEditBookSheet(context, item);
+                        }
+                      },
+                icon: const Icon(Icons.edit_outlined, size: 18),
+                label: const Text('编辑书籍'),
+              ),
+            ],
           ),
-          if (_onShelf) ...[
-            const SizedBox(height: 20),
-            Wrap(
-              spacing: 8,
-              runSpacing: 8,
-              children: [
-                OutlinedButton.icon(
-                  key: const ValueKey('detail-bookmarks-link'),
-                  onPressed: _busy ? null : () => _openToc(initialTab: 1),
-                  icon: const Icon(Icons.bookmark_border_rounded, size: 18),
-                  label: const Text('查看书签'),
-                ),
-                OutlinedButton.icon(
-                  key: const ValueKey('detail-edit-link'),
-                  onPressed: _busy
-                      ? null
-                      : () async {
-                          final controller = context.read<LibraryController>();
-                          final shelfId = ExtensionStore.shelfBookId(
-                            ext.config.id,
-                            _item.id,
-                          );
-                          final item = controller.allItems
-                              .where((e) => e.book.id == shelfId)
-                              .firstOrNull;
-                          if (item != null) {
-                            await showEditBookSheet(context, item);
-                          }
-                        },
-                  icon: const Icon(Icons.edit_outlined, size: 18),
-                  label: const Text('编辑书籍'),
-                ),
-              ],
-            ),
-          ],
-          MoliDetailArchiveSection(book: _shelfBook!),
         ],
       ],
     );

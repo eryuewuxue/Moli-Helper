@@ -374,8 +374,9 @@ void main() {
       expect(find.textContaining('约 12.3 万字'), findsOneWidget);
       expect(find.textContaining('3 章'), findsWidgets);
       expect(find.textContaining('42%'), findsWidgets);
-      expect(find.textContaining('1 条'), findsWidgets); // 划线 + 笔记
-      expect(find.textContaining('书签 0 个'), findsOneWidget);
+      // 阅读进度/书籍档案两块已删（用户定版）。
+      expect(find.text('阅读进度'), findsNothing);
+      expect(find.text('书籍档案'), findsNothing);
       expect(find.text('继续阅读'), findsOneWidget);
       expect(tester.takeException(), isNull);
 

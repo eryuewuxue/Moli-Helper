@@ -201,7 +201,8 @@ void main() {
       await tester.pump(const Duration(milliseconds: 100));
       if (find.textContaining('共 30 章').evaluate().isNotEmpty) break;
     }
-    expect(find.textContaining('沈知白 · 玄幻'), findsOneWidget);
+    expect(find.byKey(const ValueKey('detail-author')), findsOneWidget);
+    expect(find.text('玄幻'), findsOneWidget);
     expect(find.textContaining('最新：第30章 夜话'), findsOneWidget);
     expect(find.text('来源：大书城'), findsOneWidget);
     expect(find.textContaining('旧书页里夹着一朵干茉莉'), findsOneWidget);
@@ -211,7 +212,8 @@ void main() {
       wrap(BookDetailScreen(bookId: shelfId, onRead: (_) {})),
     );
     await tester.pump(const Duration(milliseconds: 600));
-    expect(find.textContaining('沈知白 · 玄幻'), findsOneWidget);
+    expect(find.byKey(const ValueKey('detail-author')), findsOneWidget);
+    expect(find.text('玄幻'), findsOneWidget);
     expect(find.textContaining('最新：第30章 夜话'), findsOneWidget);
     expect(find.text('来源：大书城'), findsOneWidget);
     expect(find.textContaining('旧书页里夹着一朵干茉莉'), findsOneWidget);

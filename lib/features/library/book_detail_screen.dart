@@ -8,7 +8,6 @@ import 'package:flutter/services.dart' show Clipboard, ClipboardData;
 import 'package:provider/provider.dart';
 
 import '../../core/app_theme.dart';
-import '../../core/moli_date.dart';
 import '../../core/reader_settings.dart';
 import '../../data/library_repository.dart';
 import '../extensions/extension_models.dart';
@@ -670,11 +669,12 @@ class _BookDetailScreenState extends State<BookDetailScreen> {
     // 与扩展详情同一共享骨架（MoliBookDetailScaffold）：封面+书名+
     // 元信息行、底栏目录/阅读+圆形书架键完全一致；扩展书的
     // 元信息/来源/简介/按钮/sections 与扩展详情同源同拼法，
-    // 本地书保持原有信息、拼法同形态；阅读进度/书签/编辑/
-    // 档案为书架详情保留分区。
+    // 本地书保持原有信息、拼法同形态；查看书签/编辑书籍
+    // 行为两入口保留。
     final isExtension = book.format == 'extension';
     final extItem = isExtension ? _extItem : null;
-    final List<String> metaLines;
+    final String? authorLine;
+    final List<String> metaItems;
     final String sourceLine;
     if (isExtension) {
       // 与 ExtensionDetailPage 完全一致的拼法：作者（书架行
@@ -685,17 +685,12 @@ class _BookDetailScreenState extends State<BookDetailScreen> {
       final wordCount =
           extItem?.wordCount ?? (book.totalWords > 0 ? book.totalWords : null);
       final chapterCount = _extChapterCount ?? stats?.chapterCount;
-      metaLines = [
-        [
-          if (author != null && author.isNotEmpty) author,
-          if (extItem?.kind != null) extItem!.kind!,
-          if (wordCount != null) '${(wordCount / 10000).toStringAsFixed(1)}万字',
-          if (extItem?.score != null) '${extItem!.score}分',
-        ].join(' · '),
-        [
-          if (extItem?.latest != null) '最新：${extItem!.latest}',
-          if (chapterCount != null && chapterCount > 0) '共 $chapterCount 章',
-        ].join(' · '),
+      authorLine = (author != null && author.isNotEmpty) ? author : null;
+      metaItems = [
+        if (wordCount != null) '${(wordCount / 10000).toStringAsFixed(1)}万字',
+        if (extItem?.score != null) '${extItem!.score}分',
+        if (extItem?.latest != null) '最新：${extItem!.latest}',
+        if (chapterCount != null && chapterCount > 0) '共 $chapterCount 章',
       ];
       // 来源：已安装扩展名优先；扩展已卸载/取不到时用入架时
       // 写进 fileName 的「扩展名 · 书名」前段，再不行兜底。
@@ -708,17 +703,17 @@ class _BookDetailScreenState extends State<BookDetailScreen> {
               ? fileHead
               : '扩展书籍'}';
     } else {
-      metaLines = [
-        [
-          if (book.author.isNotEmpty) book.author,
-          '本地藏书 · ${book.format.toUpperCase()}',
-          if (book.totalWords > 0) formatWordCount(book.totalWords),
-        ].join(' · '),
-        [if (stats != null) '共 ${stats.chapterCount} 章', status].join(' · '),
+      authorLine = book.author.isNotEmpty ? book.author : null;
+      metaItems = [
+        '本地藏书 · ${book.format.toUpperCase()}',
+        if (book.totalWords > 0) formatWordCount(book.totalWords),
+        if (stats != null) '共 ${stats.chapterCount} 章',
+        status,
       ];
       sourceLine = '来源：本地书架';
     }
     final bookmarkEditRow = Wrap(
+      alignment: WrapAlignment.center,
       spacing: 8,
       runSpacing: 8,
       children: [
@@ -747,8 +742,21 @@ class _BookDetailScreenState extends State<BookDetailScreen> {
         borderRadius: BorderRadius.circular(10),
       ),
       title: book.title,
-      metaLines: metaLines,
+      author: authorLine,
+      tags: isExtension
+          ? <String>{
+              if (extItem?.kind != null && extItem!.kind!.isNotEmpty)
+                extItem.kind!,
+              ...?extItem?.tags,
+            }.toList()
+          : const [],
+      metaItems: metaItems,
       sourceLine: sourceLine,
+      intro: isExtension
+          ? ((extItem?.intro != null && extItem!.intro!.isNotEmpty)
+                ? extItem.intro
+                : null)
+          : caption,
       busy: _busy,
       onShelf: true,
       shelfKey: const ValueKey('detail-shelf-circle'),
@@ -762,16 +770,12 @@ class _BookDetailScreenState extends State<BookDetailScreen> {
       onMore: () => _showActions(item),
       children: [
         if (isExtension) ...[
-          // 扩展书正文顺序与扩展详情对齐：intro → detail.actions
-          // 按钮 → sections；之后才是书架保留的阅读进度分区与
-          // 查看书签/编辑书籍行（见下方）。
-          if (extItem?.intro != null && extItem!.intro!.isNotEmpty) ...[
-            const SizedBox(height: 16),
-            Text(extItem.intro!, style: const TextStyle(height: 1.6)),
-          ],
+          // 扩展书正文顺序与扩展详情对齐：intro（骨架居中区）→
+          // detail.actions 按钮 → sections；之后是书签/编辑行。
           if (_extButtons.isNotEmpty) ...[
             const SizedBox(height: 20),
             Wrap(
+              alignment: WrapAlignment.center,
               spacing: 8,
               runSpacing: 8,
               children: [
@@ -795,14 +799,10 @@ class _BookDetailScreenState extends State<BookDetailScreen> {
               ),
             ),
         ] else ...[
-          const SizedBox(height: 16),
-          Text(caption, style: const TextStyle(height: 1.6)),
           const SizedBox(height: 20),
           bookmarkEditRow,
         ],
-        MoliDetailProgressSection(item: item, stats: stats),
         if (isExtension) ...[const SizedBox(height: 20), bookmarkEditRow],
-        MoliDetailArchiveSection(book: book),
       ],
     );
   }
@@ -818,8 +818,11 @@ class MoliBookDetailScaffold extends StatelessWidget {
     super.key,
     required this.cover,
     required this.title,
-    required this.metaLines,
+    this.author,
+    this.tags = const [],
+    required this.metaItems,
     this.sourceLine,
+    this.intro,
     required this.children,
     required this.busy,
     required this.onShelf,
@@ -835,17 +838,26 @@ class MoliBookDetailScaffold extends StatelessWidget {
     this.moreTooltip = '书籍功能',
   });
 
-  /// 封面（骨架统一裁成 96×132、圆角 10）。
+  /// 封面（骨架统一裁成 124×170、圆角 12、悬浮阴影）。
   final Widget cover;
   final String title;
 
-  /// 书名下的元信息行（作者/类型/字数、最新章节/进度等）。
-  final List<String> metaLines;
+  /// 作者（书名下居中一行；空则不显示）。
+  final String? author;
 
-  /// 灰色来源行（如「来源：某扩展」「来源：本地书架」）。
+  /// 分类/标签胶囊（作者下居中一行/换行；空则不显示不占位）。
+  final List<String> tags;
+
+  /// 字数/评分/最新章节/章数等信息胶囊（居中换行）。
+  final List<String> metaItems;
+
+  /// 灰色来源行（如「来源：某扩展」「来源：本地书架」），居中。
   final String? sourceLine;
 
-  /// 头部以下的正文分区（简介/按钮/分区/进度/档案等）。
+  /// 简介（居中排版；本地书为阅读提示语）。空则不显示。
+  final String? intro;
+
+  /// 头部以下的正文分区（简介/按钮/分区等）。
   final List<Widget> children;
 
   final bool busy;
@@ -955,60 +967,139 @@ class MoliBookDetailScaffold extends StatelessWidget {
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
-            // 头部：常规尺寸左封面右书名/元信息（扩展详情原样）；
-            // 窄屏或大字号时上下堆叠，两页同此规则，避免元信息
-            // 被挤成多行。
-            LayoutBuilder(
-              builder: (context, constraints) {
-                final scale = MediaQuery.textScalerOf(context).scale(1);
-                final stacked = constraints.maxWidth < 330 || scale >= 1.4;
-                final coverBox = SizedBox(
-                  width: 96,
-                  height: 132,
-                  child: ClipRRect(
-                    borderRadius: BorderRadius.circular(10),
-                    child: cover,
-                  ),
-                );
-                final words = Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(
-                      title,
-                      style: MoliType.serif(
-                        fontSize: 21,
-                        fontWeight: FontWeight.w700,
-                      ),
+            // 头部居中排版：大封面居中（悬浮阴影）→ 书名 →
+            // 作者 → 信息胶囊（分类/字数/评分/最新章节/章数）→
+            // 来源 → 简介，全部居中；长书名/长简介自然换行居中。
+            Column(
+              crossAxisAlignment: CrossAxisAlignment.center,
+              children: [
+                const SizedBox(height: 4),
+                DecoratedBox(
+                  decoration: BoxDecoration(
+                    borderRadius: BorderRadius.circular(12),
+                    boxShadow: MoliShadow.floating(
+                      Theme.of(context).brightness,
                     ),
-                    for (final line in metaLines)
-                      if (line.isNotEmpty) ...[
-                        const SizedBox(height: 6),
-                        Text(line),
-                      ],
-                    if (sourceLine != null) ...[
-                      const SizedBox(height: 6),
-                      Text(
-                        sourceLine!,
-                        style: TextStyle(color: scheme.outline),
-                      ),
+                  ),
+                  child: SizedBox(
+                    key: const ValueKey('detail-cover'),
+                    width: 124,
+                    height: 170,
+                    child: ClipRRect(
+                      borderRadius: BorderRadius.circular(12),
+                      child: cover,
+                    ),
+                  ),
+                ),
+                const SizedBox(height: 20),
+                Text(
+                  title,
+                  key: const ValueKey('detail-title'),
+                  textAlign: TextAlign.center,
+                  style: MoliType.serif(
+                    fontSize: 24,
+                    fontWeight: FontWeight.w700,
+                    height: 1.3,
+                  ),
+                ),
+                if (author != null && author!.isNotEmpty) ...[
+                  const SizedBox(height: 8),
+                  Text(
+                    author!,
+                    key: const ValueKey('detail-author'),
+                    textAlign: TextAlign.center,
+                    style: TextStyle(
+                      fontSize: 15,
+                      color: MoliSemanticColors.of(context).secondary,
+                    ),
+                  ),
+                ],
+                if (tags.any((e) => e.trim().isNotEmpty)) ...[
+                  const SizedBox(height: 12),
+                  Wrap(
+                    key: const ValueKey('detail-tags'),
+                    alignment: WrapAlignment.center,
+                    spacing: 8,
+                    runSpacing: 8,
+                    children: [
+                      for (final tag in tags)
+                        if (tag.trim().isNotEmpty)
+                          Container(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 12,
+                              vertical: 6,
+                            ),
+                            decoration: BoxDecoration(
+                              color: MoliSemanticColors.of(context).card,
+                              border: Border.all(
+                                color: MoliSemanticColors.of(context).hairline,
+                              ),
+                              borderRadius: MoliRadius.pillBorder,
+                            ),
+                            child: Text(
+                              tag.trim(),
+                              style: TextStyle(
+                                fontSize: 12.5,
+                                fontWeight: FontWeight.w600,
+                                color: MoliSemanticColors.of(context).secondary,
+                              ),
+                            ),
+                          ),
                     ],
-                  ],
-                );
-                if (stacked) {
-                  return Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [coverBox, const SizedBox(height: 16), words],
-                  );
-                }
-                return Row(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    coverBox,
-                    const SizedBox(width: 16),
-                    Expanded(child: words),
-                  ],
-                );
-              },
+                  ),
+                ],
+                if (metaItems.any((e) => e.isNotEmpty)) ...[
+                  const SizedBox(height: 14),
+                  Wrap(
+                    alignment: WrapAlignment.center,
+                    spacing: 8,
+                    runSpacing: 8,
+                    children: [
+                      for (final item in metaItems)
+                        if (item.isNotEmpty)
+                          Container(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 12,
+                              vertical: 6,
+                            ),
+                            decoration: BoxDecoration(
+                              color: MoliSemanticColors.of(context).accentSoft,
+                              borderRadius: MoliRadius.pillBorder,
+                            ),
+                            child: Text(
+                              item,
+                              style: TextStyle(
+                                fontSize: 12.5,
+                                fontWeight: FontWeight.w600,
+                                color: MoliSemanticColors.of(context).accent,
+                              ),
+                            ),
+                          ),
+                    ],
+                  ),
+                ],
+                if (sourceLine != null && sourceLine!.isNotEmpty) ...[
+                  const SizedBox(height: 12),
+                  Text(
+                    sourceLine!,
+                    key: const ValueKey('detail-source'),
+                    textAlign: TextAlign.center,
+                    style: TextStyle(fontSize: 13, color: scheme.outline),
+                  ),
+                ],
+                if (intro != null && intro!.isNotEmpty) ...[
+                  const SizedBox(height: 18),
+                  Padding(
+                    padding: const EdgeInsets.symmetric(horizontal: 8),
+                    child: Text(
+                      intro!,
+                      key: const ValueKey('detail-intro'),
+                      textAlign: TextAlign.center,
+                      style: const TextStyle(fontSize: 14.5, height: 1.7),
+                    ),
+                  ),
+                ],
+              ],
             ),
             ...children,
           ],
@@ -1127,73 +1218,12 @@ class MoliBookDetailSection extends StatelessWidget {
         const SizedBox(height: 24),
         Text(
           title,
+          textAlign: TextAlign.center,
           style: MoliType.serif(fontSize: 16, fontWeight: FontWeight.w700),
         ),
         const SizedBox(height: 8),
         child,
       ],
-    );
-  }
-}
-
-/// 阅读进度分区（书架详情与扩展详情共用同一组件：任何入口
-/// 打开同一本书，进度条与计数行完全一致）。
-class MoliDetailProgressSection extends StatelessWidget {
-  const MoliDetailProgressSection({
-    super.key,
-    required this.item,
-    required this.stats,
-  });
-
-  final BookShelfItem item;
-  final BookDetailStats? stats;
-
-  @override
-  Widget build(BuildContext context) {
-    final scheme = Theme.of(context).colorScheme;
-    final percent = (item.fraction * 100).round();
-    return MoliBookDetailSection(
-      title: '阅读进度',
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          ClipRRect(
-            borderRadius: BorderRadius.circular(4),
-            child: LinearProgressIndicator(
-              value: item.isUnread ? 0 : item.fraction,
-              minHeight: 4,
-              backgroundColor: scheme.outlineVariant.withValues(alpha: 0.55),
-              valueColor: AlwaysStoppedAnimation(scheme.primary),
-            ),
-          ),
-          const SizedBox(height: 10),
-          Text(
-            [
-              '进度 ${item.isUnread ? '未读' : '$percent%'}',
-              '章节 ${stats != null ? '${stats!.chapterCount} 章' : '…'}',
-              '划线 ${stats != null ? '${stats!.highlightCount} 条' : '…'}',
-              '笔记 ${stats != null ? '${stats!.noteCount} 条' : '…'}',
-              '书签 ${stats != null ? '${stats!.bookmarkCount} 个' : '…'}',
-            ].join(' · '),
-            style: const TextStyle(height: 1.6),
-          ),
-        ],
-      ),
-    );
-  }
-}
-
-/// 书籍档案分区（两详情共用）。
-class MoliDetailArchiveSection extends StatelessWidget {
-  const MoliDetailArchiveSection({super.key, required this.book});
-
-  final Book book;
-
-  @override
-  Widget build(BuildContext context) {
-    return MoliBookDetailSection(
-      title: '书籍档案',
-      child: _DetailColophon(book: book),
     );
   }
 }
@@ -1247,58 +1277,6 @@ class _ExtSectionRow extends StatelessWidget {
             ? null
             : Text(subtitle, maxLines: 2, overflow: TextOverflow.ellipsis),
       ),
-    );
-  }
-}
-
-/// Colophon-style book file facts (1.1.0). The local model has no
-/// blurb/description field, so the page closes with real archive
-/// facts rather than invented prose: file name, added date, and
-/// the original path when the book references one.
-class _DetailColophon extends StatelessWidget {
-  const _DetailColophon({required this.book});
-
-  final Book book;
-
-  @override
-  Widget build(BuildContext context) {
-    final scheme = Theme.of(context).colorScheme;
-    final labelStyle = MoliType.sans(
-      fontSize: 11.5,
-      fontWeight: FontWeight.w600,
-      letterSpacing: 1.2,
-      height: 1.7,
-      color: scheme.onSurfaceVariant,
-    );
-    final valueStyle = MoliType.sans(
-      fontSize: 12,
-      height: 1.7,
-      color: scheme.onSurfaceVariant,
-    );
-    final items = <(String, String)>[
-      ('文件', book.fileName),
-      ('导入', moliDateLabelMs(book.addedAt)),
-      if (book.sourcePath != null && book.sourcePath!.isNotEmpty)
-        ('来源', book.sourcePath!),
-    ];
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        for (final (label, value) in items)
-          Padding(
-            padding: const EdgeInsets.only(bottom: 4),
-            child: Text.rich(
-              TextSpan(
-                children: [
-                  TextSpan(text: '$label　', style: labelStyle),
-                  TextSpan(text: value, style: valueStyle),
-                ],
-              ),
-              maxLines: 2,
-              overflow: TextOverflow.ellipsis,
-            ),
-          ),
-      ],
     );
   }
 }
