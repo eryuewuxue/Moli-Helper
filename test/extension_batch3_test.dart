@@ -371,10 +371,10 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('编辑扩展'), findsWidgets);
     tester
-        .widget<ChoiceChip>(find.byKey(const ValueKey('wizard-step-8')))
+        .widget<ChoiceChip>(find.byKey(const ValueKey('wizard-step-7')))
         .onSelected!(true);
     await tester.pumpAndSettle();
-    expect(find.textContaining('第 9/9 步'), findsOneWidget);
+    expect(find.textContaining('预览 · 8/8'), findsOneWidget);
     expect(find.text('用原源码编辑'), findsOneWidget);
     await tester.drag(find.byType(ListView).first, const Offset(0, -900));
     await tester.pumpAndSettle();

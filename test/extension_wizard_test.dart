@@ -1,4 +1,5 @@
-// 新建 JS 扩展向导：模板生成可导入源码、八步填写、预览保存入口、
+// 新建 JS 扩展向导：分区对齐 legado-E 书源编辑（基本/搜索/发现/
+// 详情/目录/正文/登录/预览；筛选归发现、登录面板归登录），模板生成可导入源码、预览保存入口、
 // + 抽屉含「新建 JS 扩展」。
 import 'dart:io';
 import 'dart:ui' as ui;
@@ -34,7 +35,7 @@ void main() {
       ..withLogin = true
       ..withCaptcha = true
       ..withFilters = true
-      ..withHome = true;
+      ..jsLib = 'function mySign(x) { return x + "!"; }';
     final src = generateExtensionSource(spec);
     final config = ExtensionRuntime.extractConfig(src);
     expect(config.name, '测试源');
@@ -68,8 +69,7 @@ void main() {
       ..withSms = true
       ..withRegister = true
       ..withFilters = true
-      ..withHome = true
-      ..homeFields = [
+      ..filterFields = [
         PanelFieldSpec(
           id: 'go',
           title: '去榜单',
@@ -97,7 +97,6 @@ void main() {
       'login.sendSms',
       'login.register',
       'filter.change',
-      'home.change',
       'button.tap',
       'categoryId: "hot"',
       'weight: 2.0',
@@ -130,8 +129,14 @@ void main() {
     expect(back.searchFormat, 'html');
     expect(back.signType, 'hmacSha256');
     expect(back.withSms, isTrue);
-    expect(back.homeFields.length, 2);
-    expect(back.homeFields.first.categoryId, 'hot');
+    expect(back.filterFields.length, 2);
+    expect(back.filterFields.first.categoryId, 'hot');
+    // jsLib 精确回填保留
+    final (backLib, _) = wizardSpecFromScript(
+      src,
+      ExtensionRuntime.extractConfig(src),
+    );
+    expect(backLib.jsLib, contains('mySign'));
     // 非模板启发式回填：config 字段可填、exact=false
     const raw =
         'var config = { id: "com.x.y", name: "手写源",'
@@ -151,7 +156,7 @@ void main() {
     expect(back2.categories, 'hot=热门');
   });
 
-  testWidgets('向导九步走到预览，抽屉含新建项', (tester) async {
+  testWidgets('向导八页签自由切换走到预览，抽屉含新建项', (tester) async {
     tester.view.physicalSize = const Size(412, 915);
     tester.view.devicePixelRatio = 1;
     addTearDown(tester.view.reset);
@@ -177,43 +182,70 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('新建 JS 扩展'), findsOneWidget);
     expect(find.text('导入 JS 扩展'), findsOneWidget);
-    await _shot(tester, 'batch15-import-drawer.png');
     await tester.tap(find.text('新建 JS 扩展'));
     await tester.pumpAndSettle();
-    expect(find.textContaining('第 1/9 步'), findsOneWidget);
-    // 无上/下一步，只用顶部步骤自由切换
+    // 页签分区对齐 legado-E：基本/搜索/发现/详情/目录/正文/登录/面板/预览
+    for (final t in ['基本', '搜索', '发现', '详情', '目录', '正文', '登录', '预览']) {
+      expect(find.textContaining(t), findsWidgets, reason: t);
+    }
     expect(find.text('下一步'), findsNothing);
     expect(find.text('上一步'), findsNothing);
-    await _shot(tester, 'batch16-wizard-free-switch.png');
-    // 直接跳到签名步、再跳回搜索步（自由切换保留已填）
-    await tester.ensureVisible(find.byKey(const ValueKey('wizard-step-6')));
+    expect(find.text('扩展信息'), findsOneWidget);
+    expect(find.text('站点与请求'), findsOneWidget);
+    await _shot(tester, 'batch17-wizard-basic.png');
+    // 逐页签自由切换并截图对比
+    const shots = [
+      'batch17-wizard-search.png',
+      'batch17-wizard-explore.png',
+      'batch17-wizard-detail.png',
+      'batch17-wizard-toc.png',
+      'batch17-wizard-content.png',
+      'batch17-wizard-login.png',
+    ];
+    for (var i = 1; i <= 6; i++) {
+      await tester.ensureVisible(find.byKey(ValueKey('wizard-step-$i')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(ValueKey('wizard-step-$i')));
+      await tester.pumpAndSettle();
+      if (i == 2) {
+        // 筛选字段编辑在发现页内
+        await tester.drag(find.byType(ListView), const Offset(0, -600));
+        await tester.pumpAndSettle();
+        expect(find.text('筛选面板'), findsWidgets);
+      }
+      await _shot(tester, shots[i - 1]);
+    }
+    // 无单独面板页；筛选归发现页（下方断言在发现页验证）、
+    // 登录面板归登录页；按钮网格首页已下线。
+    expect(find.text('按钮网格首页'), findsNothing);
+    // 回基本页展开签名加密折叠（茉莉独有保留）
+    await tester.ensureVisible(find.byKey(const ValueKey('wizard-step-0')));
     await tester.pumpAndSettle();
-    await tester.tap(find.byKey(const ValueKey('wizard-step-6')));
+    await tester.tap(find.byKey(const ValueKey('wizard-step-0')));
     await tester.pumpAndSettle();
-    expect(find.textContaining('第 7/9 步'), findsOneWidget);
-    await _shot(tester, 'batch16-wizard-sign.png');
-    await tester.ensureVisible(find.byKey(const ValueKey('wizard-step-2')));
+    await tester.drag(find.byType(ListView), const Offset(0, -900));
     await tester.pumpAndSettle();
-    await tester.tap(find.byKey(const ValueKey('wizard-step-2')));
+    expect(find.textContaining('jsLib'), findsWidgets);
+    await _shot(tester, 'batch17-wizard-jslib.png');
+    await tester.drag(find.byType(ListView), const Offset(0, -600));
     await tester.pumpAndSettle();
-    expect(find.textContaining('第 3/9 步'), findsOneWidget);
-    await _shot(tester, 'batch15-wizard-search.png');
+    await tester.tap(find.text('签名加密').last);
+    await tester.pumpAndSettle();
+    expect(find.text('请求签名'), findsOneWidget);
+    await _shot(tester, 'batch17-wizard-sign.png');
+    // 预览页（先滚回顶部，页签才在树里）
+    await tester.drag(find.byType(ListView), const Offset(0, 3000));
+    await tester.pumpAndSettle();
     await tester.ensureVisible(find.byKey(const ValueKey('wizard-step-7')));
     await tester.pumpAndSettle();
     await tester.tap(find.byKey(const ValueKey('wizard-step-7')));
     await tester.pumpAndSettle();
-    await _shot(tester, 'batch16-wizard-panel.png');
-    await tester.ensureVisible(find.byKey(const ValueKey('wizard-step-8')));
-    await tester.pumpAndSettle();
-    await tester.tap(find.byKey(const ValueKey('wizard-step-8')));
-    await tester.pumpAndSettle();
-    expect(find.textContaining('第 9/9 步'), findsOneWidget);
     expect(find.text('保存为扩展'), findsOneWidget);
     expect(find.text('校验 config'), findsOneWidget);
     final preview = tester.widget<TextField>(find.byType(TextField).last);
     expect(preview.controller!.text, contains('var config'));
     expect(preview.controller!.text, contains('async function search'));
-    await _shot(tester, 'batch15-wizard-preview.png');
+    await _shot(tester, 'batch17-wizard-preview.png');
   });
 
   testWidgets('编辑现有扩展进向导表单回填', (tester) async {

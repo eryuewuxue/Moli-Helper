@@ -194,7 +194,7 @@ Color? extensionPanelColor(Object? raw) => switch ('$raw'.toLowerCase()) {
   _ => null,
 };
 
-/// 海阔式声明式字段网格：button 按钮网格（row/weight 分宽）、
+/// 面板声明式字段网格（筛选/登录混排）：button 按钮（row/weight 分宽）、
 /// dropdown 下拉行（标签+当前值+箭头，点开选项抽屉）、
 /// label/divider 分隔标题行，与 select/multi/switch/text 混排。
 /// 首页、筛选抽屉共用；登录抽屉同规则（见 extension_screens）。

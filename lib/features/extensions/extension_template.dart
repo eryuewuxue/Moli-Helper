@@ -2,7 +2,7 @@ import 'dart:convert';
 
 import 'extension_models.dart';
 
-/// 面板字段行（筛选/home/登录共用编辑模型）：增删行、row/weight。
+/// 面板字段行（筛选/登录共用编辑模型）：增删行、row/weight。
 class PanelFieldSpec {
   PanelFieldSpec({
     this.id = '',
@@ -55,7 +55,7 @@ class PanelFieldSpec {
 
 /// 「新建 JS 扩展」向导填写项。默认值即万能写源模板示例值。
 /// 覆盖：JSON/HTML 全链、签名加密、请求高级、登录全型、
-/// 筛选/home/登录字段行编辑。生成源码带注释与 TODO。
+/// 筛选/登录字段行编辑。生成源码带注释与 TODO。
 class ExtensionTemplateSpec {
   String name = '我的书源';
   String id = 'com.example.mysource';
@@ -64,6 +64,7 @@ class ExtensionTemplateSpec {
   String description = '';
   String note = '';
   String icon = '📚';
+  String jsLib = ''; // 公共代码：生成时放文件顶部公共函数区
   String baseUrl = 'https://example.com';
   String userAgent = '';
   String extraHeaders = '';
@@ -150,7 +151,6 @@ class ExtensionTemplateSpec {
   String registerUrl = '/api/register';
   // 面板
   bool withFilters = false;
-  bool withHome = false;
   List<PanelFieldSpec> filterFields = [
     PanelFieldSpec(
       id: 'sort',
@@ -159,7 +159,6 @@ class ExtensionTemplateSpec {
       optionsText: 'hot=热门\nnew=最新',
     ),
   ];
-  List<PanelFieldSpec> homeFields = [];
   List<PanelFieldSpec> loginFields = [
     PanelFieldSpec(id: 'username', title: '账号', type: 'text', required: true),
     PanelFieldSpec(
@@ -177,6 +176,7 @@ class ExtensionTemplateSpec {
     'description': description,
     'note': note,
     'icon': icon,
+    'jsLib': jsLib,
     'baseUrl': baseUrl,
     'userAgent': userAgent,
     'extraHeaders': extraHeaders,
@@ -256,9 +256,7 @@ class ExtensionTemplateSpec {
     'withSms': withSms,
     'withRegister': withRegister,
     'withFilters': withFilters,
-    'withHome': withHome,
     'filterFields': filterFields.map((e) => e.toJson()).toList(),
-    'homeFields': homeFields.map((e) => e.toJson()).toList(),
     'loginFields': loginFields.map((e) => e.toJson()).toList(),
   };
   static ExtensionTemplateSpec fromJson(Map<String, dynamic> j) {
@@ -270,6 +268,7 @@ class ExtensionTemplateSpec {
     if (j['description'] != null) s.description = '${j['description']}';
     if (j['note'] != null) s.note = '${j['note']}';
     if (j['icon'] != null) s.icon = '${j['icon']}';
+    if (j['jsLib'] != null) s.jsLib = '${j['jsLib']}';
     if (j['baseUrl'] != null) s.baseUrl = '${j['baseUrl']}';
     if (j['userAgent'] != null) s.userAgent = '${j['userAgent']}';
     if (j['extraHeaders'] != null) s.extraHeaders = '${j['extraHeaders']}';
@@ -366,15 +365,9 @@ class ExtensionTemplateSpec {
     if (j['withSms'] is bool) s.withSms = j['withSms'] as bool;
     if (j['withRegister'] is bool) s.withRegister = j['withRegister'] as bool;
     if (j['withFilters'] is bool) s.withFilters = j['withFilters'] as bool;
-    if (j['withHome'] is bool) s.withHome = j['withHome'] as bool;
     if (j['filterFields'] is List)
       s.filterFields = [
         for (final e in j['filterFields'] as List)
-          PanelFieldSpec.fromJson((e as Map).cast<String, dynamic>()),
-      ];
-    if (j['homeFields'] is List)
-      s.homeFields = [
-        for (final e in j['homeFields'] as List)
           PanelFieldSpec.fromJson((e as Map).cast<String, dynamic>()),
       ];
     if (j['loginFields'] is List)
@@ -654,24 +647,6 @@ String generateExtensionSource(ExtensionTemplateSpec s) {
     }
   }
   b.writeln('  ],');
-  if (s.withHome) {
-    b.writeln('  // 声明式首页：按钮网格+下拉，row 同行 weight 分宽；');
-    b.writeln('  // 也可实现 getHome(values) 动态返回字段表。');
-    b.writeln('  home: [');
-    if (s.homeFields.isNotEmpty) {
-      for (final f in s.homeFields) {
-        b.writeln(_fieldJs(f, '    '));
-      }
-    } else {
-      for (var i = 0; i < cats.length; i++) {
-        b.writeln(
-          '    { id: "cat${cats[i]['id']}", title: ${_js(cats[i]['title']!)},'
-          ' type: "button", categoryId: ${_js(cats[i]['id']!)}, row: "r${i ~/ 2}" },',
-        );
-      }
-    }
-    b.writeln('  ],');
-  }
   if (s.withLogin) {
     b.writeln('  // 登录面板：字段/按钮混排，提交 login.submit，');
     b.writeln('  // 按钮 button.tap（ctx.fields 带当前输入）。');
@@ -708,6 +683,13 @@ String generateExtensionSource(ExtensionTemplateSpec s) {
     b.writeln('  ] },');
   }
   b.writeln('};');
+  b.writeln();
+  // 公共代码 jsLib：向导基本页填写，放文件顶部公共函数区，
+  // 各函数可直接调用其中定义的函数/变量。
+  b.writeln('// ---- 公共代码 jsLib（向导基本页编辑）----');
+  b.writeln('// jsLib 开始');
+  if (s.jsLib.trim().isNotEmpty) b.writeln(s.jsLib.trim());
+  b.writeln('// jsLib 结束');
   b.writeln();
   b.writeln('const BASE = ${_js(_trimSlash(s.baseUrl.trim()))}; // TODO 站点地址');
   b.writeln('const HEADERS = ${jsonEncode(headers)}; // TODO 请求头/UA/Referer');
@@ -1127,18 +1109,8 @@ String generateExtensionSource(ExtensionTemplateSpec s) {
     b.writeln('  return {}; // 可返回 {values} 或 {filters}');
     b.writeln('});');
   }
-  if (s.withHome) {
-    b.writeln();
-    b.writeln('// 动态首页（可选）：返回字段表；按钮事件统一入口');
-    b.writeln('async function getHome(values) {');
-    b.writeln('  return config.home; // TODO 按 values 动态增删按钮');
-    b.writeln('}');
-    b.writeln('moli.event.on("home.change", async function (ctx) {');
-    b.writeln('  console.log("[home] " + JSON.stringify(ctx)); return {};');
-    b.writeln('});');
-  }
   b.writeln();
-  b.writeln('// 通用按钮事件：home/筛选/登录按钮无 categoryId 时走这里');
+  b.writeln('// 通用按钮事件：筛选/登录按钮无 categoryId 时走这里');
   b.writeln('moli.event.on("button.tap", async function (ctx) {');
   b.writeln('  console.log("[button] " + ctx.buttonId + " fields=" +');
   b.writeln('    JSON.stringify(ctx.fields || {}));');
@@ -1227,6 +1199,9 @@ String generateExtensionSource(ExtensionTemplateSpec s) {
     ..categories = config.categories
         .map((c) => '${c.id}=${c.title}')
         .join('\n');
+  final lib = RegExp(r'// jsLib 开始\n([\s\S]*?)\n// jsLib 结束')
+      .firstMatch(script);
+  if (lib != null) s.jsLib = lib.group(1)!.trim();
   final base = RegExp('const BASE\\s*=\\s*["\']([^"\']+)["\']')
       .firstMatch(script);
   if (base != null) s.baseUrl = base.group(1)!;
@@ -1260,12 +1235,6 @@ String generateExtensionSource(ExtensionTemplateSpec s) {
   if (filterFields.isNotEmpty) {
     s.withFilters = true;
     s.filterFields = filterFields.map(PanelFieldSpec.fromPanelField).toList();
-  }
-  if (config.home.isNotEmpty) {
-    s.withHome = true;
-    s.homeFields = ExtensionPanelField.parseList(config.home)
-        .map(PanelFieldSpec.fromPanelField)
-        .toList();
   }
   for (final t in [
     'hmacSha256',

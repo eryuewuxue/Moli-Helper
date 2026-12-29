@@ -1288,13 +1288,6 @@ class _ExtensionHomePageState extends State<ExtensionHomePage> {
   String? _filtersForCategory;
   ({bool loggedIn, String? username})? _loginStatus;
 
-  /// 声明式首页（config.home / getHome）：非空时先渲染按钮网格页，
-  /// 点分类按钮进列表；无声明保持分类行+列表。
-  List<ExtensionPanelField> _homeFields = const [];
-  Map<String, dynamic> _homeValues = const {};
-  bool _showHome = false;
-  bool _homeBusy = false;
-
   /// 滚动中关边缘模糊带 blur（只留 tint），与 MoliFloatingScaffold
   /// 同一门控。
   final _scrolling = ValueNotifier<bool>(false);
@@ -1316,7 +1309,7 @@ class _ExtensionHomePageState extends State<ExtensionHomePage> {
     if (leaves.isNotEmpty) _selected = leaves.first;
     _scrollController.addListener(_onScroll);
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      _initHome();
+      _load(reset: true);
       _refreshLoginStatus();
     });
   }
@@ -1347,174 +1340,6 @@ class _ExtensionHomePageState extends State<ExtensionHomePage> {
       if (_scrolling.value) _scrolling.value = false;
     }
     return false;
-  }
-
-  Future<void> _initHome() async {
-    try {
-      final home = await _store.getHome(ext, const {});
-      if (!mounted) return;
-      if (home != null && home.fields.isNotEmpty) {
-        setState(() {
-          _homeFields = home.fields;
-          _homeValues = home.values;
-          _showHome = true;
-          _loading = false;
-        });
-        return;
-      }
-    } catch (e) {
-      if (mounted) showMoliSnackBar(context, '首页布局加载失败：$e');
-    }
-    if (mounted) _load(reset: true);
-  }
-
-  /// 进分类列表（首页按钮/下拉联动返回 categoryId 时）。
-  Future<void> _openCategory(
-    String categoryId, {
-    Map<String, dynamic>? filters,
-  }) async {
-    final leaf = _leaves.where((l) => l.category.id == categoryId);
-    setState(() {
-      _showHome = false;
-      if (leaf.isNotEmpty) _selected = leaf.first;
-      _filtersForCategory = null;
-      _filterFields = const [];
-      _filterValues = filters ?? const {};
-    });
-    if (filters != null) {
-      await _store.saveFilterValues(ext, categoryId, filters);
-    }
-    await _load(reset: true);
-  }
-
-  Future<void> _homeValueChanged(ExtensionPanelField f, dynamic v) async {
-    setState(() => _homeValues = {..._homeValues, f.id: v});
-    if (!f.isDropdown && !f.isSelect && !f.isSwitch) return;
-    try {
-      final result = await _store.homeChanged(ext, f.id, _homeValues);
-      if (!mounted) return;
-      setState(() {
-        if (result.fields.isNotEmpty) _homeFields = result.fields;
-        _homeValues = result.values;
-      });
-      if (result.categoryId != null) {
-        await _openCategory(result.categoryId!, filters: _homeValues);
-      }
-    } catch (e) {
-      if (mounted) showMoliSnackBar(context, '首页选项刷新失败：$e');
-    }
-  }
-
-  Future<void> _homeButton(ExtensionPanelField f) async {
-    if (_homeBusy) return;
-    final categoryId = f.categoryId;
-    if (categoryId != null && categoryId.isNotEmpty) {
-      final declared = f.raw['filters'];
-      await _openCategory(
-        categoryId,
-        filters: {
-          ..._homeValues,
-          if (declared is Map) ...declared.cast<String, dynamic>(),
-        },
-      );
-      return;
-    }
-    setState(() => _homeBusy = true);
-    try {
-      final result = await _store.panelButtonTap(
-        ext,
-        f,
-        _homeValues,
-        place: 'home',
-      );
-      if (!mounted) return;
-      if (result is Map) {
-        if (result['message'] != null) {
-          showMoliSnackBar(context, '${result['message']}');
-        }
-        final fields = ExtensionPanelField.parseList(result);
-        setState(() {
-          if (fields.isNotEmpty) _homeFields = fields;
-          if (result['values'] is Map) {
-            _homeValues = ExtensionPanelField.reconcile(_homeFields, {
-              ..._homeValues,
-              ...(result['values'] as Map).cast<String, dynamic>(),
-            });
-          }
-        });
-        final target = result['categoryId']?.toString();
-        if (target != null && target.isNotEmpty) {
-          await _openCategory(
-            target,
-            filters: {
-              ..._homeValues,
-              if (result['filters'] is Map)
-                ...(result['filters'] as Map).cast<String, dynamic>(),
-            },
-          );
-        }
-      }
-    } catch (e) {
-      if (mounted) showMoliSnackBar(context, '按钮执行失败：$e');
-    } finally {
-      if (mounted) setState(() => _homeBusy = false);
-    }
-  }
-
-  Widget _homeGrid(double topOffset) {
-    final bottomPad = MediaQuery.paddingOf(context).bottom + 40;
-    return ListView(
-      controller: _scrollController,
-      padding: EdgeInsets.fromLTRB(16, topOffset, 16, bottomPad),
-      children: [
-        if (_hasLogin)
-          Padding(
-            padding: const EdgeInsets.only(bottom: 12),
-            child: Row(
-              children: [
-                const Spacer(),
-                Material(
-                  color: Theme.of(context).colorScheme.primary,
-                  borderRadius: MoliRadius.pillBorder,
-                  elevation: 6,
-                  shadowColor: Theme.of(context).colorScheme.primary
-                      .withValues(alpha: 0.38),
-                  child: InkWell(
-                    key: const ValueKey('extension-home-login'),
-                    borderRadius: MoliRadius.pillBorder,
-                    onTap: _openLogin,
-                    child: SizedBox(
-                      height: 40,
-                      child: Padding(
-                        padding: const EdgeInsets.symmetric(horizontal: 18),
-                        child: Center(
-                          child: Text(
-                            _loginStatus?.loggedIn == true
-                                ? (_loginStatus!.username ?? '已登录')
-                                : '登录',
-                            style: TextStyle(
-                              fontSize: 15,
-                              fontWeight: FontWeight.w700,
-                              color: Theme.of(context).colorScheme.onPrimary,
-                            ),
-                          ),
-                        ),
-                      ),
-                    ),
-                  ),
-                ),
-              ],
-            ),
-          ),
-        ExtensionPanelGrid(
-          fields: _homeFields,
-          values: _homeValues,
-          keyPrefix: 'extension-home-panel',
-          onValueChanged: _homeValueChanged,
-          onButton: _homeButton,
-        ),
-      ],
-    );
   }
 
   Future<void> _load({required bool reset}) async {
@@ -1817,31 +1642,6 @@ class _ExtensionHomePageState extends State<ExtensionHomePage> {
       padding: const EdgeInsets.only(bottom: 16),
       child: Row(
         children: [
-          if (_homeFields.isNotEmpty) ...[
-            Material(
-              color: Colors.transparent,
-              child: InkWell(
-                key: const ValueKey('extension-home-panel-back'),
-                borderRadius: MoliRadius.pillBorder,
-                onTap: () => setState(() => _showHome = true),
-                child: Container(
-                  height: 40,
-                  padding: const EdgeInsets.symmetric(horizontal: 16),
-                  decoration: _pillDecoration(context),
-                  child: const Center(
-                    child: Text(
-                      '首页',
-                      style: TextStyle(
-                        fontSize: 13.5,
-                        fontWeight: FontWeight.w600,
-                      ),
-                    ),
-                  ),
-                ),
-              ),
-            ),
-            const SizedBox(width: 10),
-          ],
           if (hasCategories)
             Expanded(
               child: Material(
@@ -1924,14 +1724,19 @@ class _ExtensionHomePageState extends State<ExtensionHomePage> {
                   child: Padding(
                     padding: const EdgeInsets.symmetric(horizontal: 18),
                     child: Center(
-                      child: Text(
-                        _loginStatus?.loggedIn == true
-                            ? (_loginStatus!.username ?? '已登录')
-                            : '登录',
-                        style: TextStyle(
-                          fontSize: 15,
-                          fontWeight: FontWeight.w700,
-                          color: scheme.onPrimary,
+                      child: ConstrainedBox(
+                        constraints: const BoxConstraints(maxWidth: 120),
+                        child: Text(
+                          _loginStatus?.loggedIn == true
+                              ? (_loginStatus!.username ?? '已登录')
+                              : '登录',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            fontSize: 15,
+                            fontWeight: FontWeight.w700,
+                            color: scheme.onPrimary,
+                          ),
                         ),
                       ),
                     ),
@@ -1976,7 +1781,6 @@ class _ExtensionHomePageState extends State<ExtensionHomePage> {
   }
 
   Widget _buildList(double topOffset) {
-    if (_showHome && _homeFields.isNotEmpty) return _homeGrid(topOffset);
     final hasHeader = _leaves.isNotEmpty || _hasLogin;
     final bottomPad = MediaQuery.paddingOf(context).bottom + 40;
     // 非列表态：分类行仍为列表首项随滚，状态块在其下。

@@ -20,7 +20,6 @@ class ExtensionConfig {
     this.hotKeywords = const [],
     this.login,
     this.filters = const [],
-    this.home = const [],
     this.buttons = const [],
     this.raw = const {},
   });
@@ -51,10 +50,8 @@ class ExtensionConfig {
   /// 全局筛选声明（分类未声明 filters 时用）；动态选项见 getFilters。
   final List<Map<String, dynamic>> filters;
 
-  /// 声明式首页布局（按钮网格/下拉/分隔行字段表）；
-  /// 动态布局见 getHome(values)。为空且未实现 getHome 时
-  /// 保持分类行+列表首页。
-  final List<Map<String, dynamic>> home;
+  // config.home（旧按钮网格首页声明）已下线：解析时忽略不报错，
+  // 扩展首页恒为分类行+列表。筛选/登录面板 button/dropdown 不受影响。
   final List<ExtensionButton> buttons;
   final Map<String, dynamic> raw;
 
@@ -98,10 +95,6 @@ class ExtensionConfig {
           : null,
       filters: [
         for (final f in (json['filters'] as List? ?? const []))
-          if (f is Map) f.cast<String, dynamic>(),
-      ],
-      home: [
-        for (final f in (json['home'] as List? ?? const []))
           if (f is Map) f.cast<String, dynamic>(),
       ],
       buttons: [
