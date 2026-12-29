@@ -1,6 +1,6 @@
 // Batch11/21: 详情页任何入口显示一致——同一本已入架扩展书，
-// 扩展入口与书架入口同分区（简介/查看书签/编辑书籍；
-// 阅读进度与书籍档案两块已删）、同竖三点、同多功能抽屉
+// 扩展入口与书架入口同分区（简介；阅读进度/书籍档案/查看书签/
+// 编辑书籍正文行已删，编辑在右上菜单、书签在目录页签）、同竖三点、同多功能抽屉
 // 项序且无清除 Cookie（该项已移终端页）。
 import 'dart:io';
 import 'dart:ui' as ui;
@@ -144,16 +144,15 @@ void main() {
         () => Future<void>.delayed(const Duration(milliseconds: 200)),
       );
       await tester.pump(const Duration(milliseconds: 100));
-      if (find
-          .byKey(const ValueKey('detail-bookmarks-link'))
-          .evaluate()
-          .isNotEmpty)
+      if (find.byKey(const ValueKey('detail-tags')).evaluate().isNotEmpty)
         break;
     }
     expect(find.text('阅读进度'), findsNothing);
     expect(find.text('书籍档案'), findsNothing);
-    expect(find.byKey(const ValueKey('detail-bookmarks-link')), findsOneWidget);
-    expect(find.byKey(const ValueKey('detail-edit-link')), findsOneWidget);
+    expect(find.byKey(const ValueKey('detail-bookmarks-link')), findsNothing);
+    expect(find.text('查看书签'), findsNothing);
+    expect(find.byKey(const ValueKey('detail-edit-link')), findsNothing);
+    expect(find.text('编辑书籍'), findsNothing);
     // 居中排版：封面 124×170，书名/作者/来源/简介中心对齐页心。
     expect(
       tester.getSize(find.byKey(const ValueKey('detail-cover'))),
@@ -178,7 +177,7 @@ void main() {
       tester.getCenter(find.byKey(const ValueKey('detail-tags'))).dx,
       closeTo(206, 1),
     );
-    await _shoot(tester, 'batch22-detail-extension.png');
+    await _shoot(tester, 'batch23-detail-extension.png');
     final extLabels = await openDrawerAndCollect(
       tester,
       const ValueKey('extension-detail-more'),
@@ -195,16 +194,15 @@ void main() {
         () => Future<void>.delayed(const Duration(milliseconds: 200)),
       );
       await tester.pump(const Duration(milliseconds: 100));
-      if (find
-          .byKey(const ValueKey('detail-bookmarks-link'))
-          .evaluate()
-          .isNotEmpty)
+      if (find.byKey(const ValueKey('detail-tags')).evaluate().isNotEmpty)
         break;
     }
     expect(find.text('阅读进度'), findsNothing);
     expect(find.text('书籍档案'), findsNothing);
-    expect(find.byKey(const ValueKey('detail-bookmarks-link')), findsOneWidget);
-    expect(find.byKey(const ValueKey('detail-edit-link')), findsOneWidget);
+    expect(find.byKey(const ValueKey('detail-bookmarks-link')), findsNothing);
+    expect(find.text('查看书签'), findsNothing);
+    expect(find.byKey(const ValueKey('detail-edit-link')), findsNothing);
+    expect(find.text('编辑书籍'), findsNothing);
     expect(
       tester.getSize(find.byKey(const ValueKey('detail-cover'))),
       const Size(124, 170),
@@ -228,7 +226,7 @@ void main() {
       tester.getCenter(find.byKey(const ValueKey('detail-tags'))).dx,
       closeTo(206, 1),
     );
-    await _shoot(tester, 'batch22-detail-shelf.png');
+    await _shoot(tester, 'batch23-detail-shelf.png');
     final shelfLabels = await openDrawerAndCollect(
       tester,
       const ValueKey('detail-more-button'),

@@ -669,8 +669,8 @@ class _BookDetailScreenState extends State<BookDetailScreen> {
     // 与扩展详情同一共享骨架（MoliBookDetailScaffold）：封面+书名+
     // 元信息行、底栏目录/阅读+圆形书架键完全一致；扩展书的
     // 元信息/来源/简介/按钮/sections 与扩展详情同源同拼法，
-    // 本地书保持原有信息、拼法同形态；查看书签/编辑书籍
-    // 行为两入口保留。
+    // 本地书保持原有信息、拼法同形态。编辑书籍在右上多功能
+    // 菜单、书签在目录抽屉页签，详情正文不再重复两行入口。
     final isExtension = book.format == 'extension';
     final extItem = isExtension ? _extItem : null;
     final String? authorLine;
@@ -712,25 +712,6 @@ class _BookDetailScreenState extends State<BookDetailScreen> {
       ];
       sourceLine = '来源：本地书架';
     }
-    final bookmarkEditRow = Wrap(
-      alignment: WrapAlignment.center,
-      spacing: 8,
-      runSpacing: 8,
-      children: [
-        OutlinedButton.icon(
-          key: const ValueKey('detail-bookmarks-link'),
-          onPressed: _busy ? null : () => _openToc(item, initialTab: 1),
-          icon: const Icon(Icons.bookmark_border_rounded, size: 18),
-          label: const Text('查看书签'),
-        ),
-        OutlinedButton.icon(
-          key: const ValueKey('detail-edit-link'),
-          onPressed: _busy ? null : _edit,
-          icon: const Icon(Icons.edit_outlined, size: 18),
-          label: const Text('编辑书籍'),
-        ),
-      ],
-    );
     return MoliBookDetailScaffold(
       cover: BookCover(
         title: book.title,
@@ -771,7 +752,7 @@ class _BookDetailScreenState extends State<BookDetailScreen> {
       children: [
         if (isExtension) ...[
           // 扩展书正文顺序与扩展详情对齐：intro（骨架居中区）→
-          // detail.actions 按钮 → sections；之后是书签/编辑行。
+          // detail.actions 按钮 → sections。
           if (_extButtons.isNotEmpty) ...[
             const SizedBox(height: 20),
             Wrap(
@@ -798,11 +779,7 @@ class _BookDetailScreenState extends State<BookDetailScreen> {
                 ],
               ),
             ),
-        ] else ...[
-          const SizedBox(height: 20),
-          bookmarkEditRow,
         ],
-        if (isExtension) ...[const SizedBox(height: 20), bookmarkEditRow],
       ],
     );
   }
@@ -913,14 +890,47 @@ class MoliBookDetailScaffold extends StatelessWidget {
                 customBorder: const CircleBorder(),
                 onTap: busy ? null : onShelfTap,
                 child: SizedBox(
-                  width: 52,
-                  height: 52,
-                  child: Icon(
-                    onShelf
-                        ? Icons.bookmark_rounded
-                        : Icons.bookmark_add_outlined,
-                    size: 24,
-                    color: onShelf ? scheme.onPrimary : scheme.onSurface,
+                  width: 54,
+                  height: 54,
+                  // 展开的书本 + 右下小徽标：未加入为蓝色加号、
+                  // 已加入为白色对勾，状态一眼可辨。
+                  child: Stack(
+                    alignment: Alignment.center,
+                    children: [
+                      Icon(
+                        onShelf
+                            ? Icons.auto_stories_rounded
+                            : Icons.auto_stories_outlined,
+                        size: 27,
+                        color: onShelf ? scheme.onPrimary : scheme.onSurface,
+                      ),
+                      Positioned(
+                        right: 9,
+                        bottom: 9,
+                        child: Container(
+                          key: ValueKey(
+                            onShelf
+                                ? 'detail-shelf-badge-check'
+                                : 'detail-shelf-badge-add',
+                          ),
+                          width: 17,
+                          height: 17,
+                          decoration: BoxDecoration(
+                            color: onShelf ? scheme.onPrimary : scheme.primary,
+                            shape: BoxShape.circle,
+                            border: Border.all(
+                              color: onShelf ? scheme.primary : scheme.surface,
+                              width: 1.6,
+                            ),
+                          ),
+                          child: Icon(
+                            onShelf ? Icons.check_rounded : Icons.add_rounded,
+                            size: 11,
+                            color: onShelf ? scheme.primary : scheme.onPrimary,
+                          ),
+                        ),
+                      ),
+                    ],
                   ),
                 ),
               ),

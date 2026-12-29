@@ -1,3 +1,4 @@
+import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
@@ -501,6 +502,105 @@ class _ExtensionSourceEditPageState extends State<ExtensionSourceEditPage> {
   /// 快速定位滚轮拖动中：显示行号/百分比气泡。
   bool _draggingThumb = false;
 
+  // 整页滚动手动接管：安卓编辑框的横向拖选手势带 eagerVictory，
+  // 手指斜滑时横向漂移先过阈值就抢走手势，ListView 纵向滚动被拒，
+  // 之后怎么滑页面都不动（真机反馈）。故 ListView 禁用自身拖拽，
+  // 由 Listener 判定纵向拖动后手动滚动；点按放光标、长按选词、
+  // 横向拖选、选区手柄拖动不受影响。
+  int? _dragPointer;
+  Offset _dragStart = Offset.zero;
+  Offset _dragLast = Offset.zero;
+  final Stopwatch _dragClock = Stopwatch();
+  bool _dragMoved = false;
+  bool _dragSelectionMode = false;
+  bool _dragScrolling = false;
+  VelocityTracker? _dragVelocity;
+
+  void _onEditPointerDown(PointerDownEvent e) {
+    if (_dragPointer != null) return;
+    // 右侧快速定位轨道区不接管，交给滚轮自身手势。
+    final width = MediaQuery.sizeOf(context).width;
+    if (e.position.dx > width - 44) return;
+    _dragPointer = e.pointer;
+    _dragStart = e.position;
+    _dragLast = e.position;
+    _dragClock
+      ..reset()
+      ..start();
+    _dragMoved = false;
+    _dragSelectionMode = false;
+    _dragScrolling = false;
+    _dragVelocity = VelocityTracker.withKind(e.kind)
+      ..addPosition(e.timeStamp, e.position);
+  }
+
+  void _scrollPageBy(double dy) {
+    if (!_pageScroll.hasClients) return;
+    final pos = _pageScroll.position;
+    if (!pos.hasContentDimensions) return;
+    _pageScroll.jumpTo(
+      (pos.pixels - dy).clamp(pos.minScrollExtent, pos.maxScrollExtent),
+    );
+  }
+
+  void _onEditPointerMove(PointerMoveEvent e) {
+    if (e.pointer != _dragPointer) return;
+    _dragVelocity?.addPosition(e.timeStamp, e.position);
+    final total = e.position - _dragStart;
+    if (!_dragMoved && total.distance > 8) {
+      _dragMoved = true;
+      // 按下停顿够久才开始拖 = 长按选词拖动，不接管滚动。
+      if (_dragClock.elapsed > const Duration(milliseconds: 450)) {
+        _dragSelectionMode = true;
+      }
+    }
+    if (!_dragScrolling &&
+        !_dragSelectionMode &&
+        total.dy.abs() > 20 &&
+        total.dy.abs() > total.dx.abs()) {
+      _dragScrolling = true;
+      // 接管瞬间收起选区，避免拖选手势随滚动把选区拉长。
+      final sel = _sourceController.selection;
+      if (sel.isValid && !sel.isCollapsed) {
+        _sourceController.selection = TextSelection.collapsed(
+          offset: sel.baseOffset,
+        );
+      }
+      _scrollPageBy(total.dy);
+    } else if (_dragScrolling) {
+      _scrollPageBy(e.position.dy - _dragLast.dy);
+    }
+    _dragLast = e.position;
+  }
+
+  void _onEditPointerUp(PointerEvent e) {
+    if (e.pointer != _dragPointer) return;
+    if (_dragScrolling && _pageScroll.hasClients) {
+      _dragVelocity?.addPosition(e.timeStamp, e.position);
+      final vy = _dragVelocity?.getVelocity().pixelsPerSecond.dy ?? 0;
+      if (vy.abs() > 50) {
+        // 松手惯性滑行（goBallistic 非公开接口，用动画近似）。
+        final pos = _pageScroll.position;
+        final target = (pos.pixels - vy * 0.28).clamp(
+          pos.minScrollExtent,
+          pos.maxScrollExtent,
+        );
+        _pageScroll.animateTo(
+          target,
+          duration: const Duration(milliseconds: 320),
+          curve: Curves.easeOutCubic,
+        );
+      }
+    }
+    _dragPointer = null;
+    _dragScrolling = false;
+    _dragVelocity = null;
+  }
+
+  void _onEditPointerSignal(PointerSignalEvent e) {
+    if (e is PointerScrollEvent) _scrollPageBy(-e.scrollDelta.dy);
+  }
+
   int get _lineCount => '\n'.allMatches(_sourceController.text).length + 1;
 
   @override
@@ -591,70 +691,88 @@ class _ExtensionSourceEditPageState extends State<ExtensionSourceEditPage> {
       // 右侧快速定位滚轮拖拽按比例跳转长源码。
       body: Stack(
         children: [
-          ListView(
-            controller: _pageScroll,
-            padding: EdgeInsets.fromLTRB(
-              16,
-              MoliFloatingScaffold.topPadding(context),
-              // 右侧给快速定位滚轮留位，文字不被滚轮压住。
-              34,
-              MoliFloatingScaffold.bottomPadding(context),
-            ),
-            children: [
-              Row(
-                children: [
+          Listener(
+            behavior: HitTestBehavior.translucent,
+            onPointerDown: _onEditPointerDown,
+            onPointerMove: _onEditPointerMove,
+            onPointerUp: _onEditPointerUp,
+            onPointerCancel: _onEditPointerUp,
+            onPointerSignal: _onEditPointerSignal,
+            child: ListView(
+              controller: _pageScroll,
+              // 纵向拖动由上方 Listener 手动接管（见 _dragPointer 注释），
+              // ListView 自身拖拽关闭防双倍滚动；程序跳转/滚轮不受影响。
+              physics: const NeverScrollableScrollPhysics(),
+              padding: EdgeInsets.fromLTRB(
+                16,
+                MoliFloatingScaffold.topPadding(context),
+                // 右侧给快速定位滚轮留位，文字不被滚轮压住。
+                34,
+                MoliFloatingScaffold.bottomPadding(context),
+              ),
+              children: [
+                Row(
+                  children: [
+                    Text(
+                      '${_extension.config.name} · v${_extension.config.version}',
+                      style: MoliType.serif(
+                        fontSize: 16,
+                        fontWeight: FontWeight.w700,
+                        color: scheme.onSurface,
+                      ),
+                    ),
+                    if (_sourceDirty) ...[
+                      const SizedBox(width: 8),
+                      Text(
+                        '未保存',
+                        style: MoliType.sans(
+                          fontSize: 12,
+                          color: scheme.primary,
+                        ),
+                      ),
+                    ],
+                  ],
+                ),
+                if (_saveError != null) ...[
+                  const SizedBox(height: 8),
                   Text(
-                    '${_extension.config.name} · v${_extension.config.version}',
-                    style: MoliType.serif(
-                      fontSize: 16,
-                      fontWeight: FontWeight.w700,
-                      color: scheme.onSurface,
+                    _saveError!,
+                    key: const ValueKey('extension-terminal-save-error'),
+                    style: MoliType.sans(fontSize: 13, color: scheme.error),
+                  ),
+                ],
+                const SizedBox(height: 8),
+                TextField(
+                  key: const ValueKey('extension-terminal-source'),
+                  controller: _sourceController,
+                  maxLines: null,
+                  minLines: 12,
+                  // 边框随行数撑高、内部无可滚范围，明确关内部拖拽。
+                  scrollPhysics: const NeverScrollableScrollPhysics(),
+                  textAlignVertical: TextAlignVertical.top,
+                  style: mono,
+                  decoration: InputDecoration(
+                    filled: true,
+                    fillColor: scheme.surfaceContainerLow.withValues(
+                      alpha: 0.9,
+                    ),
+                    contentPadding: const EdgeInsets.all(12),
+                    border: OutlineInputBorder(
+                      borderRadius: BorderRadius.circular(14),
+                      borderSide: BorderSide(
+                        color: scheme.outlineVariant.withValues(alpha: 0.6),
+                      ),
+                    ),
+                    enabledBorder: OutlineInputBorder(
+                      borderRadius: BorderRadius.circular(14),
+                      borderSide: BorderSide(
+                        color: scheme.outlineVariant.withValues(alpha: 0.6),
+                      ),
                     ),
                   ),
-                  if (_sourceDirty) ...[
-                    const SizedBox(width: 8),
-                    Text(
-                      '未保存',
-                      style: MoliType.sans(fontSize: 12, color: scheme.primary),
-                    ),
-                  ],
-                ],
-              ),
-              if (_saveError != null) ...[
-                const SizedBox(height: 8),
-                Text(
-                  _saveError!,
-                  key: const ValueKey('extension-terminal-save-error'),
-                  style: MoliType.sans(fontSize: 13, color: scheme.error),
                 ),
               ],
-              const SizedBox(height: 8),
-              TextField(
-                key: const ValueKey('extension-terminal-source'),
-                controller: _sourceController,
-                maxLines: null,
-                minLines: 12,
-                textAlignVertical: TextAlignVertical.top,
-                style: mono,
-                decoration: InputDecoration(
-                  filled: true,
-                  fillColor: scheme.surfaceContainerLow.withValues(alpha: 0.9),
-                  contentPadding: const EdgeInsets.all(12),
-                  border: OutlineInputBorder(
-                    borderRadius: BorderRadius.circular(14),
-                    borderSide: BorderSide(
-                      color: scheme.outlineVariant.withValues(alpha: 0.6),
-                    ),
-                  ),
-                  enabledBorder: OutlineInputBorder(
-                    borderRadius: BorderRadius.circular(14),
-                    borderSide: BorderSide(
-                      color: scheme.outlineVariant.withValues(alpha: 0.6),
-                    ),
-                  ),
-                ),
-              ),
-            ],
+            ),
           ),
           _buildFastScrollThumb(context),
         ],

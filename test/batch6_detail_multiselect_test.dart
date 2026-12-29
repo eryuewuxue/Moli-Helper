@@ -197,9 +197,10 @@ void main() {
     expect(find.text('详情'), findsOneWidget);
     expect(find.byType(MoliBookDetailScaffold), findsOneWidget);
     expect(find.text('章节标题第1回'), findsNothing);
-    // 本地特有入口保留（形态为扩展页同款 OutlinedButton）。
-    expect(find.byKey(const ValueKey('detail-bookmarks-link')), findsOneWidget);
-    expect(find.byKey(const ValueKey('detail-edit-link')), findsOneWidget);
+    // 详情正文不再重复查看书签/编辑书籍行（书签在目录页签、
+    // 编辑在右上多功能菜单）。
+    expect(find.byKey(const ValueKey('detail-bookmarks-link')), findsNothing);
+    expect(find.byKey(const ValueKey('detail-edit-link')), findsNothing);
     // 几何一致：封面尺寸/位置、书名位置、底栏目录/阅读位置。
     final shelfCover = tester.getRect(find.byType(BookCover).first);
     final shelfTitle = tester.getTopLeft(find.text('茉莉与旧书页').first);

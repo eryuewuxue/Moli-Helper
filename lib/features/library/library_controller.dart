@@ -52,16 +52,6 @@ extension ShelfSortLabel on ShelfSort {
 /// Shelf presentation (1.0.9), persisted in app_settings.
 enum ShelfLayout { grid, list }
 
-/// A user-defined shelf group. Membership lives in app_settings so no
-/// destructive database migration is needed and existing libraries keep
-/// opening in older builds.
-class ShelfGroup {
-  const ShelfGroup({required this.id, required this.name});
-
-  final String id;
-  final String name;
-}
-
 class LibraryController extends ChangeNotifier {
   LibraryController({required this.repository, required this.importService});
 
@@ -92,9 +82,6 @@ class LibraryController extends ChangeNotifier {
   ShelfSort _sort = ShelfSort.recent;
   ShelfLayout _layout = ShelfLayout.grid;
   Set<String> _pinnedIds = {};
-  List<ShelfGroup> _groups = const [];
-  Map<String, String> _bookGroups = const {};
-  String _groupFilter = '';
   bool _prefsLoaded = false;
   String? _continueChapterTitle;
   String? _continueChapterBookId;
@@ -202,20 +189,7 @@ class LibraryController extends ChangeNotifier {
   ShelfFilter get filter => _filter;
   ShelfSort get sort => _sort;
   ShelfLayout get layout => _layout;
-  List<ShelfGroup> get groups => List.unmodifiable(_groups);
-  String get groupFilter => _groupFilter;
   bool isPinned(String bookId) => _pinnedIds.contains(bookId);
-  ShelfGroup? groupFor(String bookId) {
-    final id = _bookGroups[bookId];
-    if (id == null) return null;
-    for (final group in _groups) {
-      if (group.id == id) return group;
-    }
-    return null;
-  }
-
-  int groupCount(String groupId) =>
-      _items.where((item) => _bookGroups[item.book.id] == groupId).length;
 
   /// Chapter the continue-reading card resumes in, loaded lazily
   /// after each reload (null until known / when nothing is reading).
@@ -278,10 +252,6 @@ class LibraryController extends ChangeNotifier {
         ShelfFilter.finished => item.isFinished,
       };
       if (!matchesFilter) return false;
-      if (_groupFilter.isNotEmpty &&
-          _bookGroups[item.book.id] != _groupFilter) {
-        return false;
-      }
       if (q.isEmpty) return true;
       return item.book.title.toLowerCase().contains(q) ||
           item.book.author.toLowerCase().contains(q);
@@ -366,31 +336,12 @@ class LibraryController extends ChangeNotifier {
           };
         }
       }
-      final groupsRaw = await repository.getSetting(_groupsSettingKey);
-      if (groupsRaw != null && groupsRaw.isNotEmpty) {
-        final decoded = jsonDecode(groupsRaw);
-        if (decoded is List) {
-          _groups = [
-            for (final row in decoded)
-              if (row is Map && row['id'] is String && row['name'] is String)
-                ShelfGroup(
-                  id: row['id'] as String,
-                  name: row['name'] as String,
-                ),
-          ];
-        }
-      }
-      final assignmentsRaw = await repository.getSetting(_bookGroupsSettingKey);
-      if (assignmentsRaw != null && assignmentsRaw.isNotEmpty) {
-        final decoded = jsonDecode(assignmentsRaw);
-        if (decoded is Map) {
-          _bookGroups = {
-            for (final entry in decoded.entries)
-              if (entry.key is String && entry.value is String)
-                entry.key as String: entry.value as String,
-          };
-        }
-      }
+      // Shelf groups were removed: purge legacy group records,
+      // books themselves are untouched.
+      unawaited(repository.deleteSetting(_groupsSettingKey).catchError((_) {}));
+      unawaited(
+        repository.deleteSetting(_bookGroupsSettingKey).catchError((_) {}),
+      );
       _invalidateDerived();
     } catch (_) {
       // Corrupt/absent prefs degrade to defaults; never block shelf.
@@ -421,68 +372,6 @@ class LibraryController extends ChangeNotifier {
     _invalidateDerived();
     notifyListeners();
     _persistSetting(_pinnedSettingKey, jsonEncode(_pinnedIds.toList()));
-  }
-
-  void setGroupFilter(String groupId) {
-    if (_groupFilter == groupId) return;
-    _groupFilter = groupId;
-    _invalidateDerived();
-    notifyListeners();
-  }
-
-  void addGroup(String name) {
-    final trimmed = name.trim();
-    if (trimmed.isEmpty) return;
-    final id = 'g${DateTime.now().microsecondsSinceEpoch}';
-    _groups = [..._groups, ShelfGroup(id: id, name: trimmed)];
-    _saveGroups();
-    notifyListeners();
-  }
-
-  void renameGroup(String id, String name) {
-    final trimmed = name.trim();
-    if (trimmed.isEmpty) return;
-    _groups = [
-      for (final group in _groups)
-        if (group.id == id) ShelfGroup(id: group.id, name: trimmed) else group,
-    ];
-    _saveGroups();
-    notifyListeners();
-  }
-
-  void deleteGroup(String id) {
-    _groups = _groups.where((group) => group.id != id).toList();
-    _bookGroups = {
-      for (final entry in _bookGroups.entries)
-        if (entry.value != id) entry.key: entry.value,
-    };
-    if (_groupFilter == id) _groupFilter = '';
-    _saveGroups();
-    _persistSetting(_bookGroupsSettingKey, jsonEncode(_bookGroups));
-    _invalidateDerived();
-    notifyListeners();
-  }
-
-  void assignBookToGroup(String bookId, String? groupId) {
-    final next = {..._bookGroups};
-    if (groupId == null) {
-      next.remove(bookId);
-    } else {
-      next[bookId] = groupId;
-    }
-    _bookGroups = next;
-    _persistSetting(_bookGroupsSettingKey, jsonEncode(_bookGroups));
-    _invalidateDerived();
-    notifyListeners();
-  }
-
-  void _saveGroups() {
-    _persistSetting(
-      _groupsSettingKey,
-      jsonEncode([
-        for (final group in _groups) {'id': group.id, 'name': group.name},
-      ]),
-    );
   }
 
   /// Loads the continue card's chapter title in the background;
@@ -1049,14 +938,10 @@ class LibraryController extends ChangeNotifier {
     }
   }
 
-  /// 书已从数据库删除后清书架侧残留（阅读器缓存/分组/置顶）。
-  /// 扩展页移除与书架删除共用，避免再进时旧置顶/分组复活。
+  /// 书已从数据库删除后清书架侧残留（阅读器缓存/置顶）。
+  /// 扩展页移除与书架删除共用，避免再进时旧置顶复活。
   void forgetRemovedBook(String bookId) {
     ReaderScreen.clearBookCaches(bookId);
-    if (_bookGroups.containsKey(bookId)) {
-      _bookGroups = {..._bookGroups}..remove(bookId);
-      _persistSetting(_bookGroupsSettingKey, jsonEncode(_bookGroups));
-    }
     if (_pinnedIds.remove(bookId)) {
       _persistSetting(_pinnedSettingKey, jsonEncode(_pinnedIds.toList()));
     }

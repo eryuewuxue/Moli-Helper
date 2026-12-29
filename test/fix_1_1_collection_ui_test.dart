@@ -3,8 +3,9 @@
 // Covers the collection interactions: 书签 has long-press multi-select
 // with 全选 / 取消 / 删除; 划线与笔记 keep their legacy floating header;
 // system back leaves multi-select first; and the detail page keeps its
-// data semantics in the new editorial layout while the new 查看书签 /
-// 编辑书籍 entries work.
+// data semantics in the new editorial layout; bookmarks live in the
+// TOC sheet tab and editing in the top-right more menu (no duplicate
+// 查看书签 / 编辑书籍 rows in the detail body).
 import 'package:drift/drift.dart' show Value;
 import 'package:drift/native.dart';
 import 'package:flutter/material.dart';
@@ -403,8 +404,8 @@ void main() {
       expect(find.text('阅读进度'), findsNothing);
       expect(find.textContaining('42%'), findsWidgets);
       expect(find.text('书籍档案'), findsNothing);
-      expect(find.text('查看书签'), findsOneWidget);
-      expect(find.text('编辑书籍'), findsOneWidget);
+      expect(find.text('查看书签'), findsNothing);
+      expect(find.text('编辑书籍'), findsNothing);
       expect(find.textContaining('约 12.3 万字'), findsOneWidget);
       expect(find.textContaining('2 章'), findsWidgets);
       expect(find.text('目录'), findsOneWidget);
@@ -415,15 +416,17 @@ void main() {
       expect(tester.takeException(), isNull);
     });
 
-    testWidgets('「查看书签」直接打开 ContentsSheet 的书签页', (tester) async {
+    testWidgets('目录抽屉书签页签打开 ContentsSheet 的书签页', (tester) async {
       await seedDetail();
       await pumpDetail(tester);
-      final link = find.byKey(const ValueKey('detail-bookmarks-link'));
-      await tester.ensureVisible(link);
+      final toc = find.byKey(const ValueKey('detail-toc-button'));
+      await tester.ensureVisible(toc);
       await tester.pumpAndSettle();
-      await tester.tap(link);
+      await tester.tap(toc);
       await tester.pumpAndSettle();
       expect(find.byType(ContentsSheet), findsOneWidget);
+      await tester.tap(find.widgetWithText(ChoiceChip, '书签'));
+      await tester.pumpAndSettle();
       final chip = tester.widget<ChoiceChip>(
         find.widgetWithText(ChoiceChip, '书签'),
       );
@@ -432,13 +435,12 @@ void main() {
       expect(tester.takeException(), isNull);
     });
 
-    testWidgets('「编辑书籍」打开既有编辑面板', (tester) async {
+    testWidgets('右上多功能菜单「编辑书籍」打开既有编辑面板', (tester) async {
       await seedDetail();
       await pumpDetail(tester);
-      final link = find.byKey(const ValueKey('detail-edit-link'));
-      await tester.ensureVisible(link);
+      await tester.tap(find.byKey(const ValueKey('detail-more-button')));
       await tester.pumpAndSettle();
-      await tester.tap(link);
+      await tester.tap(find.byKey(const ValueKey('book-more-edit')));
       await tester.pumpAndSettle();
       expect(find.text('编辑书籍信息'), findsOneWidget);
       expect(find.byType(TextField), findsNWidgets(2));
@@ -449,12 +451,12 @@ void main() {
       expect(tester.takeException(), isNull);
     });
 
-    testWidgets('320x640 2x 字号：新排版不溢出，查看书签入口仍可打开', (tester) async {
+    testWidgets('320x640 2x 字号：新排版不溢出，目录入口仍可打开', (tester) async {
       await seedDetail();
       await pumpDetail(tester, size: const Size(320, 640), textScale: 2);
       expect(tester.takeException(), isNull);
       expect(find.text('详情'), findsOneWidget);
-      final link = find.byKey(const ValueKey('detail-bookmarks-link'));
+      final link = find.byKey(const ValueKey('detail-toc-button'));
       // ensureVisible 默认把入口滚到视口顶端、悬浮标题之下；
       // 用 alignment 滚到中部再点（真实用户同样会多滚一点）。
       await Scrollable.ensureVisible(tester.element(link), alignment: 0.3);

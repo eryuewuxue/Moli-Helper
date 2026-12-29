@@ -124,7 +124,7 @@ void main() {
     await tester.tap(find.byTooltip('书架工具'));
     await settle(tester);
     expect(find.text('书架管理'), findsOneWidget);
-    expect(find.text('分组管理'), findsOneWidget);
+    expect(find.text('分组管理'), findsNothing);
     expect(find.text('书架布局'), findsOneWidget);
     final toolsTitle = find.text('书架工具').last;
     Navigator.of(tester.element(toolsTitle)).pop();

@@ -3,7 +3,6 @@ import 'package:flutter/material.dart';
 import '../../core/app_theme.dart';
 import '../../data/library_repository.dart';
 import '../../widgets/book_cover.dart';
-import '../../widgets/moli_dialog.dart';
 import '../../widgets/moli_sheet.dart';
 import 'library_controller.dart';
 
@@ -50,7 +49,7 @@ class ShelfRoundAction extends StatelessWidget {
   }
 }
 
-/// Filter, sort and optional group filter for the redesigned shelf.
+/// Filter and sort controls for the redesigned shelf.
 class ShelfControls extends StatelessWidget {
   const ShelfControls({super.key, required this.controller});
 
@@ -58,7 +57,6 @@ class ShelfControls extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final groups = controller.groups;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
@@ -106,34 +104,6 @@ class ShelfControls extends StatelessWidget {
             ),
           ],
         ),
-        if (groups.isNotEmpty) ...[
-          const SizedBox(height: 10),
-          SizedBox(
-            height: 34,
-            child: ListView(
-              scrollDirection: Axis.horizontal,
-              children: [
-                _ShelfPill(
-                  label: '全部 ${controller.allItems.length}',
-                  selected: controller.groupFilter.isEmpty,
-                  onTap: () => controller.setGroupFilter(''),
-                  dense: true,
-                ),
-                const SizedBox(width: 8),
-                for (final group in groups) ...[
-                  _ShelfPill(
-                    label: '${group.name} ${controller.groupCount(group.id)}',
-                    icon: Icons.folder_outlined,
-                    selected: controller.groupFilter == group.id,
-                    onTap: () => controller.setGroupFilter(group.id),
-                    dense: true,
-                  ),
-                  const SizedBox(width: 8),
-                ],
-              ],
-            ),
-          ),
-        ],
       ],
     );
   }
@@ -154,14 +124,12 @@ class _ShelfPill extends StatelessWidget {
     required this.selected,
     this.onTap,
     this.icon,
-    this.dense = false,
   });
 
   final String label;
   final bool selected;
   final VoidCallback? onTap;
   final IconData? icon;
-  final bool dense;
 
   @override
   Widget build(BuildContext context) {
@@ -176,18 +144,18 @@ class _ShelfPill extends StatelessWidget {
       child: InkWell(
         onTap: onTap,
         child: Padding(
-          padding: EdgeInsets.symmetric(horizontal: dense ? 12 : 15),
+          padding: const EdgeInsets.symmetric(horizontal: 15),
           child: Row(
             mainAxisSize: MainAxisSize.min,
             children: [
               if (icon != null) ...[
-                Icon(icon, size: dense ? 14 : 15, color: foreground),
+                Icon(icon, size: 15, color: foreground),
                 const SizedBox(width: 4),
               ],
               Text(
                 label,
                 style: MoliType.sans(
-                  fontSize: dense ? 12 : 13,
+                  fontSize: 13,
                   fontWeight: selected ? FontWeight.w700 : FontWeight.w600,
                   color: foreground,
                 ),
@@ -238,7 +206,7 @@ class _ShelfSortSheet extends StatelessWidget {
   }
 }
 
-enum _ShelfTool { manage, groups, layout }
+enum _ShelfTool { manage, layout }
 
 Future<void> showShelfToolsSheet({
   required BuildContext context,
@@ -256,11 +224,6 @@ Future<void> showShelfToolsSheet({
           onTap: () => Navigator.pop(sheetContext, _ShelfTool.manage),
         ),
         MoliMenuItem(
-          icon: Icons.folder_copy_outlined,
-          label: '分组管理',
-          onTap: () => Navigator.pop(sheetContext, _ShelfTool.groups),
-        ),
-        MoliMenuItem(
           icon: Icons.grid_view_rounded,
           label: '书架布局',
           onTap: () => Navigator.pop(sheetContext, _ShelfTool.layout),
@@ -276,12 +239,6 @@ Future<void> showShelfToolsSheet({
         builder: (_) => _ShelfManageSheet(controller: controller),
       );
       if (context.mounted && selected != null) onDetail(selected);
-      break;
-    case _ShelfTool.groups:
-      await showMoliSheet<void>(
-        context: context,
-        builder: (_) => _GroupManageSheet(controller: controller),
-      );
       break;
     case _ShelfTool.layout:
       await showMoliSheet<void>(
@@ -400,195 +357,6 @@ class _ShelfManageSheet extends StatelessWidget {
                   const SizedBox(width: 2),
                 ],
               ),
-            );
-          },
-        ),
-      ),
-    );
-  }
-}
-
-class _GroupManageSheet extends StatelessWidget {
-  const _GroupManageSheet({required this.controller});
-
-  final LibraryController controller;
-
-  Future<void> _editName(BuildContext context, ShelfGroup? group) async {
-    final input = TextEditingController(text: group?.name ?? '');
-    final name = await showMoliDialog<String>(
-      context: context,
-      builder: (dialogContext) => AlertDialog(
-        title: Text(group == null ? '新建分组' : '重命名分组'),
-        content: TextField(
-          controller: input,
-          autofocus: true,
-          maxLength: 20,
-          textInputAction: TextInputAction.done,
-          onSubmitted: (value) => Navigator.pop(dialogContext, value),
-          decoration: const InputDecoration(hintText: '分组名称'),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(dialogContext),
-            child: const Text('取消'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.pop(dialogContext, input.text),
-            child: const Text('保存'),
-          ),
-        ],
-      ),
-    );
-    input.dispose();
-    if (name == null || name.trim().isEmpty) return;
-    if (group == null) {
-      controller.addGroup(name);
-    } else {
-      controller.renameGroup(group.id, name);
-    }
-  }
-
-  Future<void> _delete(BuildContext context, ShelfGroup group) async {
-    final confirmed = await showMoliDialog<bool>(
-      context: context,
-      builder: (dialogContext) => AlertDialog(
-        title: Text('删除「${group.name}」？'),
-        content: const Text('分组中的书会保留在书架。'),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(dialogContext, false),
-            child: const Text('取消'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.pop(dialogContext, true),
-            child: const Text('删除'),
-          ),
-        ],
-      ),
-    );
-    if (confirmed == true) controller.deleteGroup(group.id);
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final scheme = Theme.of(context).colorScheme;
-    return _SheetFrame(
-      title: '分组管理',
-      child: ListenableBuilder(
-        listenable: controller,
-        builder: (context, _) {
-          final groups = controller.groups;
-          return Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              Align(
-                alignment: Alignment.centerRight,
-                child: TextButton.icon(
-                  onPressed: () => _editName(context, null),
-                  icon: const Icon(Icons.create_new_folder_outlined),
-                  label: const Text('新建分组'),
-                ),
-              ),
-              if (groups.isEmpty)
-                Padding(
-                  padding: const EdgeInsets.symmetric(vertical: 34),
-                  child: Center(
-                    child: Text(
-                      '还没有分组',
-                      style: MoliType.sans(
-                        fontSize: 14,
-                        color: scheme.onSurfaceVariant,
-                      ),
-                    ),
-                  ),
-                )
-              else
-                Flexible(
-                  child: ListView.separated(
-                    shrinkWrap: true,
-                    itemCount: groups.length,
-                    separatorBuilder: (_, _) => const SizedBox(height: 8),
-                    itemBuilder: (context, index) {
-                      final group = groups[index];
-                      return Material(
-                        color: scheme.surfaceContainerLow,
-                        borderRadius: BorderRadius.circular(16),
-                        clipBehavior: Clip.antiAlias,
-                        child: ListTile(
-                          leading: Icon(
-                            Icons.folder_outlined,
-                            color: scheme.primary,
-                          ),
-                          title: Text(group.name),
-                          subtitle: Text(
-                            '${controller.groupCount(group.id)} 本',
-                          ),
-                          onTap: () => showMoliSheet<void>(
-                            context: context,
-                            builder: (_) => _GroupBooksSheet(
-                              controller: controller,
-                              group: group,
-                            ),
-                          ),
-                          trailing: Row(
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              IconButton(
-                                tooltip: '重命名',
-                                onPressed: () => _editName(context, group),
-                                icon: const Icon(Icons.edit_outlined),
-                              ),
-                              IconButton(
-                                tooltip: '删除分组',
-                                onPressed: () => _delete(context, group),
-                                icon: const Icon(Icons.delete_outline_rounded),
-                              ),
-                            ],
-                          ),
-                        ),
-                      );
-                    },
-                  ),
-                ),
-            ],
-          );
-        },
-      ),
-    );
-  }
-}
-
-class _GroupBooksSheet extends StatelessWidget {
-  const _GroupBooksSheet({required this.controller, required this.group});
-
-  final LibraryController controller;
-  final ShelfGroup group;
-
-  @override
-  Widget build(BuildContext context) {
-    return _SheetFrame(
-      title: '选择「${group.name}」中的书',
-      child: ListenableBuilder(
-        listenable: controller,
-        builder: (context, _) => ListView.builder(
-          shrinkWrap: true,
-          itemCount: controller.allItems.length,
-          itemBuilder: (context, index) {
-            final item = controller.allItems[index];
-            final selected = controller.groupFor(item.book.id)?.id == group.id;
-            return CheckboxListTile(
-              value: selected,
-              onChanged: (checked) => controller.assignBookToGroup(
-                item.book.id,
-                checked == true ? group.id : null,
-              ),
-              title: Text(
-                item.book.title,
-                maxLines: 2,
-                overflow: TextOverflow.ellipsis,
-              ),
-              controlAffinity: ListTileControlAffinity.leading,
-              contentPadding: EdgeInsets.zero,
             );
           },
         ),

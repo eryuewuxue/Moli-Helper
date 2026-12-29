@@ -12,6 +12,7 @@ import '../../core/reader_settings.dart';
 import '../../data/library_repository.dart' show Book;
 import '../library/book_detail_screen.dart';
 import '../library/library_controller.dart';
+import '../library/search_history.dart';
 import '../library/shelf_search_screen.dart';
 import '../library/shelf_tools.dart' show ShelfRoundAction;
 import '../../widgets/book_cover.dart';
@@ -2364,7 +2365,8 @@ class _ExtensionLoginSheetState extends State<_ExtensionLoginSheet> {
   }
 }
 
-/// 单扩展搜索页。
+/// 单扩展搜索页。历史搜索与全部搜索共用同一存储与删除逻辑：
+/// 普通点击直接搜索，长按进入多选删除，另有清空全部。
 class ExtensionSearchPage extends StatefulWidget {
   const ExtensionSearchPage({super.key, required this.extension});
   final InstalledExtension extension;
@@ -2379,9 +2381,14 @@ class _ExtensionSearchPageState extends State<ExtensionSearchPage> {
   bool _loading = false;
   String? _error;
   String _key = '';
+  String _query = '';
   int _page = 1;
   bool _hasMore = true;
   final _scrollController = ScrollController();
+
+  /// 历史多选删除态：长按进入（该条默认选中），点选切换。
+  bool _historySelecting = false;
+  final Set<String> _selectedHistory = {};
 
   ExtensionStore get _store => _storeOf(context);
   InstalledExtension get ext => widget.extension;
@@ -2408,11 +2415,43 @@ class _ExtensionSearchPageState extends State<ExtensionSearchPage> {
     }
   }
 
+  void _exitHistorySelection() {
+    _historySelecting = false;
+    _selectedHistory.clear();
+  }
+
+  Future<void> _deleteSelectedHistory() async {
+    final selected = _selectedHistory.toList();
+    if (selected.isEmpty) return;
+    setState(_exitHistorySelection);
+    showMoliSnackBar(
+      context,
+      selected.length == 1
+          ? '已删除「${selected.first}」'
+          : '已删除 ${selected.length} 条历史',
+    );
+    await SearchHistoryStore.instance.removeMany(selected);
+  }
+
+  void _searchTerm(String term) {
+    _controller.text = term;
+    _controller.selection = TextSelection.collapsed(offset: term.length);
+    setState(() {
+      _query = term;
+      _exitHistorySelection();
+    });
+    _search(reset: true);
+  }
+
   Future<void> _search({required bool reset}) async {
     if (reset) {
       _key = _controller.text.trim();
       _page = 1;
       _hasMore = true;
+      if (_key.isNotEmpty) {
+        SearchHistoryStore.instance.add(_key);
+        if (_historySelecting) setState(_exitHistorySelection);
+      }
     }
     if (_key.isEmpty) return;
     setState(() {
@@ -2451,7 +2490,27 @@ class _ExtensionSearchPageState extends State<ExtensionSearchPage> {
             enabledBorder: InputBorder.none,
             focusedBorder: InputBorder.none,
             isDense: true,
+            suffixIcon: _query.isEmpty
+                ? null
+                : IconButton(
+                    tooltip: '清除',
+                    onPressed: () {
+                      _controller.clear();
+                      setState(() {
+                        _query = '';
+                        _key = '';
+                        _items = const [];
+                        _error = null;
+                        _exitHistorySelection();
+                      });
+                    },
+                    icon: const Icon(Icons.close_rounded),
+                  ),
           ),
+          onChanged: (value) => setState(() {
+            _query = value.trim();
+            if (_query.isNotEmpty) _exitHistorySelection();
+          }),
           onSubmitted: (_) => _search(reset: true),
         ),
       ),
@@ -2466,6 +2525,161 @@ class _ExtensionSearchPageState extends State<ExtensionSearchPage> {
     );
   }
 
+  /// 历史搜索：与全部搜索同一套（标题行/清空全部/长按多选删除）。
+  Widget _history(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    return ListenableBuilder(
+      listenable: SearchHistoryStore.instance,
+      builder: (context, _) {
+        final terms = SearchHistoryStore.instance.terms;
+        return Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              children: [
+                Text(
+                  '历史搜索',
+                  style: MoliType.sans(
+                    fontSize: 16,
+                    fontWeight: FontWeight.w700,
+                    color: scheme.onSurface,
+                  ),
+                ),
+                const Spacer(),
+                if (terms.isNotEmpty && !_historySelecting)
+                  TextButton(
+                    key: const ValueKey('extension-search-clear-all'),
+                    onPressed: () => SearchHistoryStore.instance.clear(),
+                    child: const Text('清空全部'),
+                  ),
+              ],
+            ),
+            if (_historySelecting) ...[
+              const SizedBox(height: 4),
+              Row(
+                children: [
+                  TextButton(
+                    key: const ValueKey('extension-search-history-cancel'),
+                    onPressed: () => setState(_exitHistorySelection),
+                    child: const Text('取消'),
+                  ),
+                  const Spacer(),
+                  FilledButton(
+                    key: const ValueKey('extension-search-history-delete'),
+                    style: FilledButton.styleFrom(
+                      backgroundColor: scheme.primary,
+                      foregroundColor: scheme.onPrimary,
+                    ),
+                    onPressed: _selectedHistory.isEmpty
+                        ? null
+                        : _deleteSelectedHistory,
+                    child: Text('删除所选(${_selectedHistory.length})'),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 8),
+            ],
+            if (terms.isEmpty)
+              Padding(
+                padding: const EdgeInsets.only(top: 16),
+                child: Text(
+                  '还没有搜索记录',
+                  style: MoliType.sans(
+                    fontSize: 14,
+                    color: scheme.onSurfaceVariant,
+                  ),
+                ),
+              )
+            else
+              Wrap(
+                spacing: 8,
+                runSpacing: 8,
+                children: [
+                  for (final term in terms) _historyChip(context, term),
+                ],
+              ),
+          ],
+        );
+      },
+    );
+  }
+
+  Widget _historyChip(BuildContext context, String term) {
+    final scheme = Theme.of(context).colorScheme;
+    final selected = _historySelecting && _selectedHistory.contains(term);
+    return InkWell(
+      key: ValueKey('extension-search-history-$term'),
+      borderRadius: BorderRadius.circular(999),
+      onTap: () {
+        if (_historySelecting) {
+          setState(() {
+            if (!_selectedHistory.remove(term)) _selectedHistory.add(term);
+          });
+          return;
+        }
+        _searchTerm(term);
+      },
+      onLongPress: () {
+        setState(() {
+          if (!_historySelecting) {
+            _historySelecting = true;
+            _selectedHistory
+              ..clear()
+              ..add(term);
+          } else if (!_selectedHistory.remove(term)) {
+            _selectedHistory.add(term);
+          }
+        });
+      },
+      child: Container(
+        constraints: const BoxConstraints(maxWidth: 230),
+        padding: const EdgeInsets.symmetric(horizontal: 13, vertical: 8),
+        decoration: BoxDecoration(
+          color: selected
+              ? scheme.primaryContainer
+              : scheme.surfaceContainerHighest.withValues(alpha: 0.72),
+          borderRadius: BorderRadius.circular(999),
+          border: Border.all(
+            width: 1.5,
+            color: selected
+                ? scheme.primary
+                : _historySelecting
+                ? scheme.outlineVariant
+                : Colors.transparent,
+          ),
+        ),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            if (selected) ...[
+              Icon(
+                Icons.check_rounded,
+                key: ValueKey('extension-search-history-check-$term'),
+                size: 15,
+                color: scheme.primary,
+              ),
+              const SizedBox(width: 4),
+            ],
+            Flexible(
+              child: Text(
+                term,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: MoliType.sans(
+                  fontSize: 13.5,
+                  fontWeight: selected ? FontWeight.w700 : FontWeight.w400,
+                  color: selected
+                      ? scheme.onPrimaryContainer
+                      : scheme.onSurface,
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
   Widget _buildBody() {
     if (_loading && _items.isEmpty) {
       return const Center(child: CircularProgressIndicator());
@@ -2475,25 +2689,40 @@ class _ExtensionSearchPageState extends State<ExtensionSearchPage> {
     }
     if (_items.isEmpty) {
       final hot = ext.config.hotKeywords;
+      // 历史/热门从悬浮头下方开始（与全部搜索一致留 topPadding），
+      // 不能只留 16px，否则内容飘到悬浮搜索框底下。
       return ListView(
-        padding: const EdgeInsets.all(16),
+        key: const ValueKey('extension-search-empty'),
+        padding: EdgeInsets.fromLTRB(
+          18,
+          MoliFloatingScaffold.topPadding(context),
+          18,
+          MoliFloatingScaffold.bottomPadding(context),
+        ),
         children: [
-          if (hot.isNotEmpty) ...[
-            Wrap(
-              spacing: 8,
-              children: [
-                for (final k in hot)
-                  ActionChip(
-                    label: Text(k),
-                    onPressed: () {
-                      _controller.text = k;
-                      _search(reset: true);
-                    },
-                  ),
-              ],
+          if (_query.isEmpty) ...[
+            _history(context),
+            if (hot.isNotEmpty) ...[
+              const SizedBox(height: 20),
+              Wrap(
+                spacing: 8,
+                runSpacing: 8,
+                children: [
+                  for (final k in hot)
+                    ActionChip(label: Text(k), onPressed: () => _searchTerm(k)),
+                ],
+              ),
+            ],
+          ] else if (_key != _query)
+            const Padding(
+              padding: EdgeInsets.only(top: 16),
+              child: Center(child: Text('输入关键词搜索')),
+            )
+          else
+            Padding(
+              padding: const EdgeInsets.only(top: 16),
+              child: Center(child: Text('「${ext.config.name}」里没有找到「$_key」')),
             ),
-          ] else
-            const Center(child: Text('输入关键词搜索')),
         ],
       );
     }
@@ -3060,43 +3289,6 @@ class _ExtensionDetailPageState extends State<ExtensionDetailPage> {
                 icon: const Icon(Icons.refresh_rounded),
                 tooltip: '刷新目录',
                 onPressed: _loadChapters,
-              ),
-            ],
-          ),
-        ],
-        // 与书架详情一致：已入架时显示查看书签/编辑书籍行。
-        if (_onShelf) ...[
-          const SizedBox(height: 20),
-          Wrap(
-            alignment: WrapAlignment.center,
-            spacing: 8,
-            runSpacing: 8,
-            children: [
-              OutlinedButton.icon(
-                key: const ValueKey('detail-bookmarks-link'),
-                onPressed: _busy ? null : () => _openToc(initialTab: 1),
-                icon: const Icon(Icons.bookmark_border_rounded, size: 18),
-                label: const Text('查看书签'),
-              ),
-              OutlinedButton.icon(
-                key: const ValueKey('detail-edit-link'),
-                onPressed: _busy
-                    ? null
-                    : () async {
-                        final controller = context.read<LibraryController>();
-                        final shelfId = ExtensionStore.shelfBookId(
-                          ext.config.id,
-                          _item.id,
-                        );
-                        final item = controller.allItems
-                            .where((e) => e.book.id == shelfId)
-                            .firstOrNull;
-                        if (item != null) {
-                          await showEditBookSheet(context, item);
-                        }
-                      },
-                icon: const Icon(Icons.edit_outlined, size: 18),
-                label: const Text('编辑书籍'),
               ),
             ],
           ),

@@ -213,7 +213,8 @@ const backupSettingsWhitelist = <String>{
   'shelf_pinned_ids_v1',
 };
 
-/// app_settings keys that only existed for book sources (removed).
+/// app_settings keys that only existed for removed features
+/// (book sources, shelf groups).
 /// Old backups may carry them (or a whole source segment, which is
 /// ignored as an unknown top-level key); restore drops them silently
 /// instead of counting them as damaged rows.
@@ -227,6 +228,8 @@ const legacySourceSettingKeys = <String>{
   'book_source_device_id_v1',
   'replace_rules_v1',
   'manual_proxy_v1',
+  'shelf_groups_v1',
+  'shelf_book_groups_v1',
 };
 
 bool isLegacySourceSettingKey(String key) =>
