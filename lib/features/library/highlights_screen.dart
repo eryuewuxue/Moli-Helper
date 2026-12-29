@@ -355,7 +355,8 @@ class _HighlightsScreenState extends State<HighlightsScreen> {
                           controller: noteController,
                           onChanged: (value) => noteText = value,
                           minLines: 1,
-                          maxLines: 4,
+                          maxLines: null,
+                          scrollPhysics: const NeverScrollableScrollPhysics(),
                           decoration: const InputDecoration(
                             labelText: '笔记（可选）',
                             hintText: '写下这一句带给你的想法',

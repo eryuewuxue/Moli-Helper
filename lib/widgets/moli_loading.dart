@@ -108,12 +108,7 @@ class MoliLoadingPlaceholder extends StatelessWidget {
       mainAxisSize: MainAxisSize.min,
       children: [
         if (!failed)
-          MoliSpinner(
-            key: const ValueKey('moli-loading-spinner'),
-            size: 30,
-            strokeWidth: 2.6,
-            color: scheme.primary,
-          )
+          const MoliPageSpinner(key: ValueKey('moli-loading-spinner'))
         else
           Icon(
             Icons.cloud_off_rounded,

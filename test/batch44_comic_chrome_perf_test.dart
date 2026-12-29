@@ -128,7 +128,7 @@ void main() {
     );
     await _shot(tester, 'batch44-comic-chrome.png');
     // 点开目录：抽屉出现，模糊带 blurEnabled 暂停。
-    await tester.tap(find.byIcon(Icons.list_alt_rounded));
+    await tester.tap(find.byKey(const ValueKey('comic-bottom-contents')));
     await tester.pump(const Duration(milliseconds: 400));
     await tester.pump(const Duration(milliseconds: 400));
     await _shot(tester, 'batch44-comic-contents.png');
@@ -139,16 +139,12 @@ void main() {
     await _teardown(tester);
   });
 
-  testWidgets('菜单切翻页不等抽屉退场立即生效', (tester) async {
+  testWidgets('底栏切翻页立即生效', (tester) async {
     await _pumpComic(tester);
     await tester.tapAt(const Offset(206, 457));
     await tester.pump(const Duration(milliseconds: 300));
-    await tester.tap(find.byKey(const ValueKey('comic-menu-button')));
-    for (var i = 0; i < 8; i++) {
-      await tester.pump(const Duration(milliseconds: 100));
-    }
-    await tester.tap(find.text('翻页左右翻'));
-    // 只泵两帧：退场动画未播完，容器已切换。
+    await tester.tap(find.byKey(const ValueKey('comic-bottom-mode')));
+    // 只泵两帧：底栏直接切换，容器已切换。
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 32));
     expect(find.byKey(const ValueKey('comic-page-view')), findsOneWidget);

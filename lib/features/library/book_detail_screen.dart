@@ -1427,8 +1427,9 @@ class _EditBookSheetState extends State<_EditBookSheet> {
           TextField(
             controller: _titleController,
             enabled: !_saving,
-            maxLines: 2,
+            maxLines: null,
             minLines: 1,
+            scrollPhysics: const NeverScrollableScrollPhysics(),
             textInputAction: TextInputAction.next,
             onChanged: (_) => setState(() {}),
             decoration: const InputDecoration(

@@ -3,7 +3,11 @@ import 'dart:convert';
 import 'dart:typed_data';
 
 import 'package:flutter/gestures.dart'
-    show GestureDisposition, ScaleGestureRecognizer, kTouchSlop;
+    show
+        DeviceGestureSettings,
+        DragStartBehavior,
+        GestureDisposition,
+        ScaleGestureRecognizer;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:provider/provider.dart';
@@ -11,6 +15,7 @@ import 'package:provider/provider.dart';
 import '../../data/database.dart' show Bookmark;
 import '../../data/library_repository.dart';
 import '../../core/app_theme.dart';
+import '../../core/reader_settings.dart';
 import '../../widgets/moli_spinner.dart';
 import '../../widgets/floating_button.dart';
 import '../../widgets/edge_blur_band.dart';
@@ -95,6 +100,17 @@ double? comicImageAspectFromBytes(Uint8List b) {
     return null;
   }
   return null;
+}
+
+int _sqrtInt(int v) {
+  if (v <= 0) return 0;
+  var r = v;
+  var next = (r + 1) ~/ 2;
+  while (next < r) {
+    r = next;
+    next = (r + v ~/ r) ~/ 2;
+  }
+  return r;
 }
 
 /// 按类型选容器：详情骨架全类型统一，只是容器不同——
@@ -196,6 +212,23 @@ class _ReaderContainerState extends State<ReaderContainer> {
   }
 }
 
+/// 条漫滚动物理：安卓默认 Clamping 的拖动起始阈值是
+/// kTouchSlop(18dp)，手指先滑一段内容才动、起步发滞；
+/// Bouncing 的阈值只有 3.5dp（iOS/成熟漫画容器同款），
+/// 内容几乎立即跟手。惯性门槛压回 40（Bouncing 默认
+/// 100，轻甩被判静止、滚动戛然而止也是不丝滑感来源）。
+class _ComicScrollPhysics extends BouncingScrollPhysics {
+  const _ComicScrollPhysics({super.parent});
+
+  @override
+  double get minFlingVelocity => 40;
+
+  @override
+  _ComicScrollPhysics applyTo(ScrollPhysics? ancestor) {
+    return _ComicScrollPhysics(parent: buildParent(ancestor));
+  }
+}
+
 /// 漫画容器：详情骨架与书籍统一，开始阅读进这里。
 /// 条漫上下滚动 / 翻页左右翻两种模式菜单切换并持久化；
 /// 双击/捏合缩放，进度（章/页）、上下章、目录、书签沿用
@@ -265,13 +298,39 @@ class _ComicReaderScreenState extends State<ComicReaderScreen> {
   /// 'scroll' 条漫 | 'page' 翻页
   String _mode = 'scroll';
 
+  /// 与书籍阅读器同一份设置：亮度（reader_settings）与进度条
+  /// 模式 页数/章节（reader_menu_prefs），两容器调一处处处生效。
+  ReaderSettings _readerSettings = const ReaderSettings();
+  ReaderMenuPrefs _menuPrefs = const ReaderMenuPrefs();
+  final _seekDragValue = ValueNotifier<double?>(null);
+  final _brightnessDragValue = ValueNotifier<double?>(null);
+  bool? _brightnessChannelAvailable;
+  static const _readerChannel = MethodChannel(readerNativeChannelName);
+
   final _scrollController = ScrollController();
   PageController? _pageController;
 
   /// 字节/解码图缓存（LRU 上限，防整章字节常驻内存）。
   final Map<String, Future<Uint8List>> _bytesCache = {};
   final Map<String, ImageProvider> _providerCache = {};
-  static const _cacheCap = 24;
+  static const _cacheCap = 32;
+
+  /// 取图并发上限 2 + 按离当前页距离优先：旧逻辑 cacheExtent
+  /// 预构建触发五六张图同时经 QuickJS fetch→base64 拼串→
+  /// 解码，全部挤在滚动帧上抢主线程/光栅。排队后可见页
+  /// 优先、远页等滚动间隙。
+  int _fetchActive = 0;
+  final List<
+    ({
+      int index,
+      int chapter,
+      int page,
+      Completer<Uint8List> completer,
+      ComicImage image,
+    })
+  >
+  _fetchQueue = [];
+  double _lastScrollPixels = -1;
 
   /// 文件头解析出的真实宽高比：占位预留高度、长图限解码宽。
   final Map<String, double> _aspectCache = {};
@@ -356,6 +415,13 @@ class _ComicReaderScreenState extends State<ComicReaderScreen> {
   @override
   void initState() {
     super.initState();
+    // 条漫单张解码位图常 10MB+，全局 64MB 上限只装得下
+    // 五六张，预取与可见页互相驱逐、滚回去重解码掉帧。
+    // 漫画容器内放宽到 192MB（仍是上限、非预分配）。
+    final cache = PaintingBinding.instance.imageCache;
+    if (cache.maximumSizeBytes < 192 << 20) {
+      cache.maximumSizeBytes = 192 << 20;
+    }
     _scrollController.addListener(_onScroll);
     _applySystemBars();
     WidgetsBinding.instance.addPostFrameCallback((_) => _init());
@@ -371,6 +437,15 @@ class _ComicReaderScreenState extends State<ComicReaderScreen> {
     _motionNotifier.dispose();
     _chromeMountedNotifier.dispose();
     _chromeUnmountTimer?.cancel();
+    _seekDragValue.dispose();
+    _brightnessDragValue.dispose();
+    // 离开漫画容器把亮度交还系统（与书籍阅读器一致）。
+    // 直接发不带超时计时器，dispose 后不留 pending timer。
+    unawaited(
+      _readerChannel
+          .invokeMethod<void>('setBrightness', {'value': -1.0})
+          .catchError((Object _) {}),
+    );
     _prefetchGen++;
     _saveProgress();
     _scrollController.dispose();
@@ -390,6 +465,13 @@ class _ComicReaderScreenState extends State<ComicReaderScreen> {
       ComicReaderScreen.modeSettingKey,
     );
     if (mode == 'page' || mode == 'scroll') _mode = mode!;
+    _readerSettings = ReaderSettings.decode(
+      await widget.repository.getSetting('reader_settings'),
+    );
+    _menuPrefs = ReaderMenuPrefs.decode(
+      await widget.repository.getSetting(readerMenuPrefsKey),
+    );
+    _pushBrightness();
     _metas = await widget.repository.getChapterMetas(widget.book.id);
     final progress = await widget.repository.getProgress(widget.book.id);
     var chapter = widget.initialChapter ?? progress?.chapterIndex ?? 0;
@@ -525,6 +607,13 @@ class _ComicReaderScreenState extends State<ComicReaderScreen> {
 
   void _onScroll() {
     if (_mode != 'scroll' || _restoringScroll || _images.isEmpty) return;
+    // 每帧通知都扫页码是纯浪费：位移不足 2px 且未近底
+    // 直接跳过（慢滚靠累积位移触发，不丢页码更新）。
+    final pixels = _scrollController.position.pixels;
+    final nearBottom =
+        pixels >= _scrollController.position.maxScrollExtent - 600;
+    if (!nearBottom && (pixels - _lastScrollPixels).abs() < 2) return;
+    _lastScrollPixels = pixels;
     // 以视口顶部最近的页为当前页。只扫当前页附近窗口
     // （旧逻辑每帧全章 localToGlobal，长章滚动掉帧）；
     // 快速甩动跳多页时窗口向前扩展到越过视口顶为止。
@@ -562,7 +651,7 @@ class _ComicReaderScreenState extends State<ComicReaderScreen> {
 
   void _scheduleSave() {
     _saveTimer?.cancel();
-    _saveTimer = Timer(const Duration(milliseconds: 600), _saveProgress);
+    _saveTimer = Timer(const Duration(milliseconds: 1500), _saveProgress);
   }
 
   void _saveProgress() {
@@ -573,14 +662,16 @@ class _ComicReaderScreenState extends State<ComicReaderScreen> {
         ? 0.0
         : (done + (_page + 1) / _images.length) / total;
     unawaited(
-      widget.repository.saveProgress(
-        bookId: widget.book.id,
-        chapterIndex: _chapter,
-        blockIndex: _page,
-        charOffset: 0,
-        percent: fraction,
-        finished: fraction >= 0.999,
-      ),
+      widget.repository
+          .saveProgress(
+            bookId: widget.book.id,
+            chapterIndex: _chapter,
+            blockIndex: _page,
+            charOffset: 0,
+            percent: fraction,
+            finished: fraction >= 0.999,
+          )
+          .catchError((Object _) {}),
     );
   }
 
@@ -590,7 +681,24 @@ class _ComicReaderScreenState extends State<ComicReaderScreen> {
     if (aspect != null) _aspectCache[url] = aspect;
   }
 
-  Future<Uint8List> _bytesFor(ComicImage image) {
+  /// 本章已取图宽高比中位数作占位默认：条漫同章图比例
+  /// 高度一致，旧固定 0.72 与长条图（常 0.2~0.4）差数倍，
+  /// 图片到手高度跳变、滚动位置被反复修正是不丝滑主因。
+  double get _typicalAspect {
+    final values = [
+      for (final image in _images)
+        if (_aspectCache[image.url] != null) _aspectCache[image.url]!,
+    ]..sort();
+    if (values.isEmpty) return 0.72;
+    return values[values.length ~/ 2];
+  }
+
+  Future<Uint8List> _bytesFor(
+    ComicImage image, {
+    int index = 0,
+    int? chapter,
+    int? page,
+  }) {
     if (widget.debugHoldImages) return Completer<Uint8List>().future;
     if (widget.debugImageBytes != null) {
       _recordAspect(image.url, widget.debugImageBytes!);
@@ -601,23 +709,57 @@ class _ComicReaderScreenState extends State<ComicReaderScreen> {
       _bytesCache[image.url] = hit; // LRU 触碰
       return hit;
     }
-    final future = () async {
-      final store = _store;
-      if (store == null) throw StateError('扩展引擎未就绪');
-      try {
-        final bytes = await store.fetchComicImageByBook(widget.book.id, image);
-        _recordAspect(image.url, bytes);
-        return bytes;
-      } catch (_) {
-        _bytesCache.remove(image.url);
-        rethrow;
-      }
-    }();
-    _bytesCache[image.url] = future;
+    final completer = Completer<Uint8List>();
+    _bytesCache[image.url] = completer.future;
     while (_bytesCache.length > _cacheCap) {
       _bytesCache.remove(_bytesCache.keys.first);
     }
-    return future;
+    _fetchQueue.add((
+      index: index,
+      chapter: chapter ?? _chapter,
+      page: page ?? index,
+      completer: completer,
+      image: image,
+    ));
+    _pumpFetchQueue();
+    return completer.future;
+  }
+
+  void _pumpFetchQueue() {
+    while (_fetchActive < 2 && _fetchQueue.isNotEmpty) {
+      // 离当前页最近的先取：快速甩动后可见页不被远页堵住。
+      var best = 0;
+      for (var i = 1; i < _fetchQueue.length; i++) {
+        if ((_fetchQueue[i].index - _page).abs() <
+            (_fetchQueue[best].index - _page).abs()) {
+          best = i;
+        }
+      }
+      final job = _fetchQueue.removeAt(best);
+      _fetchActive++;
+      () async {
+        try {
+          final store = _store;
+          if (store == null) throw StateError('扩展引擎未就绪');
+          final bytes = await store.fetchComicImageByBook(
+            widget.book.id,
+            job.image,
+            chapter: job.chapter,
+            page: job.page,
+          );
+          _recordAspect(job.image.url, bytes);
+          if (!job.completer.isCompleted) job.completer.complete(bytes);
+        } catch (e, stack) {
+          _bytesCache.remove(job.image.url);
+          if (!job.completer.isCompleted) {
+            job.completer.completeError(e, stack);
+          }
+        } finally {
+          _fetchActive--;
+          _pumpFetchQueue();
+        }
+      }();
+    }
   }
 
   /// 按屏宽降采样解码：原图常 1200px+ 宽甚至超长条，
@@ -629,7 +771,14 @@ class _ComicReaderScreenState extends State<ComicReaderScreen> {
     var decodeWidth = (mq.size.width * mq.devicePixelRatio).round();
     final aspect = _aspectCache[image.url];
     if (aspect != null && aspect > 0) {
-      final capped = (8192 * aspect).floor();
+      // 解码高 ≤6144 且总像素 ≤6MP：超长条原图位图可达
+      // 25MB+，纹理上传与图层光栅是滚动掉帧大头；压到
+      // 6MP 后屏宽显示仍清晰（捏合放大略糊，预览看原图）。
+      var capped = (6144 * aspect).floor();
+      final byPixels = (6000000 * aspect).floor();
+      // w*h = w^2/aspect ≤ 6MP → w ≤ sqrt(6MP*aspect)。
+      final pixelWidth = _sqrtInt(byPixels);
+      if (pixelWidth > 0 && pixelWidth < capped) capped = pixelWidth;
       if (capped > 0 && capped < decodeWidth) decodeWidth = capped;
     }
     decodeWidth = decodeWidth.clamp(320, 1920);
@@ -645,9 +794,11 @@ class _ComicReaderScreenState extends State<ComicReaderScreen> {
       allowUpscaling: false,
     );
     _providerCache[key] = provider;
+    // 只丢 provider 身份、不 evict 位图：evict 会把仍在
+    // 显示/邻页的图踢出 imageCache，滚回去重解码掉帧；
+    // 位图淘汰交给 imageCache 自己的字节 LRU。
     while (_providerCache.length > _cacheCap) {
-      final oldest = _providerCache.keys.first;
-      _providerCache.remove(oldest)?.evict();
+      _providerCache.remove(_providerCache.keys.first);
     }
     return provider;
   }
@@ -660,6 +811,12 @@ class _ComicReaderScreenState extends State<ComicReaderScreen> {
     _prefetchTimer?.cancel();
     final gen = _prefetchGen;
     _prefetchTimer = Timer(delay, () async {
+      // 滚动/翻页运动中不预解码：解码与光栅抢帧正是
+      // 滑动中一顿一顿的来源。等停稳再预取。
+      if (_motionNotifier.value) {
+        _schedulePrefetch(center, delay: const Duration(milliseconds: 300));
+        return;
+      }
       final offsets = _mode == 'page'
           ? const [1, 2, -1, 3]
           : const [1, 2, 3, 4, -1];
@@ -670,7 +827,7 @@ class _ComicReaderScreenState extends State<ComicReaderScreen> {
         final image = _images[i];
         if (!_prefetched.add(image.url)) continue;
         try {
-          final bytes = await _bytesFor(image);
+          final bytes = await _bytesFor(image, index: i);
           if (!mounted || gen != _prefetchGen) return;
           await precacheImage(
             _providerFor(image, bytes),
@@ -762,10 +919,16 @@ class _ComicReaderScreenState extends State<ComicReaderScreen> {
       }
       if (!mounted || _nextChapterIndex != target) return;
       _nextChapterImages = images;
-      for (final image in images.take(3)) {
+      for (var n = 0; n < images.length && n < 3; n++) {
+        final image = images[n];
         if (!mounted || _nextChapterIndex != target) return;
         try {
-          final bytes = await _bytesFor(image);
+          final bytes = await _bytesFor(
+            image,
+            index: _images.length + n,
+            chapter: target,
+            page: n,
+          );
           if (!mounted) return;
           await precacheImage(
             _providerFor(image, bytes),
@@ -805,21 +968,169 @@ class _ComicReaderScreenState extends State<ComicReaderScreen> {
     }
   }
 
-  Future<void> _addBookmark() async {
-    // 先反馈后落库：写库不挡菜单退场与提示出现。
-    showMoliSnackBar(context, '书签已添加');
+  Future<bool> _invokeReaderChannel(
+    String method,
+    Map<String, Object?> arguments,
+  ) async {
     try {
-      await widget.repository.addBookmark(
-        bookId: widget.book.id,
-        chapterIndex: _chapter,
-        blockIndex: _page,
-        charOffset: 0,
-        chapterTitle: _meta?.title ?? widget.book.title,
-        excerpt: '第 ${_page + 1} 页',
-      );
+      await _readerChannel
+          .invokeMethod<void>(method, arguments)
+          .timeout(const Duration(milliseconds: 250));
+      return true;
     } catch (_) {
-      if (mounted) showMoliSnackBar(context, '书签添加失败，请重试');
+      return false;
     }
+  }
+
+  /// 亮度与书籍阅读器同一通道同一设置：手动 0..1、自动 -1
+  /// 跟随系统；通道不可用时黑罩兜底（见 build）。
+  void _pushBrightness({double? manualValue}) {
+    final manual =
+        manualValue != null ||
+        _readerSettings.brightnessMode == ReaderBrightnessMode.manual;
+    final value = manual
+        ? (manualValue ?? _readerSettings.brightnessValue)
+        : -1.0;
+    unawaited(() async {
+      final ok = await _invokeReaderChannel('setBrightness', {'value': value});
+      if (mounted && _brightnessChannelAvailable != ok) {
+        setState(() => _brightnessChannelAvailable = ok);
+      }
+    }());
+  }
+
+  void _applyBrightness(ReaderSettings next, {bool persist = true}) {
+    setState(() => _readerSettings = next);
+    _pushBrightness();
+    if (persist) {
+      unawaited(widget.repository.setSetting('reader_settings', next.encode()));
+    }
+  }
+
+  void _onBrightnessDrag(double value) {
+    _brightnessDragValue.value = value;
+    _pushBrightness(manualValue: value);
+  }
+
+  void _onBrightnessDragEnd(double value) {
+    _brightnessDragValue.value = null;
+    _applyBrightness(
+      _readerSettings.copyWith(
+        brightnessMode: ReaderBrightnessMode.manual,
+        brightnessValue: value,
+      ),
+    );
+  }
+
+  void _toggleBrightnessMode() {
+    _applyBrightness(
+      _readerSettings.copyWith(
+        brightnessMode:
+            _readerSettings.brightnessMode == ReaderBrightnessMode.manual
+            ? ReaderBrightnessMode.system
+            : ReaderBrightnessMode.manual,
+      ),
+    );
+  }
+
+  void _updateMenuPrefs(ReaderMenuPrefs prefs) {
+    setState(() => _menuPrefs = prefs);
+    unawaited(widget.repository.setSetting(readerMenuPrefsKey, prefs.encode()));
+  }
+
+  /// 非卷章节在 _metas 中的下标（章节进度条映射用）。
+  List<int> get _chapterIndices => [
+    for (var i = 0; i < _metas.length; i++)
+      if (_metas[i].kind != 'volume') i,
+  ];
+
+  void _seekToPage(int target) {
+    if (_images.isEmpty) return;
+    final page = target.clamp(0, _images.length - 1);
+    _page = page;
+    _flipTarget = null;
+    if (_mode == 'page') {
+      _pageController?.jumpToPage(page);
+    } else if (_scrollController.hasClients) {
+      // 远页未构建时先按比例跳近，再 ensureVisible 精确落位。
+      // 跳转期间抑制滚动监听：跳到末页会被误判滚到底自动
+      // 接下一章，页码也会被位置扫描覆盖。
+      _restoringScroll = true;
+      final pos = _scrollController.position;
+      final fraction = _images.length <= 1 ? 0.0 : page / (_images.length - 1);
+      _scrollController.jumpTo(pos.maxScrollExtent * fraction);
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted) return;
+        _scrollToPage(page);
+        _page = page;
+        // 等落位帧过后再恢复监听与自动接章。
+        Future<void>.delayed(const Duration(milliseconds: 120), () {
+          if (mounted) _restoringScroll = false;
+        });
+      });
+    }
+    _scheduleSave();
+    _schedulePrefetch(page, delay: const Duration(milliseconds: 200));
+  }
+
+  int? _urlChapter;
+  Future<String?>? _urlFuture;
+
+  /// 本章原文网址：locator 或元数据 extra.url，只认 http(s)。
+  Future<String?> _resolveChapterUrl() async {
+    final locator = _meta?.locator;
+    if (locator != null && locator.startsWith('http')) return locator;
+    try {
+      final raw = await widget.repository.getSetting(
+        'ext_book:${widget.book.id}',
+      );
+      if (raw != null) {
+        final meta = (jsonDecode(raw) as Map).cast<String, dynamic>();
+        final chapters = meta['chapters'] as List? ?? const [];
+        if (_chapter >= 0 && _chapter < chapters.length) {
+          final c = chapters[_chapter];
+          if (c is Map) {
+            final extra = c['extra'];
+            if (extra is Map && '${extra['url']}'.startsWith('http')) {
+              return '${extra['url']}';
+            }
+            if ('${c['id']}'.startsWith('http')) return '${c['id']}';
+          }
+        }
+      }
+    } catch (_) {}
+    return null;
+  }
+
+  Future<String?> _chapterUrlFuture() {
+    if (_urlChapter != _chapter || _urlFuture == null) {
+      _urlChapter = _chapter;
+      _urlFuture = _resolveChapterUrl();
+    }
+    return _urlFuture!;
+  }
+
+  Future<void> _copyChapterUrl([String? knownUrl]) async {
+    final url = knownUrl ?? await _chapterUrlFuture();
+    if (!mounted) return;
+    if (url == null || url.isEmpty) {
+      showMoliSnackBar(context, '本章没有可复制的网址');
+      return;
+    }
+    await Clipboard.setData(ClipboardData(text: url));
+    if (mounted) showMoliSnackBar(context, '章节网址已复制');
+  }
+
+  /// 刷新本章图片：清内存+落盘缓存后重新拉取。
+  Future<void> _refreshChapterImages() async {
+    _bytesCache.clear();
+    for (final p in _providerCache.values) {
+      p.evict();
+    }
+    _providerCache.clear();
+    _prefetched.clear();
+    await _store?.clearComicImageCache(widget.book.id, chapter: _chapter);
+    await _loadChapter(_chapter, page: _page, refresh: true);
   }
 
   Future<void> _openContents() async {
@@ -842,91 +1153,134 @@ class _ComicReaderScreenState extends State<ComicReaderScreen> {
     );
   }
 
-  Future<void> _openMenu() async {
+  /// 底栏「设置」抽屉：进度条显示页数/章节（与书籍阅读器
+  /// 同一偏好）、翻页方式两档，及书签/刷新/上下章。
+  Future<void> _openSettings() async {
     await _withOverlay(
-      () => showMoliSheet<String>(
+      () => showMoliSheet<void>(
         context: context,
-        builder: (ctx) => MoliMenuSheet(
-          title: '漫画阅读',
-          items: [
-            MoliMenuItem(
-              icon: Icons.view_day_outlined,
-              label: '条漫上下滚动${_mode == 'scroll' ? '（当前）' : ''}',
-              onTap: () => _menuAction(ctx, 'scroll'),
-            ),
-            MoliMenuItem(
-              icon: Icons.menu_book_outlined,
-              label: '翻页左右翻${_mode == 'page' ? '（当前）' : ''}',
-              onTap: () => _menuAction(ctx, 'page'),
-            ),
-            MoliMenuItem(
-              icon: Icons.list_alt_rounded,
-              label: '目录 / 书签',
-              onTap: () => _menuAction(ctx, 'toc'),
-            ),
-            MoliMenuItem(
-              icon: Icons.bookmark_add_outlined,
-              label: '添加书签（第 ${_page + 1} 页）',
-              onTap: () => _menuAction(ctx, 'bookmark'),
-            ),
-            MoliMenuItem(
-              icon: Icons.skip_previous_rounded,
-              label: '上一章',
-              onTap: () => _menuAction(ctx, 'prev'),
-            ),
-            MoliMenuItem(
-              icon: Icons.skip_next_rounded,
-              label: '下一章',
-              onTap: () => _menuAction(ctx, 'next'),
-            ),
-            MoliMenuItem(
-              icon: Icons.refresh_rounded,
-              label: '刷新本章图片',
-              onTap: () => _menuAction(ctx, 'refresh'),
-            ),
-          ],
+        builder: (ctx) => StatefulBuilder(
+          builder: (ctx, refresh) {
+            Widget pill(String label, bool selected, VoidCallback onTap) {
+              final scheme = Theme.of(ctx).colorScheme;
+              return Semantics(
+                button: true,
+                selected: selected,
+                label: label,
+                child: Material(
+                  color: selected ? scheme.primary : Colors.transparent,
+                  shape: StadiumBorder(
+                    side: BorderSide(
+                      color: selected ? scheme.primary : scheme.outlineVariant,
+                    ),
+                  ),
+                  clipBehavior: Clip.antiAlias,
+                  child: InkWell(
+                    onTap: onTap,
+                    child: ConstrainedBox(
+                      constraints: const BoxConstraints(minHeight: 48),
+                      child: Padding(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 16,
+                          vertical: 12,
+                        ),
+                        child: Center(
+                          widthFactor: 1,
+                          child: Text(
+                            label,
+                            style: TextStyle(
+                              fontSize: 12.5,
+                              fontWeight: FontWeight.w500,
+                              color: selected
+                                  ? scheme.onPrimary
+                                  : scheme.onSurfaceVariant,
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              );
+            }
+
+            Widget heading(String title) => Padding(
+              padding: const EdgeInsets.only(top: 20, bottom: 10),
+              child: Text(
+                title,
+                style: TextStyle(
+                  fontSize: 15,
+                  fontWeight: FontWeight.w700,
+                  color: Theme.of(ctx).colorScheme.onSurface,
+                ),
+              ),
+            );
+
+            return SafeArea(
+              top: false,
+              child: SingleChildScrollView(
+                child: Padding(
+                  padding: const EdgeInsets.only(bottom: 24),
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      const SheetHeading(title: '漫画设置'),
+                      Padding(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: MoliSpace.sheetInset,
+                        ),
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.stretch,
+                          children: [
+                            heading('进度条'),
+                            Wrap(
+                              spacing: 8,
+                              runSpacing: 8,
+                              children: [
+                                for (final mode in ReaderProgressBarMode.values)
+                                  pill(
+                                    mode.label,
+                                    _menuPrefs.progressBarMode == mode,
+                                    () {
+                                      _seekDragValue.value = null;
+                                      _updateMenuPrefs(
+                                        _menuPrefs.copyWith(
+                                          progressBarMode: mode,
+                                        ),
+                                      );
+                                      refresh(() {});
+                                    },
+                                  ),
+                              ],
+                            ),
+                            heading('翻页方式'),
+                            Wrap(
+                              spacing: 8,
+                              runSpacing: 8,
+                              children: [
+                                pill('条漫', _mode == 'scroll', () {
+                                  unawaited(_setMode('scroll'));
+                                  refresh(() {});
+                                }),
+                                pill('翻页', _mode == 'page', () {
+                                  unawaited(_setMode('page'));
+                                  refresh(() {});
+                                }),
+                              ],
+                            ),
+                          ],
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            );
+          },
         ),
       ),
     );
-  }
-
-  /// 菜单项点按立即执行（抽屉退场动画与动作并行），
-  /// 不等 showMoliSheet future 在退场后才完成。
-  void _menuAction(BuildContext ctx, String action) {
-    Navigator.pop(ctx);
-    if (action == 'toc') {
-      // 目录是再推一层抽屉，等退场首帧再推避免路由打架；
-      // 其余动作同帧执行，退场动画与切换并行。
-      WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (mounted) unawaited(_runMenuAction(action));
-      });
-    } else {
-      unawaited(_runMenuAction(action));
-    }
-  }
-
-  Future<void> _runMenuAction(String action) async {
-    switch (action) {
-      case 'scroll':
-      case 'page':
-        await _setMode(action);
-      case 'toc':
-        await _openContents();
-      case 'bookmark':
-        await _addBookmark();
-      case 'prev':
-        await _goChapter(-1);
-      case 'next':
-        await _goChapter(1);
-      case 'refresh':
-        _bytesCache.clear();
-        for (final p in _providerCache.values) {
-          p.evict();
-        }
-        _providerCache.clear();
-        _prefetched.clear();
-        await _loadChapter(_chapter, page: _page, refresh: true);
-    }
   }
 
   (String, String) _imageMimeExt(Uint8List b) {
@@ -1116,7 +1470,7 @@ class _ComicReaderScreenState extends State<ComicReaderScreen> {
 
   Widget _imageView(ComicImage image, int index, {required bool paged}) {
     return FutureBuilder<Uint8List>(
-      future: _bytesFor(image),
+      future: _bytesFor(image, index: index),
       builder: (context, snapshot) {
         if (snapshot.hasError) {
           return SizedBox(
@@ -1152,7 +1506,7 @@ class _ComicReaderScreenState extends State<ComicReaderScreen> {
             child: Column(
               mainAxisSize: MainAxisSize.min,
               children: [
-                const MoliSpinner(color: Colors.grey),
+                const MoliPageSpinner(),
                 const SizedBox(height: 12),
                 Text(
                   '第 ${index + 1} 页加载中',
@@ -1163,7 +1517,7 @@ class _ComicReaderScreenState extends State<ComicReaderScreen> {
           );
           if (paged) return SizedBox.expand(child: spinner);
           return AspectRatio(
-            aspectRatio: _aspectCache[image.url] ?? 0.72,
+            aspectRatio: _aspectCache[image.url] ?? _typicalAspect,
             child: spinner,
           );
         }
@@ -1177,15 +1531,35 @@ class _ComicReaderScreenState extends State<ComicReaderScreen> {
           height: paged ? double.infinity : null,
           gaplessPlayback: true,
           frameBuilder: (context, child, frame, wasSync) {
-            if (wasSync || frame != null) return child;
-            return placeholder();
+            // 预解码完成（首帧就绪）才替换占位；光圈消失
+            // 与出图同帧，图片 120ms 淡入不硬跳。同步命中
+            // 缓存（预取已解码）直接上屏不淡入，滚动中
+            // 不引入额外动画帧。
+            if (wasSync) return child;
+            if (frame == null) return placeholder();
+            return TweenAnimationBuilder<double>(
+              tween: Tween(begin: 0, end: 1),
+              duration: const Duration(milliseconds: 120),
+              curve: Curves.easeOut,
+              builder: (context, opacity, child) =>
+                  Opacity(opacity: opacity, child: child),
+              child: child,
+            );
           },
         );
+        // 条漫图片外层固定真实宽高比：占位与出图高度完全
+        // 一致，解码完成替换不跳高、滚动位置不被修正。
+        final sizedImg = paged
+            ? img
+            : AspectRatio(
+                aspectRatio: _aspectCache[image.url] ?? _typicalAspect,
+                child: img,
+              );
         return RepaintBoundary(
           child: GestureDetector(
             // 长按图片：查看大图 / 保存到相册 / 保存到文件。
             onLongPress: () => _showImageMenu(snapshot.data!, index),
-            child: _Zoomable(child: img, paged: paged),
+            child: _Zoomable(child: sizedImg, paged: paged),
           ),
         );
       },
@@ -1198,7 +1572,7 @@ class _ComicReaderScreenState extends State<ComicReaderScreen> {
         child: Column(
           mainAxisSize: MainAxisSize.min,
           children: [
-            const MoliSpinner(color: Colors.grey),
+            const MoliPageSpinner(),
             const SizedBox(height: 16),
             Text(
               _meta?.title ?? widget.book.title,
@@ -1306,7 +1680,7 @@ class _ComicReaderScreenState extends State<ComicReaderScreen> {
                 child: Column(
                   mainAxisSize: MainAxisSize.min,
                   children: [
-                    const MoliSpinner(color: Colors.grey),
+                    const MoliPageSpinner(),
                     const SizedBox(height: 16),
                     Text(
                       next != null ? '下一章 · ${_metas[next].title}' : '下一章',
@@ -1332,43 +1706,56 @@ class _ComicReaderScreenState extends State<ComicReaderScreen> {
     }
     // 点中间唤出/收起顶底悬浮菜单（整页检测，图片未解码
     // 塌陷的空白区也能点）；上下区留给滚动手势。
-    return GestureDetector(
-      behavior: HitTestBehavior.translucent,
-      onTapUp: (details) {
-        final size = MediaQuery.sizeOf(context);
-        final pos = details.globalPosition;
-        if (pos.dx > size.width * 0.12 &&
-            pos.dx < size.width * 0.88 &&
-            pos.dy > size.height * 0.15 &&
-            pos.dy < size.height * 0.85) {
-          _toggleChrome();
-        }
-      },
-      child: ListView.builder(
-        key: const ValueKey('comic-scroll-view'),
-        controller: _scrollController,
-        // 视口外预构建约一屏半，滚到时图片已在解码/就绪。
-        scrollCacheExtent: const ScrollCacheExtent.pixels(1400),
-        padding: EdgeInsets.zero,
-        itemCount: _images.length + 1,
-        itemBuilder: (context, i) {
-          if (i == _images.length) {
-            final next = _adjacentChapter(1);
-            return Padding(
-              padding: const EdgeInsets.symmetric(vertical: 28),
-              child: Center(
-                child: Text(
-                  next != null ? '下一章 · ${_metas[next].title}' : '已经是最后一章',
-                  style: const TextStyle(color: Colors.grey, fontSize: 13),
-                ),
-              ),
-            );
+    // touchSlop 18→8：拖动识别器默认等手指滑满 18dp 才
+    // 接管，是条漫起步不跟手的主因；8dp 与成熟阅读器
+    // 一致，点按/长按仍可区分（静止才触发）。
+    return MediaQuery(
+      data: MediaQuery.of(context)
+          .copyWith(gestureSettings: const DeviceGestureSettings(touchSlop: 8)),
+      child: GestureDetector(
+        behavior: HitTestBehavior.translucent,
+        onTapUp: (details) {
+          final size = MediaQuery.sizeOf(context);
+          final pos = details.globalPosition;
+          if (pos.dx > size.width * 0.12 &&
+              pos.dx < size.width * 0.88 &&
+              pos.dy > size.height * 0.15 &&
+              pos.dy < size.height * 0.85) {
+            _toggleChrome();
           }
-          return KeyedSubtree(
-            key: _pageKeys.putIfAbsent(i, () => GlobalKey()),
-            child: _imageView(_images[i], i, paged: false),
-          );
         },
+        child: ListView.builder(
+          key: const ValueKey('comic-scroll-view'),
+          controller: _scrollController,
+          physics: const _ComicScrollPhysics(),
+          // 与书籍阅读器一致：内容从落指点跟随，不等越过
+          // slop 才跳一截（默认 start 是起步不跟手主因）。
+          dragStartBehavior: DragStartBehavior.down,
+          // 视口外预构建约一屏半（缩小会触发 sliver 与
+          // 页码 GlobalKey 的断言，勿动）；预构建触发的
+          // 取图由限并发队列控帧，不再五六张同时抢。
+          scrollCacheExtent: const ScrollCacheExtent.pixels(1400),
+          padding: EdgeInsets.zero,
+          itemCount: _images.length + 1,
+          itemBuilder: (context, i) {
+            if (i == _images.length) {
+              final next = _adjacentChapter(1);
+              return Padding(
+                padding: const EdgeInsets.symmetric(vertical: 28),
+                child: Center(
+                  child: Text(
+                    next != null ? '下一章 · ${_metas[next].title}' : '已经是最后一章',
+                    style: const TextStyle(color: Colors.grey, fontSize: 13),
+                  ),
+                ),
+              );
+            }
+            return KeyedSubtree(
+              key: _pageKeys.putIfAbsent(i, () => GlobalKey()),
+              child: _imageView(_images[i], i, paged: false),
+            );
+          },
+        ),
       ),
     );
   }
@@ -1404,6 +1791,21 @@ class _ComicReaderScreenState extends State<ComicReaderScreen> {
               ),
             ),
           ),
+          if (_brightnessChannelAvailable == false)
+            Positioned.fill(
+              child: IgnorePointer(
+                child: ValueListenableBuilder<double?>(
+                  valueListenable: _brightnessDragValue,
+                  builder: (context, drag, _) => ColoredBox(
+                    color: Colors.black.withValues(
+                      alpha: drag == null
+                          ? brightnessOverlayAlpha(_readerSettings)
+                          : ((1 - drag) * 0.72).clamp(0.0, 0.72),
+                    ),
+                  ),
+                ),
+              ),
+            ),
           Positioned.fill(child: _chromeOverlay(context)),
         ],
       ),
@@ -1465,6 +1867,322 @@ class _ComicReaderScreenState extends State<ComicReaderScreen> {
             ),
           ),
         );
+
+        // 复制 | 原文网址 | 刷新（与书籍阅读器同一行设计）。
+        Widget urlRow() {
+          return FutureBuilder<String?>(
+            future: _chapterUrlFuture(),
+            builder: (context, snapshot) {
+              final url = snapshot.data;
+              final hasUrl = url != null && url.isNotEmpty;
+              return Row(
+                children: [
+                  MoliFloatingButton(
+                    key: const ValueKey('comic-copy-url'),
+                    icon: Icons.content_copy_rounded,
+                    tooltip: '复制原文网址',
+                    onPressed: () => _copyChapterUrl(url),
+                  ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Material(
+                      key: const ValueKey('comic-chapter-url'),
+                      color: semantic.card,
+                      shape: StadiumBorder(
+                        side: BorderSide(color: semantic.hairline, width: 0.8),
+                      ),
+                      clipBehavior: Clip.antiAlias,
+                      child: InkWell(
+                        onTap: () => _copyChapterUrl(url),
+                        child: SizedBox(
+                          height: 48,
+                          child: Padding(
+                            padding: const EdgeInsets.symmetric(horizontal: 14),
+                            child: Row(
+                              mainAxisAlignment: MainAxisAlignment.center,
+                              children: [
+                                Icon(
+                                  Icons.link_rounded,
+                                  size: 15,
+                                  color: scheme.onSurfaceVariant,
+                                ),
+                                const SizedBox(width: 6),
+                                Flexible(
+                                  child: Text(
+                                    hasUrl ? url : '原文网址',
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    textAlign: TextAlign.center,
+                                    style: TextStyle(
+                                      fontSize: 11.5,
+                                      color: scheme.onSurfaceVariant,
+                                      height: 1.15,
+                                    ),
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  MoliFloatingButton(
+                    key: const ValueKey('comic-refresh'),
+                    icon: Icons.refresh_rounded,
+                    tooltip: '刷新本章图片',
+                    onPressed: _refreshChapterImages,
+                  ),
+                ],
+              );
+            },
+          );
+        }
+
+        // 顶栏控件卡：与书籍阅读器同一套——进度滑条（页数/
+        // 章节，设置里调）+ 自动亮度滑条。
+        Widget controlsCard() {
+          final chapterMode =
+              _menuPrefs.progressBarMode == ReaderProgressBarMode.chapter;
+          final chapterIndices = _chapterIndices;
+          final maxIndex = chapterMode
+              ? (chapterIndices.length - 1).clamp(0, 1 << 30)
+              : (_images.length - 1).clamp(0, 1 << 30);
+          final currentIndex = chapterMode
+              ? chapterIndices.indexOf(_chapter).clamp(0, maxIndex)
+              : _page.clamp(0, maxIndex);
+          Widget chapterButton(
+            IconData icon,
+            String label,
+            bool enabled,
+            VoidCallback onTap,
+          ) {
+            final color = enabled ? scheme.onSurface : scheme.onSurfaceVariant;
+            return Tooltip(
+              message: label,
+              child: Material(
+                color: Colors.transparent,
+                borderRadius: BorderRadius.circular(16),
+                clipBehavior: Clip.antiAlias,
+                child: InkWell(
+                  onTap: enabled ? onTap : null,
+                  child: SizedBox(
+                    width: 44,
+                    height: 48,
+                    child: Column(
+                      mainAxisAlignment: MainAxisAlignment.center,
+                      children: [
+                        Icon(icon, size: 20, color: color),
+                        const SizedBox(height: 2),
+                        Text(
+                          label,
+                          maxLines: 1,
+                          style: TextStyle(
+                            fontSize: 10.5,
+                            fontWeight: FontWeight.w500,
+                            color: color,
+                            height: 1.2,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+            );
+          }
+
+          return Container(
+            key: const ValueKey('comic-menu-controls'),
+            padding: const EdgeInsets.fromLTRB(10, 4, 10, 2),
+            decoration: BoxDecoration(
+              color: semantic.card,
+              borderRadius: BorderRadius.circular(22),
+              border: Border.all(color: semantic.hairline, width: 0.8),
+              boxShadow: MoliShadow.floating(Theme.of(context).brightness),
+            ),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                ValueListenableBuilder<double?>(
+                  valueListenable: _seekDragValue,
+                  builder: (context, seek, _) {
+                    final value =
+                        (seek ??
+                                (maxIndex == 0 ? 0.0 : currentIndex / maxIndex))
+                            .clamp(0.0, 1.0);
+                    final target = (value * maxIndex).round().clamp(
+                      0,
+                      maxIndex,
+                    );
+                    return Row(
+                      children: [
+                        chapterButton(
+                          Icons.chevron_left_rounded,
+                          '上一章',
+                          _adjacentChapter(-1) != null,
+                          () => _goChapter(-1),
+                        ),
+                        Expanded(
+                          child: SizedBox(
+                            height: 44,
+                            child: Slider(
+                              key: const ValueKey('comic-progress-slider'),
+                              value: value,
+                              min: 0,
+                              max: 1,
+                              divisions: maxIndex > 0 ? maxIndex : null,
+                              label: chapterMode
+                                  ? '${chapterIndices.isEmpty ? '' : _metas[chapterIndices[target]].title}，第 ${target + 1}/${chapterIndices.length} 章'
+                                  : '第 ${target + 1}/${_images.length} 页',
+                              onChanged: maxIndex == 0
+                                  ? null
+                                  : (v) => _seekDragValue.value = v,
+                              onChangeEnd: maxIndex == 0
+                                  ? null
+                                  : (v) {
+                                      _seekDragValue.value = null;
+                                      final t = (v * maxIndex).round().clamp(
+                                        0,
+                                        maxIndex,
+                                      );
+                                      if (chapterMode) {
+                                        final metaIndex = chapterIndices[t];
+                                        if (metaIndex != _chapter) {
+                                          unawaited(_loadChapter(metaIndex));
+                                        }
+                                      } else {
+                                        _seekToPage(t);
+                                      }
+                                    },
+                            ),
+                          ),
+                        ),
+                        chapterButton(
+                          Icons.chevron_right_rounded,
+                          '下一章',
+                          _adjacentChapter(1) != null,
+                          () => _goChapter(1),
+                        ),
+                      ],
+                    );
+                  },
+                ),
+                ValueListenableBuilder<double?>(
+                  valueListenable: _brightnessDragValue,
+                  builder: (context, drag, _) {
+                    final manual =
+                        _readerSettings.brightnessMode ==
+                            ReaderBrightnessMode.manual ||
+                        drag != null;
+                    final shown = (drag ?? _readerSettings.brightnessValue)
+                        .clamp(0.0, 1.0);
+                    return Row(
+                      children: [
+                        Tooltip(
+                          message: manual ? '手动亮度，点按切换为跟随系统' : '跟随系统亮度，点按切换为手动',
+                          child: Semantics(
+                            button: true,
+                            selected: manual,
+                            label: manual ? '手动亮度' : '自动亮度',
+                            child: Material(
+                              color: manual
+                                  ? scheme.onSurface.withValues(alpha: 0.08)
+                                  : Colors.transparent,
+                              borderRadius: BorderRadius.circular(16),
+                              clipBehavior: Clip.antiAlias,
+                              child: InkWell(
+                                key: const ValueKey('comic-brightness-mode'),
+                                onTap: _toggleBrightnessMode,
+                                child: SizedBox(
+                                  width: 44,
+                                  height: 48,
+                                  child: Icon(
+                                    manual
+                                        ? Icons.brightness_medium_rounded
+                                        : Icons.brightness_auto_rounded,
+                                    size: 20,
+                                    color: manual
+                                        ? scheme.onSurface
+                                        : scheme.onSurfaceVariant,
+                                  ),
+                                ),
+                              ),
+                            ),
+                          ),
+                        ),
+                        Expanded(
+                          child: SizedBox(
+                            height: 44,
+                            child: Slider(
+                              key: const ValueKey('comic-brightness-slider'),
+                              value: shown,
+                              min: 0,
+                              max: 1,
+                              label: manual
+                                  ? '亮度 ${(shown * 100).round()}%'
+                                  : '拖动切换为手动亮度',
+                              onChanged: _onBrightnessDrag,
+                              onChangeEnd: _onBrightnessDragEnd,
+                            ),
+                          ),
+                        ),
+                      ],
+                    );
+                  },
+                ),
+              ],
+            ),
+          );
+        }
+
+        Widget bottomAction({
+          required Key key,
+          required IconData icon,
+          required String label,
+          required VoidCallback onTap,
+        }) {
+          return Expanded(
+            child: Tooltip(
+              message: label,
+              child: Semantics(
+                button: true,
+                label: label,
+                child: Material(
+                  key: key,
+                  color: Colors.transparent,
+                  borderRadius: BorderRadius.circular(24),
+                  clipBehavior: Clip.antiAlias,
+                  child: InkWell(
+                    onTap: onTap,
+                    child: SizedBox(
+                      height: 52,
+                      child: Column(
+                        mainAxisAlignment: MainAxisAlignment.center,
+                        children: [
+                          Icon(icon, size: 20, color: scheme.onSurface),
+                          const SizedBox(height: 3),
+                          Text(
+                            label,
+                            maxLines: 1,
+                            style: TextStyle(
+                              fontSize: 10.5,
+                              fontWeight: FontWeight.w500,
+                              color: scheme.onSurface.withValues(alpha: 0.92),
+                              height: 1.2,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          );
+        }
+
         return Visibility(
           visible: _chromeMountedNotifier.value,
           maintainState: true,
@@ -1473,42 +2191,87 @@ class _ComicReaderScreenState extends State<ComicReaderScreen> {
             ignoring: !chrome,
             child: Stack(
               children: [
-                band(fromTop: true, height: top + 150),
+                // 顶栏含控件卡，模糊带随之加高盖住整组。
+                band(fromTop: true, height: top + 340),
                 band(fromTop: false, height: bottom + 110),
                 bar(
                   fromTop: true,
                   offset: top + 10,
-                  child: Row(
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
                     children: [
-                      MoliFloatingButton(
-                        icon: Icons.arrow_back_rounded,
-                        tooltip: '返回',
-                        onPressed: () => Navigator.of(context).maybePop(),
-                      ),
-                      const SizedBox(width: 10),
-                      Expanded(
-                        child: MoliFloatingCapsule(
-                          alignment: Alignment.center,
-                          child: Text(
-                            '${widget.book.title} · ${_meta?.title ?? ''}',
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            textAlign: TextAlign.center,
-                            style: TextStyle(
-                              color: scheme.onSurface,
-                              fontSize: 13.5,
-                              fontWeight: FontWeight.w600,
+                      Row(
+                        children: [
+                          MoliFloatingButton(
+                            icon: Icons.arrow_back_rounded,
+                            tooltip: '返回',
+                            onPressed: () => Navigator.of(context).maybePop(),
+                          ),
+                          const SizedBox(width: 10),
+                          Expanded(
+                            child: MoliFloatingCapsule(
+                              key: const ValueKey('comic-title-capsule'),
+                              height: 56,
+                              alignment: Alignment.center,
+                              child: Align(
+                                alignment: Alignment.center,
+                                child: SingleChildScrollView(
+                                  key: const ValueKey('comic-title-scroll'),
+                                  scrollDirection: Axis.horizontal,
+                                  physics: const BouncingScrollPhysics(),
+                                  child: Column(
+                                    mainAxisSize: MainAxisSize.min,
+                                    mainAxisAlignment: MainAxisAlignment.center,
+                                    crossAxisAlignment:
+                                        CrossAxisAlignment.center,
+                                    children: [
+                                      Text(
+                                        widget.book.title,
+                                        maxLines: 1,
+                                        softWrap: false,
+                                        textAlign: TextAlign.center,
+                                        style: TextStyle(
+                                          color: scheme.onSurface,
+                                          fontSize: 13.5,
+                                          fontWeight: FontWeight.w600,
+                                          height: 1.15,
+                                        ),
+                                      ),
+                                      ValueListenableBuilder<int>(
+                                        valueListenable: _pageNotifier,
+                                        builder: (context, page, _) => Text(
+                                          _images.isEmpty
+                                              ? (_meta?.title ?? '')
+                                              : '${_meta?.title ?? ''} · ${page + 1}/${_images.length} 页',
+                                          maxLines: 1,
+                                          softWrap: false,
+                                          textAlign: TextAlign.center,
+                                          style: TextStyle(
+                                            color: scheme.onSurfaceVariant,
+                                            fontSize: 10.5,
+                                            height: 1.15,
+                                          ),
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                              ),
                             ),
                           ),
-                        ),
+                          const SizedBox(width: 10),
+                          MoliFloatingButton(
+                            key: const ValueKey('comic-more-button'),
+                            icon: Icons.more_vert_rounded,
+                            tooltip: '更多功能',
+                            onPressed: _openSettings,
+                          ),
+                        ],
                       ),
-                      const SizedBox(width: 10),
-                      MoliFloatingButton(
-                        key: const ValueKey('comic-menu-button'),
-                        icon: Icons.more_vert_rounded,
-                        tooltip: '漫画阅读菜单',
-                        onPressed: _openMenu,
-                      ),
+                      const SizedBox(height: 8),
+                      urlRow(),
+                      const SizedBox(height: 8),
+                      controlsCard(),
                     ],
                   ),
                 ),
@@ -1530,44 +2293,26 @@ class _ComicReaderScreenState extends State<ComicReaderScreen> {
                     ),
                     child: Row(
                       children: [
-                        IconButton(
-                          icon: Icon(
-                            Icons.skip_previous_rounded,
-                            color: scheme.onSurface,
-                          ),
-                          tooltip: '上一章',
-                          onPressed: () => _goChapter(-1),
+                        bottomAction(
+                          key: const ValueKey('comic-bottom-contents'),
+                          icon: Icons.format_list_bulleted_rounded,
+                          label: '目录',
+                          onTap: _openContents,
                         ),
-                        Expanded(
-                          child: ValueListenableBuilder<int>(
-                            valueListenable: _pageNotifier,
-                            builder: (context, page, _) => Text(
-                              _images.isEmpty
-                                  ? ''
-                                  : '第 ${_chapter + 1} 章 · ${page + 1}/${_images.length} 页',
-                              textAlign: TextAlign.center,
-                              style: TextStyle(
-                                color: scheme.onSurface,
-                                fontSize: 13,
-                              ),
-                            ),
-                          ),
+                        bottomAction(
+                          key: const ValueKey('comic-bottom-mode'),
+                          icon: _mode == 'scroll'
+                              ? Icons.view_day_outlined
+                              : Icons.menu_book_outlined,
+                          label: _mode == 'scroll' ? '条漫' : '翻页',
+                          onTap: () =>
+                              _setMode(_mode == 'scroll' ? 'page' : 'scroll'),
                         ),
-                        IconButton(
-                          icon: Icon(
-                            Icons.list_alt_rounded,
-                            color: scheme.onSurface,
-                          ),
-                          tooltip: '目录',
-                          onPressed: _openContents,
-                        ),
-                        IconButton(
-                          icon: Icon(
-                            Icons.skip_next_rounded,
-                            color: scheme.onSurface,
-                          ),
-                          tooltip: '下一章',
-                          onPressed: () => _goChapter(1),
+                        bottomAction(
+                          key: const ValueKey('comic-menu-button'),
+                          icon: Icons.settings_outlined,
+                          label: '设置',
+                          onTap: _openSettings,
                         ),
                       ],
                     ),
@@ -1671,7 +2416,10 @@ class _ZoomableState extends State<_Zoomable> {
               },
             ),
       },
+      // 未放大不裁剪：每图常驻 ClipRect 是滚动合成的
+      // 额外图层成本，放大后才需要防溢出。
       child: ClipRect(
+        clipBehavior: _zoomed ? Clip.hardEdge : Clip.none,
         child: AnimatedBuilder(
           animation: _controller,
           builder: (context, child) =>
@@ -1706,7 +2454,7 @@ class _PinchOnlyScaleRecognizer extends ScaleGestureRecognizer {
       final down = _downPositions[event.pointer];
       if (down != null) {
         final delta = event.position - down;
-        if (delta.distance > kTouchSlop && shouldYield(delta)) {
+        if (delta.distance > 8 && shouldYield(delta)) {
           _yielded = true;
           _downPositions.remove(event.pointer);
           resolve(GestureDisposition.rejected);

@@ -21,7 +21,7 @@ Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
   // Cap decoded-bitmap cache so large EPUB artwork cannot grow it without
   // bound; covers/inline images also decode near their display size.
-  PaintingBinding.instance.imageCache.maximumSizeBytes = 64 << 20;
+  PaintingBinding.instance.imageCache.maximumSizeBytes = 128 << 20;
   // True edge-to-edge: content and the edge blur bands extend behind both the
   // status bar and the gesture navigation bar on every Android version.
   await SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);

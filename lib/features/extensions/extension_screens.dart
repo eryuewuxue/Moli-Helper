@@ -1,3 +1,4 @@
+import 'dart:async' show unawaited;
 import 'dart:convert';
 
 import 'package:file_selector/file_selector.dart';
@@ -17,6 +18,7 @@ import '../library/shelf_search_screen.dart';
 import '../library/shelf_tools.dart' show ShelfRoundAction;
 import '../../widgets/book_cover.dart';
 import '../../widgets/moli_spinner.dart';
+import '../../widgets/moli_refresh_indicator.dart';
 import '../../widgets/edge_blur_band.dart';
 import '../../widgets/floating_button.dart';
 import '../../widgets/moli_dialog.dart';
@@ -200,18 +202,40 @@ class _ExtensionDiscoverPageState extends State<ExtensionDiscoverPage> {
 
   ExtensionStore get _store => _storeOf(context);
 
+  /// 已订阅列表变更广播的 store（dispose 时退订）。
+  ExtensionStore? _listenedStore;
+  bool _reloading = false;
+  bool _reloadQueued = false;
+
   @override
   void initState() {
     super.initState();
     _scrollController.addListener(_onScroll);
     WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
       _wireUiHandler();
+      // 导入成功当刻刷新：本页常驻底栏不重建，从「我的」页 +
+      // 或第三方打开导入时没人通知就会延迟出现，靠广播补上。
+      _listenedStore = _store;
+      _listenedStore!.listRevision.addListener(_onListRevision);
       _reload();
     });
   }
 
   @override
+  void didUpdateWidget(ExtensionDiscoverPage oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    // 切回扩展页兜底刷新（备份恢复等绕过 store 直接写列表的路径）。
+    if (!oldWidget.active && widget.active) _reload();
+  }
+
+  void _onListRevision() {
+    if (mounted) _reload();
+  }
+
+  @override
   void dispose() {
+    _listenedStore?.listRevision.removeListener(_onListRevision);
     _scrollController.removeListener(_onScroll);
     _scrollController.dispose();
     _scrolling.dispose();
@@ -306,22 +330,49 @@ class _ExtensionDiscoverPageState extends State<ExtensionDiscoverPage> {
     };
   }
 
+  static String _listSignature(List<InstalledExtension> items) => [
+    for (final e in items)
+      '${e.config.id}|${e.config.name}|${e.config.version}|'
+          '${e.config.icon}|${e.enabled}',
+  ].join(';');
+
   Future<void> _reload() async {
+    // 广播与返回刷新可能同刻触发：合并成一轮，期间再来排队一轮。
+    if (_reloading) {
+      _reloadQueued = true;
+      return;
+    }
+    _reloading = true;
     try {
-      final items = await _store.list();
-      if (!mounted) return;
-      setState(() {
-        _extensions = items;
-        _selected.removeWhere((id) => !items.any((e) => e.config.id == id));
-        _loading = false;
-        _error = null;
-      });
-    } catch (e) {
-      if (!mounted) return;
-      setState(() {
-        _loading = false;
-        _error = '$e';
-      });
+      do {
+        _reloadQueued = false;
+        try {
+          final items = await _store.list();
+          if (!mounted) return;
+          // 内容没变不重建（排序落库广播等），防列表闪动。
+          if (!_loading &&
+              _error == null &&
+              _listSignature(items) == _listSignature(_extensions)) {
+            continue;
+          }
+          setState(() {
+            _extensions = items;
+            _selected.removeWhere(
+              (id) => !items.any((e) => e.config.id == id),
+            );
+            _loading = false;
+            _error = null;
+          });
+        } catch (e) {
+          if (!mounted) return;
+          setState(() {
+            _loading = false;
+            _error = '$e';
+          });
+        }
+      } while (_reloadQueued && mounted);
+    } finally {
+      _reloading = false;
     }
   }
 
@@ -1304,7 +1355,9 @@ class _ExtensionImportPageState extends State<ExtensionImportPage> {
             TextField(
               key: const ValueKey('extension-import-link'),
               controller: _linkController,
-              maxLines: 4,
+              minLines: 4,
+              maxLines: null,
+              scrollPhysics: const NeverScrollableScrollPhysics(),
               decoration: const InputDecoration(
                 hintText: '每行一个链接，可导入多个\nhttps://…/extension.js',
                 border: OutlineInputBorder(),
@@ -1328,7 +1381,9 @@ class _ExtensionImportPageState extends State<ExtensionImportPage> {
             TextField(
               key: const ValueKey('extension-import-paste'),
               controller: _pasteController,
-              maxLines: 8,
+              minLines: 8,
+              maxLines: null,
+              scrollPhysics: const NeverScrollableScrollPhysics(),
               decoration: const InputDecoration(
                 hintText: 'var config = {...}\n或每行一个链接，可导入多个',
                 border: OutlineInputBorder(),
@@ -2125,7 +2180,7 @@ class _ExtensionHomePageState extends State<ExtensionHomePage> {
       return stateList(const Text('该分类暂无内容'));
     }
     final headerCount = hasHeader ? 1 : 0;
-    return RefreshIndicator(
+    return MoliRefreshIndicator(
       onRefresh: () => _load(reset: true),
       // 列表全幅后刷新指示器默认停在顶部 40 处会被悬浮层盖住，
       // 下移到悬浮层下方停靠。
@@ -2548,7 +2603,10 @@ class _ExtensionLoginSheetState extends State<_ExtensionLoginSheet> {
             _ => TextInputType.text,
           },
           minLines: type == 'textarea' ? 3 : 1,
-          maxLines: type == 'textarea' ? 6 : 1,
+          maxLines: type == 'textarea' ? null : 1,
+          scrollPhysics: type == 'textarea'
+              ? const NeverScrollableScrollPhysics()
+              : null,
           decoration: InputDecoration(
             labelText: labelColor == null ? label : null,
             hintText: (f['placeholder'] ?? f['hint'])?.toString(),
@@ -3143,39 +3201,49 @@ class _ExtensionDetailPageState extends State<ExtensionDetailPage> {
     WidgetsBinding.instance.addPostFrameCallback((_) => _load());
   }
 
+  /// 详情 / 目录 / 成员进度三路并行、独立落位：详情失败
+  /// 不挡目录，目录失败不挡详情，任一路慢都不拖住其它。
   Future<void> _load() async {
     final runtime = _store.runtimeFor(ext);
-    await runtime.emit('detail.open', {'item': _item.toJson()});
-    try {
-      final detail = await _store.getDetail(ext, _item);
-      if (mounted) {
-        setState(() {
-          _item = detail;
-          _loadingDetail = false;
-        });
-      }
-    } catch (e) {
-      if (mounted) {
-        setState(() {
-          _loadingDetail = false;
-          _detailError = '$e';
-        });
-      }
-    }
-    // 成员/进度本地查询与目录网络请求并行，少一轮串行等待与
-    // 一次整页重建。
+    unawaited(runtime.emit('detail.open', {'item': _item.toJson()}));
     final shelfId = ExtensionStore.shelfBookId(ext.config.id, _item.id);
-    final onShelfFuture = _store.isOnShelf(ext.config.id, _item.id);
-    final progressFuture = _store.repository.getProgress(shelfId);
-    await _loadChapters();
-    final onShelf = await onShelfFuture;
-    final progress = await progressFuture;
-    // 防竞态：加载期间用户已加入书架时，旧查询结果不得覆盖。
-    if (mounted) {
-      setState(() {
-        _onShelf = _onShelf || onShelf;
-        _hasProgress = progress != null;
-      });
+    // 成员/进度本地查询立即并行，不等目录网络请求。
+    unawaited(() async {
+      try {
+        final results = await Future.wait([
+          _store.isOnShelf(ext.config.id, _item.id),
+          _store.repository.getProgress(shelfId),
+        ]);
+        if (!mounted) return;
+        setState(() {
+          // 防竞态：加载期间用户已乐观加入时旧结果不得覆盖。
+          _onShelf = _onShelf || (results[0] as bool);
+          _hasProgress = results[1] != null;
+        });
+      } catch (_) {}
+    }());
+    unawaited(() async {
+      try {
+        final detail = await _store.getDetail(ext, _item);
+        if (mounted) {
+          setState(() {
+            _item = detail;
+            _loadingDetail = false;
+          });
+        }
+      } catch (e) {
+        if (mounted) {
+          setState(() {
+            _loadingDetail = false;
+            _detailError = '$e';
+          });
+        }
+      }
+    }());
+    try {
+      await _loadChapters();
+    } catch (_) {
+      // 目录错误已落 _chaptersError 原位显示，不再向上冒泡。
     }
   }
 
@@ -3186,25 +3254,70 @@ class _ExtensionDetailPageState extends State<ExtensionDetailPage> {
       _chaptersError = null;
     });
     final future = () async {
+      // 缓存目录先行：已有记录（预览/书架）时本地目录立即
+      // 可读可开，网络目录后台刷新，不等全部章节拉取。
       try {
-        final chapters = await _store.getChapters(ext, _item);
+        final shelfId = ExtensionStore.shelfBookId(ext.config.id, _item.id);
+        final metas = await _store.repository.getChapterMetas(shelfId);
+        if (mounted &&
+            generation == _chaptersGeneration &&
+            metas.isNotEmpty &&
+            _chapters.isEmpty) {
+          setState(() {
+            _chapters = [
+              for (final m in metas)
+                ExtensionChapter(
+                  id: m.locator ?? '${m.index}',
+                  title: m.title,
+                  isVolume: m.isVolume,
+                ),
+            ];
+          });
+        }
+      } catch (_) {}
+      try {
+        final chapters = await _store.getChaptersLazy(
+          ext,
+          _item,
+          onPartial: (partial) {
+            // 首批到手即可开始阅读/打开目录，后台续拉补齐。
+            if (!mounted || generation != _chaptersGeneration) return;
+            if (partial.length > _chapters.length) {
+              setState(() => _chapters = partial);
+            }
+          },
+        );
         if (!mounted || generation != _chaptersGeneration) return;
+        final hadPartial = _chapters.isNotEmpty;
         setState(() {
           _chapters = chapters;
           _loadingChapters = false;
         });
-        await _store.runtimeFor(ext).emit('chapters.loaded', {
-          'item': _item.toJson(),
-          'count': chapters.length,
-          'complete': true,
-        });
+        unawaited(
+          _store.runtimeFor(ext).emit('chapters.loaded', {
+            'item': _item.toJson(),
+            'count': chapters.length,
+            'complete': true,
+          }),
+        );
+        // 已用分批目录建过预览记录时，后台补齐完整目录到
+        // 同一记录（不改变入架状态；记录已被移除则不复活）。
+        if (hadPartial) {
+          final shelfId = ExtensionStore.shelfBookId(ext.config.id, _item.id);
+          final exists = await _store.repository.getBook(shelfId) != null;
+          if (exists && mounted) {
+            await _store.ensurePreviewBook(ext, _item, chapters);
+          }
+        }
       } catch (e) {
         if (!mounted || generation != _chaptersGeneration) return;
         setState(() {
           _loadingChapters = false;
-          _chaptersError = '$e';
+          // 已有缓存/分批目录时刷新失败不挡阅读，只在无目录
+          // 时才报错。
+          if (_chapters.isEmpty) _chaptersError = '$e';
         });
-        rethrow;
+        if (_chapters.isEmpty) rethrow;
       }
     }();
     _chaptersFuture = future;
@@ -3268,7 +3381,14 @@ class _ExtensionDetailPageState extends State<ExtensionDetailPage> {
   Future<void> _toggleShelf() async {
     if (_busy) return;
     if (!_onShelf) {
+      // 乐观更新：点击立即变色对勾，后台落库；失败回滚。
+      // 先等一帧把对勾画出来，落库再快也不闪没。
+      setState(() => _onShelf = true);
+      await WidgetsBinding.instance.endOfFrame;
       final id = await _ensureShelf();
+      if (id == null && mounted) {
+        setState(() => _onShelf = false);
+      }
       if (id != null && mounted) {
         await context.read<LibraryController>().reload();
         // 不弹「已加入书架」提示条：它浮在底栏上方盖住书架键，
@@ -3590,8 +3710,10 @@ class _ExtensionDetailPageState extends State<ExtensionDetailPage> {
           '${(_item.wordCount! / 10000).toStringAsFixed(1)}万字',
         if (_item.score != null) '${_item.score}分',
         if (_item.latest != null) '最新：${_item.latest}',
-        if (!_loadingChapters && _chapters.isNotEmpty)
-          '共 ${_chapters.where((c) => !c.isVolume).length} 章',
+        if (_chapters.isNotEmpty)
+          _loadingChapters
+              ? '已加载 ${_chapters.where((c) => !c.isVolume).length} 章'
+              : '共 ${_chapters.where((c) => !c.isVolume).length} 章',
       ],
       sourceLine: '来源：${ext.config.name}',
       intro: (_item.intro != null && _item.intro!.isNotEmpty)
@@ -3609,23 +3731,19 @@ class _ExtensionDetailPageState extends State<ExtensionDetailPage> {
       moreKey: const ValueKey('extension-detail-more'),
       onMore: _showMore,
       children: [
-        AnimatedSize(
-          duration: const Duration(milliseconds: 200),
-          curve: Curves.easeOut,
-          alignment: Alignment.topCenter,
-          child: _loadingDetail
-              ? const Padding(
-                  padding: EdgeInsets.only(top: 16),
-                  child: Column(
-                    children: [
-                      MoliSkeletonBlock(width: 220, height: 13),
-                      SizedBox(height: 8),
-                      MoliSkeletonBlock(width: 160, height: 13),
-                    ],
-                  ),
-                )
-              : const SizedBox.shrink(),
-        ),
+        // 无 AnimatedSize：骨架收起不做布局动画，光圈/滚动不抢帧。
+        _loadingDetail
+            ? const Padding(
+                padding: EdgeInsets.only(top: 16),
+                child: Column(
+                  children: [
+                    MoliSkeletonBlock(width: 220, height: 13),
+                    SizedBox(height: 8),
+                    MoliSkeletonBlock(width: 160, height: 13),
+                  ],
+                ),
+              )
+            : const SizedBox.shrink(),
         if (_detailError != null) ...[
           const SizedBox(height: 16),
           Text(

@@ -15,6 +15,7 @@ import '../../data/storage_migration.dart';
 import '../../core/image_format_support.dart';
 import '../../import/import_service.dart';
 import '../../import/parsed_book.dart';
+import '../extensions/extension_store.dart';
 import '../reader/reader_screen.dart';
 import 'book_file_picker.dart';
 import 'user_error.dart';
@@ -999,6 +1000,7 @@ class LibraryController extends ChangeNotifier {
   }
 
   Future<void> deleteBook(String bookId) async {
+    unawaited(ExtensionStore(repository).clearComicImageCache(bookId));
     // Capture the cover id before deletion. reload() prunes it too, but
     // removing it here frees the bytes even if that reload then fails.
     final coverAssetId = _items
@@ -1042,6 +1044,10 @@ class LibraryController extends ChangeNotifier {
   /// 批量删除（书架管理多选）：逐本走同一安全删除路径，最后只
   /// reload 一次。扩展书整本删缓存与记录，本地书删整本。
   Future<void> deleteBooks(List<String> bookIds) async {
+    final store = ExtensionStore(repository);
+    for (final id in bookIds) {
+      unawaited(store.clearComicImageCache(id));
+    }
     for (final bookId in bookIds) {
       final coverAssetId = _items
           .where((item) => item.book.id == bookId)
@@ -1076,8 +1082,10 @@ class LibraryController extends ChangeNotifier {
   /// 进度；本地书无正文缓存。返回清掉的章节数。
   Future<int> clearBookCache(List<String> bookIds) async {
     final cleared = await repository.clearExtensionChapterCache(bookIds);
+    final store = ExtensionStore(repository);
     for (final id in bookIds) {
       ReaderScreen.clearBookCaches(id);
+      unawaited(store.clearComicImageCache(id));
     }
     notifyListeners();
     return cleared;

@@ -1,8 +1,11 @@
+import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:drift/drift.dart' show OrderingTerm, Value;
-import 'package:flutter/foundation.dart' show compute;
+import 'package:flutter/foundation.dart' show ValueNotifier, compute;
+import 'package:path_provider/path_provider.dart';
 
 import '../../core/content_block.dart';
 import '../../data/chapter_codec.dart';
@@ -29,9 +32,15 @@ Future<Uint8List> decodeComicBase64(String text) async {
 }
 
 class ExtensionStore {
-  ExtensionStore(this.repository);
+  ExtensionStore(this.repository, {this.comicCacheDirProvider});
 
   final LibraryRepository repository;
+
+  /// 漫画图片落盘缓存目录（测试注入临时目录；缺省应用支持目录）。
+  final Future<Directory> Function()? comicCacheDirProvider;
+
+  /// 落盘缓存总量上限，超出按最久未用淘汰。
+  static const comicCacheCapBytes = 512 * 1024 * 1024;
 
   static const _listKey = 'extensions_v1';
   static String _storageKey(String id) => 'ext_storage:$id';
@@ -78,6 +87,12 @@ class ExtensionStore {
   ExtensionUiHandler? uiHandler;
   void Function(ExtensionLogEntry)? onLog;
 
+  /// 扩展列表变更广播：导入/覆盖/启停/删除/排序/改脚本落库后
+  /// 立即 +1。扩展页常驻底栏不重建，靠它在导入成功当刻刷新
+  /// 列表（不等从导入页返回、不用重启），从「我的」页 + 或
+  /// 第三方打开导入也一样。
+  final ValueNotifier<int> listRevision = ValueNotifier<int>(0);
+
   Future<List<InstalledExtension>> list() async {
     final raw = await repository.getSetting(_listKey);
     if (raw == null || raw.isEmpty) return const [];
@@ -97,6 +112,7 @@ class ExtensionStore {
       _listKey,
       jsonEncode([for (final e in items) e.toJson()]),
     );
+    listRevision.value++;
   }
 
   /// 导入脚本：沙盒校验 config 与函数表，同 id 视为覆盖更新，
@@ -730,6 +746,58 @@ class ExtensionStore {
       for (final raw in value)
         if (ExtensionChapter.tryFromJson(raw) case final chapter?) chapter,
     ];
+  }
+
+  /// 目录懒加载：扩展可分批返回
+  /// `{chapters:[...], complete:false, cursor:<任意 JSON>}`，
+  /// 软件以 `{partial:true, cursor}` 续拉并逐批回调
+  /// [onPartial]，首批到手即可开始阅读/打开目录，不等全部
+  /// 章节拉完。旧扩展直接返回数组即全量，行为不变。
+  Future<List<ExtensionChapter>> getChaptersLazy(
+    InstalledExtension ext,
+    ExtensionItem item, {
+    void Function(List<ExtensionChapter> partial)? onPartial,
+  }) async {
+    final runtime = runtimeFor(ext);
+    final all = <ExtensionChapter>[];
+    final seen = <String>{};
+    Object? cursor;
+    for (var page = 0; page < 200; page++) {
+      final value = await runtime.call('getChapters', [
+        item.toJson(),
+        {'partial': true, 'cursor': cursor},
+      ]);
+      final List<dynamic> rawList;
+      var complete = true;
+      Object? nextCursor;
+      if (value is List) {
+        rawList = value;
+      } else if (value is Map && value['chapters'] is List) {
+        rawList = value['chapters'] as List;
+        complete = value['complete'] != false;
+        nextCursor = value['cursor'];
+      } else {
+        throw ExtensionException(
+          'getChapters 应返回数组或 {chapters, complete, cursor}，'
+          '实际返回 ${value.runtimeType}',
+          extensionId: ext.config.id,
+          functionName: 'getChapters',
+        );
+      }
+      var added = 0;
+      for (final raw in rawList) {
+        final chapter = ExtensionChapter.tryFromJson(raw);
+        if (chapter == null) continue;
+        if (chapter.id.isNotEmpty && !seen.add(chapter.id)) continue;
+        all.add(chapter);
+        added++;
+      }
+      if (complete || nextCursor == null) return all;
+      if (added == 0 && nextCursor == cursor) return all;
+      cursor = nextCursor;
+      onPartial?.call(List.unmodifiable(all));
+    }
+    return all;
   }
 
   Future<String> getContent(
@@ -1399,6 +1467,7 @@ class ExtensionStore {
       )..where((t) => t.key.isIn(originalKeys))).go();
     }
     _metaCache.remove(bookId);
+    unawaited(clearComicImageCache(bookId));
     await repository.deleteSetting(bookMetaKey(bookId));
     await repository.deleteSetting(shelfMarkerKey(bookId));
     await repository.deleteSetting(itemKey(bookId));
@@ -1494,18 +1563,131 @@ class ExtensionStore {
     return images;
   }
 
-  /// 按 bookId 拉一页漫画图（定位扩展后走 fetchComicImageBytes）。
+  static String _cacheHash(String text) {
+    var hash = 0x811c9dc5;
+    for (final unit in text.codeUnits) {
+      hash ^= unit;
+      hash = (hash * 0x01000193) & 0xffffffff;
+    }
+    return hash.toRadixString(16).padLeft(8, '0');
+  }
+
+  Future<Directory> _comicCacheRoot() async {
+    final base = comicCacheDirProvider != null
+        ? await comicCacheDirProvider!()
+        : await getApplicationSupportDirectory();
+    return Directory('${base.path}/comic_image_cache');
+  }
+
+  /// 按扩展（bookId 含扩展 id）+章+页定位落盘文件；URL/headers
+  /// 入哈希，源站换图地址自动失效旧文件。
+  Future<File> _comicCacheFile(
+    String bookId,
+    ComicImage image, {
+    required int chapter,
+    required int page,
+  }) async {
+    final root = await _comicCacheRoot();
+    final bookDir = Directory('${root.path}/${_cacheHash(bookId)}');
+    final key = _cacheHash('${image.url}|${jsonEncode(image.headers)}');
+    return File('${bookDir.path}/${chapter}_${page}_$key.bin');
+  }
+
+  Future<void> _trimComicCache() async {
+    try {
+      final root = await _comicCacheRoot();
+      if (!await root.exists()) return;
+      final files = <File>[];
+      var total = 0;
+      await for (final entity in root.list(recursive: true)) {
+        if (entity is File) {
+          files.add(entity);
+          total += await entity.length();
+        }
+      }
+      if (total <= comicCacheCapBytes) return;
+      final stats = <(File, DateTime, int)>[];
+      for (final f in files) {
+        final stat = await f.stat();
+        stats.add((f, stat.modified, stat.size));
+      }
+      stats.sort((a, b) => a.$2.compareTo(b.$2));
+      for (final (file, _, size) in stats) {
+        if (total <= comicCacheCapBytes) break;
+        try {
+          await file.delete();
+          total -= size;
+        } catch (_) {}
+      }
+    } catch (_) {}
+  }
+
+  /// 清漫画图片落盘缓存：[chapter] 给定只清该章，否则整本。
+  /// 清理缓存/移除书架/刷新本章走这里。
+  Future<void> clearComicImageCache(String bookId, {int? chapter}) async {
+    try {
+      final root = await _comicCacheRoot();
+      final bookDir = Directory('${root.path}/${_cacheHash(bookId)}');
+      if (!await bookDir.exists()) return;
+      if (chapter == null) {
+        await bookDir.delete(recursive: true);
+        return;
+      }
+      await for (final entity in bookDir.list()) {
+        if (entity is File &&
+            entity.uri.pathSegments.last.startsWith('${chapter}_')) {
+          try {
+            await entity.delete();
+          } catch (_) {}
+        }
+      }
+    } catch (_) {}
+  }
+
+  /// 按 bookId 拉一页漫画图：落盘缓存命中直接出图（重开
+  /// 不重新拉），未命中经扩展拉取后落盘。
   Future<Uint8List> fetchComicImageByBook(
     String bookId,
-    ComicImage image,
-  ) async {
+    ComicImage image, {
+    int chapter = 0,
+    int page = 0,
+  }) async {
+    File? cacheFile;
+    try {
+      cacheFile = await _comicCacheFile(
+        bookId,
+        image,
+        chapter: chapter,
+        page: page,
+      );
+      if (await cacheFile.exists()) {
+        final bytes = await cacheFile.readAsBytes();
+        if (bytes.isNotEmpty) {
+          // 触碰 mtime 供 LRU 淘汰排序。
+          try {
+            await cacheFile.setLastModified(DateTime.now());
+          } catch (_) {}
+          return bytes;
+        }
+      }
+    } catch (_) {
+      cacheFile = null;
+    }
     final ext = (await list())
         .where((e) => bookId.startsWith('ext:${e.config.id}:'))
         .firstOrNull;
     if (ext == null) {
       throw const ExtensionException('找不到这本漫画的扩展，请确认扩展仍已安装');
     }
-    return fetchComicImageBytes(ext, image);
+    final bytes = await fetchComicImageBytes(ext, image);
+    if (cacheFile != null && bytes.isNotEmpty) {
+      try {
+        await cacheFile.parent.create(recursive: true);
+        await cacheFile.writeAsBytes(bytes, flush: false);
+        await _trimComicCache();
+      } catch (_) {}
+    }
+    return bytes;
   }
 }
 

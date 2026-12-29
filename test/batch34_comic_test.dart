@@ -217,12 +217,9 @@ void main() {
       tester.getCenter(find.byKey(const ValueKey('comic-scroll-view'))),
     );
     await tester.pump(const Duration(milliseconds: 600));
-    await tester.tap(find.byKey(const ValueKey('comic-menu-button')));
-    await tester.pump(const Duration(milliseconds: 500));
-    await tester.pump(const Duration(milliseconds: 500));
-    expect(find.textContaining('翻页左右翻'), findsOneWidget);
+    expect(find.byKey(const ValueKey('comic-bottom-mode')), findsOneWidget);
     await _shoot(tester, 'batch34-comic-menu.png');
-    await tester.tap(find.textContaining('翻页左右翻'));
+    await tester.tap(find.byKey(const ValueKey('comic-bottom-mode')));
     await tester.pump(const Duration(milliseconds: 600));
     expect(find.byKey(const ValueKey('comic-page-view')), findsOneWidget);
     expect(

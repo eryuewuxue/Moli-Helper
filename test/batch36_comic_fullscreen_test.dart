@@ -124,10 +124,7 @@ void main() {
     await _shoot(tester, 'batch36-comic-chrome.png');
 
     // 切翻页后点中间收起，整页全屏。
-    await tester.tap(find.byKey(const ValueKey('comic-menu-button')));
-    await tester.pump(const Duration(milliseconds: 500));
-    await tester.pump(const Duration(milliseconds: 500));
-    await tester.tap(find.textContaining('翻页左右翻'));
+    await tester.tap(find.byKey(const ValueKey('comic-bottom-mode')));
     await tester.pump(const Duration(milliseconds: 600));
     expect(find.byKey(const ValueKey('comic-page-view')), findsOneWidget);
     await tester.tapAt(const Offset(206, 457));

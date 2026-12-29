@@ -403,9 +403,8 @@ void main() {
       find.byKey(const ValueKey('extension-import-paste')),
       _miniScript('com.demo.pasted', '粘贴扩展', '1.0.0'),
     );
-    await tester.ensureVisible(
-      find.byKey(const ValueKey('extension-import-confirm-paste')),
-    );
+    tester.view.physicalSize = const Size(412, 2400);
+    await tester.pump(const Duration(milliseconds: 300));
     await tester.pump(const Duration(milliseconds: 300));
     await tester.tap(
       find.byKey(const ValueKey('extension-import-confirm-paste')),

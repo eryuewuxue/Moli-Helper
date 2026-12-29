@@ -6,6 +6,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:moli_reader/core/app_theme.dart';
+import 'package:moli_reader/widgets/moli_spinner.dart';
 import 'package:moli_reader/core/content_block.dart';
 import 'package:moli_reader/core/reader_settings.dart';
 import 'package:moli_reader/data/database.dart';
@@ -131,7 +132,7 @@ void main() {
         expect(
           find.descendant(
             of: find.byKey(const ValueKey('reader-page-refreshing')),
-            matching: find.byKey(const ValueKey('reader-refresh-icon')),
+            matching: find.byType(MoliPageSpinner),
           ),
           findsOneWidget,
         );

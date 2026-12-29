@@ -241,12 +241,19 @@ class ExtensionCategory {
       );
 
   /// 叶子分类（可直接 explore 的节点），层级路径标题拼好。
+  /// 「发现」只是外层分组名时不拼进路径（只显扩展声明的子分类）；
+  /// 扩展自己把「发现」声明成叶子分类则原样保留。
   List<({ExtensionCategory category, String path})> get leaves {
     if (children.isEmpty) return [(category: this, path: title)];
+    final unwrap =
+        title.trim() == '发现' || id == 'discover' || id == 'explore';
     return [
       for (final c in children)
         for (final leaf in c.leaves)
-          (category: leaf.category, path: '$title · ${leaf.path}'),
+          (
+            category: leaf.category,
+            path: unwrap ? leaf.path : '$title · ${leaf.path}',
+          ),
     ];
   }
 

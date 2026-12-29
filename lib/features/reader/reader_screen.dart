@@ -7866,28 +7866,31 @@ class _ReaderScreenState extends State<ReaderScreen>
         controllers: [controller],
         child: AlertDialog(
           title: const Text('写笔记'),
-          content: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Text(
-                _selectionText.trim(),
-                maxLines: 3,
-                overflow: TextOverflow.ellipsis,
-                style: const TextStyle(fontSize: 13, height: 1.6),
-              ),
-              const SizedBox(height: 12),
-              TextField(
-                controller: controller,
-                autofocus: true,
-                minLines: 2,
-                maxLines: 5,
-                decoration: const InputDecoration(
-                  hintText: '写下你的想法…',
-                  border: OutlineInputBorder(),
+          content: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  _selectionText.trim(),
+                  maxLines: 3,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(fontSize: 13, height: 1.6),
                 ),
-              ),
-            ],
+                const SizedBox(height: 12),
+                TextField(
+                  controller: controller,
+                  autofocus: true,
+                  minLines: 2,
+                  maxLines: null,
+                  scrollPhysics: const NeverScrollableScrollPhysics(),
+                  decoration: const InputDecoration(
+                    hintText: '写下你的想法…',
+                    border: OutlineInputBorder(),
+                  ),
+                ),
+              ],
+            ),
           ),
           actions: [
             TextButton(
@@ -8923,67 +8926,93 @@ class _ReaderScreenState extends State<ReaderScreen>
   /// 控制，即菜单展开才露面。固定 overlay 与 wholePageTurn
   /// 共用同一顶部 Column，两模式都带。
   Widget _buildChapterUrlCapsule(ReadingPalette palette) {
+    final light = !palette.isDark;
+    final border = light
+        ? palette.divider
+        : Colors.white.withValues(alpha: 0.16);
     return FutureBuilder<String?>(
-      future: _chapterUrlFutureFor(_chapterIndex),
+      future: widget.book.format == 'extension'
+          ? _chapterUrlFutureFor(_chapterIndex)
+          : Future<String?>.value(null),
       builder: (context, snapshot) {
         final url = snapshot.data;
-        if (url == null || url.isEmpty) return const SizedBox.shrink();
-        final light = !palette.isDark;
-        final border = light
-            ? palette.divider
-            : Colors.white.withValues(alpha: 0.16);
+        final hasUrl = url != null && url.isNotEmpty;
         return Padding(
           padding: const EdgeInsets.fromLTRB(14, 8, 14, 0),
-          child: Semantics(
-            button: true,
-            label: '复制章节网址',
-            child: Material(
-              key: const ValueKey('reader-chapter-url'),
-              color: palette.surface,
-              shape: StadiumBorder(side: BorderSide(color: border, width: 0.8)),
-              elevation: light ? 2 : 0,
-              shadowColor: Colors.black.withValues(alpha: 0.24),
-              clipBehavior: Clip.antiAlias,
-              child: InkWell(
-                onTap: () => unawaited(_copyChapterUrl(url)),
-                splashColor: palette.text.withValues(alpha: 0.08),
-                highlightColor: palette.text.withValues(alpha: 0.05),
-                child: SizedBox(
-                  height: 38,
-                  child: Padding(
-                    padding: const EdgeInsets.symmetric(horizontal: 14),
-                    child: Row(
-                      children: [
-                        Icon(
-                          Icons.link_rounded,
-                          size: 15,
-                          color: palette.secondary,
-                        ),
-                        const SizedBox(width: 6),
-                        Expanded(
-                          child: Text(
-                            url,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: MoliType.sans(
-                              fontSize: 11.5,
-                              color: palette.secondary,
-                              height: 1.15,
-                            ),
+          child: Row(
+            children: [
+              MoliFloatingButton(
+                key: const ValueKey('reader-copy-url'),
+                icon: Icons.content_copy_rounded,
+                tooltip: '复制原文网址',
+                onPressed: () => unawaited(_copyChapterUrl(url)),
+                background: palette.surface,
+                foreground: palette.text,
+                borderColor: border,
+              ),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Semantics(
+                  button: true,
+                  label: '复制章节网址',
+                  child: Material(
+                    key: const ValueKey('reader-chapter-url'),
+                    color: palette.surface,
+                    shape: StadiumBorder(
+                      side: BorderSide(color: border, width: 0.8),
+                    ),
+                    elevation: light ? 2 : 0,
+                    shadowColor: Colors.black.withValues(alpha: 0.24),
+                    clipBehavior: Clip.antiAlias,
+                    child: InkWell(
+                      onTap: () => unawaited(_copyChapterUrl(url)),
+                      splashColor: palette.text.withValues(alpha: 0.08),
+                      highlightColor: palette.text.withValues(alpha: 0.05),
+                      child: SizedBox(
+                        height: 48,
+                        child: Padding(
+                          padding: const EdgeInsets.symmetric(horizontal: 14),
+                          child: Row(
+                            mainAxisAlignment: MainAxisAlignment.center,
+                            children: [
+                              Icon(
+                                Icons.link_rounded,
+                                size: 15,
+                                color: palette.secondary,
+                              ),
+                              const SizedBox(width: 6),
+                              Flexible(
+                                child: Text(
+                                  hasUrl ? url : '原文网址',
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  textAlign: TextAlign.center,
+                                  style: MoliType.sans(
+                                    fontSize: 11.5,
+                                    color: palette.secondary,
+                                    height: 1.15,
+                                  ),
+                                ),
+                              ),
+                            ],
                           ),
                         ),
-                        const SizedBox(width: 6),
-                        Icon(
-                          Icons.content_copy_rounded,
-                          size: 15,
-                          color: palette.secondary,
-                        ),
-                      ],
+                      ),
                     ),
                   ),
                 ),
               ),
-            ),
+              const SizedBox(width: 8),
+              MoliFloatingButton(
+                key: const ValueKey('reader-refresh'),
+                icon: Icons.refresh_rounded,
+                tooltip: '刷新页面',
+                onPressed: _refreshCurrentPage,
+                background: palette.surface,
+                foreground: palette.text,
+                borderColor: border,
+              ),
+            ],
           ),
         );
       },
@@ -10741,13 +10770,11 @@ class _ReaderScreenState extends State<ReaderScreen>
                                   // layer-closing logic.
                                   onBack: () => Navigator.of(context).pop(),
                                   onMore: _showReaderMoreMenu,
-                                  onRefresh: _refreshCurrentPage,
                                 ),
-                                // 章节原网址胶囊：顶部栏正下方，
+                                // 复制 | 原文网址 | 刷新 一行：顶部栏正下方，
                                 // 仅扩展书且解析到 http 网址时
                                 // 露面（见 _buildChapterUrlCapsule）。
-                                if (widget.book.format == 'extension')
-                                  _buildChapterUrlCapsule(chromePalette),
+                                _buildChapterUrlCapsule(chromePalette),
                               ],
                             ),
                           ),
@@ -10893,16 +10920,7 @@ class _ReaderScreenState extends State<ReaderScreen>
                 Positioned.fill(
                   child: ColoredBox(
                     color: palette.background.withValues(alpha: 0.78),
-                    child: Center(
-                      child: SizedBox(
-                        width: 22,
-                        height: 22,
-                        child: MoliSpinner(
-                          strokeWidth: 1.8,
-                          color: palette.secondary,
-                        ),
-                      ),
-                    ),
+                    child: Center(child: const MoliPageSpinner()),
                   ),
                 ),
               if (_pendingChapterVisible && _pendingChapterIndex != null)
@@ -14974,34 +14992,15 @@ class _SelectionToolbar extends StatelessWidget {
   }
 }
 
-/// Rotating refresh icon shown in the reading page while a refresh or a
-/// slow initial chapter load is in flight.
-class ReaderPageRefreshIndicator extends StatefulWidget {
+/// 正文刷新指示：与页面加载同一套 MoliPageSpinner
+/// （大小/线宽/颜色/动画一致），只多一层悬浮胶囊底。
+class ReaderPageRefreshIndicator extends StatelessWidget {
   const ReaderPageRefreshIndicator({super.key, required this.palette});
 
   final ReadingPalette palette;
 
   @override
-  State<ReaderPageRefreshIndicator> createState() =>
-      ReaderPageRefreshIndicatorState();
-}
-
-class ReaderPageRefreshIndicatorState extends State<ReaderPageRefreshIndicator>
-    with SingleTickerProviderStateMixin {
-  late final AnimationController _controller = AnimationController(
-    vsync: this,
-    duration: moliSpinnerPeriod,
-  )..repeat();
-
-  @override
-  void dispose() {
-    _controller.dispose();
-    super.dispose();
-  }
-
-  @override
   Widget build(BuildContext context) {
-    final palette = widget.palette;
     return Semantics(
       label: '正在刷新正文',
       child: DecoratedBox(
@@ -15016,22 +15015,11 @@ class ReaderPageRefreshIndicatorState extends State<ReaderPageRefreshIndicator>
             side: BorderSide(color: palette.divider, width: 0.8),
           ),
           clipBehavior: Clip.antiAlias,
-          child: SizedBox(
+          child: const SizedBox(
             width: 52,
             height: 52,
             child: Center(
-              child: RepaintBoundary(
-                child: RotationTransition(
-                  key: const ValueKey('reader-refresh-spinner'),
-                  turns: _controller,
-                  child: Icon(
-                    Icons.refresh_rounded,
-                    key: const ValueKey('reader-refresh-icon'),
-                    size: 22,
-                    color: palette.accent,
-                  ),
-                ),
-              ),
+              child: MoliPageSpinner(key: ValueKey('reader-refresh-spinner')),
             ),
           ),
         ),
@@ -15047,7 +15035,6 @@ class _ReaderTopBar extends StatelessWidget {
     required this.chapterTitle,
     required this.onBack,
     required this.onMore,
-    required this.onRefresh,
   });
 
   final ReadingPalette palette;
@@ -15055,7 +15042,6 @@ class _ReaderTopBar extends StatelessWidget {
   final String chapterTitle;
   final VoidCallback onBack;
   final VoidCallback onMore;
-  final VoidCallback onRefresh;
 
   @override
   Widget build(BuildContext context) {
@@ -15084,8 +15070,9 @@ class _ReaderTopBar extends StatelessWidget {
                 child: MoliFloatingCapsule(
                   background: palette.surface,
                   borderColor: border,
+                  alignment: Alignment.center,
                   child: Align(
-                    alignment: Alignment.centerLeft,
+                    alignment: Alignment.center,
                     child: SingleChildScrollView(
                       key: const ValueKey('reader-title-scroll'),
                       scrollDirection: Axis.horizontal,
@@ -15093,12 +15080,13 @@ class _ReaderTopBar extends StatelessWidget {
                       child: Column(
                         mainAxisSize: MainAxisSize.min,
                         mainAxisAlignment: MainAxisAlignment.center,
-                        crossAxisAlignment: CrossAxisAlignment.start,
+                        crossAxisAlignment: CrossAxisAlignment.center,
                         children: [
                           Text(
                             book.title,
                             maxLines: 1,
                             softWrap: false,
+                            textAlign: TextAlign.center,
                             style: MoliType.serif(
                               fontSize: 14.5,
                               fontWeight: FontWeight.w700,
@@ -15112,6 +15100,7 @@ class _ReaderTopBar extends StatelessWidget {
                               chapterTitle,
                               maxLines: 1,
                               softWrap: false,
+                              textAlign: TextAlign.center,
                               style: MoliType.sans(
                                 fontSize: 10,
                                 color: palette.secondary,
@@ -15127,18 +15116,8 @@ class _ReaderTopBar extends StatelessWidget {
               ),
               const SizedBox(width: 8),
               MoliFloatingButton(
-                key: const ValueKey('reader-refresh'),
-                icon: Icons.refresh_rounded,
-                tooltip: '刷新页面',
-                onPressed: onRefresh,
-                background: palette.surface,
-                foreground: palette.text,
-                borderColor: border,
-              ),
-              const SizedBox(width: 8),
-              MoliFloatingButton(
                 key: const ValueKey('reader-more'),
-                icon: Icons.dashboard_customize_outlined,
+                icon: Icons.more_vert_rounded,
                 tooltip: '更多功能',
                 onPressed: onMore,
                 background: palette.surface,
@@ -15892,17 +15871,25 @@ class _ChapterEditDialogState extends State<_ChapterEditDialog> {
   Widget build(BuildContext context) {
     return AlertDialog(
       title: const Text('编辑内容'),
-      content: SizedBox(
-        width: double.maxFinite,
-        child: TextField(
-          key: const ValueKey('reader-edit-field'),
-          controller: _controller,
-          autofocus: false,
-          minLines: 10,
-          maxLines: 16,
-          keyboardType: TextInputType.multiline,
-          textInputAction: TextInputAction.newline,
-          decoration: const InputDecoration(hintText: '章节正文'),
+      content: ConstrainedBox(
+        constraints: BoxConstraints(
+          maxHeight: MediaQuery.sizeOf(context).height * 0.6,
+        ),
+        child: SingleChildScrollView(
+          child: SizedBox(
+            width: double.maxFinite,
+            child: TextField(
+              key: const ValueKey('reader-edit-field'),
+              controller: _controller,
+              autofocus: false,
+              minLines: 10,
+              maxLines: null,
+              scrollPhysics: const NeverScrollableScrollPhysics(),
+              keyboardType: TextInputType.multiline,
+              textInputAction: TextInputAction.newline,
+              decoration: const InputDecoration(hintText: '章节正文'),
+            ),
+          ),
         ),
       ),
       actionsPadding: const EdgeInsets.fromLTRB(16, 0, 16, 16),

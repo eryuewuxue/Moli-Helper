@@ -600,6 +600,11 @@ class _ExtensionPanelGridState extends State<ExtensionPanelGrid> {
         key: ValueKey('${widget.keyPrefix}-field-${f.id}'),
         controller: _controllerFor(f),
         obscureText: f.type == 'password',
+        minLines: f.type == 'textarea' ? 3 : 1,
+        maxLines: f.type == 'textarea' ? null : 1,
+        scrollPhysics: f.type == 'textarea'
+            ? const NeverScrollableScrollPhysics()
+            : null,
         decoration: InputDecoration(
           labelText: f.title,
           hintText: f.placeholder,

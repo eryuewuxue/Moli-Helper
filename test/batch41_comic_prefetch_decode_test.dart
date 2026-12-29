@@ -343,10 +343,10 @@ void main() {
       );
       await tester.pump(const Duration(milliseconds: 200));
     }
-    // 呼出菜单看底栏章号应已是第 2 章。
+    // 呼出菜单看顶栏章节应已是第2话。
     await tester.tapAt(const Offset(206, 457));
     await tester.pump(const Duration(milliseconds: 500));
-    expect(find.textContaining('第 2 章'), findsWidgets);
+    expect(find.textContaining('第2话'), findsWidgets);
     await _shot(tester, 'batch42-comic-seamless-scroll.png');
     await tester.pumpWidget(const SizedBox());
     await tester.runAsync(

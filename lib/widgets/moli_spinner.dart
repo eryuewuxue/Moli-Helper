@@ -106,3 +106,24 @@ class _MoliSpinnerPainter extends CustomPainter {
   bool shouldRepaint(covariant _MoliSpinnerPainter oldDelegate) =>
       oldDelegate.color != color || oldDelegate.strokeWidth != strokeWidth;
 }
+
+/// 页面级加载光圈统一规格：页面加载、刷新、下拉刷新、
+/// 章节/漫画占位全部同一套大小/线宽/颜色/动画。
+/// 按钮内小光圈因尺寸约束可缩小，但同组件同动画。
+const double moliPageSpinnerSize = 30;
+const double moliPageSpinnerStrokeWidth = 2.6;
+
+class MoliPageSpinner extends StatelessWidget {
+  const MoliPageSpinner({super.key, this.color, this.semanticsLabel});
+
+  final Color? color;
+  final String? semanticsLabel;
+
+  @override
+  Widget build(BuildContext context) => MoliSpinner(
+    size: moliPageSpinnerSize,
+    strokeWidth: moliPageSpinnerStrokeWidth,
+    color: color ?? Theme.of(context).colorScheme.primary,
+    semanticsLabel: semanticsLabel,
+  );
+}
