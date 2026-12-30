@@ -1,3 +1,5 @@
+import 'dart:typed_data';
+
 import 'package:flutter_test/flutter_test.dart';
 import 'package:moli_reader/core/content_block.dart';
 import 'package:moli_reader/data/library_repository.dart';
@@ -17,6 +19,7 @@ class _FakeTtsBridge extends SystemTtsBridge {
     required int index,
     required double speed,
     required String voice,
+    Uint8List? coverBytes,
   }) async {
     played.addAll(chunks);
   }
