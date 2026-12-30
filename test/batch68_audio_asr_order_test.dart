@@ -1,4 +1,4 @@
-// Batch68: 目录/倍速换位、字幕解析兼容、离线识别切行。
+// Batch68: 目录/倍速换位、字幕解析兼容、无字幕不显示。
 import 'dart:io';
 import 'dart:ui' as ui;
 
@@ -11,7 +11,6 @@ import 'package:moli_reader/core/app_theme.dart';
 import 'package:moli_reader/data/database.dart';
 import 'package:moli_reader/data/library_repository.dart';
 import 'package:moli_reader/features/extensions/extension_models.dart';
-import 'package:moli_reader/features/reader/audio_asr.dart';
 import 'package:moli_reader/features/reader/audio_player_screen.dart';
 import 'package:moli_reader/widgets/floating_button.dart';
 
@@ -184,16 +183,5 @@ void main() {
       'subtitle': 'https://x.com/a.srt',
     });
     expect(audio?.subtitleUrl, 'https://x.com/a.srt');
-  });
-
-  test('离线识别文本切行排时', () {
-    final lines = AudioAsr.splitAsrText(
-      '张逸风笑了。随后他继续向前走去，根本没有回头。',
-      start: const Duration(seconds: 30),
-      segmentDuration: const Duration(seconds: 30),
-    );
-    expect(lines.length, greaterThanOrEqualTo(2));
-    expect(lines.first.time, const Duration(seconds: 30));
-    expect(lines.last.time, greaterThan(lines.first.time));
   });
 }

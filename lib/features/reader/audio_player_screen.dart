@@ -17,7 +17,6 @@ import '../../widgets/moli_sheet.dart';
 import '../../widgets/moli_snackbar.dart';
 import '../extensions/extension_models.dart';
 import '../extensions/extension_store.dart';
-import 'audio_asr.dart';
 import 'contents_sheet.dart';
 import 'tts_engine.dart';
 
@@ -65,7 +64,6 @@ class AudioPlayerController extends ChangeNotifier {
   /// 自动字幕：默认开启、可关闭，持久化 audio_auto_subtitles。
   bool autoSubtitles = true;
   List<AudioLyricLine> subtitleLines = const [];
-  String? subtitleStatus;
   List<AudioLyricLine> get effectiveSubtitles =>
       content?.lyrics.isNotEmpty == true ? content!.lyrics : subtitleLines;
   int get currentSubtitleIndex {
@@ -104,8 +102,6 @@ class AudioPlayerController extends ChangeNotifier {
   bool sleepAtChapterEnd = false;
 
   Timer? _poller;
-  String? _currentFilePath;
-  int _asrChapter = -1;
   Timer? _sleepTimer;
   int _saveTick = 0;
   int _retryCount = 0;
@@ -267,13 +263,11 @@ class AudioPlayerController extends ChangeNotifier {
       _nextContentChapter = null;
       content = audio;
       subtitleLines = const [];
-      subtitleStatus = null;
       if (audio.duration != null) duration = audio.duration!;
       if (autoSubtitles && audio.lyrics.isEmpty) {
         unawaited(_fetchSubtitles(chapter));
       }
       String? filePath;
-      _currentFilePath = null;
       if (audio.dataBase64 != null) {
         // 自定义解密字节落临时文件播放。
         final dir = await getTemporaryDirectory();
@@ -283,7 +277,6 @@ class AudioPlayerController extends ChangeNotifier {
         );
         await file.writeAsBytes(base64Decode(audio.dataBase64!), flush: true);
         filePath = file.path;
-        _currentFilePath = filePath;
       }
       await _channel.invokeMethod<void>('play', {
         'url': audio.url,
@@ -315,7 +308,6 @@ class AudioPlayerController extends ChangeNotifier {
   }
 
   Future<void> _fetchSubtitles(int forChapter) async {
-    subtitleStatus = '自动字幕识别中…';
     notifyListeners();
     final locator = metas[forChapter].locator;
     if (locator == null || book == null || repository == null) return;
@@ -328,83 +320,12 @@ class AudioPlayerController extends ChangeNotifier {
     if (chapter != forChapter) return;
     if (lines.isNotEmpty) {
       subtitleLines = lines;
-      subtitleStatus = null;
       notifyListeners();
       return;
     }
-    // 扩展没给字幕：离线语音识别生成（默认开、可关）。
-    unawaited(_runAsr(forChapter));
-  }
-
-  /// 离线识别：模型首次下载约 25MB，之后离线；30 秒分段
-  /// 提前识别，生成三行字幕。关字幕/切章即停。
-  Future<void> _runAsr(int forChapter) async {
-    if (_asrChapter == forChapter) return;
-    _asrChapter = forChapter;
-    try {
-      if (!await AudioAsr.modelReady()) {
-        subtitleStatus = '字幕模型下载中…';
-        notifyListeners();
-        await AudioAsr.ensureModel(
-          onProgress: (v) {
-            if (chapter == forChapter && autoSubtitles) {
-              subtitleStatus = '字幕模型下载中 ${(v * 100).round()}%';
-              notifyListeners();
-            }
-          },
-        );
-      }
-      var segmentStart = Duration(
-        seconds: (position.inSeconds - 5).clamp(0, 1 << 30) ~/ 30 * 30,
-      );
-      while (autoSubtitles && chapter == forChapter) {
-        if (duration > Duration.zero && segmentStart >= duration) break;
-        // 提前识别当前位置后约 90 秒，不无限跑全章抢电量。
-        if (segmentStart > position + const Duration(seconds: 90)) {
-          await Future<void>.delayed(const Duration(seconds: 5));
-          continue;
-        }
-        subtitleStatus = subtitleLines.isEmpty ? '离线识别字幕中…' : null;
-        notifyListeners();
-        final pcm = await _channel.invokeMethod<Float32List>('decodeSegment', {
-          'url': content?.url,
-          'file': _currentFilePath,
-          'headers': content?.headers ?? const <String, String>{},
-          'startMs': segmentStart.inMilliseconds,
-          'durationMs': 30000,
-        });
-        if (pcm == null || pcm.isEmpty) break;
-        final lines = await AudioAsr.recognize(
-          pcm,
-          start: segmentStart,
-          segmentDuration: const Duration(seconds: 30),
-        );
-        if (chapter != forChapter || !autoSubtitles) return;
-        if (lines.isNotEmpty) {
-          final merged = [...subtitleLines, ...lines]
-            ..sort((a, b) => a.time.compareTo(b.time));
-          // 同时间去重（重叠段）。
-          subtitleLines = [
-            for (var i = 0; i < merged.length; i++)
-              if (i == 0 || merged[i].time != merged[i - 1].time) merged[i],
-          ];
-          subtitleStatus = null;
-          notifyListeners();
-        }
-        segmentStart += const Duration(seconds: 30);
-      }
-      if (chapter == forChapter && subtitleLines.isEmpty) {
-        subtitleStatus = '暂无自动字幕';
-        notifyListeners();
-      }
-    } catch (e) {
-      if (chapter == forChapter && subtitleLines.isEmpty) {
-        subtitleStatus = '暂无自动字幕';
-        notifyListeners();
-      }
-    } finally {
-      if (_asrChapter == forChapter) _asrChapter = -1;
-    }
+    // 扩展没给字幕：不显示任何字幕文字。
+    subtitleLines = const [];
+    notifyListeners();
   }
 
   Future<void> setAutoSubtitles(bool value) async {
@@ -581,14 +502,6 @@ class AudioPlayerController extends ChangeNotifier {
       });
     } on MissingPluginException {}
     notifyListeners();
-    // 跳到未识别区域：离线识别跟上。
-    if (autoSubtitles &&
-        (content?.lyrics.isEmpty ?? true) &&
-        !subtitleLines.any(
-          (l) => (l.time - position).abs() < const Duration(seconds: 35),
-        )) {
-      unawaited(_runAsr(chapter));
-    }
   }
 
   Future<void> setSpeed(double value) async {
@@ -1266,9 +1179,7 @@ class _AudioPlayerScreenState extends State<AudioPlayerScreen> {
                           ],
                         ),
                       ),
-                    if (_c.autoSubtitles &&
-                        (_c.currentSubtitle != null ||
-                            _c.subtitleStatus != null))
+                    if (_c.autoSubtitles && _c.currentSubtitle != null)
                       Padding(
                         padding: const EdgeInsets.symmetric(horizontal: 24),
                         child: Column(
@@ -1279,7 +1190,7 @@ class _AudioPlayerScreenState extends State<AudioPlayerScreen> {
                               blurred: true,
                             ),
                             _subtitleLine(
-                              _c.currentSubtitle ?? _c.subtitleStatus,
+                              _c.currentSubtitle,
                               const ValueKey('audio-current-subtitle'),
                               blurred: false,
                             ),
@@ -1434,12 +1345,7 @@ class _AudioPlayerScreenState extends State<AudioPlayerScreen> {
 
   Widget _lyricsView(ColorScheme scheme) {
     final lyrics = _c.effectiveSubtitles;
-    if (lyrics.isEmpty) {
-      return Text(
-        _c.autoSubtitles ? (_c.subtitleStatus ?? '暂无字幕') : '字幕已关闭',
-        style: TextStyle(color: scheme.onSurfaceVariant),
-      );
-    }
+    if (lyrics.isEmpty) return const SizedBox.shrink();
     var current = 0;
     for (var i = 0; i < lyrics.length; i++) {
       if (lyrics[i].time <= _c.position) current = i;

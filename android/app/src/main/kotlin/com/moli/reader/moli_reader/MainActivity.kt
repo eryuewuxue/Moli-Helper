@@ -432,26 +432,6 @@ class MainActivity : FlutterActivity() {
                             SpeechRecognizer.isOnDeviceRecognitionAvailable(this)),
                         "fileInput" to false
                     ))
-                    // 离线字幕：分段解码 16k 单声道 PCM 给 sherpa 识别。
-                    "decodeSegment" -> {
-                        val url = call.argument<String>("url")
-                        val file = call.argument<String>("file")
-                        val headers = call.argument<Map<String, String>>("headers")
-                            ?: emptyMap()
-                        val startMs = (call.argument<Number>("startMs") ?: 0).toLong()
-                        val durMs = (call.argument<Number>("durationMs") ?: 30000).toLong()
-                        Thread {
-                            try {
-                                val pcm = AudioSegmentDecoder.decode(
-                                    url, file, headers, startMs, durMs)
-                                runOnUiThread { result.success(pcm) }
-                            } catch (e: Exception) {
-                                runOnUiThread {
-                                    result.error("decodeSegment", e.message, null)
-                                }
-                            }
-                        }.start()
-                    }
                     "snapshot" -> result.success(AudioPlaybackService.snapshot())
                     "consumeChapterDelta" ->
                         result.success(AudioPlaybackService.consumeChapterDelta())
