@@ -7,6 +7,7 @@ import 'package:webview_flutter/webview_flutter.dart';
 import '../../core/app_theme.dart';
 import '../../widgets/edge_blur_band.dart';
 import '../../widgets/floating_button.dart';
+import '../../widgets/moli_page_route.dart';
 import '../../widgets/moli_snackbar.dart';
 import 'browser_url.dart';
 
@@ -40,7 +41,13 @@ class _BrowserScreenState extends State<BrowserScreen> {
   final _addressController = TextEditingController();
   final _addressFocus = FocusNode();
 
-  int _progress = 0;
+  /// 加载进度走 notifier 只刷新进度细线：onProgress 在加载期
+  /// 高频回调，旧逻辑每回调 setState 整页重建（平台视图+
+  /// 模糊带+顶栏），是浏览器加载掉帧主因之一。
+  final _progress = ValueNotifier<int>(0);
+  bool _navRefreshing = false;
+  bool _navRefreshPending = false;
+  bool _backgroundSet = false;
   bool _canGoBack = false;
   bool _canGoForward = false;
   String _currentUrl = MoliBrowserUrl.home;
@@ -66,7 +73,7 @@ class _BrowserScreenState extends State<BrowserScreen> {
       ..setNavigationDelegate(
         NavigationDelegate(
           onProgress: (progress) {
-            if (mounted) setState(() => _progress = progress);
+            if (_progress.value != progress) _progress.value = progress;
           },
           onPageStarted: (url) {
             if (!mounted) return;
@@ -78,26 +85,23 @@ class _BrowserScreenState extends State<BrowserScreen> {
           },
           onPageFinished: (url) {
             if (!mounted) return;
-            setState(() {
-              _progress = 100;
-              _currentUrl = url;
-            });
+            _progress.value = 100;
+            if (_currentUrl != url) setState(() => _currentUrl = url);
             _syncAddress(url);
             unawaited(_refreshNavState());
           },
           onUrlChange: (change) {
             final url = change.url;
             if (url == null || !mounted) return;
-            setState(() => _currentUrl = url);
+            // SPA 高频 urlChange：同址不重建整页。
+            if (_currentUrl != url) setState(() => _currentUrl = url);
             _syncAddress(url);
             unawaited(_refreshNavState());
           },
           onWebResourceError: (error) {
             if (!mounted || error.isForMainFrame == false) return;
-            setState(() {
-              _progress = 100;
-              _loadError = error.description;
-            });
+            _progress.value = 100;
+            setState(() => _loadError = error.description);
           },
           onNavigationRequest: (request) {
             final uri = Uri.tryParse(request.url);
@@ -118,7 +122,24 @@ class _BrowserScreenState extends State<BrowserScreen> {
           },
         ),
       );
-    unawaited(_loadInitial(initial));
+    // 转场期只建骨架（顶栏+模糊带），Cookie 预置与首个请求
+    // 等入场动画播完再启动：WebView 平台视图创建+页面加载
+    // 压在转场期会冻住动画（同详情/播放器根因）。
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) unawaited(_loadInitial(initial));
+    });
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    if (!_backgroundSet) {
+      _backgroundSet = true;
+      // WebView 底色跟随主题，加载期不闪白块。
+      unawaited(
+        _controller.setBackgroundColor(Theme.of(context).colorScheme.surface),
+      );
+    }
   }
 
   /// 先把预置 Cookie 写进 WebView 的 Cookie 存储再加载，
@@ -146,11 +167,14 @@ class _BrowserScreenState extends State<BrowserScreen> {
         debugPrint('内置浏览器预置 Cookie 失败：$e');
       }
     }
+    if (!mounted) return;
+    await waitForRouteTransition(context);
     if (mounted) await _controller.loadRequest(initial);
   }
 
   @override
   void dispose() {
+    _progress.dispose();
     _addressFocus.removeListener(_onAddressFocusChanged);
     _addressFocus.dispose();
     _addressController.dispose();
@@ -180,16 +204,38 @@ class _BrowserScreenState extends State<BrowserScreen> {
     );
   }
 
+  /// 后退/前进/标题同步：三次平台通道往返，SPA 高频 urlChange
+  /// 时合并并发请求（进行中只记 pending，完成后补跑一次），
+  /// 结果未变不 setState，避免加载期整页反复重建。
   Future<void> _refreshNavState() async {
-    final back = await _controller.canGoBack();
-    final forward = await _controller.canGoForward();
-    final title = await _controller.getTitle();
-    if (!mounted) return;
-    setState(() {
-      _canGoBack = back;
-      _canGoForward = forward;
-      _pageTitle = (title == null || title.trim().isEmpty) ? null : title;
-    });
+    if (_navRefreshing) {
+      _navRefreshPending = true;
+      return;
+    }
+    _navRefreshing = true;
+    try {
+      do {
+        _navRefreshPending = false;
+        final back = await _controller.canGoBack();
+        final forward = await _controller.canGoForward();
+        final title = await _controller.getTitle();
+        if (!mounted) return;
+        final pageTitle = (title == null || title.trim().isEmpty)
+            ? null
+            : title;
+        if (back != _canGoBack ||
+            forward != _canGoForward ||
+            pageTitle != _pageTitle) {
+          setState(() {
+            _canGoBack = back;
+            _canGoForward = forward;
+            _pageTitle = pageTitle;
+          });
+        }
+      } while (_navRefreshPending && mounted);
+    } finally {
+      _navRefreshing = false;
+    }
   }
 
   void _submitAddress(String input) {
@@ -302,6 +348,12 @@ class _BrowserScreenState extends State<BrowserScreen> {
                   fromTop: true,
                   tint: scheme.surface,
                   isDark: isDark,
+                  // 网页是平台视图且自身滚动：backdrop 模糊带
+                  // 会在网页每帧滚动时对平台视图重模糊，是
+                  // 浏览器滑动掉帧主因。停用 backdrop 只留
+                  // 色调渐变（高度不变、边缘融化保留，色调
+                  // 已按停用态补偿，观感基本一致）。
+                  blurEnabled: false,
                 ),
               ),
             ),
@@ -309,24 +361,27 @@ class _BrowserScreenState extends State<BrowserScreen> {
               top: insets.top + 8,
               left: 14,
               right: 14,
-              child: BrowserTopBar(
-                addressController: _addressController,
-                addressFocus: _addressFocus,
-                isSecure: _currentUrl.startsWith('https://'),
-                progress: _progress,
-                canGoBack: _canGoBack,
-                canGoForward: _canGoForward,
-                title: _pageTitle,
-                // 左上返回键始终离开本页（网页后退在块内第二行），
-                // 故绕开 PopScope 的历史拦截直接 pop。
-                onExit: () => Navigator.of(context).pop(),
-                onRefresh: () => unawaited(_controller.reload()),
-                onWebBack: () => unawaited(_controller.goBack()),
-                onWebForward: () => unawaited(_controller.goForward()),
-                onHome: () => _submitAddress(MoliBrowserUrl.home),
-                onCopyLink: () => unawaited(_copyLink()),
-                onSubmitAddress: _submitAddress,
-                onClearAddress: () => setState(_addressController.clear),
+              child: RepaintBoundary(
+                child: BrowserTopBar(
+                  addressController: _addressController,
+                  addressFocus: _addressFocus,
+                  isSecure: _currentUrl.startsWith('https://'),
+                  progress: _progress.value,
+                  progressListenable: _progress,
+                  canGoBack: _canGoBack,
+                  canGoForward: _canGoForward,
+                  title: _pageTitle,
+                  // 左上返回键始终离开本页（网页后退在块内第二行），
+                  // 故绕开 PopScope 的历史拦截直接 pop。
+                  onExit: () => Navigator.of(context).pop(),
+                  onRefresh: () => unawaited(_controller.reload()),
+                  onWebBack: () => unawaited(_controller.goBack()),
+                  onWebForward: () => unawaited(_controller.goForward()),
+                  onHome: () => _submitAddress(MoliBrowserUrl.home),
+                  onCopyLink: () => unawaited(_copyLink()),
+                  onSubmitAddress: _submitAddress,
+                  onClearAddress: () => setState(_addressController.clear),
+                ),
               ),
             ),
           ],
@@ -350,6 +405,7 @@ class BrowserTopBar extends StatelessWidget {
     required this.addressFocus,
     required this.isSecure,
     required this.progress,
+    this.progressListenable,
     required this.canGoBack,
     required this.canGoForward,
     required this.title,
@@ -372,6 +428,9 @@ class BrowserTopBar extends StatelessWidget {
 
   /// 加载进度 0–100；0 与 100 时进度细线隐藏。
   final int progress;
+
+  /// 高频进度走 notifier 只重建进度细线，不重建整个顶栏。
+  final ValueNotifier<int>? progressListenable;
   final bool canGoBack;
   final bool canGoForward;
 
@@ -388,12 +447,25 @@ class BrowserTopBar extends StatelessWidget {
   final ValueChanged<String> onSubmitAddress;
   final VoidCallback onClearAddress;
 
+  Widget _progressLine(int value, MoliSemanticColors semantic) {
+    final loading = value > 0 && value < 100;
+    return AnimatedOpacity(
+      opacity: loading ? 1 : 0,
+      duration: const Duration(milliseconds: 200),
+      child: LinearProgressIndicator(
+        value: loading ? value / 100 : 1,
+        minHeight: 2.5,
+        color: semantic.accent,
+        backgroundColor: semantic.accentSoft,
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
     final semantic = MoliSemanticColors.of(context);
     final editing = addressFocus.hasFocus;
-    final loading = progress > 0 && progress < 100;
 
     Widget button({
       required IconData icon,
@@ -557,16 +629,13 @@ class BrowserTopBar extends StatelessWidget {
                 left: 0,
                 right: 0,
                 bottom: 0,
-                child: AnimatedOpacity(
-                  opacity: loading ? 1 : 0,
-                  duration: const Duration(milliseconds: 200),
-                  child: LinearProgressIndicator(
-                    value: loading ? progress / 100 : 1,
-                    minHeight: 2.5,
-                    color: semantic.accent,
-                    backgroundColor: semantic.accentSoft,
-                  ),
-                ),
+                child: progressListenable == null
+                    ? _progressLine(progress, semantic)
+                    : ValueListenableBuilder<int>(
+                        valueListenable: progressListenable!,
+                        builder: (context, value, _) =>
+                            _progressLine(value, semantic),
+                      ),
               ),
             ],
           ),

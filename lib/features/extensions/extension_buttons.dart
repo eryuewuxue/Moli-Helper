@@ -34,6 +34,8 @@ Future<void> tapExtensionButton(
     });
     if (!context.mounted) return;
     if (result is Map) {
+      final copied = await applyExtensionCopyAction(result);
+      if (!context.mounted) return;
       final openUrl = extensionOpenUrlRequestOf(result);
       if (openUrl != null) {
         await openExtensionUrl(
@@ -48,6 +50,8 @@ Future<void> tapExtensionButton(
         final message = result['toast'] ?? result['message'];
         if (message != null && '$message'.trim().isNotEmpty) {
           showMoliSnackBar(context, '$message');
+        } else if (copied != null) {
+          showMoliSnackBar(context, '已复制');
         }
       }
       if (result['refresh'] == true && onRefresh != null) {

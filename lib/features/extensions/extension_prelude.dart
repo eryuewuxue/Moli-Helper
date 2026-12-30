@@ -879,6 +879,8 @@ var moli = {
         cookies: o.cookies || o.cookie || ''
       });
     },
+    // 点击复制（QQ 群号/口令等）：copyText("1097919737") 写系统剪贴板。
+    copyText: function (text) { return __moliHost('ui.copyText', { text: String(text == null ? '' : text) }); },
     addButton: function (b) { __moliButtons.push(b); return Promise.resolve(true); }
   },
   crypto: {

@@ -2074,7 +2074,11 @@ class ExtensionStore {
       chapters = [
         for (final m in metas)
           if (m.locator != null)
-            ExtensionChapter(id: m.locator!, title: m.title),
+            ExtensionChapter(
+              id: m.locator!,
+              title: m.title,
+              isVolume: m.isVolume,
+            ),
       ];
     }
     final chapter = chapters.where((c) => c.id == chapterId).firstOrNull;
@@ -2087,6 +2091,8 @@ class ExtensionStore {
   /// 阅读器打开扩展书章节时现取正文（repository 回调）。
   Future<String> fetchChapterText(String bookId, String chapterId) async {
     final ctx = await _resolveChapter(bookId, chapterId);
+    // 卷行无正文，不调扩展 getContent（卷 id 不是章节 id）。
+    if (ctx.chapter.isVolume) return '';
     final text = await getContent(ctx.ext, ctx.chapter, ctx.item);
     await runtimeFor(ctx.ext).emit('chapter.open', {
       'item': ctx.item.toJson(),
@@ -2107,6 +2113,7 @@ class ExtensionStore {
     String chapterId,
   ) async {
     final ctx = await _resolveChapter(bookId, chapterId);
+    if (ctx.chapter.isVolume) return const [];
     final data = await getContentData(ctx.ext, ctx.chapter, ctx.item);
     await runtimeFor(ctx.ext).emit('chapter.open', {
       'item': ctx.item.toJson(),

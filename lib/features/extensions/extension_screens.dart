@@ -316,6 +316,11 @@ class _ExtensionDiscoverPageState extends State<ExtensionDiscoverPage> {
             throw ExtensionException('网址无效：${payload['url'] ?? ''}');
           }
           return true;
+        case 'ui.copyText':
+          await Clipboard.setData(
+            ClipboardData(text: '${payload['text'] ?? ''}'),
+          );
+          return true;
         case 'ui.confirm':
           return await showMoliDialog<bool>(
                 context: context,
@@ -2927,6 +2932,8 @@ class _ExtensionLoginSheetState extends State<_ExtensionLoginSheet> {
         // 网页按钮（用户后台/注册/打赏/发布页）：handler 返回
         // {openUrl} 用内置浏览器打开，不把网址当提示文字显示；
         // 带扩展 Cookie jar + 显式 cookies，打开即登录态。
+        final copied = await applyExtensionCopyAction(result);
+        if (!mounted) return;
         final openUrl = extensionOpenUrlRequestOf(result);
         if (openUrl != null) {
           await openExtensionUrl(
@@ -2946,6 +2953,8 @@ class _ExtensionLoginSheetState extends State<_ExtensionLoginSheet> {
         }
         if ('${result['message'] ?? ''}'.trim().isNotEmpty) {
           showMoliSnackBar(context, '${result['message']}');
+        } else if (copied != null) {
+          showMoliSnackBar(context, '已复制');
         }
         if (result['fields'] is List) {
           setState(() {
@@ -4386,6 +4395,8 @@ class _ExtensionDetailPageState extends State<ExtensionDetailPage> {
     });
     if (!mounted) return;
     if (result is Map) {
+      final copied = await applyExtensionCopyAction(result);
+      if (!mounted) return;
       final openUrl = extensionOpenUrlRequestOf(result);
       if (openUrl != null) {
         await openExtensionUrl(
@@ -4398,6 +4409,8 @@ class _ExtensionDetailPageState extends State<ExtensionDetailPage> {
         if (!mounted) return;
       } else if (result['toast'] != null) {
         showMoliSnackBar(context, '${result['toast']}');
+      } else if (copied != null) {
+        showMoliSnackBar(context, '已复制');
       }
       if (result['refresh'] == true) await _loadChapters();
     }

@@ -1,6 +1,7 @@
 import 'dart:async' show unawaited;
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart' show Clipboard, ClipboardData;
 
 import '../../widgets/moli_page_route.dart';
 import '../../widgets/moli_snackbar.dart';
@@ -49,6 +50,31 @@ ExtensionOpenUrlRequest? extensionOpenUrlRequestOf(dynamic result) {
   final url = '$raw'.trim();
   if (url.isEmpty) return null;
   return ExtensionOpenUrlRequest(url: url, cookies: cookiesOf(map));
+}
+
+/// 扩展复制动作契约（QQ 群号/口令/链接等点击复制）：按钮 handler
+/// 返回 `{copyText: "1097919737", message: "群号已复制"}`，
+/// 兼容 `{copy: "..."}` 与 `{action:"copy", text:"..."}`。
+/// 软件写入系统剪贴板；message 缺省时调用方提示「已复制」。
+String? extensionCopyTextOf(dynamic result) {
+  if (result is! Map) return null;
+  final map = result.cast<dynamic, dynamic>();
+  dynamic raw = map['copyText'] ?? map['copy'];
+  if (raw == null && '${map['action'] ?? ''}' == 'copy') {
+    raw = map['text'] ?? map['value'];
+  }
+  if (raw == null) return null;
+  final text = '$raw';
+  return text.isEmpty ? null : text;
+}
+
+/// 执行复制动作：有 copyText 时写剪贴板并返回复制的文本，
+/// 否则返回 null。调用方据此决定提示文案。
+Future<String?> applyExtensionCopyAction(dynamic result) async {
+  final text = extensionCopyTextOf(result);
+  if (text == null) return null;
+  await Clipboard.setData(ClipboardData(text: text));
+  return text;
 }
 
 /// 扩展声明的相对地址基准：homepage 优先，其次 raw baseUrl/url。

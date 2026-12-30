@@ -415,6 +415,9 @@ class LibraryRepository {
     Book book,
     Chapter chapter,
   ) async {
+    if (chapter.kind == 'volume') {
+      throw StateError('卷扉页没有正文，无需刷新');
+    }
     final fetcher = extensionChapterFetcher;
     if (fetcher == null || chapter.locator == null) {
       throw StateError('扩展引擎未就绪，无法刷新正文');
@@ -440,6 +443,19 @@ class LibraryRepository {
     Book book,
     Chapter chapter,
   ) async {
+    // 卷行（kind='volume'）只有卷扉页、没有正文：绝不能拿卷行
+    // locator（如番茄 volume:第一卷…）去扩展现取正文，否则扩展
+    // 按章节 id 拉取失败，整本书打开即报「暂时打不开」。
+    // 有存量正文的旧合并卷章（blocksJson 非空）仍走下方存量路径，
+    // 阅读器分页时拆卷扉页+正文。
+    if (chapter.kind == 'volume' && chapter.blocksJson.isEmpty) {
+      return const LoadedChapterContent(
+        blocks: [],
+        assets: {},
+        fonts: [],
+        fixedLayout: false,
+      );
+    }
     if (book.format == 'extension' && chapter.blocksJson.isEmpty) {
       final fetcher = extensionChapterFetcher;
       if (fetcher == null || chapter.locator == null) {

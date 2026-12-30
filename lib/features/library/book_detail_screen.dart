@@ -454,6 +454,8 @@ class _BookDetailScreenState extends State<BookDetailScreen> {
       });
       if (!mounted) return;
       if (result is Map) {
+        final copied = await applyExtensionCopyAction(result);
+        if (!mounted) return;
         final openUrl = extensionOpenUrlRequestOf(result);
         if (openUrl != null) {
           await openExtensionUrl(
@@ -466,6 +468,8 @@ class _BookDetailScreenState extends State<BookDetailScreen> {
           if (!mounted) return;
         } else if (result['toast'] != null) {
           showMoliSnackBar(context, '${result['toast']}');
+        } else if (copied != null) {
+          showMoliSnackBar(context, '已复制');
         }
         if (result['refresh'] == true) await _refreshExtensionBook(item);
       }
