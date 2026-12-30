@@ -124,11 +124,11 @@ void main() {
     expect(coverRect.width, closeTo(260, 1));
     expect(coverRect.center.dx, closeTo(206, 1));
     expect(functionRect.center.dx, closeTo(206, 1));
-    for (final label in ['字幕开', '1.0x 倍速', '定时', '目录', '书签']) {
+    for (final label in ['字幕开', '1.0×', '定时', '目录', '书签']) {
       expect(find.text(label), findsOneWidget, reason: label);
     }
     final rowY = tester.getRect(find.text('字幕开')).center.dy;
-    for (final label in ['1.0x 倍速', '定时', '目录', '书签']) {
+    for (final label in ['1.0×', '定时', '目录', '书签']) {
       expect(
         tester.getRect(find.text(label)).center.dy,
         closeTo(rowY, 1),

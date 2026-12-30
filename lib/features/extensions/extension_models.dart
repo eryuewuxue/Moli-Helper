@@ -970,8 +970,19 @@ class AudioContent {
     this.cover,
     this.expiresAt,
     this.format,
+    this.webviewUrl,
+    this.subtitleUrl,
   });
   final String? url;
+
+  /// WebView 兜底：扩展只给播放网页时，软件用 WebView 加载
+  /// 该页嗅探真实音频地址，再进原生播放器。
+  final String? webviewUrl;
+  bool get needsWebViewSniff =>
+      (url == null || url!.isEmpty) &&
+      (dataBase64 == null || dataBase64!.isEmpty) &&
+      webviewUrl != null &&
+      webviewUrl!.isNotEmpty;
   final String? dataBase64;
   final Map<String, String> headers;
   final Duration? duration;
@@ -980,6 +991,7 @@ class AudioContent {
   final String? cover;
   final int? expiresAt;
   final String? format;
+  final String? subtitleUrl;
   bool get isHls =>
       format == 'm3u8' || (url?.toLowerCase().contains('.m3u8') ?? false);
 }
@@ -1006,6 +1018,45 @@ String? audioFormatOf(String? url, [String? declared]) {
   return m?.group(1)?.toLowerCase();
 }
 
+/// 是否像网页播放页（非直链音频）：.html/.htm/.php 等页面后缀。
+bool isAudioWebPageUrl(String? url) {
+  if (url == null) return false;
+  return RegExp(
+    r'\.(html?|php|aspx?|jsp)(?:[?#]|$)',
+    caseSensitive: false,
+  ).hasMatch(url.trim());
+}
+
+/// WebView 嗅探候选里挑真实音频地址：优先已知音频格式，
+/// 其次 m3u8，再次带 audio/media 路径段的 http 地址。
+String? pickSniffedAudioUrl(Iterable<String> candidates) {
+  final urls = <String>[];
+  for (final raw in candidates) {
+    final u = raw.trim();
+    if ((u.startsWith('http://') || u.startsWith('https://')) &&
+        !urls.contains(u)) {
+      urls.add(u);
+    }
+  }
+  for (final u in urls) {
+    final f = audioFormatOf(u);
+    if (f != null && f != 'm3u8') return u;
+  }
+  for (final u in urls) {
+    if (audioFormatOf(u) == 'm3u8') return u;
+  }
+  for (final u in urls) {
+    if (RegExp(
+          r'/(audio|media|stream|play)/',
+          caseSensitive: false,
+        ).hasMatch(u) &&
+        !isAudioWebPageUrl(u)) {
+      return u;
+    }
+  }
+  return null;
+}
+
 List<AudioLyricLine> parseLrc(String text) {
   final lines = <AudioLyricLine>[];
   final tag = RegExp(r'\[(\d+):(\d+(?:\.\d+)?)\]');
@@ -1028,31 +1079,95 @@ List<AudioLyricLine> parseLrc(String text) {
   return lines;
 }
 
-/// 字幕/歌词统一解析：LRC / SRT / WebVTT / [{time,text}]。
+/// 字幕/歌词统一解析：LRC / SRT / WebVTT / [{time,text}] /
+/// {subtitles|lyrics|data|url...} 对象 / JSON 字符串。
+/// 纯文本无时间戳时按行顺序每行 4 秒排布，保证能显示。
 List<AudioLyricLine> parseSubtitleLines(Object? value) {
+  if (value is Map) {
+    for (final k in [
+      'subtitles',
+      'subtitle',
+      'lyrics',
+      'lyric',
+      'lrc',
+      'srt',
+      'vtt',
+      'data',
+      'lines',
+      'items',
+      'result',
+      'content',
+      'text',
+    ]) {
+      final inner = value[k];
+      if (inner != null) {
+        final lines = parseSubtitleLines(inner);
+        if (lines.isNotEmpty) return lines;
+      }
+    }
+    return const [];
+  }
   if (value is List) {
-    return [
-      for (final raw in value)
-        if (raw is Map && raw['text'] != null)
+    final out = <AudioLyricLine>[];
+    for (var i = 0; i < value.length; i++) {
+      final raw = value[i];
+      if (raw is String && raw.trim().isNotEmpty) {
+        out.add(
           AudioLyricLine(
-            time: Duration(
-              milliseconds:
-                  (((raw['time'] ?? raw['start']) as num?)?.toDouble() ?? 0) *
-                  1000 ~/
-                  1,
-            ),
-            text: '${raw['text']}',
+            time: Duration(seconds: i * 4),
+            text: raw.trim(),
           ),
-    ]..sort((a, b) => a.time.compareTo(b.time));
+        );
+      } else if (raw is Map) {
+        final text =
+            raw['text'] ??
+            raw['content'] ??
+            raw['line'] ??
+            raw['value'] ??
+            raw['subtitle'];
+        if (text == null || '$text'.trim().isEmpty) continue;
+        var sec =
+            ((raw['time'] ??
+                        raw['start'] ??
+                        raw['startTime'] ??
+                        raw['begin'] ??
+                        raw['from'] ??
+                        raw['timestamp'])
+                    as num?)
+                ?.toDouble();
+        final ms = (raw['timeMs'] ?? raw['startMs'] ?? raw['beginMs']) as num?;
+        if (sec == null && ms != null) sec = ms.toDouble() / 1000;
+        // 毫秒级时间戳误当秒：> 6 小时视为毫秒。
+        if (sec != null && sec > 21600) sec = sec / 1000;
+        out.add(
+          AudioLyricLine(
+            time: Duration(milliseconds: ((sec ?? i * 4) * 1000).round()),
+            text: '$text'.trim(),
+          ),
+        );
+      }
+    }
+    out.sort((a, b) => a.time.compareTo(b.time));
+    return out;
   }
   if (value is! String) return const [];
-  final lrc = parseLrc(value);
+  final text = value.trim();
+  if (text.isEmpty) return const [];
+  if (text.startsWith('{') || text.startsWith('[')) {
+    try {
+      final lines = parseSubtitleLines(jsonDecode(text));
+      if (lines.isNotEmpty) return lines;
+    } catch (_) {}
+  }
+  // 字幕文件地址本身不是字幕文本，交给调用方下载。
+  if (RegExp(r'^https?://\S+$').hasMatch(text)) return const [];
+  final lrc = parseLrc(text);
   if (lrc.isNotEmpty) return lrc;
   final lines = <AudioLyricLine>[];
   final timeRe = RegExp(
     r'(?:(\d+):)?(\d{1,2}):(\d{2})[,.](\d{1,3})\s*-->\s*(?:(\d+):)?(\d{1,2}):(\d{2})[,.](\d{1,3})',
   );
-  final blocks = value.replaceAll('\r\n', '\n').split(RegExp(r'\n\s*\n'));
+  final blocks = text.replaceAll('\r\n', '\n').split(RegExp(r'\n\s*\n'));
   for (final block in blocks) {
     final m = timeRe.firstMatch(block);
     if (m == null) continue;
@@ -1062,28 +1177,72 @@ List<AudioLyricLine> parseSubtitleLines(Object? value) {
                 int.parse(m.group(3)!)) *
             1000) +
         int.parse(m.group(4)!.padRight(3, '0'));
-    final text = block
+    final t = block
         .substring(m.end)
         .split('\n')
         .map((e) => e.replaceAll(RegExp(r'<[^>]+>'), '').trim())
-        .where((e) => e.isNotEmpty)
+        .where((e) => e.isNotEmpty && e != 'WEBVTT')
         .join(' ');
-    if (text.isNotEmpty) {
+    if (t.isNotEmpty)
       lines.add(
         AudioLyricLine(
           time: Duration(milliseconds: ms),
-          text: text,
+          text: t,
         ),
       );
+  }
+  if (lines.isNotEmpty) {
+    lines.sort((a, b) => a.time.compareTo(b.time));
+    return lines;
+  }
+  // 纯文本逐行字幕：按行排布显示，不再报暂无。
+  final plain = text
+      .split('\n')
+      .map((e) => e.trim())
+      .where(
+        (e) => e.isNotEmpty && e != 'WEBVTT' && !RegExp(r'^\d+$').hasMatch(e),
+      )
+      .toList();
+  return [
+    for (var i = 0; i < plain.length; i++)
+      AudioLyricLine(
+        time: Duration(seconds: i * 4),
+        text: plain[i],
+      ),
+  ];
+}
+
+/// 从字幕返回值里提取字幕文件地址（字符串 URL 或对象 url 字段）。
+String? subtitleUrlOf(Object? value) {
+  if (value is String) {
+    final t = value.trim();
+    return RegExp(r'^https?://\S+$').hasMatch(t) ? t : null;
+  }
+  if (value is Map) {
+    for (final k in [
+      'subtitleUrl',
+      'subtitlesUrl',
+      'url',
+      'href',
+      'link',
+      'srt',
+      'vtt',
+      'lrc',
+      'subtitle',
+      'subtitles',
+    ]) {
+      final u = subtitleUrlOf(value[k]);
+      if (u != null) return u;
     }
   }
-  lines.sort((a, b) => a.time.compareTo(b.time));
-  return lines;
+  return null;
 }
 
 /// audio getContent 契约归一化：URL 字符串 / JSON 字符串 /
 /// {url|audio|src|playUrl, headers?, duration?, lyric?/lyrics?,
-/// title?, cover?, expiresAt?, format?, dataBase64?}。
+/// title?, cover?, expiresAt?, format?, dataBase64?}；
+/// 只给播放网页时 {webview: 网页地址}（或 url 为 .html 等
+/// 播放页），软件 WebView 嗅探音频地址后原生播放。
 /// 相对 URL 按 [base] 补全；无法识别返回 null。
 AudioContent? parseAudioContent(Object? value, {Uri? base}) {
   if (value is String) {
@@ -1101,6 +1260,7 @@ AudioContent? parseAudioContent(Object? value, {Uri? base}) {
     if (base != null && !url.contains('://') && !url.startsWith('data:')) {
       url = base.resolve(url).toString();
     }
+    if (isAudioWebPageUrl(url)) return AudioContent(webviewUrl: url);
     return AudioContent(url: url, format: audioFormatOf(url));
   }
   if (value is! Map) return null;
@@ -1118,12 +1278,29 @@ AudioContent? parseAudioContent(Object? value, {Uri? base}) {
               json['play_url'])
           ?.toString()
           .trim();
+  var webviewUrl =
+      (json['webview'] ?? json['webView'] ?? json['pageUrl'] ?? json['page'])
+          ?.toString()
+          .trim();
+  // {url: 网页, webview: true} 或 url 本身是播放页：走嗅探。
+  if ((json['webview'] == true || isAudioWebPageUrl(url)) &&
+      (webviewUrl == null || webviewUrl.isEmpty || webviewUrl == 'true')) {
+    webviewUrl = url;
+    url = null;
+  }
   final dataBase64 = (json['dataBase64'] ?? json['bytesBase64'])
       ?.toString()
       .trim();
   if ((url == null || url.isEmpty) &&
-      (dataBase64 == null || dataBase64.isEmpty)) {
+      (dataBase64 == null || dataBase64.isEmpty) &&
+      (webviewUrl == null || webviewUrl.isEmpty)) {
     return null;
+  }
+  if (webviewUrl != null &&
+      webviewUrl.isNotEmpty &&
+      base != null &&
+      !webviewUrl.contains('://')) {
+    webviewUrl = base.resolve(webviewUrl).toString();
   }
   if (url != null &&
       url.isNotEmpty &&
@@ -1149,7 +1326,6 @@ AudioContent? parseAudioContent(Object? value, {Uri? base}) {
   if (ua != null && !headers.keys.any((k) => k.toLowerCase() == 'user-agent')) {
     headers['User-Agent'] = '$ua';
   }
-  var lyrics = const <AudioLyricLine>[];
   final lyric =
       json['lyric'] ??
       json['lyrics'] ??
@@ -1158,20 +1334,12 @@ AudioContent? parseAudioContent(Object? value, {Uri? base}) {
       json['subtitles'] ??
       json['srt'] ??
       json['vtt'];
-  if (lyric is String) {
-    lyrics = parseSubtitleLines(lyric);
-  } else if (lyric is List) {
-    lyrics = [
-      for (final raw in lyric)
-        if (raw is Map && raw['text'] != null)
-          AudioLyricLine(
-            time: Duration(
-              milliseconds: (((raw['time'] as num?)?.toDouble() ?? 0) * 1000)
-                  .round(),
-            ),
-            text: '${raw['text']}',
-          ),
-    ]..sort((a, b) => a.time.compareTo(b.time));
+  final lyrics = parseSubtitleLines(lyric);
+  var subtitleUrl =
+      subtitleUrlOf(lyric) ??
+      subtitleUrlOf(json['subtitleUrl'] ?? json['subtitlesUrl']);
+  if (subtitleUrl != null && base != null && !subtitleUrl.contains('://')) {
+    subtitleUrl = base.resolve(subtitleUrl).toString();
   }
   final durationSec = (json['duration'] as num?)?.toDouble();
   return AudioContent(
@@ -1186,6 +1354,8 @@ AudioContent? parseAudioContent(Object? value, {Uri? base}) {
     cover: json['cover']?.toString(),
     expiresAt: (json['expiresAt'] as num?)?.toInt(),
     format: audioFormatOf(url, json['format']?.toString()),
+    webviewUrl: (webviewUrl == null || webviewUrl.isEmpty) ? null : webviewUrl,
+    subtitleUrl: subtitleUrl,
   );
 }
 

@@ -7,6 +7,7 @@ import 'dart:ui' as ui;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:path_provider/path_provider.dart';
+import 'package:webview_flutter/webview_flutter.dart';
 
 import '../../data/library_repository.dart';
 import '../../widgets/book_cover.dart';
@@ -14,11 +15,18 @@ import '../../widgets/edge_blur_band.dart';
 import '../../widgets/floating_button.dart';
 import '../../widgets/moli_sheet.dart';
 import '../../widgets/moli_snackbar.dart';
-import '../../widgets/moli_spinner.dart';
 import '../extensions/extension_models.dart';
 import '../extensions/extension_store.dart';
+import 'audio_asr.dart';
 import 'contents_sheet.dart';
 import 'tts_engine.dart';
+
+/// 倍速完整显示：1.0× / 1.25× / 0.5×，不截断不带多余标点。
+String formatAudioSpeed(double v) {
+  var text = v.toStringAsFixed(2);
+  if (text.endsWith('0')) text = text.substring(0, text.length - 1);
+  return '$text×';
+}
 
 String formatAudioTime(Duration d) {
   final s = d.inSeconds.clamp(0, 359999);
@@ -86,11 +94,18 @@ class AudioPlayerController extends ChangeNotifier {
         : null;
   }
 
+  /// 跳过片头/片尾秒数（按书记忆，0=不跳）。
+  int skipIntroSec = 0;
+  int skipOutroSec = 0;
+  int _outroSkippedChapter = -1;
+
   /// 睡眠定时：截止时间 / 本章结束。
   DateTime? sleepDeadline;
   bool sleepAtChapterEnd = false;
 
   Timer? _poller;
+  String? _currentFilePath;
+  int _asrChapter = -1;
   Timer? _sleepTimer;
   int _saveTick = 0;
   int _retryCount = 0;
@@ -99,6 +114,57 @@ class AudioPlayerController extends ChangeNotifier {
   int? _nextContentChapter;
   bool _prefetchingNext = false;
   DateTime? _pausedAt;
+
+  /// WebView 嗅探器注册表：播放页/迷你条的隐藏 WebView 宿主
+  /// 注册，扩展只给播放网页时由此嗅探真实音频地址。
+  final List<Future<String?> Function(String, Map<String, String>)> _sniffers =
+      [];
+
+  @visibleForTesting
+  Future<String?> Function(String, Map<String, String>)? debugSniffer;
+
+  void registerSniffer(
+    Future<String?> Function(String, Map<String, String>) fn,
+  ) {
+    if (!_sniffers.contains(fn)) _sniffers.add(fn);
+  }
+
+  void unregisterSniffer(
+    Future<String?> Function(String, Map<String, String>) fn,
+  ) => _sniffers.remove(fn);
+
+  Future<AudioContent> _resolveWebView(AudioContent audio) async {
+    if (!audio.needsWebViewSniff) return audio;
+    final page = audio.webviewUrl!;
+    final sniffer = debugSniffer ?? (_sniffers.isEmpty ? null : _sniffers.last);
+    if (sniffer == null) {
+      throw const ExtensionException('播放网页嗅探未就绪，请打开播放页重试');
+    }
+    final Future<String?> sniffing = (() async =>
+        sniffer(page, audio.headers))();
+    final found = await sniffing.timeout(
+      const Duration(seconds: 30),
+      onTimeout: () => null,
+    );
+    if (found == null || found.isEmpty) {
+      throw const ExtensionException('播放网页里没嗅探到音频地址');
+    }
+    return AudioContent(
+      url: found,
+      headers: {
+        ...audio.headers,
+        if (!audio.headers.keys.any((k) => k.toLowerCase() == 'referer'))
+          'Referer': page,
+      },
+      duration: audio.duration,
+      lyrics: audio.lyrics,
+      title: audio.title,
+      cover: audio.cover,
+      expiresAt: audio.expiresAt,
+      format: audio.format ?? audioFormatOf(found),
+      webviewUrl: page,
+    );
+  }
 
   bool get isActive => book != null && state != 'idle';
   bool get isPlaying => state == 'playing';
@@ -132,6 +198,16 @@ class AudioPlayerController extends ChangeNotifier {
         initialOffsetMs ??
         (initialChapter == null ? progress?.charOffset ?? 0 : 0);
     autoSubtitles = await repository.getSetting('audio_auto_subtitles') != '0';
+    skipIntroSec =
+        int.tryParse(
+          await repository.getSetting('audio_skip_intro:${book.id}') ?? '',
+        ) ??
+        0;
+    skipOutroSec =
+        int.tryParse(
+          await repository.getSetting('audio_skip_outro:${book.id}') ?? '',
+        ) ??
+        0;
     speed =
         double.tryParse(
           await repository.getSetting('audio_speed:${book.id}') ?? '',
@@ -165,20 +241,28 @@ class AudioPlayerController extends ChangeNotifier {
       return;
     }
     chapter = index.clamp(0, metas.length - 1);
+    _outroSkippedChapter = -1;
+    if (skipIntroSec > 0 && position < Duration(seconds: skipIntroSec)) {
+      position = Duration(seconds: skipIntroSec);
+    }
     loading = true;
     error = null;
     state = 'preparing';
     this.position = position;
     duration = Duration.zero;
     notifyListeners();
+    AudioContent? resolved;
     try {
       // 音频与 TTS 互斥：新播停旧。
       unawaited(TtsReadingController.instance.stop().catchError((_) {}));
-      final audio =
+      final fetched =
           debugContent ??
           (_nextContentChapter == chapter && _nextContent != null
               ? _nextContent!
               : await _fetch(chapter));
+      // 扩展只给播放网页：WebView 嗅探地址后进原生播放器。
+      final audio = await _resolveWebView(fetched);
+      resolved = audio;
       _nextContent = null;
       _nextContentChapter = null;
       content = audio;
@@ -189,6 +273,7 @@ class AudioPlayerController extends ChangeNotifier {
         unawaited(_fetchSubtitles(chapter));
       }
       String? filePath;
+      _currentFilePath = null;
       if (audio.dataBase64 != null) {
         // 自定义解密字节落临时文件播放。
         final dir = await getTemporaryDirectory();
@@ -198,6 +283,7 @@ class AudioPlayerController extends ChangeNotifier {
         );
         await file.writeAsBytes(base64Decode(audio.dataBase64!), flush: true);
         filePath = file.path;
+        _currentFilePath = filePath;
       }
       await _channel.invokeMethod<void>('play', {
         'url': audio.url,
@@ -217,7 +303,7 @@ class AudioPlayerController extends ChangeNotifier {
     } on MissingPluginException {
       // 测试/无原生通道：保留内容供截图与交互验证。
       state = 'paused';
-      content = debugContent ?? content;
+      content = resolved ?? debugContent ?? content;
       if (content?.duration != null) duration = content!.duration!;
     } catch (e) {
       state = 'error';
@@ -233,12 +319,92 @@ class AudioPlayerController extends ChangeNotifier {
     notifyListeners();
     final locator = metas[forChapter].locator;
     if (locator == null || book == null || repository == null) return;
-    final lines = await ExtensionStore(repository!)
-        .fetchChapterSubtitles(book!.id, locator);
+    final lines = await ExtensionStore(repository!).fetchChapterSubtitles(
+      book!.id,
+      locator,
+      subtitleUrl: content?.subtitleUrl,
+      headers: content?.headers ?? const {},
+    );
     if (chapter != forChapter) return;
-    subtitleLines = lines;
-    subtitleStatus = lines.isEmpty ? '暂无自动字幕' : null;
-    notifyListeners();
+    if (lines.isNotEmpty) {
+      subtitleLines = lines;
+      subtitleStatus = null;
+      notifyListeners();
+      return;
+    }
+    // 扩展没给字幕：离线语音识别生成（默认开、可关）。
+    unawaited(_runAsr(forChapter));
+  }
+
+  /// 离线识别：模型首次下载约 25MB，之后离线；30 秒分段
+  /// 提前识别，生成三行字幕。关字幕/切章即停。
+  Future<void> _runAsr(int forChapter) async {
+    if (_asrChapter == forChapter) return;
+    _asrChapter = forChapter;
+    try {
+      if (!await AudioAsr.modelReady()) {
+        subtitleStatus = '字幕模型下载中…';
+        notifyListeners();
+        await AudioAsr.ensureModel(
+          onProgress: (v) {
+            if (chapter == forChapter && autoSubtitles) {
+              subtitleStatus = '字幕模型下载中 ${(v * 100).round()}%';
+              notifyListeners();
+            }
+          },
+        );
+      }
+      var segmentStart = Duration(
+        seconds: (position.inSeconds - 5).clamp(0, 1 << 30) ~/ 30 * 30,
+      );
+      while (autoSubtitles && chapter == forChapter) {
+        if (duration > Duration.zero && segmentStart >= duration) break;
+        // 提前识别当前位置后约 90 秒，不无限跑全章抢电量。
+        if (segmentStart > position + const Duration(seconds: 90)) {
+          await Future<void>.delayed(const Duration(seconds: 5));
+          continue;
+        }
+        subtitleStatus = subtitleLines.isEmpty ? '离线识别字幕中…' : null;
+        notifyListeners();
+        final pcm = await _channel.invokeMethod<Float32List>('decodeSegment', {
+          'url': content?.url,
+          'file': _currentFilePath,
+          'headers': content?.headers ?? const <String, String>{},
+          'startMs': segmentStart.inMilliseconds,
+          'durationMs': 30000,
+        });
+        if (pcm == null || pcm.isEmpty) break;
+        final lines = await AudioAsr.recognize(
+          pcm,
+          start: segmentStart,
+          segmentDuration: const Duration(seconds: 30),
+        );
+        if (chapter != forChapter || !autoSubtitles) return;
+        if (lines.isNotEmpty) {
+          final merged = [...subtitleLines, ...lines]
+            ..sort((a, b) => a.time.compareTo(b.time));
+          // 同时间去重（重叠段）。
+          subtitleLines = [
+            for (var i = 0; i < merged.length; i++)
+              if (i == 0 || merged[i].time != merged[i - 1].time) merged[i],
+          ];
+          subtitleStatus = null;
+          notifyListeners();
+        }
+        segmentStart += const Duration(seconds: 30);
+      }
+      if (chapter == forChapter && subtitleLines.isEmpty) {
+        subtitleStatus = '暂无自动字幕';
+        notifyListeners();
+      }
+    } catch (e) {
+      if (chapter == forChapter && subtitleLines.isEmpty) {
+        subtitleStatus = '暂无自动字幕';
+        notifyListeners();
+      }
+    } finally {
+      if (_asrChapter == forChapter) _asrChapter = -1;
+    }
   }
 
   Future<void> setAutoSubtitles(bool value) async {
@@ -288,6 +454,16 @@ class AudioPlayerController extends ChangeNotifier {
       }
       state = newState;
       if (state == 'completed') {
+        await _onChapterCompleted();
+        return;
+      }
+      // 跳过片尾：剩余 <= 片尾秒数直接接下一章。
+      if (state == 'playing' &&
+          skipOutroSec > 0 &&
+          duration > Duration(seconds: skipOutroSec) &&
+          duration - position <= Duration(seconds: skipOutroSec) &&
+          _outroSkippedChapter != chapter) {
+        _outroSkippedChapter = chapter;
         await _onChapterCompleted();
         return;
       }
@@ -405,6 +581,14 @@ class AudioPlayerController extends ChangeNotifier {
       });
     } on MissingPluginException {}
     notifyListeners();
+    // 跳到未识别区域：离线识别跟上。
+    if (autoSubtitles &&
+        (content?.lyrics.isEmpty ?? true) &&
+        !subtitleLines.any(
+          (l) => (l.time - position).abs() < const Duration(seconds: 35),
+        )) {
+      unawaited(_runAsr(chapter));
+    }
   }
 
   Future<void> setSpeed(double value) async {
@@ -414,6 +598,28 @@ class AudioPlayerController extends ChangeNotifier {
     } on MissingPluginException {}
     if (book != null) {
       await repository?.setSetting('audio_speed:${book!.id}', '$speed');
+    }
+    notifyListeners();
+  }
+
+  Future<void> setSkipIntro(int seconds) async {
+    skipIntroSec = seconds.clamp(0, 3600);
+    if (book != null) {
+      await repository?.setSetting(
+        'audio_skip_intro:${book!.id}',
+        '$skipIntroSec',
+      );
+    }
+    notifyListeners();
+  }
+
+  Future<void> setSkipOutro(int seconds) async {
+    skipOutroSec = seconds.clamp(0, 3600);
+    if (book != null) {
+      await repository?.setSetting(
+        'audio_skip_outro:${book!.id}',
+        '$skipOutroSec',
+      );
     }
     notifyListeners();
   }
@@ -641,6 +847,121 @@ class _AudioPlayerScreenState extends State<AudioPlayerScreen> {
     if (mounted) showMoliSnackBar(context, '已加入书签');
   }
 
+  Future<int?> _inputNumber({
+    required String title,
+    required String hint,
+    required int initial,
+  }) async {
+    final controller = TextEditingController(
+      text: initial > 0 ? '$initial' : '',
+    );
+    final value = await showMoliSheet<int>(
+      context: context,
+      builder: (sheetContext) => Padding(
+        padding: const EdgeInsets.fromLTRB(16, 14, 16, 24),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(
+              title,
+              style: const TextStyle(fontSize: 20, fontWeight: FontWeight.w700),
+            ),
+            const SizedBox(height: 14),
+            TextField(
+              controller: controller,
+              keyboardType: TextInputType.number,
+              autofocus: true,
+              decoration: InputDecoration(hintText: hint),
+            ),
+            const SizedBox(height: 14),
+            Row(
+              mainAxisAlignment: MainAxisAlignment.end,
+              children: [
+                TextButton(
+                  onPressed: () => Navigator.pop(sheetContext),
+                  child: const Text('取消'),
+                ),
+                FilledButton(
+                  onPressed: () => Navigator.pop(
+                    sheetContext,
+                    int.tryParse(controller.text.trim()) ?? 0,
+                  ),
+                  child: const Text('确定'),
+                ),
+              ],
+            ),
+          ],
+        ),
+      ),
+    );
+    // 等弹窗退场动画结束再释放，避免退场中 TextField 用已释放控制器。
+    Future<void>.delayed(const Duration(milliseconds: 400), controller.dispose);
+    return value;
+  }
+
+  void _openMore() {
+    showMoliSheet<void>(
+      context: context,
+      builder: (sheetContext) => Padding(
+        padding: const EdgeInsets.fromLTRB(16, 14, 16, 24),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            const Text(
+              '更多功能',
+              style: TextStyle(fontSize: 20, fontWeight: FontWeight.w700),
+            ),
+            const SizedBox(height: 8),
+            ListTile(
+              leading: const Icon(Icons.bookmark_add_outlined),
+              title: const Text('加入书签'),
+              onTap: () {
+                Navigator.pop(sheetContext);
+                _addBookmark();
+              },
+            ),
+            ListTile(
+              leading: const Icon(Icons.skip_next_outlined),
+              title: const Text('跳过片头'),
+              subtitle: Text(
+                _c.skipIntroSec > 0 ? '每章跳过 ${_c.skipIntroSec} 秒' : '未开启，点按填秒数',
+              ),
+              onTap: () async {
+                Navigator.pop(sheetContext);
+                final v = await _inputNumber(
+                  title: '跳过片头',
+                  hint: '填秒数，0 为不跳',
+                  initial: _c.skipIntroSec,
+                );
+                if (v != null) await _c.setSkipIntro(v);
+              },
+            ),
+            ListTile(
+              leading: const Icon(Icons.skip_previous_outlined),
+              title: const Text('跳过片尾'),
+              subtitle: Text(
+                _c.skipOutroSec > 0
+                    ? '剩 ${_c.skipOutroSec} 秒接下一章'
+                    : '未开启，点按填秒数',
+              ),
+              onTap: () async {
+                Navigator.pop(sheetContext);
+                final v = await _inputNumber(
+                  title: '跳过片尾',
+                  hint: '填秒数，0 为不跳',
+                  initial: _c.skipOutroSec,
+                );
+                if (v != null) await _c.setSkipOutro(v);
+              },
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
   void _pickSpeed() {
     showMoliSheet<void>(
       context: context,
@@ -670,7 +991,7 @@ class _AudioPlayerScreenState extends State<AudioPlayerScreen> {
                   3.0,
                 ])
                   ChoiceChip(
-                    label: Text('${v}x'),
+                    label: Text(formatAudioSpeed(v)),
                     selected: _c.speed == v,
                     onSelected: (_) {
                       _c.setSpeed(v);
@@ -722,6 +1043,19 @@ class _AudioPlayerScreenState extends State<AudioPlayerScreen> {
                   Navigator.pop(sheetContext);
                 },
               ),
+            ListTile(
+              title: const Text('自定义分钟'),
+              subtitle: const Text('自己填分钟数'),
+              onTap: () async {
+                Navigator.pop(sheetContext);
+                final v = await _inputNumber(
+                  title: '睡眠定时',
+                  hint: '填分钟数',
+                  initial: 0,
+                );
+                if (v != null && v > 0) _c.setSleep(minutes: v);
+              },
+            ),
           ],
         ),
       ),
@@ -766,7 +1100,7 @@ class _AudioPlayerScreenState extends State<AudioPlayerScreen> {
         listenable: _c,
         builder: (context, _) {
           final chapterTitle = _c.meta?.title ?? '';
-          final urlText = _c.content?.url ?? '本地书籍';
+          final urlText = _c.content?.url ?? _c.content?.webviewUrl ?? '本地书籍';
           final duration = _c.duration;
           final position = _dragValue != null
               ? Duration(
@@ -775,6 +1109,7 @@ class _AudioPlayerScreenState extends State<AudioPlayerScreen> {
               : _c.position;
           return Stack(
             children: [
+              AudioWebViewSniffHost(controller: _c),
               Positioned(
                 top: 0,
                 left: 0,
@@ -815,25 +1150,19 @@ class _AudioPlayerScreenState extends State<AudioPlayerScreen> {
                               child: Column(
                                 mainAxisAlignment: MainAxisAlignment.center,
                                 children: [
-                                  Text(
-                                    widget.book.title,
-                                    maxLines: 1,
-                                    overflow: TextOverflow.ellipsis,
+                                  // 书名/章节长名可左右滑，短名按胶囊宽居中。
+                                  _CapsuleScrollText(
+                                    text: widget.book.title,
                                     style: const TextStyle(
                                       fontSize: 15,
                                       fontWeight: FontWeight.w700,
                                     ),
                                   ),
-                                  // 章节行在胶囊内按胶囊宽居中，可左右滑。
-                                  SingleChildScrollView(
-                                    scrollDirection: Axis.horizontal,
-                                    child: Text(
-                                      chapterTitle,
-                                      maxLines: 1,
-                                      style: TextStyle(
-                                        fontSize: 11.5,
-                                        color: scheme.onSurfaceVariant,
-                                      ),
+                                  _CapsuleScrollText(
+                                    text: chapterTitle,
+                                    style: TextStyle(
+                                      fontSize: 11.5,
+                                      color: scheme.onSurfaceVariant,
                                     ),
                                   ),
                                 ],
@@ -844,7 +1173,7 @@ class _AudioPlayerScreenState extends State<AudioPlayerScreen> {
                           MoliFloatingButton(
                             icon: Icons.more_vert,
                             tooltip: '更多',
-                            onPressed: _addBookmark,
+                            onPressed: _openMore,
                           ),
                         ],
                       ),
@@ -1019,19 +1348,21 @@ class _AudioPlayerScreenState extends State<AudioPlayerScreen> {
                               shape: const CircleBorder(),
                               padding: const EdgeInsets.all(20),
                             ),
-                            onPressed: _c.loading ? null : _c.toggle,
-                            child: _c.loading || _c.state == 'preparing'
-                                ? const MoliSpinner(size: 30)
-                                : Icon(
-                                    _c.isPlaying
-                                        ? Icons.pause
-                                        : Icons.play_arrow,
-                                    size: 34,
-                                  ),
+                            // 图标常显：加载中也不消失，点击切换播放/暂停。
+                            onPressed: _c.toggle,
+                            child: Icon(
+                              _c.isPlaying ? Icons.pause : Icons.play_arrow,
+                              size: 34,
+                            ),
                           ),
                           const SizedBox(width: 8),
                           IconButton(
-                            icon: const Icon(Icons.forward, size: 32),
+                            // 与快退同一图标镜像反向。
+                            icon: Transform(
+                              alignment: Alignment.center,
+                              transform: Matrix4.diagonal3Values(-1, 1, 1),
+                              child: const Icon(Icons.replay, size: 32),
+                            ),
                             tooltip: '快进15秒',
                             onPressed: () => _c.seek(
                               _c.position + const Duration(seconds: 15),
@@ -1059,8 +1390,8 @@ class _AudioPlayerScreenState extends State<AudioPlayerScreen> {
                         child: Row(
                           children: [
                             _AudioCapsuleButton(
-                              label: '${_c.speed}x 倍速',
-                              onPressed: _pickSpeed,
+                              label: '目录',
+                              onPressed: _openContents,
                             ),
                             _AudioCapsuleButton(
                               label: _c.sleepAtChapterEnd
@@ -1074,12 +1405,12 @@ class _AudioPlayerScreenState extends State<AudioPlayerScreen> {
                               onPressed: _pickSleep,
                             ),
                             _AudioCapsuleButton(
-                              label: '目录',
-                              onPressed: _openContents,
+                              label: formatAudioSpeed(_c.speed),
+                              onPressed: _pickSpeed,
                             ),
                             _AudioCapsuleButton(
                               label: '书签',
-                              onPressed: _addBookmark,
+                              onPressed: _openMore,
                             ),
                             _AudioCapsuleButton(
                               label: _c.autoSubtitles ? '字幕开' : '字幕关',
@@ -1135,7 +1466,32 @@ class _AudioPlayerScreenState extends State<AudioPlayerScreen> {
   }
 }
 
-/// 底部长胶囊内的功能项（倍速/定时/目录/书签/字幕），
+/// 胶囊内单行文字：短名居中，长名左右滑动查看。
+class _CapsuleScrollText extends StatelessWidget {
+  const _CapsuleScrollText({required this.text, required this.style});
+  final String text;
+  final TextStyle style;
+
+  @override
+  Widget build(BuildContext context) {
+    return LayoutBuilder(
+      builder: (context, constraints) => SingleChildScrollView(
+        scrollDirection: Axis.horizontal,
+        child: ConstrainedBox(
+          constraints: BoxConstraints(minWidth: constraints.maxWidth),
+          child: Text(
+            text,
+            maxLines: 1,
+            textAlign: TextAlign.center,
+            style: style,
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// 底部长胶囊内的功能项（目录/定时/倍速/书签/字幕），
 /// 选中项以主色小胶囊高亮。
 class _AudioCapsuleButton extends StatelessWidget {
   const _AudioCapsuleButton({
@@ -1161,16 +1517,19 @@ class _AudioCapsuleButton extends StatelessWidget {
           child: ConstrainedBox(
             constraints: const BoxConstraints(minHeight: 44),
             child: Center(
-              child: Text(
-                label,
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: TextStyle(
-                  fontSize: 13.5,
-                  fontWeight: FontWeight.w600,
-                  color: selected
-                      ? scheme.onPrimaryContainer
-                      : scheme.onSurface,
+              child: FittedBox(
+                fit: BoxFit.scaleDown,
+                child: Text(
+                  label,
+                  maxLines: 1,
+                  softWrap: false,
+                  style: TextStyle(
+                    fontSize: 13.5,
+                    fontWeight: FontWeight.w600,
+                    color: selected
+                        ? scheme.onPrimaryContainer
+                        : scheme.onSurface,
+                  ),
                 ),
               ),
             ),
@@ -1193,82 +1552,233 @@ class AudioMiniPlayer extends StatelessWidget {
     return ListenableBuilder(
       listenable: c,
       builder: (context, _) {
-        if (!c.isActive || c.book == null) return const SizedBox.shrink();
+        if (!c.isActive || c.book == null) {
+          return Stack(children: [AudioWebViewSniffHost(controller: c)]);
+        }
         final scheme = Theme.of(context).colorScheme;
         final insets = MediaQuery.paddingOf(context);
-        return Positioned(
-          left: 16,
-          right: 16,
-          bottom: insets.bottom + 86,
-          child: Material(
-            color: scheme.surfaceContainerLowest,
-            elevation: 6,
-            borderRadius: BorderRadius.circular(28),
-            child: InkWell(
-              borderRadius: BorderRadius.circular(28),
-              onTap: () {
-                final repo = c.repository;
-                final book = c.book;
-                if (repo == null || book == null) return;
-                Navigator.of(context).push(
-                  MaterialPageRoute<void>(
-                    builder: (_) =>
-                        AudioPlayerScreen(book: book, repository: repo),
-                  ),
-                );
-              },
-              child: Padding(
-                padding: const EdgeInsets.symmetric(
-                  horizontal: 10,
-                  vertical: 6,
-                ),
-                child: Row(
-                  children: [
-                    CircleAvatar(
-                      child: Text(c.book!.title.characters.firstOrNull ?? '音'),
-                    ),
-                    const SizedBox(width: 10),
-                    Expanded(
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          Text(
-                            c.book!.title,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                          ),
-                          Text(
-                            c.meta?.title ?? '',
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: TextStyle(
-                              fontSize: 12,
-                              color: scheme.onSurfaceVariant,
-                            ),
-                          ),
-                        ],
+        return Stack(
+          children: [
+            AudioWebViewSniffHost(controller: c),
+            Positioned(
+              left: 16,
+              right: 16,
+              bottom: insets.bottom + 86,
+              child: Material(
+                color: scheme.surfaceContainerLowest,
+                elevation: 6,
+                borderRadius: BorderRadius.circular(28),
+                child: InkWell(
+                  borderRadius: BorderRadius.circular(28),
+                  onTap: () {
+                    final repo = c.repository;
+                    final book = c.book;
+                    if (repo == null || book == null) return;
+                    Navigator.of(context).push(
+                      MaterialPageRoute<void>(
+                        builder: (_) =>
+                            AudioPlayerScreen(book: book, repository: repo),
                       ),
+                    );
+                  },
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 10,
+                      vertical: 6,
                     ),
-                    IconButton(
-                      icon: Icon(c.isPlaying ? Icons.pause : Icons.play_arrow),
-                      onPressed: c.toggle,
+                    child: Row(
+                      children: [
+                        CircleAvatar(
+                          child: Text(
+                            c.book!.title.characters.firstOrNull ?? '音',
+                          ),
+                        ),
+                        const SizedBox(width: 10),
+                        Expanded(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Text(
+                                c.book!.title,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                              ),
+                              Text(
+                                c.meta?.title ?? '',
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: TextStyle(
+                                  fontSize: 12,
+                                  color: scheme.onSurfaceVariant,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                        IconButton(
+                          icon: Icon(
+                            c.isPlaying ? Icons.pause : Icons.play_arrow,
+                          ),
+                          onPressed: c.toggle,
+                        ),
+                        IconButton(
+                          icon: const Icon(Icons.skip_next),
+                          onPressed: () => c.skipChapter(1),
+                        ),
+                        IconButton(
+                          icon: const Icon(Icons.close),
+                          onPressed: c.stop,
+                        ),
+                      ],
                     ),
-                    IconButton(
-                      icon: const Icon(Icons.skip_next),
-                      onPressed: () => c.skipChapter(1),
-                    ),
-                    IconButton(
-                      icon: const Icon(Icons.close),
-                      onPressed: c.stop,
-                    ),
-                  ],
+                  ),
                 ),
               ),
             ),
-          ),
+          ],
         );
       },
+    );
+  }
+}
+
+/// 隐藏 WebView 嗅探宿主：扩展只给播放网页时加载该页，
+/// 注入脚本扫描 audio/video/source、资源请求记录与页面
+/// HTML 里的音频地址，嗅探到后回原生播放器播放。
+/// 1×1 离屏，不拦触摸；无嗅探任务时不建 WebView。
+class AudioWebViewSniffHost extends StatefulWidget {
+  const AudioWebViewSniffHost({super.key, required this.controller});
+  final AudioPlayerController controller;
+
+  @override
+  State<AudioWebViewSniffHost> createState() => _AudioWebViewSniffHostState();
+}
+
+class _AudioWebViewSniffHostState extends State<AudioWebViewSniffHost> {
+  WebViewController? _web;
+  Completer<String?>? _pending;
+  Timer? _timer;
+  late final Future<String?> Function(String, Map<String, String>) _fn = _sniff;
+
+  @override
+  void initState() {
+    super.initState();
+    widget.controller.registerSniffer(_fn);
+  }
+
+  @override
+  void dispose() {
+    widget.controller.unregisterSniffer(_fn);
+    _timer?.cancel();
+    if (_pending != null && !_pending!.isCompleted) _pending!.complete(null);
+    super.dispose();
+  }
+
+  static const _scanScript = r'''
+(function(){
+  if (window.__moliSniff) return; window.__moliSniff = true;
+  function send(list){
+    try { MoliSniff.postMessage(JSON.stringify(list)); } catch(e) {}
+  }
+  function scan(){
+    var out = [];
+    document.querySelectorAll('audio,video,source').forEach(function(el){
+      var u = el.currentSrc || el.src || el.getAttribute('src');
+      if (u) out.push(u);
+      try { el.muted = true; el.pause(); } catch(e) {}
+    });
+    try {
+      performance.getEntriesByType('resource').forEach(function(r){
+        out.push(r.name);
+      });
+    } catch(e) {}
+    var html = document.documentElement ? document.documentElement.innerHTML : '';
+    var re = /https?:[^"'\s<>\\]+\.(?:mp3|m4a|aac|ogg|opus|flac|wav|m3u8)(?:\?[^"'\s<>\\]*)?/gi;
+    var m; while ((m = re.exec(html)) !== null) out.push(m[0]);
+    if (out.length) send(out);
+  }
+  scan();
+  var n = 0;
+  var iv = setInterval(function(){
+    scan();
+    if (++n === 6) {
+      var btn = document.querySelector(
+        '[class*="play" i],[id*="play" i],button');
+      if (btn) { try { btn.click(); } catch(e) {} }
+    }
+    if (n > 40) clearInterval(iv);
+  }, 500);
+})();
+''';
+
+  Future<String?> _sniff(String page, Map<String, String> headers) async {
+    if (_pending != null && !_pending!.isCompleted) _pending!.complete(null);
+    final completer = Completer<String?>();
+    _pending = completer;
+    _timer?.cancel();
+    _timer = Timer(const Duration(seconds: 28), () {
+      if (!completer.isCompleted) completer.complete(null);
+      if (mounted) setState(() => _web = null);
+    });
+    final web = WebViewController()
+      ..setJavaScriptMode(JavaScriptMode.unrestricted)
+      ..setNavigationDelegate(
+        NavigationDelegate(
+          onPageStarted: (_) => _inject(),
+          onPageFinished: (_) => _inject(),
+          onNavigationRequest: (request) {
+            final found = pickSniffedAudioUrl([request.url]);
+            if (found != null) {
+              _finish(found);
+              return NavigationDecision.prevent;
+            }
+            final uri = Uri.tryParse(request.url);
+            return (uri != null &&
+                    (uri.scheme == 'http' || uri.scheme == 'https'))
+                ? NavigationDecision.navigate
+                : NavigationDecision.prevent;
+          },
+        ),
+      )
+      ..addJavaScriptChannel(
+        'MoliSniff',
+        onMessageReceived: (message) {
+          try {
+            final list = (jsonDecode(message.message) as List).map((e) => '$e');
+            final found = pickSniffedAudioUrl(list);
+            if (found != null) _finish(found);
+          } catch (_) {}
+        },
+      );
+    if (mounted) setState(() => _web = web);
+    await web.loadRequest(Uri.parse(page), headers: headers);
+    return completer.future;
+  }
+
+  void _inject() {
+    _web?.runJavaScript(_scanScript).catchError((_) {});
+  }
+
+  void _finish(String url) {
+    _timer?.cancel();
+    if (_pending != null && !_pending!.isCompleted) _pending!.complete(url);
+    if (mounted) setState(() => _web = null);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final web = _web;
+    return Positioned(
+      left: 0,
+      top: 0,
+      width: 1,
+      height: 1,
+      child: IgnorePointer(
+        child: web == null
+            ? const SizedBox.shrink()
+            : Opacity(opacity: 0.01, child: WebViewWidget(controller: web)),
+      ),
     );
   }
 }

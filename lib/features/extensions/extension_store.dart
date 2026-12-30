@@ -1648,18 +1648,45 @@ class ExtensionStore {
     return audio;
   }
 
-  /// 自动字幕：扩展可选 getSubtitles(chapter,item) 返回
-  /// LRC/SRT/VTT 字符串或 [{time,text}]（JS 内可调源站字幕/
-  /// 语音识别接口）。未声明返回空，不报错。
+  /// 自动字幕：扩展可选 getSubtitles(chapter,item)（兼容
+  /// getSubtitle/getLyrics）返回 LRC/SRT/VTT 字符串、数组、
+  /// 对象或字幕文件地址；地址经扩展 fetch 带 Cookie 下载解析。
+  /// [subtitleUrl] 为 getContent 直接给的字幕地址，优先下载。
   Future<List<AudioLyricLine>> fetchChapterSubtitles(
     String bookId,
-    String chapterId,
-  ) async {
+    String chapterId, {
+    String? subtitleUrl,
+    Map<String, String> headers = const {},
+  }) async {
     try {
       final ctx = await _resolveChapter(bookId, chapterId);
-      final value = await runtimeFor(ctx.ext)
-          .call('getSubtitles', [ctx.chapter.toJson(), ctx.item.toJson()]);
-      return parseSubtitleLines(value);
+      Future<List<AudioLyricLine>> fromUrl(String url) async {
+        final bytes = await runtimeFor(ctx.ext)
+            .fetchBytes(url, headers: headers);
+        return parseSubtitleLines(utf8.decode(bytes, allowMalformed: true));
+      }
+
+      if (subtitleUrl != null && subtitleUrl.isNotEmpty) {
+        final lines = await fromUrl(subtitleUrl);
+        if (lines.isNotEmpty) return lines;
+      }
+      for (final name in ['getSubtitles', 'getSubtitle', 'getLyrics']) {
+        Object? value;
+        try {
+          value = await runtimeFor(ctx.ext)
+              .call(name, [ctx.chapter.toJson(), ctx.item.toJson()]);
+        } catch (_) {
+          continue;
+        }
+        final lines = parseSubtitleLines(value);
+        if (lines.isNotEmpty) return lines;
+        final url = subtitleUrlOf(value);
+        if (url != null) {
+          final downloaded = await fromUrl(url);
+          if (downloaded.isNotEmpty) return downloaded;
+        }
+      }
+      return const [];
     } catch (_) {
       return const [];
     }
