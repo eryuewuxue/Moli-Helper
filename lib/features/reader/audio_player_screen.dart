@@ -61,8 +61,7 @@ class AudioPlayerController extends ChangeNotifier {
   AudioContent? content;
   bool loading = false;
 
-  /// 自动字幕：默认开启、可关闭，持久化 audio_auto_subtitles。
-  bool autoSubtitles = true;
+  /// 字幕：扩展有就显示，无开关。
   List<AudioLyricLine> subtitleLines = const [];
   List<AudioLyricLine> get effectiveSubtitles =>
       content?.lyrics.isNotEmpty == true ? content!.lyrics : subtitleLines;
@@ -75,7 +74,6 @@ class AudioPlayerController extends ChangeNotifier {
   }
 
   String? get currentSubtitle {
-    if (!autoSubtitles) return null;
     final i = currentSubtitleIndex;
     return i >= 0 ? effectiveSubtitles[i].text : null;
   }
@@ -193,7 +191,6 @@ class AudioPlayerController extends ChangeNotifier {
     final offsetMs =
         initialOffsetMs ??
         (initialChapter == null ? progress?.charOffset ?? 0 : 0);
-    autoSubtitles = await repository.getSetting('audio_auto_subtitles') != '0';
     skipIntroSec =
         int.tryParse(
           await repository.getSetting('audio_skip_intro:${book.id}') ?? '',
@@ -264,7 +261,7 @@ class AudioPlayerController extends ChangeNotifier {
       content = audio;
       subtitleLines = const [];
       if (audio.duration != null) duration = audio.duration!;
-      if (autoSubtitles && audio.lyrics.isEmpty) {
+      if (audio.lyrics.isEmpty) {
         unawaited(_fetchSubtitles(chapter));
       }
       String? filePath;
@@ -325,18 +322,6 @@ class AudioPlayerController extends ChangeNotifier {
     }
     // 扩展没给字幕：不显示任何字幕文字。
     subtitleLines = const [];
-    notifyListeners();
-  }
-
-  Future<void> setAutoSubtitles(bool value) async {
-    autoSubtitles = value;
-    await repository?.setSetting('audio_auto_subtitles', value ? '1' : '0');
-    if (value &&
-        content != null &&
-        content!.lyrics.isEmpty &&
-        subtitleLines.isEmpty) {
-      unawaited(_fetchSubtitles(chapter));
-    }
     notifyListeners();
   }
 
@@ -632,12 +617,12 @@ class AudioPlayerScreen extends StatefulWidget {
 }
 
 class _AudioPlayerScreenState extends State<AudioPlayerScreen> {
-  bool _showLyrics = false;
   double? _dragValue;
 
   /// 书籍封面字节（coverAssetId 落库图）；没有则走章节封面地址，
   /// 再没有用 BookCover 生成式默认图。
   Uint8List? _coverBytes;
+  String? _itemCoverUrl;
 
   AudioPlayerController get _c =>
       widget.controller ?? AudioPlayerController.instance;
@@ -664,26 +649,45 @@ class _AudioPlayerScreenState extends State<AudioPlayerScreen> {
     if (oldWidget.book.id != widget.book.id ||
         oldWidget.book.coverAssetId != widget.book.coverAssetId) {
       _coverBytes = null;
+      _itemCoverUrl = null;
       _loadCover();
     }
   }
 
   void _loadCover() {
-    final assetId = widget.book.coverAssetId;
-    if (assetId == null) return;
     final bookId = widget.book.id;
-    unawaited(
-      widget.repository
-          .getAssetBytesForIds([assetId])
-          .then((map) {
-            if (!mounted || widget.book.id != bookId) return;
-            final bytes = map[assetId];
-            if (bytes != null && bytes.isNotEmpty) {
-              setState(() => _coverBytes = bytes);
-            }
-          })
-          .catchError((_) {}),
-    );
+    unawaited(() async {
+      try {
+        // widget.book 可能为入架前旧快照：重读库取最新 coverAssetId；
+        // 未入架预览不下载封面落库，再从扩展 item 元数据取 cover 地址。
+        final fresh = await widget.repository.getBook(bookId);
+        final assetId = fresh?.coverAssetId ?? widget.book.coverAssetId;
+        if (assetId != null) {
+          final map = await widget.repository.getAssetBytesForIds([assetId]);
+          final bytes = map[assetId];
+          if (mounted &&
+              widget.book.id == bookId &&
+              bytes != null &&
+              bytes.isNotEmpty) {
+            setState(() => _coverBytes = bytes);
+            return;
+          }
+        }
+        final raw = await widget.repository.getSetting(
+          ExtensionStore.itemKey(bookId),
+        );
+        if (raw != null) {
+          final item = (jsonDecode(raw) as Map).cast<String, dynamic>();
+          final cover = (item['cover'] as String?)?.trim();
+          if (mounted &&
+              widget.book.id == bookId &&
+              cover != null &&
+              cover.isNotEmpty) {
+            setState(() => _itemCoverUrl = cover);
+          }
+        }
+      } catch (_) {}
+    }());
   }
 
   /// 封面：书籍封面优先，章节封面地址次之，都没有用默认生成图。
@@ -701,7 +705,7 @@ class _AudioPlayerScreenState extends State<AudioPlayerScreen> {
         imageBytes: _coverBytes,
       );
     }
-    final coverUrl = _c.content?.cover?.trim() ?? '';
+    final coverUrl = (_itemCoverUrl ?? _c.content?.cover)?.trim() ?? '';
     if (coverUrl.startsWith('http://') || coverUrl.startsWith('https://')) {
       return ClipRRect(
         borderRadius: BorderRadius.circular(14),
@@ -1139,21 +1143,14 @@ class _AudioPlayerScreenState extends State<AudioPlayerScreen> {
                       ),
                     ),
                     Expanded(
-                      child: GestureDetector(
-                        onTap: () => setState(() => _showLyrics = !_showLyrics),
-                        child: Center(
-                          child: _showLyrics
-                              ? _lyricsView(scheme)
-                              : Padding(
-                                  padding: const EdgeInsets.symmetric(
-                                    horizontal: 76,
-                                  ),
-                                  child: AspectRatio(
-                                    key: const ValueKey('audio-cover'),
-                                    aspectRatio: 0.78,
-                                    child: _coverView(),
-                                  ),
-                                ),
+                      child: Center(
+                        child: Padding(
+                          padding: const EdgeInsets.symmetric(horizontal: 76),
+                          child: AspectRatio(
+                            key: const ValueKey('audio-cover'),
+                            aspectRatio: 0.78,
+                            child: _coverView(),
+                          ),
                         ),
                       ),
                     ),
@@ -1179,7 +1176,7 @@ class _AudioPlayerScreenState extends State<AudioPlayerScreen> {
                           ],
                         ),
                       ),
-                    if (_c.autoSubtitles && _c.currentSubtitle != null)
+                    if (_c.currentSubtitle != null)
                       Padding(
                         padding: const EdgeInsets.symmetric(horizontal: 24),
                         child: Column(
@@ -1323,12 +1320,6 @@ class _AudioPlayerScreenState extends State<AudioPlayerScreen> {
                               label: '书签',
                               onPressed: _openMore,
                             ),
-                            _AudioCapsuleButton(
-                              label: _c.autoSubtitles ? '字幕开' : '字幕关',
-                              selected: _c.autoSubtitles,
-                              onPressed: () =>
-                                  _c.setAutoSubtitles(!_c.autoSubtitles),
-                            ),
                           ],
                         ),
                       ),
@@ -1339,34 +1330,6 @@ class _AudioPlayerScreenState extends State<AudioPlayerScreen> {
             ],
           );
         },
-      ),
-    );
-  }
-
-  Widget _lyricsView(ColorScheme scheme) {
-    final lyrics = _c.effectiveSubtitles;
-    if (lyrics.isEmpty) return const SizedBox.shrink();
-    var current = 0;
-    for (var i = 0; i < lyrics.length; i++) {
-      if (lyrics[i].time <= _c.position) current = i;
-    }
-    return ListView.builder(
-      padding: const EdgeInsets.symmetric(horizontal: 32, vertical: 24),
-      itemCount: lyrics.length,
-      itemBuilder: (context, i) => InkWell(
-        onTap: () => _c.seek(lyrics[i].time),
-        child: Padding(
-          padding: const EdgeInsets.symmetric(vertical: 8),
-          child: Text(
-            lyrics[i].text,
-            textAlign: TextAlign.center,
-            style: TextStyle(
-              fontSize: i == current ? 19 : 16,
-              fontWeight: i == current ? FontWeight.w700 : FontWeight.w400,
-              color: i == current ? scheme.primary : scheme.onSurfaceVariant,
-            ),
-          ),
-        ),
       ),
     );
   }
@@ -1397,7 +1360,7 @@ class _CapsuleScrollText extends StatelessWidget {
   }
 }
 
-/// 底部长胶囊内的功能项（目录/定时/倍速/书签/字幕），
+/// 底部长胶囊内的功能项（目录/定时/倍速/书签），
 /// 选中项以主色小胶囊高亮。
 class _AudioCapsuleButton extends StatelessWidget {
   const _AudioCapsuleButton({

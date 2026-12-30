@@ -192,8 +192,9 @@ class AudioPlaybackService : Service() {
                     ) pauseInternal()
                 }
                 .build()
-            focusRequest = req
-            am.requestAudioFocus(req) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
+            // 复用同一 request：每次新建会让旧监听收到 LOSS 把刚恢复的播放暂停。
+            val reuse = focusRequest ?: req.also { focusRequest = it }
+            am.requestAudioFocus(reuse) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
         } else {
             @Suppress("DEPRECATION")
             am.requestAudioFocus(

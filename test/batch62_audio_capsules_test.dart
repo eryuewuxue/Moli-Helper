@@ -100,7 +100,10 @@ void main() {
     expect(next, findsOneWidget);
     expect(tester.getRect(previous).center.dx, closeTo(206, 1));
     expect(tester.getRect(next).center.dx, closeTo(206, 1));
-    expect(tester.getRect(previous).center.dy, lessThan(subtitleRect.center.dy));
+    expect(
+      tester.getRect(previous).center.dy,
+      lessThan(subtitleRect.center.dy),
+    );
     expect(tester.getRect(next).center.dy, greaterThan(subtitleRect.center.dy));
     final currentStyle = tester.widget<Text>(subtitle).style!;
     expect(currentStyle.color, Colors.black);
@@ -124,10 +127,10 @@ void main() {
     expect(coverRect.width, closeTo(260, 1));
     expect(coverRect.center.dx, closeTo(206, 1));
     expect(functionRect.center.dx, closeTo(206, 1));
-    for (final label in ['字幕开', '1.0×', '定时', '目录', '书签']) {
+    for (final label in ['1.0×', '定时', '目录', '书签']) {
       expect(find.text(label), findsOneWidget, reason: label);
     }
-    final rowY = tester.getRect(find.text('字幕开')).center.dy;
+    final rowY = tester.getRect(find.text('目录')).center.dy;
     for (final label in ['1.0×', '定时', '目录', '书签']) {
       expect(
         tester.getRect(find.text(label)).center.dy,
@@ -146,9 +149,13 @@ void main() {
       ).writeAsBytes(bytes!.buffer.asUint8List());
     });
     // 胶囊按钮可点：关字幕后字幕文字消失。
-    await tester.tap(find.text('字幕开'));
+    // 点封面不消失、不切歌词。
+    await tester.tap(find.byKey(const ValueKey('audio-cover')));
     await tester.pump();
-    expect(find.byKey(const ValueKey('audio-current-subtitle')), findsNothing);
-    expect(find.text('字幕关'), findsOneWidget);
+    expect(find.byKey(const ValueKey('audio-cover')), findsOneWidget);
+    expect(
+      find.byKey(const ValueKey('audio-current-subtitle')),
+      findsOneWidget,
+    );
   });
 }

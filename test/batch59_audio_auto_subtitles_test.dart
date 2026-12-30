@@ -102,8 +102,8 @@ void main() {
       );
       await tester.pump(const Duration(milliseconds: 60));
     }
-    expect(controller.autoSubtitles, isTrue);
-    expect(find.text('字幕开'), findsOneWidget);
+    expect(find.text('字幕开'), findsNothing);
+    expect(find.text('字幕关'), findsNothing);
     expect(
       find.byKey(const ValueKey('audio-current-subtitle')),
       findsOneWidget,
@@ -119,17 +119,13 @@ void main() {
         '/home/hatch/workspace/your_files/screenshots/batch59-audio-auto-subtitles.png',
       ).writeAsBytes(bytes!.buffer.asUint8List());
     });
-    await tester.tap(find.text('字幕开'));
+    // 点封面不消失、不切歌词。
+    await tester.tap(find.byKey(const ValueKey('audio-cover')));
     await tester.pump();
-    await tester.runAsync(
-      () => Future<void>.delayed(const Duration(milliseconds: 50)),
+    expect(find.byKey(const ValueKey('audio-cover')), findsOneWidget);
+    expect(
+      find.byKey(const ValueKey('audio-current-subtitle')),
+      findsOneWidget,
     );
-    await tester.pump();
-    expect(controller.autoSubtitles, isFalse);
-    expect(find.text('字幕关'), findsOneWidget);
-    expect(find.byKey(const ValueKey('audio-current-subtitle')), findsNothing);
-    await tester.runAsync(() async {
-      expect(await repo.getSetting('audio_auto_subtitles'), '0');
-    });
   });
 }
