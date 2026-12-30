@@ -320,6 +320,10 @@ class MainActivity : FlutterActivity() {
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
+        flutterEngine.platformViewsController.registry.registerViewFactory(
+            "moli/video_view",
+            VideoPlayerViewFactory(flutterEngine.dartExecutor.binaryMessenger)
+        )
         // Default folder for third-party (VIEW / SEND) imports.
         // getImportDir reports the saved tree grant; pickImportDir
         // always opens the folder picker so Settings can change it.

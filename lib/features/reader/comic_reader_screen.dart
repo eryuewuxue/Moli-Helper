@@ -30,6 +30,7 @@ import '../extensions/extension_store.dart';
 import 'audio_player_screen.dart';
 import 'contents_sheet.dart';
 import 'reader_screen.dart';
+import 'video_player_screen.dart';
 
 /// 从图片文件头解析宽高比（只读头、不解码）：占位先按真实
 /// 比例预留高度，解码完成原位替换不跳动；超长条图据此
@@ -127,6 +128,14 @@ Future<Widget> buildReaderForBook({
   final bookType = book.format == 'extension'
       ? await ExtensionStore(repository).bookType(book.id)
       : 'book';
+  if (bookType == 'video') {
+    return VideoPlayerScreen(
+      book: book,
+      repository: repository,
+      initialChapter: initialChapter,
+      initialOffsetMs: initialChapter == null ? null : initialOffset,
+    );
+  }
   if (bookType == 'audio') {
     return AudioPlayerScreen(
       book: book,
@@ -679,16 +688,14 @@ class _ComicReaderScreenState extends State<ComicReaderScreen> {
           images = await store.fetchChapterImages(widget.book.id, locator);
           // 图片列表缓存进章节（清理缓存/移除书架一并清掉）；
           // 写库不阻塞出图。
-          unawaited(
-            widget.repository
-                .storeExtensionChapterCache(
-                  widget.book.id,
-                  chapter,
-                  'comic:${jsonEncode([for (final i in images) i.toJson()])}',
-                  images.length,
-                )
-                .catchError((Object _) {}),
-          );
+          await widget.repository
+              .storeExtensionChapterCache(
+                widget.book.id,
+                chapter,
+                'comic:${jsonEncode([for (final i in images) i.toJson()])}',
+                images.length,
+              )
+              .catchError((Object _) {});
         }
       }
       if (!mounted) return;
@@ -1173,16 +1180,14 @@ class _ComicReaderScreenState extends State<ComicReaderScreen> {
       throw StateError('扩展引擎未就绪，无法打开漫画');
     }
     final images = await store.fetchChapterImages(widget.book.id, locator);
-    unawaited(
-      widget.repository
-          .storeExtensionChapterCache(
-            widget.book.id,
-            chapter,
-            'comic:${jsonEncode([for (final i in images) i.toJson()])}',
-            images.length,
-          )
-          .catchError((Object _) {}),
-    );
+    await widget.repository
+        .storeExtensionChapterCache(
+          widget.book.id,
+          chapter,
+          'comic:${jsonEncode([for (final i in images) i.toJson()])}',
+          images.length,
+        )
+        .catchError((Object _) {});
     return images;
   }
 
@@ -1318,16 +1323,14 @@ class _ComicReaderScreenState extends State<ComicReaderScreen> {
           final locator = _metas[target].locator;
           if (store == null || locator == null) return;
           images = await store.fetchChapterImages(widget.book.id, locator);
-          unawaited(
-            widget.repository
-                .storeExtensionChapterCache(
-                  widget.book.id,
-                  target,
-                  'comic:${jsonEncode([for (final i in images) i.toJson()])}',
-                  images.length,
-                )
-                .catchError((Object _) {}),
-          );
+          await widget.repository
+              .storeExtensionChapterCache(
+                widget.book.id,
+                target,
+                'comic:${jsonEncode([for (final i in images) i.toJson()])}',
+                images.length,
+              )
+              .catchError((Object _) {});
         }
       }
       if (!mounted) return;

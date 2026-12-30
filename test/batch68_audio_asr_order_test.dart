@@ -127,20 +127,20 @@ void main() {
     expect(coverRect.width, closeTo(260, 1));
     expect(coverRect.center.dx, closeTo(206, 1));
     expect(functionRect.center.dx, closeTo(206, 1));
-    for (final label in ['1.0×', '定时', '目录', '书签']) {
+    for (final label in ['1.0×', '定时', '目录']) {
       expect(find.text(label), findsOneWidget, reason: label);
     }
     final rowY = tester.getRect(find.text('目录')).center.dy;
-    for (final label in ['1.0×', '定时', '目录', '书签']) {
+    for (final label in ['1.0×', '定时', '目录']) {
       expect(
         tester.getRect(find.text(label)).center.dy,
         closeTo(rowY, 1),
         reason: label,
       );
     }
-    // 目录与倍速换位：目录 / 定时 / 倍速 / 书签。
+    // 目录与倍速换位：目录 / 定时 / 倍速。
     final xs = [
-      for (final label in ['目录', '定时', '1.0×', '书签'])
+      for (final label in ['目录', '定时', '1.0×'])
         tester.getRect(find.text(label)).center.dx,
     ];
     for (var i = 1; i < xs.length; i++) {

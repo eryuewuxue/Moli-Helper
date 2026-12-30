@@ -214,17 +214,22 @@ class AudioPlayerController extends ChangeNotifier {
     );
   }
 
-  Future<AudioContent> _fetch(int index) async {
+  Future<AudioContent> _fetch(int index, {bool forceRefresh = false}) async {
     final store = ExtensionStore(repository!);
     final locator = metas[index].locator;
     if (locator == null) throw const ExtensionException('章节无标识');
-    return store.fetchChapterAudio(book!.id, locator);
+    return store.fetchChapterAudio(
+      book!.id,
+      locator,
+      forceRefresh: forceRefresh,
+    );
   }
 
   Future<void> loadChapter(
     int index, {
     Duration position = Duration.zero,
     bool autoplay = true,
+    bool forceRefresh = false,
     AudioContent? debugContent,
   }) async {
     if (metas.isEmpty) {
@@ -252,7 +257,7 @@ class AudioPlayerController extends ChangeNotifier {
           debugContent ??
           (_nextContentChapter == chapter && _nextContent != null
               ? _nextContent!
-              : await _fetch(chapter));
+              : await _fetch(chapter, forceRefresh: forceRefresh));
       // 扩展只给播放网页：WebView 嗅探地址后进原生播放器。
       final audio = await _resolveWebView(fetched);
       resolved = audio;
@@ -1136,6 +1141,7 @@ class _AudioPlayerScreenState extends State<AudioPlayerScreen> {
                               onPressed: () => _c.loadChapter(
                                 _c.chapter,
                                 position: _c.position,
+                                forceRefresh: true,
                               ),
                             ),
                           ],
@@ -1170,6 +1176,7 @@ class _AudioPlayerScreenState extends State<AudioPlayerScreen> {
                               onPressed: () => _c.loadChapter(
                                 _c.chapter,
                                 position: _c.position,
+                                forceRefresh: true,
                               ),
                               child: const Text('重试'),
                             ),
@@ -1316,10 +1323,6 @@ class _AudioPlayerScreenState extends State<AudioPlayerScreen> {
                               label: formatAudioSpeed(_c.speed),
                               onPressed: _pickSpeed,
                             ),
-                            _AudioCapsuleButton(
-                              label: '书签',
-                              onPressed: _openMore,
-                            ),
                           ],
                         ),
                       ),
@@ -1360,7 +1363,7 @@ class _CapsuleScrollText extends StatelessWidget {
   }
 }
 
-/// 底部长胶囊内的功能项（目录/定时/倍速/书签），
+/// 底部长胶囊内的功能项（目录/定时/倍速），
 /// 选中项以主色小胶囊高亮。
 class _AudioCapsuleButton extends StatelessWidget {
   const _AudioCapsuleButton({

@@ -35,7 +35,7 @@ class ExtensionConfig {
   final String version;
 
   /// book | comic | audio | video（book/comic 已落地容器，
-  /// video 导入时明确报错）。详情页骨架全类型统一，
+  /// video 已落地容器）。详情页骨架全类型统一，
   /// 只是开始阅读进入的容器不同。
   final String type;
   final String? author;
@@ -994,6 +994,217 @@ class AudioContent {
   final String? subtitleUrl;
   bool get isHls =>
       format == 'm3u8' || (url?.toLowerCase().contains('.m3u8') ?? false);
+
+  Map<String, dynamic> toCacheJson() => {
+    'url': url,
+    'dataBase64': dataBase64,
+    'headers': headers,
+    'durationMs': duration?.inMilliseconds,
+    'lyrics': [
+      for (final l in lyrics) {'timeMs': l.time.inMilliseconds, 'text': l.text},
+    ],
+    'title': title,
+    'cover': cover,
+    'expiresAt': expiresAt,
+    'format': format,
+    'webviewUrl': webviewUrl,
+    'subtitleUrl': subtitleUrl,
+  };
+
+  static AudioContent? fromCacheJson(Object? value) {
+    if (value is! Map) return null;
+    final j = value.cast<String, dynamic>();
+    final h = j['headers'];
+    return AudioContent(
+      url: j['url']?.toString(),
+      dataBase64: j['dataBase64']?.toString(),
+      headers: h is Map
+          ? {for (final e in h.entries) '${e.key}': '${e.value}'}
+          : const {},
+      duration: (j['durationMs'] as num?) == null
+          ? null
+          : Duration(milliseconds: (j['durationMs'] as num).toInt()),
+      lyrics: [
+        for (final l in (j['lyrics'] as List? ?? const []))
+          if (l is Map)
+            AudioLyricLine(
+              time: Duration(
+                milliseconds: ((l['timeMs'] as num?) ?? 0).toInt(),
+              ),
+              text: '${l['text'] ?? ''}',
+            ),
+      ],
+      title: j['title']?.toString(),
+      cover: j['cover']?.toString(),
+      expiresAt: (j['expiresAt'] as num?)?.toInt(),
+      format: j['format']?.toString(),
+      webviewUrl: j['webviewUrl']?.toString(),
+      subtitleUrl: j['subtitleUrl']?.toString(),
+    );
+  }
+
+  bool get cacheExpired =>
+      expiresAt != null && expiresAt! <= DateTime.now().millisecondsSinceEpoch;
+}
+
+/// video getContent 归一化结果，与音频同构多画质档位。
+class VideoContent {
+  const VideoContent({
+    this.url,
+    this.headers = const {},
+    this.duration,
+    this.lyrics = const [],
+    this.title,
+    this.cover,
+    this.expiresAt,
+    this.format,
+    this.webviewUrl,
+    this.subtitleUrl,
+    this.qualities = const [],
+    this.width,
+    this.height,
+    this.dataBase64,
+  });
+  final String? url;
+  final Map<String, String> headers;
+  final Duration? duration;
+  final List<AudioLyricLine> lyrics;
+  final String? title;
+  final String? cover;
+  final int? expiresAt;
+  final String? format;
+  final String? webviewUrl;
+  final String? subtitleUrl;
+  final List<({String label, String url})> qualities;
+
+  /// 扩展可声明的视频宽高（像素），用于自动横竖屏；
+  /// 未声明时以原生播放器实际视频尺寸为准。
+  final int? width;
+  final int? height;
+
+  /// 自定义解密（同音频）：JS 解密/签名后给 url+headers，
+  /// 或把解密字节以 dataBase64 返回，软件落临时文件播放。
+  final String? dataBase64;
+  bool get needsWebViewSniff =>
+      (url == null || url!.isEmpty) &&
+      (dataBase64 == null || dataBase64!.isEmpty) &&
+      webviewUrl != null &&
+      webviewUrl!.isNotEmpty;
+  bool get cacheExpired =>
+      expiresAt != null && expiresAt! <= DateTime.now().millisecondsSinceEpoch;
+  Map<String, dynamic> toCacheJson() => {
+    'url': url,
+    'headers': headers,
+    'durationMs': duration?.inMilliseconds,
+    'lyrics': [
+      for (final l in lyrics) {'timeMs': l.time.inMilliseconds, 'text': l.text},
+    ],
+    'title': title,
+    'cover': cover,
+    'expiresAt': expiresAt,
+    'format': format,
+    'webviewUrl': webviewUrl,
+    'subtitleUrl': subtitleUrl,
+    'qualities': [
+      for (final q in qualities) {'label': q.label, 'url': q.url},
+    ],
+    'width': width,
+    'height': height,
+    'dataBase64': dataBase64,
+  };
+  static VideoContent? fromCacheJson(Object? value) {
+    if (value is! Map) return null;
+    final j = value.cast<String, dynamic>();
+    final h = j['headers'];
+    return VideoContent(
+      url: j['url']?.toString(),
+      headers: h is Map
+          ? {for (final e in h.entries) '${e.key}': '${e.value}'}
+          : const {},
+      duration: (j['durationMs'] as num?) == null
+          ? null
+          : Duration(milliseconds: (j['durationMs'] as num).toInt()),
+      lyrics: [
+        for (final l in (j['lyrics'] as List? ?? const []))
+          if (l is Map)
+            AudioLyricLine(
+              time: Duration(
+                milliseconds: ((l['timeMs'] as num?) ?? 0).toInt(),
+              ),
+              text: '${l['text'] ?? ''}',
+            ),
+      ],
+      title: j['title']?.toString(),
+      cover: j['cover']?.toString(),
+      expiresAt: (j['expiresAt'] as num?)?.toInt(),
+      format: j['format']?.toString(),
+      webviewUrl: j['webviewUrl']?.toString(),
+      subtitleUrl: j['subtitleUrl']?.toString(),
+      qualities: [
+        for (final q in (j['qualities'] as List? ?? const []))
+          if (q is Map)
+            (label: '${q['label'] ?? ''}', url: '${q['url'] ?? ''}'),
+      ],
+      width: (j['width'] as num?)?.toInt(),
+      height: (j['height'] as num?)?.toInt(),
+      dataBase64: j['dataBase64']?.toString(),
+    );
+  }
+}
+
+/// 系统 VideoView/MediaPlayer 可播格式。
+const nativeVideoFormats = {'mp4', 'webm', 'mkv', 'mov', 'm3u8', 'ts', '3gp'};
+
+/// 系统解码不支持的格式：识别后明确报错，不引入大体积解码库。
+const unsupportedVideoFormats = {
+  'avi',
+  'flv',
+  'rmvb',
+  'rm',
+  'wmv',
+  'asf',
+  'mpeg',
+  'mpg',
+  'm4v',
+  'vob',
+  'f4v',
+  'divx',
+  'ogv',
+};
+
+const videoFormats = {...nativeVideoFormats, ...unsupportedVideoFormats};
+
+bool videoIsUnsupported(String? format) =>
+    format != null && unsupportedVideoFormats.contains(format.toLowerCase());
+
+String? videoFormatOf(String? url, [String? declared]) {
+  final d = declared?.toLowerCase().replaceFirst('.', '');
+  if (d != null && videoFormats.contains(d)) return d;
+  if (url == null) return null;
+  final m = RegExp(
+    r'\.(mp4|webm|mkv|mov|m3u8|ts|3gp|avi|flv|rmvb|rm|wmv|asf|mpeg|mpg|m4v|vob|f4v|divx|ogv)(?:[?#]|$)',
+    caseSensitive: false,
+  ).firstMatch(url);
+  return m?.group(1)?.toLowerCase();
+}
+
+String? pickSniffedVideoUrl(Iterable<String> candidates) {
+  final urls = <String>[];
+  for (final raw in candidates) {
+    final u = raw.trim();
+    if ((u.startsWith('http://') || u.startsWith('https://')) &&
+        !urls.contains(u)) {
+      urls.add(u);
+    }
+  }
+  for (final u in urls) {
+    final f = videoFormatOf(u);
+    if (f != null && f != 'm3u8' && !videoIsUnsupported(f)) return u;
+  }
+  for (final u in urls) {
+    if (videoFormatOf(u) == 'm3u8') return u;
+  }
+  return null;
 }
 
 const audioFormats = {
@@ -1273,6 +1484,7 @@ AudioContent? parseAudioContent(Object? value, {Uri? base}) {
   var url =
       (json['url'] ??
               json['audio'] ??
+              json['video'] ??
               json['src'] ??
               json['playUrl'] ??
               json['play_url'])
@@ -1356,6 +1568,55 @@ AudioContent? parseAudioContent(Object? value, {Uri? base}) {
     format: audioFormatOf(url, json['format']?.toString()),
     webviewUrl: (webviewUrl == null || webviewUrl.isEmpty) ? null : webviewUrl,
     subtitleUrl: subtitleUrl,
+  );
+}
+
+/// video getContent 契约：同音频（url 字符串/JSON/{url|video|src|
+/// playUrl,headers?,duration?,subtitle?,qualities?:[{label,url}]}），
+/// 只给播放网页 {webview:地址} 走嗅探后原生播放。
+VideoContent? parseVideoContent(Object? value, {Uri? base}) {
+  final audio = parseAudioContent(value, base: base);
+  if (audio == null) return null;
+  var qualities = <({String label, String url})>[];
+  if (value is Map) {
+    final q = value['qualities'] ?? value['quality'] ?? value['sources'];
+    if (q is List) {
+      qualities = [
+        for (final e in q)
+          if (e is Map && e['url'] != null)
+            (
+              label: '${e['label'] ?? e['name'] ?? e['quality'] ?? '画质'}',
+              url: base != null && !'${e['url']}'.contains('://')
+                  ? base.resolve('${e['url']}').toString()
+                  : '${e['url']}',
+            ),
+      ];
+    }
+  }
+  int? dim(String a, String b) {
+    if (value is! Map) return null;
+    final v = value[a] ?? value[b];
+    return v is num ? v.toInt() : int.tryParse('${v ?? ''}');
+  }
+
+  return VideoContent(
+    url: audio.url,
+    headers: audio.headers,
+    duration: audio.duration,
+    lyrics: audio.lyrics,
+    title: audio.title,
+    cover: audio.cover,
+    expiresAt: audio.expiresAt,
+    format: videoFormatOf(
+      audio.url,
+      audio.format ?? (value is Map ? value['format']?.toString() : null),
+    ),
+    webviewUrl: audio.webviewUrl,
+    subtitleUrl: audio.subtitleUrl,
+    qualities: qualities,
+    width: dim('width', 'videoWidth'),
+    height: dim('height', 'videoHeight'),
+    dataBase64: audio.dataBase64,
   );
 }
 

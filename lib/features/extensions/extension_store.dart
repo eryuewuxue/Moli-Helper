@@ -919,6 +919,41 @@ class ExtensionStore {
     return audio;
   }
 
+  Future<VideoContent> getVideoContent(
+    InstalledExtension ext,
+    ExtensionChapter chapter,
+    ExtensionItem item,
+  ) async {
+    final value = await runtimeFor(ext)
+        .call('getContent', [chapter.toJson(), item.toJson(), null]);
+    final baseText =
+        ext.config.homepage ??
+        (ext.config.raw['baseUrl'] ?? ext.config.raw['url'])?.toString();
+    final video = parseVideoContent(
+      value,
+      base: baseText == null ? null : Uri.tryParse(baseText),
+    );
+    if (video == null) {
+      final rawText = value is String ? value : '$value';
+      final preview = rawText.length > 200
+          ? rawText.substring(0, 200)
+          : rawText;
+      _log(
+        ext.config.id,
+        'video getContent 无法解析为播放地址'
+        '（实际返回 ${value.runtimeType}），返回前200字：$preview',
+      );
+      throw ExtensionException(
+        'video getContent 应返回 {url, headers?, duration?, subtitle?}、'
+        '视频 URL 或 {webview:播放页}，实际返回 ${value.runtimeType}，'
+        '返回前200字：$preview',
+        extensionId: ext.config.id,
+        functionName: 'getContent',
+      );
+    }
+    return video;
+  }
+
   /// 拉一页漫画图字节：经扩展 fetch（原生 OkHttp 优先、系统
   /// 代理、本源 Cookie jar、默认浏览器 UA），图片自带
   /// headers（Referer/UA 等）显式优先。data: URI 直接解码。
@@ -1086,6 +1121,12 @@ class ExtensionStore {
             '正文 getContent(「${firstChapter.title}」)',
             () => getAudioContent(ext, firstChapter, detail ?? item),
             (a) => '音频 ${a.format ?? '未知格式'} ${a.url ?? '解密字节'}',
+          );
+        } else if (ext.config.type == 'video') {
+          await step(
+            '正文 getContent(「${firstChapter.title}」)',
+            () => getVideoContent(ext, firstChapter, detail ?? item),
+            (v) => '视频 ${v.format ?? '未知格式'} ${v.url ?? v.webviewUrl ?? ''}',
           );
         } else if (ext.config.type == 'comic') {
           await step(
@@ -1634,18 +1675,95 @@ class ExtensionStore {
     return images;
   }
 
-  /// 音频容器打开章节时现取播放地址。
-  Future<AudioContent> fetchChapterAudio(
+  /// 章节播放地址缓存（blocksJson 前缀 payload，与漫画图片
+  /// 列表同槽）：重进软件直接命中，不再每章重新向扩展取址；
+  /// expiresAt 过期或 forceRefresh（刷新钮）才重拉。清理缓存/
+  /// 移除书架随章节行一并清掉。
+  Future<int?> _chapterIndexOf(String bookId, String chapterId) async {
+    final metas = await repository.getChapterMetas(bookId);
+    for (final m in metas) {
+      if (m.locator == chapterId) return m.index;
+    }
+    return null;
+  }
+
+  Future<String?> _readChapterPayload(
     String bookId,
     String chapterId,
+    String prefix,
   ) async {
+    final idx = await _chapterIndexOf(bookId, chapterId);
+    if (idx == null) return null;
+    final row = await repository.getChapter(bookId, idx);
+    final payload = row?.blocksJson ?? '';
+    return payload.startsWith(prefix) ? payload.substring(prefix.length) : null;
+  }
+
+  Future<void> _writeChapterPayload(
+    String bookId,
+    String chapterId,
+    String payload,
+  ) async {
+    final idx = await _chapterIndexOf(bookId, chapterId);
+    if (idx == null) return;
+    await repository.storeExtensionChapterCache(bookId, idx, payload, 0);
+  }
+
+  /// 音频容器打开章节：先命中章节缓存，未命中/过期才现取。
+  Future<AudioContent> fetchChapterAudio(
+    String bookId,
+    String chapterId, {
+    bool forceRefresh = false,
+  }) async {
+    if (!forceRefresh) {
+      final cached = await _readChapterPayload(bookId, chapterId, 'audio:');
+      if (cached != null) {
+        try {
+          final audio = AudioContent.fromCacheJson(jsonDecode(cached));
+          if (audio != null && !audio.cacheExpired) return audio;
+        } catch (_) {}
+      }
+    }
     final ctx = await _resolveChapter(bookId, chapterId);
     final audio = await getAudioContent(ctx.ext, ctx.chapter, ctx.item);
+    await _writeChapterPayload(
+      bookId,
+      chapterId,
+      'audio:${jsonEncode(audio.toCacheJson())}',
+    );
     await runtimeFor(ctx.ext).emit('chapter.open', {
       'item': ctx.item.toJson(),
       'chapter': ctx.chapter.toJson(),
     });
     return audio;
+  }
+
+  Future<VideoContent> fetchChapterVideo(
+    String bookId,
+    String chapterId, {
+    bool forceRefresh = false,
+  }) async {
+    if (!forceRefresh) {
+      final cached = await _readChapterPayload(bookId, chapterId, 'video:');
+      if (cached != null) {
+        try {
+          final video = VideoContent.fromCacheJson(jsonDecode(cached));
+          if (video != null && !video.cacheExpired) return video;
+        } catch (_) {}
+      }
+    }
+    final ctx = await _resolveChapter(bookId, chapterId);
+    final video = await getVideoContent(ctx.ext, ctx.chapter, ctx.item);
+    await _writeChapterPayload(
+      bookId,
+      chapterId,
+      'video:${jsonEncode(video.toCacheJson())}',
+    );
+    await runtimeFor(ctx.ext).emit('chapter.open', {
+      'item': ctx.item.toJson(),
+      'chapter': ctx.chapter.toJson(),
+    });
+    return video;
   }
 
   /// 自动字幕：扩展可选 getSubtitles(chapter,item)（兼容

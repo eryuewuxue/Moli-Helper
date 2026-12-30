@@ -96,6 +96,7 @@ Future<bool> showIncomingExtensionConfirm(
   final typeLabel = switch (config.type) {
     'comic' => '漫画',
     'audio' => '音频',
+    'video' => '视频',
     _ => '书籍',
   };
   final confirmed = await showMoliDialog<bool>(
@@ -3742,7 +3743,7 @@ class _ExtensionDetailPageState extends State<ExtensionDetailPage> {
       tocKey: const ValueKey('extension-detail-toc'),
       onToc: _openToc,
       readKey: const ValueKey('extension-detail-read'),
-      readLabel: ext.config.type == 'audio'
+      readLabel: ext.config.type == 'audio' || ext.config.type == 'video'
           ? (_hasProgress ? '继续播放' : '开始播放')
           : (_hasProgress ? '继续阅读' : '开始阅读'),
       onRead: () => _openReader(),
