@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 import 'dart:ui' as ui;
 
 import 'package:flutter/material.dart';
@@ -15,6 +16,7 @@ import '../extensions/extension_models.dart';
 import '../extensions/extension_store.dart';
 import 'audio_player_screen.dart' show formatAudioSpeed, formatAudioTime;
 import 'contents_sheet.dart';
+import 'cover_artwork.dart';
 import 'danmaku_overlay.dart';
 
 /// 视频容器：全屏黑底白字白图标（不用胶囊白蓝）、
@@ -46,6 +48,21 @@ bool videoNeedsVisiblePlayer(String? html) {
   return html.contains('MediaSource') ||
       html.contains('blob:') ||
       html.toLowerCase().contains('cenc');
+}
+
+/// 缓冲光圈是否显示：原生 BUFFERING_END 有时不发（状态误报），
+/// 播放中位置在推进就不是缓冲；且须连续两轮（约 1 秒）真缓冲
+/// 才亮光圈，短暂抖动不闪圈、加载完立即消失。
+bool videoBufferingVisible({
+  required bool rawBuffering,
+  required bool playing,
+  required int positionMs,
+  required int lastPositionMs,
+  required int consecutivePolls,
+}) {
+  if (!rawBuffering) return false;
+  if (playing && positionMs > lastPositionMs) return false;
+  return consecutivePolls >= 2;
 }
 
 String videoErrorText(Object error) {
@@ -91,8 +108,14 @@ class VideoPlayerScreen extends StatefulWidget {
   State<VideoPlayerScreen> createState() => _VideoPlayerScreenState();
 }
 
-class _VideoPlayerScreenState extends State<VideoPlayerScreen> {
+class _VideoPlayerScreenState extends State<VideoPlayerScreen>
+    with WidgetsBindingObserver {
   static const _channel = MethodChannel('com.moli.reader/video');
+
+  /// 沉浸世代：退出延迟恢复系统栏时，若新播放页已进场
+  /// （世代已变）旧页不得把新页的沉浸改回去。
+  static int _immersiveGen = 0;
+  int _myGen = 0;
   List<ChapterMeta> _metas = const [];
   int _chapter = 0;
   VideoContent? _content;
@@ -138,6 +161,8 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen> {
   final ValueNotifier<int> _subtitleTick = ValueNotifier(0);
   int _lastSubtitleIndex = -2;
   bool _buffering = false;
+  int _bufferingPolls = 0;
+  int _lastPolledPositionMs = 0;
   DateTime _lastSaveAt = DateTime.fromMillisecondsSinceEpoch(0);
   bool _prefetchedNext = false;
   Timer? _prefetchTimer;
@@ -145,17 +170,113 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen> {
   int? _videoWidth;
   int? _videoHeight;
 
+  /// 系统栏：不用 immersiveSticky（会吞第一次返回手势，
+  /// 返回要按两次）；同漫画容器 manual 隐藏状态栏、保留
+  /// 手势条，菜单呼出/加载/出错时两栏都显示，一次返回退出。
+  bool? _barsShown;
+  void _syncBars(bool showBoth, {bool force = false}) {
+    if (!force && _barsShown == showBoth) return;
+    _barsShown = showBoth;
+    Future.microtask(() {
+      if (!mounted) return;
+      SystemChrome.setEnabledSystemUIMode(
+        showBoth ? SystemUiMode.edgeToEdge : SystemUiMode.manual,
+        overlays: showBoth
+            ? SystemUiOverlay.values
+            : const [SystemUiOverlay.bottom],
+      );
+    });
+  }
+
+  bool get _desiredBars =>
+      _showControls || !_playing || _loading || _error != null;
+
+  static const _audioChannel = MethodChannel('com.moli.reader/audio');
+  bool _backgroundActive = false;
+  Uint8List? _coverBytes;
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) {
+      // main 的 onResume 会把系统栏改回 edgeToEdge；本页
+      // 观察者注册更晚、回调更晚，强制重申当前栏状态。
+      _syncBars(_desiredBars, force: true);
+      _resumeFromBackground();
+    } else if (state == AppLifecycleState.paused) {
+      _handoffToBackground();
+    }
+  }
+
+  /// 后台播放上岛：切后台/息屏时把播放交给音频前台服务
+  /// （MediaSession+通知封面，岛上显示），回前台接回视频
+  /// 画面同位置续播。自定义播放器兜底页不交接。
+  Future<void> _handoffToBackground() async {
+    final content = _content;
+    if (_backgroundActive ||
+        !_playing ||
+        _fallbackVisible ||
+        content?.url == null) {
+      return;
+    }
+    _backgroundActive = true;
+    try {
+      await _channel.invokeMethod('pause', {'viewId': _viewId});
+      await _audioChannel.invokeMethod<void>('play', {
+        'url': content!.url,
+        'headers': content.headers,
+        'title': _metas.isEmpty ? '' : _metas[_chapter].title,
+        'bookTitle': widget.book.title,
+        'coverBytes': await artworkBytes(_coverBytes),
+        'positionMs': _position.inMilliseconds,
+        'speed': _speed,
+      });
+    } catch (_) {
+      _backgroundActive = false;
+    }
+  }
+
+  Future<void> _resumeFromBackground() async {
+    if (!_backgroundActive) return;
+    _backgroundActive = false;
+    try {
+      final snap = await _audioChannel.invokeMapMethod<String, dynamic>(
+        'snapshot',
+      );
+      final posMs = (snap?['positionMs'] as num?)?.toInt();
+      final wasPlaying = snap?['state'] == 'playing';
+      await _audioChannel.invokeMethod<void>('stop');
+      if (posMs != null && posMs > 0) {
+        _position = Duration(milliseconds: posMs);
+        await _channel.invokeMethod('seek', {
+          'viewId': _viewId,
+          'positionMs': posMs,
+        });
+      }
+      if (wasPlaying) {
+        await _channel.invokeMethod('resume', {'viewId': _viewId});
+        if (mounted) setState(() => _playing = true);
+      }
+    } catch (_) {}
+  }
+
   @override
   void initState() {
     super.initState();
-    SystemChrome.setEnabledSystemUIMode(SystemUiMode.immersiveSticky);
+    _myGen = ++_immersiveGen;
+    WidgetsBinding.instance.addObserver(this);
+    _syncBars(true, force: true);
     _landscape = widget.initialLandscape ?? false;
     _applyOrientation(_landscape);
-    _init();
+    // 重活（查库/取地址/建平台视图）等转场首帧后再做，
+    // 进页不抢转场帧掉帧。
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) _init();
+    });
   }
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     _poller?.cancel();
     _prefetchTimer?.cancel();
     _progressTick.dispose();
@@ -164,13 +285,22 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen> {
     _seekHintTimer?.cancel();
     _saveProgress();
     _channel.invokeMethod('stop', {'viewId': _viewId}).catchError((_) {});
-    // 退出恢复自由方向，不把横屏带到其它页面。
-    SystemChrome.setPreferredOrientations(const [
-      DeviceOrientation.portraitUp,
-      DeviceOrientation.landscapeLeft,
-      DeviceOrientation.landscapeRight,
-    ]);
-    SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
+    if (_backgroundActive) {
+      _audioChannel.invokeMethod<void>('stop').catchError((_) {});
+    }
+    // 退出恢复自由方向+系统栏，延迟到转场后一帧再改，
+    // 不在退出动画中途触发底层页重排掉帧；新播放页已
+    // 进场（世代变化）则不恢复，免得冲掉新页沉浸。
+    final gen = _myGen;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (gen != _immersiveGen) return;
+      SystemChrome.setPreferredOrientations(const [
+        DeviceOrientation.portraitUp,
+        DeviceOrientation.landscapeLeft,
+        DeviceOrientation.landscapeRight,
+      ]);
+      SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
+    });
     super.dispose();
   }
 
@@ -206,6 +336,12 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen> {
   String get _orientationLabel => _landscape ? '横屏' : '竖屏';
 
   Future<void> _init() async {
+    // 封面预载：后台交接上岛时直接带图，不等切后台再查库。
+    unawaited(
+      loadBookCoverBytes(widget.repository, widget.book).then((bytes) {
+        _coverBytes = bytes;
+      }),
+    );
     _metas =
         widget.debugMetas ??
         await widget.repository.getChapterMetas(widget.book.id);
@@ -268,6 +404,7 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen> {
     _prefetchedNext = false;
     _prefetchTimer?.cancel();
     _buffering = false;
+    _bufferingPolls = 0;
     setState(() {
       _loading = true;
       _error = null;
@@ -604,7 +741,17 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen> {
         _buffered =
             ((snap['bufferedPercent'] as num?)?.toDouble() ?? 0).clamp(0, 100) /
             100;
-        final buffering = snap['buffering'] == true;
+        // 缓冲误报防护：位置推进中不算缓冲；连续两轮才亮圈。
+        final rawBuffering = snap['buffering'] == true;
+        _bufferingPolls = rawBuffering ? _bufferingPolls + 1 : 0;
+        final buffering = videoBufferingVisible(
+          rawBuffering: rawBuffering,
+          playing: _playing,
+          positionMs: _position.inMilliseconds,
+          lastPositionMs: _lastPolledPositionMs,
+          consecutivePolls: _bufferingPolls,
+        );
+        _lastPolledPositionMs = _position.inMilliseconds;
         final bufferingChanged = buffering != _buffering;
         _buffering = buffering;
         // 只局部刷新进度条/时间；字幕仅在行号变化时刷新，
@@ -1314,6 +1461,7 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen> {
         _content?.webviewUrl ??
         (_content?.webviewHtml != null ? '自定义播放器页' : '');
     final controlsVisible = _showControls || !_playing;
+    _syncBars(controlsVisible || _loading || _error != null);
     return Scaffold(
       backgroundColor: Colors.black,
       body: Stack(
@@ -1380,7 +1528,12 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen> {
                       key: const ValueKey('video-surface'),
                       width: surfaceSize.width,
                       height: surfaceSize.height,
-                      child: widget.debugContent != null
+                      // 地址未就绪不建平台视图（进页转场期建
+                      // AndroidView 是掉帧大户），先黑底占位。
+                      child:
+                          widget.debugContent == null && _content?.url == null
+                          ? const ColoredBox(color: Colors.black)
+                          : widget.debugContent != null
                           ? Container(
                               decoration: const BoxDecoration(
                                 gradient: LinearGradient(

@@ -23,21 +23,42 @@ class VideoPlayerViewFactory(
     }
 }
 
+/// contain 最大化不裁切：Dart 已按视频比例算好最大尺寸盒子，
+/// 原生视图必须占满盒子。VideoView 默认 onMeasure 在
+/// WRAP_CONTENT 下按视频像素尺寸量自身（真机小画面居中、
+/// 四周大黑边），故强制取满父给的 spec 尺寸，画面比例由
+/// MediaPlayer SCALE_TO_FIT 在盒内保持（盒比例=视频比例，
+/// 正好铺满不裁切）。
+private class ContainVideoView(context: Context) : VideoView(context) {
+    override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+        val wMode = MeasureSpec.getMode(widthMeasureSpec)
+        val hMode = MeasureSpec.getMode(heightMeasureSpec)
+        if (wMode == MeasureSpec.UNSPECIFIED ||
+            hMode == MeasureSpec.UNSPECIFIED
+        ) {
+            super.onMeasure(widthMeasureSpec, heightMeasureSpec)
+            return
+        }
+        setMeasuredDimension(
+            MeasureSpec.getSize(widthMeasureSpec),
+            MeasureSpec.getSize(heightMeasureSpec)
+        )
+    }
+}
+
 class VideoPlayerView(
     context: Context,
     messenger: BinaryMessenger,
     private val viewId: Int
 ) : PlatformView, MethodChannel.MethodCallHandler {
-    private val videoView = VideoView(context)
-    // VideoView 按比例 onMeasure 会缩小自身；放进 FrameLayout
-    // 以 WRAP_CONTENT + Gravity.CENTER 居中，黑边对称不贴左。
+    private val videoView = ContainVideoView(context)
     private val container = FrameLayout(context).apply {
         setBackgroundColor(android.graphics.Color.BLACK)
         addView(
             videoView,
             FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.WRAP_CONTENT,
-                FrameLayout.LayoutParams.WRAP_CONTENT,
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT,
                 Gravity.CENTER
             )
         )
@@ -57,31 +78,37 @@ class VideoPlayerView(
 
     init {
         channel.setMethodCallHandler(this)
+        // 缓冲起止经 VideoView 转发（不直接覆盖 mp 监听，
+        // 内部监听还要处理渲染开始等事件）。
+        videoView.setOnInfoListener { _, what, _ ->
+            when (what) {
+                android.media.MediaPlayer.MEDIA_INFO_BUFFERING_START ->
+                    buffering = true
+                android.media.MediaPlayer.MEDIA_INFO_BUFFERING_END,
+                android.media.MediaPlayer.MEDIA_INFO_VIDEO_RENDERING_START ->
+                    buffering = false
+            }
+            false
+        }
         videoView.setOnPreparedListener { mp ->
             player = mp
             prepared = true
             mp.setOnBufferingUpdateListener { _, percent ->
                 bufferedPercent = percent
             }
-            // 缓冲起止上报：Dart 只在状态变化时刷新光圈，
-            // 不靠轮询猜缓冲，避免加载期反复重绘。
-            mp.setOnInfoListener { _, what, _ ->
-                when (what) {
-                    android.media.MediaPlayer.MEDIA_INFO_BUFFERING_START ->
-                        buffering = true
-                    android.media.MediaPlayer.MEDIA_INFO_BUFFERING_END ->
-                        buffering = false
-                }
-                false
-            }
             try { mp.setScreenOnWhilePlaying(true) } catch (_: Exception) {}
+            // contain 不裁切（主流播放器默认），明确指定防厂商默认差异。
+            try {
+                mp.setVideoScalingMode(
+                    android.media.MediaPlayer.VIDEO_SCALING_MODE_SCALE_TO_FIT
+                )
+            } catch (_: Exception) {}
             videoWidth = mp.videoWidth
             videoHeight = mp.videoHeight
-            mp.setOnVideoSizeChangedListener { _, w, h ->
-                videoWidth = w
-                videoHeight = h
-                videoView.requestLayout()
-            }
+            // 不覆盖 mp.setOnVideoSizeChangedListener：那是 VideoView
+            // 内部监听（更新自身 mVideoWidth/holder 固定尺寸），
+            // 覆盖会让内部尺寸恒为 0。尺寸改由 snapshot 读 mp。
+            buffering = false
             try { mp.playbackParams = mp.playbackParams.setSpeed(speed) } catch (_: Exception) {}
             if (pendingPositionMs > 0) videoView.seekTo(pendingPositionMs)
             videoView.start()
@@ -180,8 +207,12 @@ class VideoPlayerView(
                         "durationMs" to videoView.duration,
                         "playing" to videoView.isPlaying,
                         "completed" to completed,
-                        "videoWidth" to videoWidth,
-                        "videoHeight" to videoHeight,
+                        // 尺寸实时读 mp（内部监听已更新），
+                        // prepared 时缓存值作兜底。
+                        "videoWidth" to (player?.videoWidth?.takeIf { it > 0 }
+                            ?: videoWidth),
+                        "videoHeight" to (player?.videoHeight?.takeIf { it > 0 }
+                            ?: videoHeight),
                         "bufferedPercent" to bufferedPercent,
                         "error" to playbackError,
                         "buffering" to buffering
