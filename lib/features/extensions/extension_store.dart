@@ -1033,12 +1033,13 @@ class ExtensionStore {
       for (final raw in value)
         if (ExtensionChapter.tryFromJson(raw) case final chapter?) chapter,
     ];
+    final withVolumes = withVolumeRows(chapters);
     emitEventLater(ext, 'chapters.loaded', {
       'item': item.toJson(),
-      'count': chapters.length,
+      'count': withVolumes.length,
       'complete': true,
     });
-    return chapters;
+    return withVolumes;
   }
 
   /// 目录懒加载：扩展可分批返回
@@ -1085,12 +1086,12 @@ class ExtensionStore {
         all.add(chapter);
         added++;
       }
-      if (complete || nextCursor == null) return all;
-      if (added == 0 && nextCursor == cursor) return all;
+      if (complete || nextCursor == null) return withVolumeRows(all);
+      if (added == 0 && nextCursor == cursor) return withVolumeRows(all);
       cursor = nextCursor;
-      onPartial?.call(List.unmodifiable(all));
+      onPartial?.call(List.unmodifiable(withVolumeRows(all)));
     }
-    return all;
+    return withVolumeRows(all);
   }
 
   Future<String> getContent(
@@ -1669,6 +1670,48 @@ class ExtensionStore {
         for (final c in existing)
           if (c.locator != null && c.blocksJson.isNotEmpty) c.locator!: c,
       };
+      // 目录形态变化（新增卷行/章节增删）时，进度/书签/划线的
+      // chapterIndex 按旧 locator 对齐到新下标，不错位到别的章。
+      final newIndexByLocator = <String, int>{
+        for (var i = 0; i < chapters.length; i++) chapters[i].id: i,
+      };
+      int? remappedIndex(int oldIndex) {
+        final old = existing.where((c) => c.idx == oldIndex).firstOrNull;
+        final locator = old?.locator;
+        return locator == null ? null : newIndexByLocator[locator];
+      }
+
+      final progress = await (db.select(
+        db.readingProgresses,
+      )..where((t) => t.bookId.equals(bookId))).getSingleOrNull();
+      if (progress != null) {
+        final mapped = remappedIndex(progress.chapterIndex);
+        if (mapped != null && mapped != progress.chapterIndex) {
+          await (db.update(db.readingProgresses)
+                ..where((t) => t.bookId.equals(bookId)))
+              .write(ReadingProgressesCompanion(chapterIndex: Value(mapped)));
+        }
+      }
+      final bookmarkRows = await (db.select(
+        db.bookmarks,
+      )..where((t) => t.bookId.equals(bookId))).get();
+      for (final row in bookmarkRows) {
+        final mapped = remappedIndex(row.chapterIndex);
+        if (mapped != null && mapped != row.chapterIndex) {
+          await (db.update(db.bookmarks)..where((t) => t.id.equals(row.id)))
+              .write(BookmarksCompanion(chapterIndex: Value(mapped)));
+        }
+      }
+      final highlightRows = await (db.select(
+        db.highlights,
+      )..where((t) => t.bookId.equals(bookId))).get();
+      for (final row in highlightRows) {
+        final mapped = remappedIndex(row.chapterIndex);
+        if (mapped != null && mapped != row.chapterIndex) {
+          await (db.update(db.highlights)..where((t) => t.id.equals(row.id)))
+              .write(HighlightsCompanion(chapterIndex: Value(mapped)));
+        }
+      }
       await (db.delete(
         db.chapters,
       )..where((t) => t.bookId.equals(bookId))).go();
@@ -2075,10 +2118,51 @@ class ExtensionStore {
       'chapter': ctx.chapter.toJson(),
       'container': effectiveBookType(ctx.ext, ctx.item),
     });
-    return extensionBlocksWithParagraphComments(
+    final blocks = extensionBlocksWithParagraphComments(
       data.text,
       data.paragraphComments,
     );
+    return _downloadChapterImages(bookId, ctx.ext, blocks);
+  }
+
+  /// 正文远程图片经扩展通道下载（系统代理+本源 Cookie）落资产表，
+  /// 阅读器按本地图渲染、离线重开也有图。单图失败保留 imageUrl
+  /// 走阅读器网络兜底，不挡正文。最多 24 张、单张 10MB。
+  Future<List<ContentBlock>> _downloadChapterImages(
+    String bookId,
+    InstalledExtension ext,
+    List<ContentBlock> blocks,
+  ) async {
+    if (!blocks.any((b) => b.imageUrl != null && b.assetId == null)) {
+      return blocks;
+    }
+    final out = <ContentBlock>[];
+    var downloaded = 0;
+    for (final block in blocks) {
+      final url = block.imageUrl;
+      if (url == null || block.assetId != null || downloaded >= 24) {
+        out.add(block);
+        continue;
+      }
+      try {
+        final bytes = Uint8List.fromList(await runtimeFor(ext).fetchBytes(url));
+        if (bytes.isEmpty || bytes.length > 10 * 1024 * 1024) {
+          out.add(block);
+          continue;
+        }
+        final assetId = await repository.insertBookAsset(
+          bookId,
+          sniffImageMime(bytes, url),
+          bytes,
+        );
+        downloaded++;
+        out.add(block.withDownloadedImage(assetId, imageAspectRatio(bytes)));
+      } catch (e) {
+        _log(ext.config.id, '正文图片下载失败（保留网络兜底）：$url $e');
+        out.add(block);
+      }
+    }
+    return out;
   }
 
   /// 点段评气泡取评论：扩展可选 getParagraphComments(chapter,item,paragraph)
@@ -2555,17 +2639,92 @@ class ExtensionStore {
 }
 
 /// 正文纯文本 → 阅读器 blocks（段落切分）。
-List<ContentBlock> extensionTextToBlocks(String text) {
-  final paragraphs = text
-      .split(RegExp(r'\n\s*\n|\n'))
-      .map((p) => p.trim())
-      .where((p) => p.isNotEmpty)
-      .toList();
-  if (paragraphs.isEmpty) {
-    return const [ContentBlock.paragraph('（本章暂无正文）')];
-  }
-  return [for (final p in paragraphs) ContentBlock.paragraph(p)];
-}
+List<ContentBlock> extensionTextToBlocks(String text) =>
+    extensionTextToContentBlocks(text);
 
 String encodeExtensionBlocks(String text) =>
     encodeStoredChapterBlocks(extensionTextToBlocks(text));
+
+/// 图片字节嗅探 MIME（资产表用），认不出按扩展名兜底。
+String sniffImageMime(Uint8List b, String url) {
+  if (b.length >= 8 &&
+      b[0] == 0x89 &&
+      b[1] == 0x50 &&
+      b[2] == 0x4E &&
+      b[3] == 0x47) {
+    return 'image/png';
+  }
+  if (b.length >= 3 && b[0] == 0xFF && b[1] == 0xD8 && b[2] == 0xFF) {
+    return 'image/jpeg';
+  }
+  if (b.length >= 6 && String.fromCharCodes(b.take(4)) == 'GIF8') {
+    return 'image/gif';
+  }
+  if (b.length >= 12 &&
+      String.fromCharCodes(b.take(4)) == 'RIFF' &&
+      String.fromCharCodes(b.skip(8).take(4)) == 'WEBP') {
+    return 'image/webp';
+  }
+  final lower = url.toLowerCase();
+  if (lower.contains('.png')) return 'image/png';
+  if (lower.contains('.gif')) return 'image/gif';
+  if (lower.contains('.webp')) return 'image/webp';
+  return 'image/jpeg';
+}
+
+/// 从图片头解析宽高比（PNG/JPEG/GIF/WebP），分页预留正确高度；
+/// 解析不出返回 null，阅读器用默认图高。
+double? imageAspectRatio(Uint8List b) {
+  int be32(int o) =>
+      (b[o] << 24) | (b[o + 1] << 16) | (b[o + 2] << 8) | b[o + 3];
+  int be16(int o) => (b[o] << 8) | b[o + 1];
+  int le16(int o) => b[o] | (b[o + 1] << 8);
+  try {
+    if (b.length >= 24 && b[0] == 0x89 && b[1] == 0x50) {
+      final w = be32(16), h = be32(20);
+      if (w > 0 && h > 0) return w / h;
+    }
+    if (b.length >= 10 && String.fromCharCodes(b.take(4)) == 'GIF8') {
+      final w = le16(6), h = le16(8);
+      if (w > 0 && h > 0) return w / h;
+    }
+    if (b.length >= 30 &&
+        String.fromCharCodes(b.take(4)) == 'RIFF' &&
+        String.fromCharCodes(b.skip(8).take(4)) == 'WEBP') {
+      final kind = String.fromCharCodes(b.skip(12).take(4));
+      if (kind == 'VP8X') {
+        final w = 1 + (b[24] | (b[25] << 8) | (b[26] << 16));
+        final h = 1 + (b[27] | (b[28] << 8) | (b[29] << 16));
+        return w / h;
+      }
+      if (kind == 'VP8L' && b.length >= 25) {
+        final bits = b[21] | (b[22] << 8) | (b[23] << 16) | (b[24] << 24);
+        final w = 1 + (bits & 0x3FFF);
+        final h = 1 + ((bits >> 14) & 0x3FFF);
+        return w / h;
+      }
+      if (kind == 'VP8 ' && b.length >= 30) {
+        final w = le16(26) & 0x3FFF, h = le16(28) & 0x3FFF;
+        if (w > 0 && h > 0) return w / h;
+      }
+    }
+    if (b.length >= 4 && b[0] == 0xFF && b[1] == 0xD8) {
+      var o = 2;
+      while (o + 9 < b.length) {
+        if (b[o] != 0xFF) break;
+        final marker = b[o + 1];
+        if (marker >= 0xC0 &&
+            marker <= 0xCF &&
+            marker != 0xC4 &&
+            marker != 0xC8 &&
+            marker != 0xCC) {
+          final h = be16(o + 5), w = be16(o + 7);
+          if (w > 0 && h > 0) return w / h;
+          break;
+        }
+        o += 2 + be16(o + 2);
+      }
+    }
+  } catch (_) {}
+  return null;
+}

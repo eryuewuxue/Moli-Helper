@@ -1070,6 +1070,7 @@ class ExtensionChapter {
     this.isVip = false,
     this.updateTime,
     this.duration,
+    this.volumeName,
     this.extra = const {},
   });
   final String id;
@@ -1077,6 +1078,12 @@ class ExtensionChapter {
   final bool isVolume;
   final bool isVip;
   final String? updateTime;
+
+  /// 所属卷名（batch106）：扩展在章节上声明 volumeName/volume
+  /// （或 extra.volumeName）时，软件在卷名变化处自动插入卷行，
+  /// 目录分卷显示、阅读器出卷扉页。扩展也可直接返回
+  /// {isVolume:true,title:卷名} 卷行。
+  final String? volumeName;
 
   /// 音频章节时长（秒），目录显示用；extra.duration 亦可。
   final double? duration;
@@ -1086,11 +1093,28 @@ class ExtensionChapter {
     if (raw is! Map) return null;
     final json = raw.cast<String, dynamic>();
     if (!_isScalar(json['id']) || !_isScalar(json['title'])) return null;
+    final extraMap = json['extra'] is Map
+        ? (json['extra'] as Map).cast<String, dynamic>()
+        : const <String, dynamic>{};
+    final volumeName =
+        (json['volumeName'] ??
+                json['volume'] ??
+                extraMap['volumeName'] ??
+                extraMap['volume'])
+            ?.toString()
+            .trim();
     return ExtensionChapter(
       id: '${json['id']}',
       title: '${json['title']}',
-      isVolume: json['isVolume'] == true,
+      isVolume:
+          json['isVolume'] == true ||
+          json['volume'] == true ||
+          json['kind'] == 'volume' ||
+          json['type'] == 'volume',
       isVip: json['isVip'] == true,
+      volumeName: (volumeName == null || volumeName.isEmpty)
+          ? null
+          : volumeName,
       updateTime: json['updateTime'] as String?,
       duration:
           (json['duration'] as num?)?.toDouble() ??
@@ -1108,8 +1132,41 @@ class ExtensionChapter {
     'isVip': isVip,
     if (updateTime != null) 'updateTime': updateTime,
     if (duration != null) 'duration': duration,
+    if (volumeName != null) 'volumeName': volumeName,
     'extra': extra,
   };
+}
+
+/// 目录分卷（batch106）：章节带 volumeName 且卷名变化时，在该章
+/// 前插入卷行（isVolume，目录显示卷名、阅读器卷扉页、不计章数）。
+/// 扩展已自己返回卷行时不重复插；无卷名目录原样返回。
+List<ExtensionChapter> withVolumeRows(List<ExtensionChapter> chapters) {
+  if (!chapters.any((c) => !c.isVolume && c.volumeName != null)) {
+    return chapters;
+  }
+  final out = <ExtensionChapter>[];
+  String? current;
+  for (final chapter in chapters) {
+    if (chapter.isVolume) {
+      current = chapter.title.trim();
+      out.add(chapter);
+      continue;
+    }
+    final volume = chapter.volumeName?.trim();
+    if (volume != null && volume.isNotEmpty && volume != current) {
+      current = volume;
+      out.add(
+        ExtensionChapter(
+          id: 'volume:$volume',
+          title: volume,
+          isVolume: true,
+          volumeName: volume,
+        ),
+      );
+    }
+    out.add(chapter);
+  }
+  return out;
 }
 
 /// 已安装扩展：config + 脚本原文 + 启停状态。

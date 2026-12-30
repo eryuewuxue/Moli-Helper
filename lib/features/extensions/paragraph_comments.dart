@@ -227,7 +227,10 @@ List<ContentBlock> extensionBlocksWithParagraphComments(
   final byIndex = {for (final r in refs) r.index: r};
   return [
     for (var i = 0; i < paragraphs.length; i++)
-      if (byIndex[i] case final ref?)
+      if (extensionParagraphToBlocks(paragraphs[i]) case final blocks
+          when blocks.length != 1 || blocks.single.type == BlockType.image)
+        ...blocks
+      else if (byIndex[i] case final ref?)
         ContentBlock.paragraph(
           '${paragraphs[i]} 💬${formatParagraphCommentCount(ref.count)}',
           spans: [

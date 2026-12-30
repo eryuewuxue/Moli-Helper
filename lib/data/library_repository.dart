@@ -356,12 +356,8 @@ class LibraryRepository {
     }
   }
 
-  static List<ContentBlock> _extensionTextBlocks(String text) => text
-      .split(RegExp(r'\n\s*\n|\n'))
-      .map((p) => p.trim())
-      .where((p) => p.isNotEmpty)
-      .map(ContentBlock.paragraph)
-      .toList();
+  static List<ContentBlock> _extensionTextBlocks(String text) =>
+      extensionTextToContentBlocks(text);
 
   /// Writes extension chapter text WITHOUT clearing the locator:
   /// [replaceChapterContent] nulls it (local edit semantics), which
@@ -457,9 +453,14 @@ class LibraryRepository {
           ? const [ContentBlock.paragraph('（本章暂无正文）')]
           : blocks;
       await _storeExtensionChapterText(book.id, chapter.idx, effective);
+      final assetIds = <int>{
+        for (final block in effective) ...block.referencedAssetIds,
+      };
       return LoadedChapterContent(
         blocks: effective,
-        assets: const {},
+        assets: assetIds.isEmpty
+            ? const {}
+            : await getAssetBytesForIds(assetIds),
         fonts: const [],
         fixedLayout: false,
       );
@@ -833,6 +834,44 @@ class LibraryRepository {
     } catch (_) {
       // Space reclamation must never fail a delete that already landed.
     }
+  }
+
+  /// 扩展正文远程图片下载落资产表（batch106），返回资产 id。
+  /// 同书同字节长度+首尾字节命中已有资产时复用，避免刷新正文
+  /// 反复堆重复图。
+  Future<int> insertBookAsset(
+    String bookId,
+    String mimeType,
+    Uint8List bytes,
+  ) async {
+    final existing = await (db.select(
+      db.bookAssets,
+    )..where((t) => t.bookId.equals(bookId))).get();
+    for (final row in existing) {
+      if (row.bytes.length == bytes.length &&
+          row.bytes.isNotEmpty &&
+          bytes.isNotEmpty &&
+          row.bytes.first == bytes.first &&
+          row.bytes.last == bytes.last) {
+        var same = true;
+        for (var i = 0; i < bytes.length; i += 4096) {
+          if (row.bytes[i] != bytes[i]) {
+            same = false;
+            break;
+          }
+        }
+        if (same) return row.id;
+      }
+    }
+    return db
+        .into(db.bookAssets)
+        .insert(
+          BookAssetsCompanion.insert(
+            bookId: bookId,
+            mimeType: mimeType,
+            bytes: bytes,
+          ),
+        );
   }
 
   Future<Map<int, Uint8List>> getAssetBytesForIds(Iterable<int> ids) async {

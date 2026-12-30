@@ -828,7 +828,8 @@ class ContentBlock {
        imageMimeType = null,
        svgText = null,
        aspectRatio = null,
-       imageCaption = null;
+       imageCaption = null,
+       imageUrl = null;
 
   const ContentBlock.quote(
     this.text, {
@@ -902,7 +903,8 @@ class ContentBlock {
        svgText = null,
        aspectRatio = null,
        codeLanguage = null,
-       imageCaption = null;
+       imageCaption = null,
+       imageUrl = null;
 
   const ContentBlock.heading(
     this.text, {
@@ -976,7 +978,8 @@ class ContentBlock {
        svgText = null,
        aspectRatio = null,
        codeLanguage = null,
-       imageCaption = null;
+       imageCaption = null,
+       imageUrl = null;
 
   const ContentBlock.image(
     this.assetId, {
@@ -987,6 +990,7 @@ class ContentBlock {
     this.aspectRatio,
     this.backgroundArgb,
     this.imageCaption,
+    this.imageUrl,
     this.anchorId,
     this.floatSide,
     this.widthFraction,
@@ -1106,6 +1110,7 @@ class ContentBlock {
        rtl = false,
        codeLanguage = null,
        imageCaption = null,
+       imageUrl = null,
        fontScale = null,
        firstLineIndentEm = null,
        preformatted = false,
@@ -1205,7 +1210,8 @@ class ContentBlock {
        svgText = null,
        aspectRatio = null,
        codeLanguage = null,
-       imageCaption = null;
+       imageCaption = null,
+       imageUrl = null;
 
   /// A whole table as one block. [text] is the plain-text fallback (cells
   /// tab-joined, rows newline-joined) so word counts, search, bookmarks
@@ -1283,7 +1289,8 @@ class ContentBlock {
        svgText = null,
        aspectRatio = null,
        codeLanguage = null,
-       imageCaption = null;
+       imageCaption = null,
+       imageUrl = null;
 
   const ContentBlock._({
     required this.type,
@@ -1333,6 +1340,7 @@ class ContentBlock {
     this.anchorId,
     this.codeLanguage,
     this.imageCaption,
+    this.imageUrl,
     this.floatSide,
     this.widthFraction,
     this.spaceBeforeEm,
@@ -1492,6 +1500,12 @@ class ContentBlock {
 
   /// Figure caption belonging to this image block.
   final String? imageCaption;
+
+  /// Remote image URL for extension chapters (batch106). The host
+  /// downloads it through the extension channel into [assetId] when
+  /// possible; the URL stays as the reader's network fallback and
+  /// for re-download after cache cleanup.
+  final String? imageUrl;
 
   /// CSS float side for image blocks (`left`/`right`), null = in-flow.
   /// The reader side-aligns and scales the image; true text wrap
@@ -1710,6 +1724,7 @@ class ContentBlock {
     if (pageBreakBefore && posBottom != null) 'pbb': true,
     if (codeLanguage != null) 'lang': codeLanguage,
     if (imageCaption != null) 'cap': imageCaption,
+    if (imageUrl != null) 'iu': imageUrl,
     if (floatSide != null) 'fl': floatSide,
     if (widthFraction != null) 'wf': widthFraction,
     if (spaceBeforeEm != null) 'sb': spaceBeforeEm,
@@ -1799,6 +1814,7 @@ class ContentBlock {
       pageBreakBefore: json['pb'] == true || json['pbb'] == true,
       codeLanguage: json['lang'] as String?,
       imageCaption: json['cap'] as String?,
+      imageUrl: json['iu'] as String?,
       floatSide: json['fl'] as String?,
       widthFraction: _asDouble(json['wf']),
       spaceBeforeEm: _asDouble(json['sb']),
@@ -1923,6 +1939,7 @@ class ContentBlock {
       pageBreakBefore: pageBreakBefore,
       codeLanguage: codeLanguage,
       imageCaption: imageCaption,
+      imageUrl: imageUrl,
       floatSide: floatSide,
       widthFraction: widthFraction,
       spaceBeforeEm: spaceBeforeEm,
@@ -1968,6 +1985,14 @@ class ContentBlock {
     return _copy(imageCaption: caption);
   }
 
+  /// Remote extension image downloaded into the book asset table:
+  /// keep [imageUrl] for fallback, point [assetId] at the bytes.
+  ContentBlock withDownloadedImage(int downloadedAssetId, double? aspect) =>
+      _copy(
+        assetId: downloadedAssetId,
+        aspectRatioOverride: aspect ?? aspectRatio,
+      );
+
   /// Copy with [ContentBlock.fixedPage] set — used when the importer
   /// promotes a single-image chapter to a whole fixed page after the
   /// block was already built.
@@ -2003,6 +2028,7 @@ class ContentBlock {
     Object? flex = _copyUnset,
     List<InlineSpanData>? spans,
     String? text,
+    Object? aspectRatio = _copyUnset,
   }) {
     return _copy(
       backgroundAssetId: backgroundAssetId,
@@ -2054,6 +2080,7 @@ class ContentBlock {
     Object? flex = _copyUnset,
     List<InlineSpanData>? spans,
     String? text,
+    Object? aspectRatioOverride = _copyUnset,
   }) {
     return ContentBlock._(
       type: type,
@@ -2162,8 +2189,11 @@ class ContentBlock {
       tableRows: tableRows,
       imageMimeType: imageMimeType,
       svgText: svgText,
-      aspectRatio: aspectRatio,
+      aspectRatio: identical(aspectRatioOverride, _copyUnset)
+          ? aspectRatio
+          : aspectRatioOverride as double?,
       anchorId: anchorId,
+      imageUrl: imageUrl,
     );
   }
 
@@ -2375,4 +2405,65 @@ bool isDecorativeWatermarkBlock(ContentBlock block) {
   if (color == null) return false;
   final alpha = (color >> 24) & 0xFF;
   return alpha < 166 || argbLuminance(color) > 0.5;
+}
+
+/// 扩展正文图片段（batch106）：扩展 getContent 返回纯文本时，
+/// Markdown 图片 `![alt](url)`、HTML `<img src>`、整段裸图片链接
+/// 都转成图片块由阅读器渲染，不再把链接当文字显示。段内混排
+/// 图片按出现顺序拆段；普通链接/文字原样保留。
+final _mdImageRe = RegExp(r'!\[([^\]]*)\]\(\s*([^)\s]+)(?:\s+"[^"]*")?\s*\)');
+final _htmlImageRe = RegExp(
+  r'''<img\b[^>]*?\b(?:src|data-src|data-original)\s*=\s*["']([^"']+)["'][^>]*>''',
+  caseSensitive: false,
+);
+final _bareImageUrlRe = RegExp(
+  r'^https?://[^\s]+\.(?:png|jpe?g|gif|webp|bmp|avif)(?:\?[^\s]*)?$',
+  caseSensitive: false,
+);
+
+bool _isRemoteImageUrl(String url) =>
+    url.startsWith('http://') || url.startsWith('https://');
+
+ContentBlock _remoteImageBlock(String url, String alt) => ContentBlock.image(
+  null,
+  text: alt.trim(),
+  imageUrl: url.trim(),
+  imageCaption: alt.trim().isEmpty || alt.trim() == '图片' ? null : alt.trim(),
+);
+
+/// 一段扩展正文 → blocks（图片段拆出，其余文字成段）。
+List<ContentBlock> extensionParagraphToBlocks(String paragraph) {
+  final p = paragraph.trim();
+  if (p.isEmpty) return const [];
+  if (_bareImageUrlRe.hasMatch(p)) return [_remoteImageBlock(p, '')];
+  final matches = <(int, int, String, String)>[
+    for (final m in _mdImageRe.allMatches(p))
+      if (_isRemoteImageUrl(m.group(2)!))
+        (m.start, m.end, m.group(2)!, m.group(1) ?? ''),
+    for (final m in _htmlImageRe.allMatches(p))
+      if (_isRemoteImageUrl(m.group(1)!)) (m.start, m.end, m.group(1)!, ''),
+  ]..sort((a, b) => a.$1.compareTo(b.$1));
+  if (matches.isEmpty) return [ContentBlock.paragraph(p)];
+  final out = <ContentBlock>[];
+  var cursor = 0;
+  for (final (start, end, url, alt) in matches) {
+    if (start < cursor) continue;
+    final before = p.substring(cursor, start).trim();
+    if (before.isNotEmpty) out.add(ContentBlock.paragraph(before));
+    out.add(_remoteImageBlock(url, alt));
+    cursor = end;
+  }
+  final after = p.substring(cursor).trim();
+  if (after.isNotEmpty) out.add(ContentBlock.paragraph(after));
+  return out;
+}
+
+/// 扩展正文纯文本 → 阅读器 blocks（按行切段，图片段渲染成图）。
+List<ContentBlock> extensionTextToContentBlocks(String text) {
+  final paragraphs = text
+      .split(RegExp(r'\n\s*\n|\n'))
+      .map((p) => p.trim())
+      .where((p) => p.isNotEmpty);
+  final out = [for (final p in paragraphs) ...extensionParagraphToBlocks(p)];
+  return out.isEmpty ? const [ContentBlock.paragraph('（本章暂无正文）')] : out;
 }

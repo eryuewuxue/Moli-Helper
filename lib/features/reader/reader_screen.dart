@@ -13763,7 +13763,26 @@ class _BlockImage extends StatelessWidget {
       );
     }
     final bytes = block.assetId == null ? null : assets[block.assetId];
-    if (bytes == null) return _fallback('[ 图片未能载入 ]');
+    if (bytes == null) {
+      // 扩展正文远程图（batch106）：正常已下载落资产，下载失败/
+      // 旧缓存只有 imageUrl 时网络兜底渲染，不再显示纯文本链接。
+      final url = block.imageUrl;
+      if (url != null && url.isNotEmpty) {
+        return Image.network(
+          url,
+          fit: fit,
+          alignment: Alignment.center,
+          filterQuality: FilterQuality.medium,
+          gaplessPlayback: true,
+          frameBuilder: (context, child, frame, wasSynchronouslyLoaded) =>
+              frame == null && !wasSynchronouslyLoaded ? _placeholder() : child,
+          loadingBuilder: (context, child, progress) =>
+              progress == null ? child : _placeholder(),
+          errorBuilder: (_, _, _) => _fallback('[ 图片未能载入 ]'),
+        );
+      }
+      return _fallback('[ 图片未能载入 ]');
+    }
     if (block.isSvg || looksLikeSvgBytes(bytes)) {
       return ReaderCachedSvgPicture(
         bytes: bytes,
