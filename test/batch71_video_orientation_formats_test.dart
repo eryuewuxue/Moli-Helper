@@ -1,4 +1,4 @@
-// Batch71: 视频自动横竖屏、avi/flv/rmvb/wmv 等不支持格式明确识别、
+// Batch71: 视频横竖屏两档（默认竖屏）、avi/flv/rmvb/wmv 等不支持格式明确识别、
 // 自定义解密契约（同音频 dataBase64）。
 import 'dart:io';
 import 'dart:ui' as ui;
@@ -27,12 +27,15 @@ Future<void> _settle(WidgetTester tester) async {
 }
 
 void main() {
-  test('自动横竖屏按宽高比', () {
-    expect(videoAutoLandscape(1920, 1080), isTrue);
-    expect(videoAutoLandscape(1080, 1920), isFalse);
-    expect(videoAutoLandscape(1000, 1000), isNull);
-    expect(videoAutoLandscape(null, 1080), isNull);
-    expect(videoAutoLandscape(0, 0), isNull);
+  test('画面 contain 铺满保持比例', () {
+    // 915x412 横屏放 16:9：高铺满、宽居中留对称黑边。
+    final size = videoContainSize(const Size(915, 412), 1920, 1080);
+    expect(size.height, 412);
+    expect(size.width, closeTo(732.4, 0.1));
+    expect(
+      videoContainSize(const Size(412, 915), null, null),
+      const Size(412, 915),
+    );
   });
 
   test('avi/flv/rmvb/wmv 等格式识别为不支持', () {
@@ -97,7 +100,7 @@ void main() {
     expect(declared?.format, 'mp4');
   });
 
-  testWidgets('自动横屏与手动覆盖三档循环截图', (tester) async {
+  testWidgets('默认竖屏两档切换截图', (tester) async {
     tester.view.physicalSize = const Size(412 * 2, 915 * 2);
     tester.view.devicePixelRatio = 2;
     addTearDown(tester.view.reset);
@@ -160,9 +163,11 @@ void main() {
       ),
     );
     await _settle(tester);
-    // 声明 1920x1080 自动横屏，按钮显「自动」。
-    expect(find.text('自动'), findsOneWidget);
-    expect(orientationCalls.toString(), contains('landscapeLeft'));
+    // 声明 1920x1080 也不自动探测：默认竖屏，按钮显「竖屏」。
+    expect(find.text('竖屏'), findsOneWidget);
+    expect(find.text('自动'), findsNothing);
+    expect(orientationCalls.toString(), contains('portraitUp'));
+    expect(orientationCalls.toString(), isNot(contains('landscapeLeft')));
 
     final boundary = tester.renderObject<RenderRepaintBoundary>(
       find.byKey(const ValueKey('shot71')),
@@ -177,16 +182,13 @@ void main() {
       expect(png.length, greaterThan(1000));
     });
 
-    // 手动覆盖：自动 → 横屏 → 竖屏 → 自动。
-    await tester.tap(find.text('自动'));
+    // 两档切换：竖屏 ⇄ 横屏。
+    await tester.tap(find.text('竖屏'));
     await tester.pump();
     expect(find.text('横屏'), findsOneWidget);
+    expect(orientationCalls.toString(), contains('landscapeLeft'));
     await tester.tap(find.text('横屏'));
     await tester.pump();
     expect(find.text('竖屏'), findsOneWidget);
-    expect(orientationCalls.toString(), contains('portraitUp'));
-    await tester.tap(find.text('竖屏'));
-    await tester.pump();
-    expect(find.text('自动'), findsOneWidget);
   });
 }

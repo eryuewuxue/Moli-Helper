@@ -130,19 +130,18 @@ Future<Widget> buildReaderForBook({
   final bookType = book.format == 'extension'
       ? await ExtensionStore(repository).bookType(book.id)
       : (book.format == 'audio' ||
-                book.format == 'video' ||
-                book.format == 'comic')
-            ? book.format
-            : 'book';
+            book.format == 'video' ||
+            book.format == 'comic')
+      ? book.format
+      : 'book';
   if (bookType == 'video') {
-    // 进页前按上次方向定横竖，首帧前应用，不先竖后横翻转。
-    final saved = await repository.getSetting('video_landscape:${book.id}');
+    // 默认竖屏进页，横屏由用户手动切换（不自动探测）。
     return VideoPlayerScreen(
       book: book,
       repository: repository,
       initialChapter: initialChapter,
       initialOffsetMs: initialChapter == null ? null : initialOffset,
-      initialLandscape: saved == null ? null : saved == '1',
+      initialLandscape: false,
     );
   }
   if (bookType == 'audio') {

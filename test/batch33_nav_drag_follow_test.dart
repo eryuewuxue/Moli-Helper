@@ -106,7 +106,10 @@ void main() {
 
     // Release: settles into slot 1 and commits + persists.
     await gesture.up();
-    await tester.pump(const Duration(milliseconds: 600));
+    // 框架拖动落位动画逐帧推进后才提交顺序（同扩展页）。
+    for (var i = 0; i < 20; i++) {
+      await tester.pump(const Duration(milliseconds: 100));
+    }
     expect(RootNav.config.value.order, [
       RootTab.mine,
       RootTab.settings,

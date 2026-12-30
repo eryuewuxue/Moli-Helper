@@ -1206,6 +1206,10 @@ class VideoContent {
     this.dataBase64,
     this.danmaku = const [],
     this.danmakuUrl,
+    this.decryptScheme,
+    this.decryptKey,
+    this.decryptKid,
+    this.fallbackHtml,
   });
   final String? url;
   final Map<String, String> headers;
@@ -1221,7 +1225,16 @@ class VideoContent {
   final String? webviewHtml;
   final String? webviewBaseUrl;
   final String? subtitleUrl;
-  final List<({String label, String url})> qualities;
+  final List<
+    ({
+      String label,
+      String url,
+      String? decryptScheme,
+      String? decryptKey,
+      String? decryptKid,
+    })
+  >
+  qualities;
 
   /// 扩展可声明的视频宽高（像素），用于自动横竖屏；
   /// 未声明时以原生播放器实际视频尺寸为准。
@@ -1236,6 +1249,20 @@ class VideoContent {
   /// 解析）；也可由扩展可选 getDanmaku(chapter,item) 提供。
   final List<DanmakuItem> danmaku;
   final String? danmakuUrl;
+
+  /// CENC 加密流原生解密：扩展给 url + decrypt
+  /// {scheme:'cenc', key:32位hex或16字节base64, kid?}，
+  /// 软件本地代理边下边解密进原生播放器，不整集下载、
+  /// 不走可见 WebView。cbcs 等不支持方案明确报错。
+  final String? decryptScheme;
+  final String? decryptKey;
+  final String? decryptKid;
+
+  /// 原生播放失败时的自定义播放器页兜底（可选）：
+  /// getContent 同时给 url+decrypt 与 fallbackHtml/html 时，
+  /// 先原生解密播，失败才切可见 WebView 用扩展播放器。
+  final String? fallbackHtml;
+  bool get hasDecrypt => decryptKey != null && decryptKey!.isNotEmpty;
   bool get needsWebViewSniff =>
       (url == null || url!.isEmpty) &&
       (dataBase64 == null || dataBase64!.isEmpty) &&
@@ -1259,8 +1286,19 @@ class VideoContent {
     'webviewBaseUrl': webviewBaseUrl,
     'subtitleUrl': subtitleUrl,
     'qualities': [
-      for (final q in qualities) {'label': q.label, 'url': q.url},
+      for (final q in qualities)
+        {
+          'label': q.label,
+          'url': q.url,
+          'decryptScheme': q.decryptScheme,
+          'decryptKey': q.decryptKey,
+          'decryptKid': q.decryptKid,
+        },
     ],
+    'decryptScheme': decryptScheme,
+    'decryptKey': decryptKey,
+    'decryptKid': decryptKid,
+    'fallbackHtml': fallbackHtml,
     'width': width,
     'height': height,
     'dataBase64': dataBase64,
@@ -1300,8 +1338,18 @@ class VideoContent {
       qualities: [
         for (final q in (j['qualities'] as List? ?? const []))
           if (q is Map)
-            (label: '${q['label'] ?? ''}', url: '${q['url'] ?? ''}'),
+            (
+              label: '${q['label'] ?? ''}',
+              url: '${q['url'] ?? ''}',
+              decryptScheme: q['decryptScheme']?.toString(),
+              decryptKey: q['decryptKey']?.toString(),
+              decryptKid: q['decryptKid']?.toString(),
+            ),
       ],
+      decryptScheme: j['decryptScheme']?.toString(),
+      decryptKey: j['decryptKey']?.toString(),
+      decryptKid: j['decryptKid']?.toString(),
+      fallbackHtml: j['fallbackHtml']?.toString(),
       width: (j['width'] as num?)?.toInt(),
       height: (j['height'] as num?)?.toInt(),
       dataBase64: j['dataBase64']?.toString(),
@@ -1806,13 +1854,52 @@ AudioContent? parseAudioContent(Object? value, {Uri? base}) {
   );
 }
 
+/// 解析 decrypt 声明：{decrypt:{scheme?,key,kid?}} 或平铺
+/// {cencKey|decryptKey|key, kid|keyId, scheme?}。
+/// key 归一为小写 hex（32 位）或原样 base64（16 字节）。
+({String? scheme, String? key, String? kid}) parseDecryptDecl(Object? value) {
+  if (value is! Map) return (scheme: null, key: null, kid: null);
+  final d = value['decrypt'] ?? value['drm'] ?? value['cenc'];
+  final src = d is Map ? d : value;
+  var key =
+      (src['key'] ?? src['cencKey'] ?? src['decryptKey'] ?? src['contentKey'])
+          ?.toString()
+          .trim();
+  if (key != null && key.isEmpty) key = null;
+  if (key != null && RegExp(r'^[0-9a-fA-F]{32}$').hasMatch(key)) {
+    key = key.toLowerCase();
+  }
+  final scheme = (src['scheme'] ?? src['type'] ?? (d != null ? 'cenc' : null))
+      ?.toString()
+      .trim()
+      .toLowerCase();
+  final kid = (src['kid'] ?? src['keyId'] ?? src['key_id'])?.toString().trim();
+  return (
+    scheme: (scheme == null || scheme.isEmpty) ? null : scheme,
+    key: key,
+    kid: (kid == null || kid.isEmpty) ? null : kid,
+  );
+}
+
 /// video getContent 契约：同音频（url 字符串/JSON/{url|video|src|
 /// playUrl,headers?,duration?,subtitle?,qualities?:[{label,url}]}），
-/// 只给播放网页 {webview:地址} 走嗅探后原生播放。
+/// 只给播放网页 {webview:地址} 走嗅探后原生播放；
+/// CENC 加密流给 {url, decrypt:{scheme:'cenc',key,kid?},
+/// fallbackHtml?} 软件边下边解密原生播，失败回退播放器页。
 VideoContent? parseVideoContent(Object? value, {Uri? base}) {
   final audio = parseAudioContent(value, base: base);
   if (audio == null) return null;
-  var qualities = <({String label, String url})>[];
+  final decrypt = parseDecryptDecl(value);
+  var qualities =
+      <
+        ({
+          String label,
+          String url,
+          String? decryptScheme,
+          String? decryptKey,
+          String? decryptKid,
+        })
+      >[];
   if (value is Map) {
     final q = value['qualities'] ?? value['quality'] ?? value['sources'];
     if (q is List) {
@@ -1824,9 +1911,21 @@ VideoContent? parseVideoContent(Object? value, {Uri? base}) {
               url: base != null && !'${e['url']}'.contains('://')
                   ? base.resolve('${e['url']}').toString()
                   : '${e['url']}',
+              decryptScheme: parseDecryptDecl(e).scheme,
+              decryptKey: parseDecryptDecl(e).key,
+              decryptKid: parseDecryptDecl(e).kid,
             ),
       ];
     }
+  }
+  // 已有直链时 html 字段作原生失败兜底，不再被丢弃。
+  String? fallbackHtml;
+  if (value is Map && audio.url != null) {
+    final raw = (value['fallbackHtml'] ?? value['html'] ?? value['webviewHtml'])
+        ?.toString();
+    fallbackHtml =
+        decodeCustomPlayerHtml(raw) ??
+        ((raw != null && raw.contains('<')) ? raw : null);
   }
   int? dim(String a, String b) {
     if (value is! Map) return null;
@@ -1862,6 +1961,10 @@ VideoContent? parseVideoContent(Object? value, {Uri? base}) {
     danmakuUrl: value is Map
         ? (value['danmakuUrl'] ?? value['danmaku_url'])?.toString()
         : null,
+    decryptScheme: decrypt.scheme,
+    decryptKey: decrypt.key,
+    decryptKid: decrypt.kid,
+    fallbackHtml: fallbackHtml,
   );
 }
 

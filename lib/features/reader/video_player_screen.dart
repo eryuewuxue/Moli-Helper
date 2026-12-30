@@ -22,15 +22,18 @@ import 'danmaku_overlay.dart';
 /// 倍速/选集/画质、字幕三行（上灰模糊/中白/下灰模糊，
 /// 无字幕不显示）、断点续播、WebView 嗅探后原生 VideoView
 /// 播放（mp4/webm/m3u8 等，headers 带 Referer/UA）。
-/// 按视频宽高比自动横竖屏：宽明显大于高→横屏(true)，
-/// 高明显大于宽→竖屏(false)，接近方形/未知→null 保持当前。
-bool? videoAutoLandscape(int? width, int? height) {
+/// 横竖屏两档手动切换（竖屏/横屏），不自动探测，默认竖屏。
+
+/// 画面铺满保持比例（contain）：在可用区域内取最大尺寸，
+/// 居中显示，黑边对称。未知尺寸时占满区域。
+Size videoContainSize(Size bounds, int? width, int? height) {
   if (width == null || height == null || width <= 0 || height <= 0) {
-    return null;
+    return bounds;
   }
-  if (width >= height * 1.05) return true;
-  if (height >= width * 1.05) return false;
-  return null;
+  final scale = (bounds.width / width) < (bounds.height / height)
+      ? bounds.width / width
+      : bounds.height / height;
+  return Size(width * scale, height * scale);
 }
 
 /// 错误文案收口：扩展返回的整页 HTML/编码串等不得铺屏，
@@ -81,8 +84,7 @@ class VideoPlayerScreen extends StatefulWidget {
   /// 测试用：跳过嗅探直接进可见 WebView 兜底页截图。
   final bool debugForceFallback;
 
-  /// 进页前已定的方向（上次播放/缓存尺寸）：首帧前应用，
-  /// 横屏视频进去就是横屏，不先竖后横翻转。
+  /// 进页方向：默认竖屏（false），仅手动切换横屏。
   final bool? initialLandscape;
 
   @override
@@ -119,12 +121,16 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen> {
   WebViewController? _fallbackWeb;
   bool _fallbackVisible = false;
 
-  /// 横竖屏：null=自动（按视频宽高比），true=手动横屏，false=手动竖屏。
+  /// 原生解密/播放失败后是否已回退过自定义播放器页，
+  /// 每章只回退一次，避免失败循环。
+  bool _fallbackTried = false;
+
+  /// 横竖屏两档：false=竖屏（默认），true=横屏。
   double _buffered = 0;
   String? _seekHint;
   Timer? _seekHintTimer;
   bool _boosting = false;
-  bool? _manualLandscape;
+  bool _landscape = false;
 
   /// 进度/字幕局部更新：轮询只 bump notifier，不整屏 setState
   /// （整屏重建会连带 AndroidView/渐变/字幕模糊一起重绘掉帧）。
@@ -143,8 +149,8 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen> {
   void initState() {
     super.initState();
     SystemChrome.setEnabledSystemUIMode(SystemUiMode.immersiveSticky);
-    final initial = widget.initialLandscape;
-    if (initial != null) _applyOrientation(initial);
+    _landscape = widget.initialLandscape ?? false;
+    _applyOrientation(_landscape);
     _init();
   }
 
@@ -171,14 +177,6 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen> {
   void _applyOrientation(bool landscape) {
     if (_appliedLandscape == landscape) return;
     _appliedLandscape = landscape;
-    unawaited(
-      widget.repository
-          .setSetting(
-            'video_landscape:${widget.book.id}',
-            landscape ? '1' : '0',
-          )
-          .catchError((_) {}),
-    );
     SystemChrome.setPreferredOrientations(
       landscape
           ? const [
@@ -189,40 +187,23 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen> {
     );
   }
 
-  /// 收到视频尺寸（扩展声明或原生实际尺寸）：自动模式下切横竖屏，
-  /// 手动覆盖时只记录不切换。
+  /// 收到视频尺寸只用于画面 contain 铺满，不自动切横竖屏。
   void _onVideoSize(int? width, int? height) {
     if (width == null || height == null || width <= 0 || height <= 0) return;
+    if (_videoWidth == width && _videoHeight == height) return;
     _videoWidth = width;
     _videoHeight = height;
-    if (_manualLandscape != null) return;
-    final auto = videoAutoLandscape(width, height);
-    if (auto != null) _applyOrientation(auto);
+    if (mounted) setState(() {});
   }
 
-  /// 方向按钮三档循环：自动 → 横屏 → 竖屏 → 自动。
+  /// 方向按钮两档切换：竖屏 ⇄ 横屏。
   void _cycleOrientation() {
-    setState(() {
-      if (_manualLandscape == null) {
-        _manualLandscape = true;
-      } else if (_manualLandscape == true) {
-        _manualLandscape = false;
-      } else {
-        _manualLandscape = null;
-      }
-    });
-    final manual = _manualLandscape;
-    if (manual != null) {
-      _applyOrientation(manual);
-    } else {
-      final auto = videoAutoLandscape(_videoWidth, _videoHeight);
-      if (auto != null) _applyOrientation(auto);
-    }
+    setState(() => _landscape = !_landscape);
+    _applyOrientation(_landscape);
     _armHide();
   }
 
-  String get _orientationLabel =>
-      _manualLandscape == null ? '自动' : (_manualLandscape! ? '横屏' : '竖屏');
+  String get _orientationLabel => _landscape ? '横屏' : '竖屏';
 
   Future<void> _init() async {
     _metas =
@@ -271,6 +252,9 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen> {
     bool forceRefresh = false,
     VideoContent? debugContent,
     String? urlOverride,
+    String? overrideDecryptScheme,
+    String? overrideDecryptKey,
+    String? overrideDecryptKid,
   }) async {
     if (_metas.isEmpty) {
       setState(() {
@@ -280,6 +264,7 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen> {
       return;
     }
     _chapter = index.clamp(0, _metas.length - 1);
+    _fallbackTried = false;
     _prefetchedNext = false;
     _prefetchTimer?.cancel();
     _buffering = false;
@@ -304,6 +289,7 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen> {
           forceRefresh: forceRefresh,
         );
       }
+      _content = content;
       // 嗅探/兜底前先按声明尺寸定方向，进页不翻转。
       _onVideoSize(content.width, content.height);
       if (content.needsWebViewSniff) {
@@ -369,6 +355,23 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen> {
         await file.writeAsBytes(base64Decode(content.dataBase64!), flush: true);
         url = file.path;
       }
+      // CENC 加密流：key 交原生本地代理边下边解密；
+      // cbcs 等不支持方案明确报错（有兜底页则走兜底）。
+      final decryptScheme = urlOverride != null
+          ? overrideDecryptScheme
+          : content.decryptScheme;
+      final decryptKey = urlOverride != null
+          ? overrideDecryptKey
+          : content.decryptKey;
+      if (decryptKey != null &&
+          decryptKey.isNotEmpty &&
+          decryptScheme != null &&
+          decryptScheme != 'cenc' &&
+          decryptScheme != 'cens') {
+        throw ExtensionException(
+          '不支持 $decryptScheme 加密流（只支持 cenc AES-CTR 原生解密）',
+        );
+      }
       if (url != null && _viewId >= 0) {
         await _channel.invokeMethod('play', {
           'viewId': _viewId,
@@ -376,6 +379,11 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen> {
           'headers': content.headers,
           'positionMs': position.inMilliseconds,
           'speed': _speed,
+          'decryptScheme': decryptScheme ?? '',
+          'decryptKey': decryptKey ?? '',
+          'decryptKid':
+              (urlOverride != null ? overrideDecryptKid : content.decryptKid) ??
+              '',
         });
         _playing = true;
       }
@@ -385,7 +393,13 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen> {
       // 测试环境无原生通道：保留内容供截图验证。
       _playing = false;
     } catch (e) {
-      _error = videoErrorText(e);
+      // 原生解密不支持/失败且扩展给了播放器页：回退可见播放。
+      if (!_fallbackTried && _content?.fallbackHtml != null) {
+        _fallbackTried = true;
+        await _openFallbackHtml(_content!);
+      } else {
+        _error = videoErrorText(e);
+      }
     } finally {
       if (mounted) setState(() => _loading = false);
     }
@@ -601,12 +615,22 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen> {
           _lastSubtitleIndex = idx;
           _subtitleTick.value++;
         }
-        if (snap['error'] == true && _error == null && !_loading) {
-          setState(() {
-            _error = '视频播放失败，可重试或换一集';
-            _playing = false;
-            _showControls = true;
-          });
+        if (snap['error'] == true &&
+            _error == null &&
+            !_loading &&
+            !_fallbackVisible) {
+          // 原生（含 CENC 解密代理）播放失败：扩展给了
+          // 自定义播放器页就回退可见播放，只回退一次。
+          if (!_fallbackTried && _content?.fallbackHtml != null) {
+            _fallbackTried = true;
+            await _openFallbackHtml(_content!);
+          } else {
+            setState(() {
+              _error = '视频播放失败，可重试或换一集';
+              _playing = false;
+              _showControls = true;
+            });
+          }
         } else if (wasPlaying != _playing || bufferingChanged) {
           // 播放图标/缓冲光圈变化才整屏刷新（低频）。
           setState(() {});
@@ -721,43 +745,55 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen> {
     final action = await showMoliSheet<String>(
       context: context,
       builder: (_) => SafeArea(
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            const Padding(
-              padding: EdgeInsets.fromLTRB(20, 4, 20, 8),
-              child: Text(
-                '更多功能',
-                style: TextStyle(fontSize: 18, fontWeight: FontWeight.w800),
+        child: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              const Padding(
+                padding: EdgeInsets.fromLTRB(20, 4, 20, 8),
+                child: Text(
+                  '更多功能',
+                  style: TextStyle(fontSize: 18, fontWeight: FontWeight.w800),
+                ),
               ),
-            ),
-            ListTile(
-              leading: const Icon(Icons.bookmark_add_outlined),
-              title: const Text('加入书签'),
-              onTap: () => Navigator.pop(context, 'bookmark'),
-            ),
-            ListTile(
-              leading: const Icon(Icons.copy_outlined),
-              title: const Text('复制播放地址'),
-              onTap: () => Navigator.pop(context, 'copy'),
-            ),
-            ListTile(
-              leading: const Icon(Icons.refresh),
-              title: const Text('重新取地址'),
-              onTap: () => Navigator.pop(context, 'refresh'),
-            ),
-            ListTile(
-              leading: const Icon(Icons.playlist_play),
-              title: const Text('选集'),
-              onTap: () => Navigator.pop(context, 'contents'),
-            ),
-            ListTile(
-              leading: const Icon(Icons.forum_outlined),
-              title: const Text('弹幕设置'),
-              onTap: () => Navigator.pop(context, 'danmaku'),
-            ),
-          ],
+              if (urlText.isNotEmpty)
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(20, 0, 20, 8),
+                  child: Text(
+                    urlText,
+                    maxLines: 2,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(color: Colors.black54, fontSize: 12),
+                  ),
+                ),
+              ListTile(
+                leading: const Icon(Icons.bookmark_add_outlined),
+                title: const Text('加入书签'),
+                onTap: () => Navigator.pop(context, 'bookmark'),
+              ),
+              ListTile(
+                leading: const Icon(Icons.copy_outlined),
+                title: const Text('复制播放地址'),
+                onTap: () => Navigator.pop(context, 'copy'),
+              ),
+              ListTile(
+                leading: const Icon(Icons.refresh),
+                title: const Text('重新取地址'),
+                onTap: () => Navigator.pop(context, 'refresh'),
+              ),
+              ListTile(
+                leading: const Icon(Icons.playlist_play),
+                title: const Text('选集'),
+                onTap: () => Navigator.pop(context, 'contents'),
+              ),
+              ListTile(
+                leading: const Icon(Icons.forum_outlined),
+                title: const Text('弹幕设置'),
+                onTap: () => Navigator.pop(context, 'danmaku'),
+              ),
+            ],
+          ),
         ),
       ),
     );
@@ -856,6 +892,27 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen> {
       _sniffPending!.complete(url);
     }
     if (mounted) setState(() => _sniffWeb = null);
+  }
+
+  /// 原生失败回退：用 fallbackHtml 打开可见自定义播放器。
+  Future<void> _openFallbackHtml(VideoContent content) async {
+    final html = content.fallbackHtml;
+    if (html == null) return;
+    _poller?.cancel();
+    await _openFallback(
+      VideoContent(
+        headers: content.headers,
+        duration: content.duration,
+        lyrics: content.lyrics,
+        subtitleUrl: content.subtitleUrl,
+        webviewHtml: html,
+        webviewBaseUrl: content.webviewBaseUrl,
+        width: content.width,
+        height: content.height,
+        danmaku: content.danmaku,
+        danmakuUrl: content.danmakuUrl,
+      ),
+    );
   }
 
   /// 打开可见 WebView 兜底全屏播放扩展自定义播放器。
@@ -1090,24 +1147,26 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen> {
     final picked = await showMoliSheet<double>(
       context: context,
       builder: (_) => SafeArea(
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            const Padding(
-              padding: EdgeInsets.fromLTRB(20, 4, 20, 8),
-              child: Text(
-                '倍速',
-                style: TextStyle(fontSize: 18, fontWeight: FontWeight.w800),
+        child: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              const Padding(
+                padding: EdgeInsets.fromLTRB(20, 4, 20, 8),
+                child: Text(
+                  '倍速',
+                  style: TextStyle(fontSize: 18, fontWeight: FontWeight.w800),
+                ),
               ),
-            ),
-            for (final v in [0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 3.0])
-              ListTile(
-                title: Text(formatAudioSpeed(v)),
-                trailing: _speed == v ? const Icon(Icons.check) : null,
-                onTap: () => Navigator.pop(context, v),
-              ),
-          ],
+              for (final v in [0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 2.5, 3.0])
+                ListTile(
+                  title: Text(formatAudioSpeed(v)),
+                  trailing: _speed == v ? const Icon(Icons.check) : null,
+                  onTap: () => Navigator.pop(context, v),
+                ),
+            ],
+          ),
         ),
       ),
     );
@@ -1129,31 +1188,52 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen> {
   Future<void> _pickQuality() async {
     final qualities = _content?.qualities ?? const [];
     if (qualities.isEmpty) return;
-    final picked = await showMoliSheet<String>(
-      context: context,
-      builder: (_) => SafeArea(
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            const Padding(
-              padding: EdgeInsets.fromLTRB(20, 4, 20, 8),
-              child: Text(
-                '画质',
-                style: TextStyle(fontSize: 18, fontWeight: FontWeight.w800),
+    final picked =
+        await showMoliSheet<
+          ({
+            String label,
+            String url,
+            String? decryptScheme,
+            String? decryptKey,
+            String? decryptKid,
+          })
+        >(
+          context: context,
+          builder: (_) => SafeArea(
+            child: SingleChildScrollView(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  const Padding(
+                    padding: EdgeInsets.fromLTRB(20, 4, 20, 8),
+                    child: Text(
+                      '画质',
+                      style: TextStyle(
+                        fontSize: 18,
+                        fontWeight: FontWeight.w800,
+                      ),
+                    ),
+                  ),
+                  for (final q in qualities)
+                    ListTile(
+                      title: Text(q.label),
+                      onTap: () => Navigator.pop(context, q),
+                    ),
+                ],
               ),
             ),
-            for (final q in qualities)
-              ListTile(
-                title: Text(q.label),
-                onTap: () => Navigator.pop(context, q.url),
-              ),
-          ],
-        ),
-      ),
-    );
+          ),
+        );
     if (picked != null) {
-      await _loadChapter(_chapter, position: _position, urlOverride: picked);
+      await _loadChapter(
+        _chapter,
+        position: _position,
+        urlOverride: picked.url,
+        overrideDecryptScheme: picked.decryptScheme,
+        overrideDecryptKey: picked.decryptKey,
+        overrideDecryptKid: picked.decryptKid,
+      );
     }
   }
 
@@ -1286,52 +1366,65 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen> {
               ),
             ),
           ] else ...[
-            GestureDetector(
-              behavior: HitTestBehavior.opaque,
-              onTap: () {
-                setState(() => _showControls = !_showControls);
-                _armHide();
-              },
-              onDoubleTapDown: (details) {
-                final width = MediaQuery.sizeOf(context).width;
-                _seekBy(details.globalPosition.dx < width / 2 ? -10 : 10);
-                setState(() => _showControls = true);
-                _armHide();
-              },
-              onLongPressStart: (_) => _setBoost(true),
-              onLongPressEnd: (_) => _setBoost(false),
-              onHorizontalDragEnd: (details) {
-                final v = details.primaryVelocity ?? 0;
-                if (v.abs() > 200) _seekBy(v > 0 ? 15 : -15);
-              },
-              child: widget.debugContent != null
-                  ? Container(
-                      color: Colors.black,
-                      alignment: Alignment.center,
-                      child: const Icon(
-                        Icons.movie,
-                        color: Colors.white24,
-                        size: 96,
-                      ),
-                    )
-                  : AndroidView(
-                      viewType: 'moli/video_view',
-                      onPlatformViewCreated: (id) {
-                        _viewId = id;
-                        final url = _content?.url;
-                        if (url != null) {
-                          _channel
-                              .invokeMethod('play', {
-                                'viewId': id,
-                                'url': url,
-                                'headers': _content!.headers,
-                                'positionMs': _position.inMilliseconds,
-                                'speed': _speed,
-                              })
-                              .catchError((_) {});
-                        }
-                      },
+            ColoredBox(
+              color: Colors.black,
+              child: LayoutBuilder(
+                builder: (context, constraints) {
+                  final surfaceSize = videoContainSize(
+                    Size(constraints.maxWidth, constraints.maxHeight),
+                    _videoWidth,
+                    _videoHeight,
+                  );
+                  return Center(
+                    child: SizedBox(
+                      key: const ValueKey('video-surface'),
+                      width: surfaceSize.width,
+                      height: surfaceSize.height,
+                      child: widget.debugContent != null
+                          ? Container(
+                              decoration: const BoxDecoration(
+                                gradient: LinearGradient(
+                                  colors: [
+                                    Color(0xFF334155),
+                                    Color(0xFF0F766E),
+                                  ],
+                                ),
+                              ),
+                              alignment: Alignment.center,
+                              child: const Icon(
+                                Icons.movie,
+                                color: Colors.white24,
+                                size: 96,
+                              ),
+                            )
+                          : AndroidView(
+                              viewType: 'moli/video_view',
+                              onPlatformViewCreated: (id) {
+                                _viewId = id;
+                                final url = _content?.url;
+                                if (url != null) {
+                                  _channel
+                                      .invokeMethod('play', {
+                                        'viewId': id,
+                                        'url': url,
+                                        'headers': _content!.headers,
+                                        'positionMs': _position.inMilliseconds,
+                                        'speed': _speed,
+                                        'decryptScheme':
+                                            _content!.decryptScheme ?? '',
+                                        'decryptKey':
+                                            _content!.decryptKey ?? '',
+                                        'decryptKid':
+                                            _content!.decryptKid ?? '',
+                                      })
+                                      .catchError((_) {});
+                                }
+                              },
+                            ),
                     ),
+                  );
+                },
+              ),
             ),
             // 上下渐变遮罩：控件浮在画面上也清晰。
             IgnorePointer(
@@ -1495,9 +1588,35 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen> {
                 ),
               ),
             ),
+            // 手势层在平台视图之上：AndroidView 会吞触摸，
+            // 包在它外面的 GestureDetector 收不到点按；
+            // 控件层在其上，按钮/滑条优先命中不被吞。
+            Positioned.fill(
+              child: GestureDetector(
+                key: const ValueKey('video-gesture-layer'),
+                behavior: HitTestBehavior.translucent,
+                onTap: () {
+                  setState(() => _showControls = !_showControls);
+                  _armHide();
+                },
+                onDoubleTapDown: (details) {
+                  final width = MediaQuery.sizeOf(context).width;
+                  _seekBy(details.globalPosition.dx < width / 2 ? -10 : 10);
+                  setState(() => _showControls = true);
+                  _armHide();
+                },
+                onLongPressStart: (_) => _setBoost(true),
+                onLongPressEnd: (_) => _setBoost(false),
+                onHorizontalDragEnd: (details) {
+                  final v = details.primaryVelocity ?? 0;
+                  if (v.abs() > 200) _seekBy(v > 0 ? 15 : -15);
+                },
+              ),
+            ),
             IgnorePointer(
               ignoring: !controlsVisible,
               child: AnimatedOpacity(
+                key: const ValueKey('video-controls'),
                 opacity: controlsVisible ? 1 : 0,
                 duration: const Duration(milliseconds: 220),
                 child: Stack(
@@ -1521,51 +1640,6 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen> {
                             icon: Icons.more_vert,
                             tooltip: '更多功能',
                             onPressed: () => _openMore(chapterTitle, urlText),
-                          ),
-                        ],
-                      ),
-                    ),
-                    Positioned(
-                      top: insets.top + 66,
-                      left: 72,
-                      right: 72,
-                      child: Row(
-                        children: [
-                          IconButton(
-                            icon: const Icon(
-                              Icons.copy,
-                              size: 16,
-                              color: Colors.white70,
-                            ),
-                            tooltip: '复制地址',
-                            onPressed: () =>
-                                Clipboard.setData(ClipboardData(text: urlText)),
-                          ),
-                          Expanded(
-                            child: SingleChildScrollView(
-                              scrollDirection: Axis.horizontal,
-                              child: Text(
-                                urlText,
-                                maxLines: 1,
-                                style: const TextStyle(
-                                  color: Colors.white70,
-                                  fontSize: 12,
-                                ),
-                              ),
-                            ),
-                          ),
-                          IconButton(
-                            icon: const Icon(
-                              Icons.refresh,
-                              size: 16,
-                              color: Colors.white70,
-                            ),
-                            tooltip: '重新取地址',
-                            onPressed: () => _loadChapter(
-                              _chapter,
-                              position: _position,
-                              forceRefresh: true,
-                            ),
                           ),
                         ],
                       ),

@@ -635,15 +635,17 @@ class _ChoiceRow extends StatelessWidget {
 /// switch at all — hiding either would strand the user. Hidden rows dim
 /// but keep their slot, so switching back on restores the place.
 ///
-/// The drag is hand-rolled (raw pointer tracking on the handle +
-/// page-scroll lock) rather than ReorderableListView: nested
-/// inside the settings page scroll, the framework reorderable
-/// loses the gesture arena to the outer scrollable and the page
-/// scrolls instead of the row moving. The lifted row follows the
-/// finger 1:1 (scale + shadow), the other rows animate aside to
-/// open the target slot, and release settles it into place before
-/// the new order is committed.
-class _NavEditor extends StatefulWidget {
+/// The drag is the framework [ReorderableListView] with the exact
+/// same handle and proxy as the extension list （扩展页
+/// SliverReorderableList): immediate handle drag, lifted row as an
+/// elevation-6 Material proxy, other rows yielding with the
+/// framework 250ms easeInOut gap animation, release settling with
+/// the framework drop animation — one drag feel across the app.
+/// Nested inside the settings page scroll, the handle locks the
+/// page scroll on pointer-down (before the gesture arena decides)
+/// so the reorder drag wins over page scrolling; the lock releases
+/// on pointer-up/cancel and on reorder end.
+class _NavEditor extends StatelessWidget {
   const _NavEditor({
     required this.nav,
     required this.onChanged,
@@ -654,111 +656,11 @@ class _NavEditor extends StatefulWidget {
   final ValueChanged<RootNavConfig> onChanged;
   final ValueChanged<bool> onDragLock;
 
-  @override
-  State<_NavEditor> createState() => _NavEditorState();
-}
-
-class _NavEditorState extends State<_NavEditor> {
   static const double _rowHeight = 64;
-  static const double _divider = 1;
-  static const double _pitch = _rowHeight + _divider;
-
-  RootTab? _dragging;
-  int _dragStartIndex = 0;
-  int _targetIndex = 0;
-  double _dragStartY = 0;
-  double _dragDelta = 0;
-  bool _settling = false;
-
-  void _onDragStart(RootTab tab, int index, double y) {
-    if (_settling) return;
-    _dragging = tab;
-    _dragStartIndex = index;
-    _targetIndex = index;
-    _dragStartY = y;
-    _dragDelta = 0;
-    widget.onDragLock(true);
-    setState(() {});
-  }
-
-  void _onDragMove(double y) {
-    if (_dragging == null || _settling) return;
-    final count = widget.nav.order.length;
-    final minDelta = -_dragStartIndex * _pitch;
-    final maxDelta = (count - 1 - _dragStartIndex) * _pitch;
-    setState(() {
-      // 1:1 finger following, clamped to the list ends so the row
-      // never leaves the card.
-      _dragDelta = (y - _dragStartY).clamp(minDelta, maxDelta);
-      _targetIndex = (_dragStartIndex + (_dragDelta / _pitch).round()).clamp(
-        0,
-        count - 1,
-      );
-    });
-  }
-
-  void _onDragEnd({required bool cancelled}) {
-    final tab = _dragging;
-    if (tab == null || _settling) return;
-    if (cancelled) _targetIndex = _dragStartIndex;
-    final settleDelta = (_targetIndex - _dragStartIndex) * _pitch;
-    if ((_dragDelta - settleDelta).abs() < 0.5) {
-      _finishDrag(tab);
-      return;
-    }
-    // Animate the lifted row into its slot, then commit the order.
-    setState(() => _settling = true);
-    Future<void>.delayed(
-      MoliMotion.fast + const Duration(milliseconds: 80),
-      () {
-        if (mounted && _settling && _dragging == tab) _finishDrag(tab);
-      },
-    );
-  }
-
-  void _finishDrag(RootTab tab) {
-    final from = _dragStartIndex;
-    final to = _targetIndex;
-    _dragging = null;
-    _settling = false;
-    _dragDelta = 0;
-    widget.onDragLock(false);
-    if (from != to) {
-      widget.onChanged(widget.nav.reorder(from, to));
-    }
-    if (mounted) setState(() {});
-  }
-
-  /// Slot a non-dragging row visually occupies while another row is
-  /// lifted: rows between the start and target slots shift one
-  /// place to open the gap (animated by AnimatedPositioned).
-  int _visualSlot(int index) {
-    if (_dragging == null || index == _dragStartIndex) return index;
-    if (_dragStartIndex < _targetIndex &&
-        index > _dragStartIndex &&
-        index <= _targetIndex) {
-      return index - 1;
-    }
-    if (_targetIndex < _dragStartIndex &&
-        index >= _targetIndex &&
-        index < _dragStartIndex) {
-      return index + 1;
-    }
-    return index;
-  }
 
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
-    final nav = widget.nav;
-    final count = nav.order.length;
-    final listHeight = count * _rowHeight + (count - 1) * _divider;
-    // Dragging row renders last so it floats above the others.
-    final renderOrder = [
-      for (var i = 0; i < count; i++)
-        if (nav.order[i] != _dragging) i,
-      if (_dragging != null) _dragStartIndex,
-    ];
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
@@ -779,142 +681,121 @@ class _NavEditorState extends State<_NavEditor> {
           ),
         ),
         const SizedBox(height: MoliSpace.sm),
-        SizedBox(
-          height: listHeight,
-          child: Stack(
-            clipBehavior: Clip.none,
-            children: [
-              for (var i = 1; i < count; i++)
-                Positioned(
-                  top: i * _pitch - _divider,
-                  left: MoliSpace.lg,
-                  right: MoliSpace.lg,
-                  height: _divider,
-                  child: Divider(
-                    height: _divider,
-                    color: MoliSemanticColors.of(context).hairline,
-                  ),
-                ),
-              for (final index in renderOrder) _positionedRow(context, index),
-            ],
+        ReorderableListView.builder(
+          shrinkWrap: true,
+          physics: const NeverScrollableScrollPhysics(),
+          buildDefaultDragHandles: false,
+          itemCount: nav.order.length,
+          // onReorderItem 的 newIndex 已按移除旧项调整过，
+          // 与 RootNavConfig.reorder 的 insert 语义一致。
+          onReorderItem: (oldIndex, newIndex) {
+            if (oldIndex != newIndex) {
+              onChanged(nav.reorder(oldIndex, newIndex));
+            }
+          },
+          onReorderStart: (_) => onDragLock(true),
+          onReorderEnd: (_) => onDragLock(false),
+          // 与扩展页单项拖动代理完全一致。
+          proxyDecorator: (child, index, animation) => Material(
+            elevation: 6,
+            color: Colors.transparent,
+            shadowColor: Theme.of(context).colorScheme.shadow
+                .withValues(alpha: 0.25),
+            child: child,
           ),
+          itemBuilder: (context, index) =>
+              _row(context, nav.order[index], index),
         ),
         const SizedBox(height: MoliSpace.sm),
       ],
     );
   }
 
-  Widget _positionedRow(BuildContext context, int index) {
-    final tab = widget.nav.order[index];
-    final dragging = _dragging == tab;
-    final double top;
-    if (dragging && !_settling) {
-      top = index * _pitch + _dragDelta;
-    } else if (dragging) {
-      top = _targetIndex * _pitch;
-    } else {
-      top = _visualSlot(index) * _pitch;
-    }
-    return AnimatedPositioned(
-      key: ValueKey('settings-nav-pos-${tab.id}'),
-      // Finger-following is 1:1 (no duration); yielding rows and
-      // the release settle animate.
-      duration: dragging && !_settling ? Duration.zero : MoliMotion.fast,
-      curve: MoliMotion.curve,
-      top: top,
-      left: 0,
-      right: 0,
-      height: _rowHeight,
-      child: _row(context, tab, index),
-    );
-  }
-
   Widget _row(BuildContext context, RootTab tab, int index) {
     final scheme = Theme.of(context).colorScheme;
     final semantic = MoliSemanticColors.of(context);
-    final visible = widget.nav.isVisible(tab);
-    final dragging = _dragging == tab;
-    return AnimatedScale(
-      scale: dragging ? 1.02 : 1,
-      duration: MoliMotion.fast,
-      curve: MoliMotion.curve,
-      child: AnimatedContainer(
-        key: ValueKey('settings-nav-${tab.id}'),
-        duration: MoliMotion.fast,
-        curve: MoliMotion.curve,
-        height: _rowHeight,
-        margin: EdgeInsets.symmetric(horizontal: dragging ? MoliSpace.sm : 0),
-        decoration: BoxDecoration(
-          color: dragging ? scheme.surface : Colors.transparent,
-          borderRadius: BorderRadius.circular(dragging ? 14 : 0),
-          border: dragging
-              ? Border.all(color: semantic.accent.withValues(alpha: 0.35))
-              : null,
-          boxShadow: dragging
-              ? [
-                  BoxShadow(
-                    color: Colors.black.withValues(alpha: 0.16),
-                    blurRadius: 18,
-                    offset: const Offset(0, 8),
+    final visible = nav.isVisible(tab);
+    final isLast = index == nav.order.length - 1;
+    return Container(
+      // key 必须在 ReorderableListView 直接子级上。
+      key: ValueKey('settings-nav-${tab.id}'),
+      height: _rowHeight,
+      // 行自带卡片底色：拖起时代理不透底（同扩展卡片），
+      // 静止时与分组卡片同色无缝。
+      decoration: BoxDecoration(
+        color: semantic.card,
+        borderRadius: BorderRadius.circular(14),
+      ),
+      child: Stack(
+        children: [
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: MoliSpace.lg),
+            child: Row(
+              children: [
+                Icon(
+                  tab.icon,
+                  size: 22,
+                  color: visible ? scheme.onSurfaceVariant : semantic.secondary,
+                ),
+                const SizedBox(width: MoliSpace.md),
+                Expanded(
+                  child: Text(
+                    tab.label,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: MoliType.sans(
+                      fontSize: 15,
+                      fontWeight: FontWeight.w500,
+                      color: visible ? scheme.onSurface : semantic.secondary,
+                    ),
                   ),
-                ]
-              : null,
-        ),
-        padding: const EdgeInsets.symmetric(horizontal: MoliSpace.lg),
-        child: Row(
-          children: [
-            Icon(
-              tab.icon,
-              size: 22,
-              color: visible ? scheme.onSurfaceVariant : semantic.secondary,
+                ),
+                // 「我的」「设置」不可关闭：不显示开关（也无锁图标），
+                // 只保留拖动手柄排序。
+                if (tab.canHide)
+                  Semantics(
+                    label: '显示${tab.label}',
+                    child: Switch(
+                      key: ValueKey('settings-nav-switch-${tab.id}'),
+                      value: visible,
+                      onChanged: (value) =>
+                          onChanged(nav.setHidden(tab, !value)),
+                    ),
+                  ),
+                // 手柄与扩展页一致：按下先锁页面滚动，
+                // ReorderableDragStartListener 即时起拖。
+                Listener(
+                  behavior: HitTestBehavior.opaque,
+                  onPointerDown: (_) => onDragLock(true),
+                  onPointerUp: (_) => onDragLock(false),
+                  onPointerCancel: (_) => onDragLock(false),
+                  child: ReorderableDragStartListener(
+                    index: index,
+                    child: Padding(
+                      key: ValueKey('settings-nav-drag-${tab.id}'),
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 6,
+                        vertical: 10,
+                      ),
+                      child: Icon(
+                        Icons.drag_handle_rounded,
+                        color: scheme.onSurfaceVariant,
+                      ),
+                    ),
+                  ),
+                ),
+              ],
             ),
-            const SizedBox(width: MoliSpace.md),
-            Expanded(
-              child: Text(
-                tab.label,
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: MoliType.sans(
-                  fontSize: 15,
-                  fontWeight: FontWeight.w500,
-                  color: visible ? scheme.onSurface : semantic.secondary,
-                ),
-              ),
+          ),
+          if (!isLast)
+            Positioned(
+              left: MoliSpace.lg,
+              right: MoliSpace.lg,
+              bottom: 0,
+              height: 1,
+              child: Divider(height: 1, color: semantic.hairline),
             ),
-            // 「我的」「设置」不可关闭：不显示开关（也无锁图标），
-            // 只保留拖动手柄排序。
-            if (tab.canHide)
-              Semantics(
-                label: '显示${tab.label}',
-                child: Switch(
-                  key: ValueKey('settings-nav-switch-${tab.id}'),
-                  value: visible,
-                  onChanged: (value) =>
-                      widget.onChanged(widget.nav.setHidden(tab, !value)),
-                ),
-              ),
-            Listener(
-              behavior: HitTestBehavior.opaque,
-              onPointerDown: (event) =>
-                  _onDragStart(tab, index, event.position.dy),
-              onPointerMove: (event) => _onDragMove(event.position.dy),
-              onPointerUp: (_) => _onDragEnd(cancelled: false),
-              onPointerCancel: (_) => _onDragEnd(cancelled: true),
-              child: Padding(
-                padding: const EdgeInsets.only(
-                  left: MoliSpace.sm,
-                  top: MoliSpace.md,
-                  bottom: MoliSpace.md,
-                ),
-                child: Icon(
-                  Icons.drag_handle_rounded,
-                  size: 24,
-                  color: dragging ? semantic.accent : semantic.secondary,
-                ),
-              ),
-            ),
-          ],
-        ),
+        ],
       ),
     );
   }

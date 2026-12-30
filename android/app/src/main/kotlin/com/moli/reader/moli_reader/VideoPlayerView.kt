@@ -2,7 +2,9 @@ package com.moli.reader.moli_reader
 
 import android.content.Context
 import android.net.Uri
+import android.view.Gravity
 import android.view.View
+import android.widget.FrameLayout
 import android.widget.VideoView
 import io.flutter.plugin.common.BinaryMessenger
 import io.flutter.plugin.common.MethodCall
@@ -27,6 +29,19 @@ class VideoPlayerView(
     private val viewId: Int
 ) : PlatformView, MethodChannel.MethodCallHandler {
     private val videoView = VideoView(context)
+    // VideoView 按比例 onMeasure 会缩小自身；放进 FrameLayout
+    // 以 WRAP_CONTENT + Gravity.CENTER 居中，黑边对称不贴左。
+    private val container = FrameLayout(context).apply {
+        setBackgroundColor(android.graphics.Color.BLACK)
+        addView(
+            videoView,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.CENTER
+            )
+        )
+    }
     private val channel = MethodChannel(messenger, "com.moli.reader/video")
     private var completed = false
     private var prepared = false
@@ -38,6 +53,7 @@ class VideoPlayerView(
     private var playbackError = false
     private var buffering = false
     private var player: android.media.MediaPlayer? = null
+    private var cencProxy: CencDecryptProxy? = null
 
     init {
         channel.setMethodCallHandler(this)
@@ -64,6 +80,7 @@ class VideoPlayerView(
             mp.setOnVideoSizeChangedListener { _, w, h ->
                 videoWidth = w
                 videoHeight = h
+                videoView.requestLayout()
             }
             try { mp.playbackParams = mp.playbackParams.setSpeed(speed) } catch (_: Exception) {}
             if (pendingPositionMs > 0) videoView.seekTo(pendingPositionMs)
@@ -76,10 +93,12 @@ class VideoPlayerView(
         }
     }
 
-    override fun getView(): View = videoView
+    override fun getView(): View = container
 
     override fun dispose() {
         try { videoView.stopPlayback() } catch (_: Exception) {}
+        cencProxy?.stop()
+        cencProxy = null
     }
 
     override fun onMethodCall(call: MethodCall, result: MethodChannel.Result) {
@@ -105,10 +124,32 @@ class VideoPlayerView(
                     buffering = true
                     videoWidth = 0
                     videoHeight = 0
-                    if (headers.isEmpty()) {
-                        videoView.setVideoURI(Uri.parse(url))
+                    // CENC 加密流：本地解密代理边下边解，
+                    // 播放器只连 127.0.0.1 明文地址。
+                    cencProxy?.stop()
+                    cencProxy = null
+                    val decryptKey = call.argument<String>("decryptKey") ?: ""
+                    val decryptScheme =
+                        (call.argument<String>("decryptScheme") ?: "").lowercase()
+                    var playUrl = url
+                    var playHeaders = headers
+                    if (decryptKey.isNotEmpty() &&
+                        (decryptScheme.isEmpty() || decryptScheme == "cenc" ||
+                            decryptScheme == "cens")
+                    ) {
+                        val keyBytes = CencDecryptProxy.keyBytesOf(decryptKey)
+                            ?: throw IllegalArgumentException(
+                                "decrypt key 须为 32 位 hex 或 16 字节 base64"
+                            )
+                        val proxy = CencDecryptProxy(url, headers, keyBytes)
+                        playUrl = proxy.start()
+                        cencProxy = proxy
+                        playHeaders = emptyMap()
+                    }
+                    if (playHeaders.isEmpty()) {
+                        videoView.setVideoURI(Uri.parse(playUrl))
                     } else {
-                        videoView.setVideoURI(Uri.parse(url), headers)
+                        videoView.setVideoURI(Uri.parse(playUrl), playHeaders)
                     }
                     videoView.requestFocus()
                     result.success(null)
@@ -127,7 +168,12 @@ class VideoPlayerView(
                     } catch (_: Exception) {}
                     result.success(null)
                 }
-                "stop" -> { videoView.stopPlayback(); result.success(null) }
+                "stop" -> {
+                    videoView.stopPlayback()
+                    cencProxy?.stop()
+                    cencProxy = null
+                    result.success(null)
+                }
                 "snapshot" -> result.success(
                     mapOf(
                         "positionMs" to videoView.currentPosition,

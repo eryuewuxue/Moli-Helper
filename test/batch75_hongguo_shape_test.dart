@@ -22,7 +22,6 @@ void main() {
     expect(c.webviewHtml, contains('MediaSource'));
     expect(c.width, 1280);
     expect(c.height, 720);
-    expect(videoAutoLandscape(c.width, c.height), isTrue);
     expect(videoNeedsVisiblePlayer(c.webviewHtml), isTrue);
     expect(
       videoNeedsVisiblePlayer('<video src="https://x.com/a.mp4">'),
