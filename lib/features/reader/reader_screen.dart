@@ -154,6 +154,7 @@ ReaderPage? _decodePersistedPage(Object? raw) {
   if (raw is! Map) return null;
   final rawTitle = raw['t'];
   final rawVolume = raw['v'];
+  final rawVolumeCover = raw['vc'];
   if ((rawTitle != null && rawTitle is! String) ||
       (rawVolume != null && rawVolume is! String)) {
     return null;
@@ -162,7 +163,9 @@ ReaderPage? _decodePersistedPage(Object? raw) {
       ? 0.0
       : _persistedDouble(raw['th'], max: _persistedGeometryLimit);
   final rawFragments = raw['f'];
-  if (titleHeight == null || rawFragments is! List || rawFragments.isEmpty) {
+  if (titleHeight == null ||
+      rawFragments is! List ||
+      (rawFragments.isEmpty && rawVolume is! String)) {
     return null;
   }
   final fragments = <PageFragment>[];
@@ -176,6 +179,7 @@ ReaderPage? _decodePersistedPage(Object? raw) {
     chapterTitle: rawTitle as String?,
     chapterTitleHeight: titleHeight,
     volumeTitle: rawVolume as String?,
+    volumeCoverBlockIndex: rawVolumeCover is int ? rawVolumeCover : null,
   );
 }
 
@@ -190,8 +194,15 @@ bool _persistedPagesMatchBlocks(
 ) {
   if (pages.isEmpty || blocks.isEmpty) return false;
   for (final page in pages) {
-    if (page.fragments.isEmpty ||
+    if ((page.fragments.isEmpty && !page.isVolumePage) ||
         !_persistedGeometryIsFinite(page.chapterTitleHeight)) {
+      return false;
+    }
+    final coverIndex = page.volumeCoverBlockIndex;
+    if (coverIndex != null &&
+        (coverIndex < 0 ||
+            coverIndex >= blocks.length ||
+            blocks[coverIndex].type != BlockType.image)) {
       return false;
     }
     for (final f in page.fragments) {
@@ -4153,7 +4164,7 @@ class _ReaderScreenState extends State<ReaderScreen>
     // Layout geometry version (1.0.27): bump whenever fragment
     // measure/paint geometry changes, so persisted pages from an
     // older build can never be replayed under new geometry.
-    'layout-v12',
+    'layout-v13-volume-cover',
     // 2026-12-24: whole tables may be measured on a 2x virtual
     // canvas and uniformly scaled; old page caches stay stale.
     'table-fit-v1',
@@ -4258,6 +4269,8 @@ class _ReaderScreenState extends State<ReaderScreen>
               if (page.chapterTitle != null) 't': page.chapterTitle,
               if (page.chapterTitleHeight != 0) 'th': page.chapterTitleHeight,
               if (page.volumeTitle != null) 'v': page.volumeTitle,
+              if (page.volumeCoverBlockIndex != null)
+                'vc': page.volumeCoverBlockIndex,
               'f': [
                 for (final f in page.fragments)
                   [
@@ -5879,8 +5892,9 @@ class _ReaderScreenState extends State<ReaderScreen>
     );
   }
 
-  /// 段评气泡点击：扩展给评论列表走原生抽屉，给段评页网址
-  /// 走内置浏览器（光遇 get_para_review 页）。
+  /// 段评气泡点击：打开方式尊重扩展。评论列表走原生抽屉，
+  /// 只有扩展显式 openUrl 才进内置浏览器；提示/复制/不打开
+  /// 也按扩展返回执行，普通 url 不触发跳转。
   Future<void> _showParagraphComments(ParagraphCommentRef ref) async {
     final locator = _chapterIndex >= 0 && _chapterIndex < _metas.length
         ? _metas[_chapterIndex].locator
@@ -5891,6 +5905,7 @@ class _ReaderScreenState extends State<ReaderScreen>
     }
     final future = ExtensionStore(widget.repository)
         .fetchParagraphComments(widget.book.id, locator, ref);
+    var actionHandled = false;
     await showMoliSheet<void>(
       context: _readerContext,
       builder: (sheetContext) {
@@ -5926,17 +5941,49 @@ class _ReaderScreenState extends State<ReaderScreen>
                         );
                       }
                       final result = snapshot.data!;
-                      if (result.comments.isEmpty && result.url != null) {
-                        WidgetsBinding.instance.addPostFrameCallback((_) {
+                      final shouldLeaveSheet =
+                          result.openUrl != null || result.comments.isEmpty;
+                      if (!actionHandled &&
+                          (shouldLeaveSheet ||
+                              result.copyText != null ||
+                              result.message != null)) {
+                        actionHandled = true;
+                        WidgetsBinding.instance.addPostFrameCallback((_) async {
                           if (!sheetContext.mounted) return;
-                          Navigator.of(sheetContext).pop();
-                          unawaited(
-                            openExtensionUrl(
+                          String? copied;
+                          if (result.copyText != null) {
+                            copied = await applyExtensionCopyAction({
+                              'copyText': result.copyText,
+                            });
+                          }
+                          if (!sheetContext.mounted) return;
+                          if (shouldLeaveSheet) {
+                            Navigator.of(sheetContext).pop();
+                          }
+                          if (!mounted) return;
+                          if (result.message != null &&
+                              result.message!.isNotEmpty) {
+                            _toast(result.message!);
+                          } else if (copied != null) {
+                            _toast('已复制');
+                          } else if (shouldLeaveSheet &&
+                              result.openUrl == null &&
+                              !result.handled) {
+                            _toast('暂无段评');
+                          }
+                          if (result.openUrl != null) {
+                            await openExtensionUrl(
                               _readerContext,
-                              ExtensionOpenUrlRequest(url: result.url!),
-                            ),
-                          );
+                              ExtensionOpenUrlRequest(
+                                url: result.openUrl!,
+                                cookies: result.cookies,
+                              ),
+                              baseUrl: result.baseUrl,
+                            );
+                          }
                         });
+                      }
+                      if (shouldLeaveSheet) {
                         return const Padding(
                           padding: EdgeInsets.symmetric(vertical: 36),
                           child: Center(child: MoliPageSpinner()),
@@ -12244,6 +12291,41 @@ class _ReaderPageView extends StatelessWidget {
     // otherwise a non-page-shaped illustration leaves the paper colour bars at
     // its edges. Pages that share the plate with text/caption keep the normal
     // contain layout so that no lettering is cropped away.
+    // 卷首图全屏（batch108）：卷扉页有卷首图时整屏铺满显示
+    // （无边距、无页眉页脚，chrome 已对卷页隐藏），图上自带
+    // 卷名书法，不再叠居中卷名。滚动拼接同样占一整屏高。
+    final volumeCoverIndex = page.volumeCoverBlockIndex;
+    if (page.isVolumePage &&
+        volumeCoverIndex != null &&
+        volumeCoverIndex >= 0 &&
+        volumeCoverIndex < blocks.length) {
+      final coverBlock = blocks[volumeCoverIndex];
+      return GestureDetector(
+        behavior: HitTestBehavior.opaque,
+        onLongPressStart: (details) {
+          final handler = onImageLongPress;
+          if (handler != null) {
+            handler(coverBlock, details.globalPosition);
+          } else {
+            onLongPress(details.globalPosition);
+          }
+        },
+        child: SizedBox(
+          width: layout.width,
+          height: layout.height,
+          child: RepaintBoundary(
+            child: _BlockImage(
+              block: coverBlock,
+              assets: assets,
+              palette: palette,
+              displayWidth: layout.width,
+              displayHeight: layout.height,
+              fit: BoxFit.cover,
+            ),
+          ),
+        ),
+      );
+    }
     final singleFragment = page.fragments.length == 1
         ? page.fragments.single
         : null;
@@ -12359,6 +12441,48 @@ class _ReaderPageView extends StatelessWidget {
         ),
       );
     }
+    // 页眉装饰图（batch111 pageBg）：只在第一页标题区背后
+    // 右上绘制（原 background-position: right top / 390x190），
+    // 不占正文流；夜间用 _dark 变体图。
+    Widget? pageHeaderWidget;
+    final headerIndex = blocks.indexWhere(
+      (b) => b.type == BlockType.image && b.imageRole == 'pageHeader',
+    );
+    if (headerIndex >= 0 &&
+        !page.isVolumePage &&
+        page.fragments.isNotEmpty &&
+        page.fragments.first.blockIndex <= headerIndex + 1) {
+      final header = blocks[headerIndex];
+      final headerAssetId =
+          palette.isDark && header.darkBackgroundAssetId != null
+          ? header.darkBackgroundAssetId
+          : header.assetId;
+      final headerBytes = headerAssetId == null ? null : assets[headerAssetId];
+      if (headerBytes != null) {
+        final aspect = header.aspectRatio ?? 390 / 190;
+        pageHeaderWidget = Positioned(
+          top: 0,
+          right: 0,
+          width: layout.width,
+          height: layout.width / aspect,
+          child: IgnorePointer(
+            child: Image(
+              image: decodedPageImageProvider(
+                headerBytes,
+                layout.width,
+                layout.width / aspect,
+                MediaQuery.devicePixelRatioOf(context),
+              ),
+              fit: BoxFit.cover,
+              alignment: Alignment.topRight,
+              gaplessPlayback: true,
+              filterQuality: FilterQuality.medium,
+              errorBuilder: (_, _, _) => const SizedBox.shrink(),
+            ),
+          ),
+        );
+      }
+    }
     final background = backgroundBytes;
     final backgroundSvg = backgroundSvgText;
     if (fullBleedImagePage) {
@@ -12379,7 +12503,16 @@ class _ReaderPageView extends StatelessWidget {
     // same book's illustrations visibly differ between day and
     // night. The artwork now keeps its own colours everywhere; the
     // reader adds no tint, brightness or inversion to it.
-    if (background == null && backgroundSvg == null) return content;
+    if (background == null && backgroundSvg == null) {
+      if (pageHeaderWidget == null) return content;
+      return Stack(
+        fit: StackFit.expand,
+        children: [
+          pageHeaderWidget,
+          Positioned.fill(child: content),
+        ],
+      );
+    }
     Widget backgroundWidget;
     if (backgroundSvg != null) {
       backgroundWidget = ReaderCachedSvgPicture(
@@ -12431,6 +12564,7 @@ class _ReaderPageView extends StatelessWidget {
       fit: StackFit.expand,
       children: [
         Positioned.fill(child: backgroundWidget),
+        ?pageHeaderWidget,
         Positioned.fill(child: content),
       ],
     );
@@ -12482,6 +12616,23 @@ class _PageContent extends StatelessWidget {
         // Volume title page （卷扉页）: one centred page, no body, no
         // chapter header. Restrained ornament: hairlines + diamond.
         if (page.isVolumePage) {
+          final coverIndex = page.volumeCoverBlockIndex;
+          if (coverIndex != null &&
+              coverIndex >= 0 &&
+              coverIndex < blocks.length) {
+            return SizedBox(
+              height: constraints.maxHeight,
+              width: width,
+              child: _BlockImage(
+                block: blocks[coverIndex],
+                assets: assets,
+                palette: palette,
+                displayWidth: width,
+                displayHeight: constraints.maxHeight,
+                fit: BoxFit.cover,
+              ),
+            );
+          }
           final em = styles.settings.fontSize;
           Widget ornament() => Row(
             mainAxisSize: MainAxisSize.min,
@@ -14401,10 +14552,15 @@ class _BoxWrap extends StatelessWidget {
       bottomRight: visualBottom ? Radius.circular(radius) : Radius.zero,
     );
     final borderEdges = _boxBorderEdges(styles, block);
+    // 夜间变体背景图（batch111）：暗色调色板优先 _dark 图。
+    final backgroundAssetId =
+        palette.isDark && block.darkBackgroundAssetId != null
+        ? block.darkBackgroundAssetId
+        : block.backgroundAssetId;
     final backgroundBytes =
-        block.backgroundAssetId == null || suppressBackgroundArtwork
+        backgroundAssetId == null || suppressBackgroundArtwork
         ? null
-        : assets[block.backgroundAssetId];
+        : assets[backgroundAssetId];
     Widget content = Padding(padding: padding, child: child);
     if (backgroundBytes != null) {
       content = Stack(
@@ -14455,11 +14611,15 @@ class _BoxWrap extends StatelessWidget {
           // 0.62 / 0.68), so the artwork does not change contrast
           // when the palette switches — only the tint of the
           // veil follows the page, as text does.
-          Positioned.fill(
-            child: ColoredBox(
-              color: palette.background.withValues(alpha: 0.62),
+          // Designed heading artwork (batch111 titleBg 竖线) is
+          // decoration beside the glyphs, not a plate under body
+          // text: the readability scrim would wash it out.
+          if (block.type != BlockType.heading)
+            Positioned.fill(
+              child: ColoredBox(
+                color: palette.background.withValues(alpha: 0.62),
+              ),
             ),
-          ),
           content,
         ],
       );

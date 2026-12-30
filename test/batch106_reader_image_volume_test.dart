@@ -37,7 +37,8 @@ void main() {
       BlockType.paragraph,
     ]);
     expect(blocks[0].imageUrl, 'https://img.test/pager.png');
-    expect(blocks[0].imageCaption, '卷首图');
+    expect(blocks[0].imageRole, 'volumeCover');
+    expect(blocks[0].imageCaption, isNull);
     expect(blocks[5].imageCaption, '插图');
     // JSON 往返保留 imageUrl（章节缓存落盘后重开仍能渲染）。
     final round = ContentBlock.fromJson(blocks[0].toJson());

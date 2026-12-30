@@ -265,6 +265,7 @@ class ReaderPage {
     this.chapterTitle,
     this.chapterTitleHeight = 0,
     this.volumeTitle,
+    this.volumeCoverBlockIndex,
   });
 
   final List<PageFragment> fragments;
@@ -281,6 +282,10 @@ class ReaderPage {
   /// Volume title page （卷扉页）: a whole page with only the volume
   /// name, centred. No body fragments, no chapter header mixing.
   final String? volumeTitle;
+
+  /// 卷首图 block 下标（batch108）：卷扉页有图时全屏显示该图，
+  /// 不再只居中卷名。图块本身不进正文分页。
+  final int? volumeCoverBlockIndex;
   bool get isVolumePage => volumeTitle != null;
 
   bool get isEmpty => fragments.isEmpty;
@@ -1005,6 +1010,7 @@ class ReaderStyles {
       block.darkBackgroundArgb != null ||
       hasVisibleBorder(block) ||
       block.backgroundAssetId != null ||
+      block.darkBackgroundAssetId != null ||
       (block.boxShadows?.isNotEmpty ?? false) ||
       block.preformatted;
 
@@ -3330,8 +3336,37 @@ double _measureSpanWidth(
 /// title is non-empty. The body's own heading is never de-duplicated
 /// against it — the source is shown as-is (user decision 2026-12-28),
 /// so a chapter whose body starts with the same title shows both.
+/// Exception (batch111): a *designed* heading from EPUB-style HTML
+/// (background artwork / publisher colour) that names this chapter
+/// IS the chapter title presentation — painting the synthetic title
+/// above it would duplicate 第1章 空屋 over 第一章/空屋.
 bool chapterNeedsTitleBlock(List<ContentBlock> blocks, String? title) {
-  return (title?.trim() ?? '').isNotEmpty;
+  final t = title?.trim() ?? '';
+  if (t.isEmpty) return false;
+  for (final block in blocks) {
+    if (block.type == BlockType.image) continue;
+    if (block.type != BlockType.heading) break;
+    final designed =
+        block.backgroundAssetId != null ||
+        block.backgroundImageUrl != null ||
+        block.colorArgb != null;
+    if (designed && _sameChapterTitle(block.text, t)) return false;
+    break;
+  }
+  return true;
+}
+
+/// 第1章 空屋 == 第一章空屋 == 空屋：剥章节号前缀后比对。
+bool _sameChapterTitle(String a, String b) {
+  String norm(String v) => v
+      .replaceAll(RegExp(r'[\s\u200b：:·・\-—_]'), '')
+      .replaceFirst(
+        RegExp(r'^第[0-9一二三四五六七八九十百千零两]+[章节卷回]'),
+        '',
+      );
+  final na = norm(a);
+  final nb = norm(b);
+  return na.isNotEmpty && na == nb;
 }
 
 /// Decode height bound for a page image (1.0.4): bounding only the
@@ -3523,6 +3558,11 @@ Iterable<({List<ReaderPage> pages, bool isFinal})?> _paginateBlocksSteps({
   final chapterTextChars = blocks.fold<int>(
     0,
     (sum, b) => sum + (b.isText ? b.text.trim().length : 0),
+  );
+  // 卷首图块（imageRole=volumeCover）：归卷扉页全屏，不进正文
+  // 分页；普通章节里出现（如旧缓存首章）同样跳过不重复显示。
+  final volumeCoverIndex = blocks.indexWhere(
+    (b) => b.type == BlockType.image && b.imageRole == 'volumeCover',
   );
   final pages = <ReaderPage>[];
   var fragments = <PageFragment>[];
@@ -3883,6 +3923,14 @@ Iterable<({List<ReaderPage> pages, bool isFinal})?> _paginateBlocksSteps({
     // real text onto an extra page. Skip it before the fixedPage branch so it
     // can never consume space or form a page of its own.
     if (block.type == BlockType.image && block.imageRole == 'background') {
+      continue;
+    }
+    if (block.type == BlockType.image && block.imageRole == 'volumeCover') {
+      continue;
+    }
+    // 页眉装饰图（batch111 pageBg）：画在第一页标题区背后，
+    // 不占正文流高度。
+    if (block.type == BlockType.image && block.imageRole == 'pageHeader') {
       continue;
     }
     if (block.pageBreakBefore && !flowEmpty()) flush();
@@ -5517,7 +5565,13 @@ Iterable<({List<ReaderPage> pages, bool isFinal})?> _paginateBlocksSteps({
     if (volumeTitle != null && volumeTitle.trim().isNotEmpty) {
       yield (
         pages: [
-          ReaderPage(fragments: const [], volumeTitle: volumeTitle.trim()),
+          ReaderPage(
+            fragments: const [],
+            volumeTitle: volumeTitle.trim(),
+            volumeCoverBlockIndex: volumeCoverIndex >= 0
+                ? volumeCoverIndex
+                : null,
+          ),
         ],
         isFinal: true,
       );
@@ -5538,7 +5592,11 @@ Iterable<({List<ReaderPage> pages, bool isFinal})?> _paginateBlocksSteps({
   if (volumeTitle != null && volumeTitle.trim().isNotEmpty) {
     pages.insert(
       0,
-      ReaderPage(fragments: const [], volumeTitle: volumeTitle.trim()),
+      ReaderPage(
+        fragments: const [],
+        volumeTitle: volumeTitle.trim(),
+        volumeCoverBlockIndex: volumeCoverIndex >= 0 ? volumeCoverIndex : null,
+      ),
     );
   }
   // Baseline grid (1.0.32): no bottom-edge justification pass.

@@ -17,7 +17,7 @@ import 'package:moli_reader/features/extensions/extension_store.dart';
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
-  test('卷行打开不取正文：repository 不调扩展 fetcher', () async {
+  test('卷行打开只取卷首图：失败回退卷名扉页不报错', () async {
     final db = AppDatabase(NativeDatabase.memory());
     addTearDown(db.close);
     final repo = LibraryRepository(db);
@@ -55,15 +55,17 @@ void main() {
       locator: 'volume:第一卷：我听到了你们',
       kind: 'volume',
     );
+    // batch108：卷行允许取卷首图，fetcher 抛错被吞、回空出
+    // 卷名扉页，绝不整本书报错。
     final loaded = await repo.loadChapterContent(book, volume);
     expect(loaded.blocks, isEmpty);
-    expect(fetchCalls, 0);
-    // 刷新卷行明确报错，不去扩展拉取。
+    expect(fetchCalls, 1);
+    // 刷新卷行重取卷首图，失败明确报错保留旧扉页。
     await expectLater(
       repo.refreshExtensionChapterContent(book, volume),
       throwsA(isA<StateError>()),
     );
-    expect(fetchCalls, 0);
+    expect(fetchCalls, 2);
   });
 
   testWidgets('真跑扩展：卷行 fetchChapterBlocks 返回空、首章正常', (tester) async {

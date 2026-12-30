@@ -969,9 +969,16 @@ class _WalkEnv {
     required this.ensureAsset,
     required this.ensureBytesAsset,
     required this.css,
+    this.remoteAssets = false,
   });
 
   final String docDir;
+
+  /// Extension HTML chapters (batch111): remote http(s) images and
+  /// CSS background-images are kept as URLs on the blocks for the
+  /// host to download through the extension channel. Local EPUB
+  /// import keeps the never-fetch policy (placeholder / dropped).
+  final bool remoteAssets;
   final _AssetRef? Function(String, {String? mimeHint}) ensureAsset;
   final _AssetRef? Function(Uint8List, String) ensureBytesAsset;
   final _CssRules css;
@@ -1008,6 +1015,9 @@ class _Ctx {
     this.marginLeftEm,
     this.lineHeight,
     this.backgroundAssetId,
+    this.backgroundImageUrl,
+    this.darkBackgroundImageUrl,
+    this.backgroundAspectRatio,
     this.footnote = false,
     this.vertical = false,
     this.rtl = false,
@@ -1081,6 +1091,15 @@ class _Ctx {
   final double? marginLeftEm;
   final double? lineHeight;
   final int? backgroundAssetId;
+
+  /// Remote CSS background-image URL + dark-scheme variant
+  /// (batch111, extension HTML only; see _WalkEnv.remoteAssets).
+  final String? backgroundImageUrl;
+  final String? darkBackgroundImageUrl;
+
+  /// Declared background-size aspect (390px 190px -> 390/190) for
+  /// decorative page-header artwork sizing.
+  final double? backgroundAspectRatio;
   final bool footnote;
   final bool vertical;
   final bool rtl;
@@ -1151,6 +1170,9 @@ class _Ctx {
     Object? marginLeftEm = _unset,
     Object? lineHeight = _unset,
     Object? backgroundAssetId = _unset,
+    Object? backgroundImageUrl = _unset,
+    Object? darkBackgroundImageUrl = _unset,
+    Object? backgroundAspectRatio = _unset,
     bool? footnote,
     bool? vertical,
     bool? rtl,
@@ -1249,6 +1271,15 @@ class _Ctx {
       backgroundAssetId: identical(backgroundAssetId, _unset)
           ? this.backgroundAssetId
           : backgroundAssetId as int?,
+      backgroundImageUrl: identical(backgroundImageUrl, _unset)
+          ? this.backgroundImageUrl
+          : backgroundImageUrl as String?,
+      darkBackgroundImageUrl: identical(darkBackgroundImageUrl, _unset)
+          ? this.darkBackgroundImageUrl
+          : darkBackgroundImageUrl as String?,
+      backgroundAspectRatio: identical(backgroundAspectRatio, _unset)
+          ? this.backgroundAspectRatio
+          : backgroundAspectRatio as double?,
       footnote: footnote ?? this.footnote,
       vertical: vertical ?? this.vertical,
       rtl: rtl ?? this.rtl,
@@ -2034,7 +2065,12 @@ class _CssRules {
     // along (synthetic keys read by _ctxForElement); layout from a
     // dark query is not modelled.
     final dark = apply(const {'always', 'dark'});
-    for (final key in const ['color', 'background-color', 'background']) {
+    for (final key in const [
+      'color',
+      'background-color',
+      'background',
+      'background-image',
+    ]) {
       if (dark[key] != null && dark[key] != out[key]) {
         out['@dark-$key'] = dark[key]!;
       }
@@ -2740,6 +2776,9 @@ _Ctx _ctxForElement(
   double? ownMarginRightEm;
   var lineHeight = ctx.lineHeight;
   var backgroundAssetId = ctx.backgroundAssetId;
+  var backgroundImageUrl = ctx.backgroundImageUrl;
+  var darkBackgroundImageUrl = ctx.darkBackgroundImageUrl;
+  var backgroundAspectRatio = ctx.backgroundAspectRatio;
   var footnote = ctx.footnote;
   var vertical = ctx.vertical;
   var rtl = ctx.rtl;
@@ -2954,16 +2993,55 @@ _Ctx _ctxForElement(
               .firstMatch(bgImage)
               ?.group(2)
               ?.trim();
-    if (url != null &&
-        url.isNotEmpty &&
-        !url.startsWith('data:') &&
-        !url.startsWith('http:') &&
-        !url.startsWith('https:') &&
-        !url.startsWith('//')) {
-      final asset = env.ensureAsset(
-        EpubParser._resolveRelative(env.docDir, url),
-      );
-      if (asset != null) backgroundAssetId = asset.id;
+    if (url != null && url.isNotEmpty && !url.startsWith('data:')) {
+      if (url.startsWith('http:') ||
+          url.startsWith('https:') ||
+          url.startsWith('//')) {
+        // Extension HTML (batch111): keep the remote artwork URL;
+        // the host downloads it. Local EPUB never fetches.
+        if (env.remoteAssets) {
+          backgroundImageUrl = url.startsWith('//') ? 'https:$url' : url;
+        }
+      } else {
+        final asset = env.ensureAsset(
+          EpubParser._resolveRelative(env.docDir, url),
+        );
+        if (asset != null) backgroundAssetId = asset.id;
+      }
+    }
+    // Dark-scheme background artwork variant (batch111).
+    final darkBgImage =
+        decls['@dark-background-image'] ?? decls['@dark-background'];
+    final darkUrl = darkBgImage == null
+        ? null
+        : RegExp(r'''url\(\s*(['"]?)(.*?)\1\s*\)''')
+              .firstMatch(darkBgImage)
+              ?.group(2)
+              ?.trim();
+    if (darkUrl != null &&
+        darkUrl.isNotEmpty &&
+        env.remoteAssets &&
+        (darkUrl.startsWith('http:') ||
+            darkUrl.startsWith('https:') ||
+            darkUrl.startsWith('//'))) {
+      darkBackgroundImageUrl = darkUrl.startsWith('//')
+          ? 'https:$darkUrl'
+          : darkUrl;
+    }
+    // Declared background-size in px gives decorative artwork its
+    // aspect (pageBg 390px 190px); calc()/keywords keep null.
+    final bgSizeDecl = decls['background-size']?.trim().toLowerCase();
+    if (bgSizeDecl != null) {
+      final m = RegExp(
+        r'^([\d.]+)px\s+([\d.]+)px$',
+      ).firstMatch(bgSizeDecl);
+      if (m != null) {
+        final w = double.tryParse(m.group(1)!);
+        final h = double.tryParse(m.group(2)!);
+        if (w != null && h != null && w > 0 && h > 0) {
+          backgroundAspectRatio = w / h;
+        }
+      }
     }
   }
   if (block) {
@@ -3581,6 +3659,9 @@ _Ctx _ctxForElement(
           ])) {
             blockBackground = null;
             backgroundAssetId = null;
+            backgroundImageUrl = null;
+            darkBackgroundImageUrl = null;
+            backgroundAspectRatio = null;
             backgroundSize = null;
             backgroundRepeat = null;
             backgroundPosition = null;
@@ -3791,6 +3872,9 @@ _Ctx _ctxForElement(
     marginLeftEm: marginLeftEm,
     lineHeight: lineHeight,
     backgroundAssetId: backgroundAssetId,
+    backgroundImageUrl: backgroundImageUrl,
+    darkBackgroundImageUrl: darkBackgroundImageUrl,
+    backgroundAspectRatio: backgroundAspectRatio,
     footnote: footnote,
     vertical: vertical,
     rtl: rtl,
@@ -4311,6 +4395,8 @@ bool _emitTextBlock(
           lineHeight: ctx.lineHeight,
           fontFamily: ctx.inline.fontFamily,
           backgroundAssetId: ctx.backgroundAssetId,
+        backgroundImageUrl: ctx.backgroundImageUrl,
+        darkBackgroundImageUrl: ctx.darkBackgroundImageUrl,
           isFootnote: ctx.footnote,
           verticalText: ctx.vertical,
           rtl: ctx.rtl,
@@ -4368,6 +4454,8 @@ bool _emitTextBlock(
           lineHeight: ctx.lineHeight,
           fontFamily: ctx.inline.fontFamily,
           backgroundAssetId: ctx.backgroundAssetId,
+        backgroundImageUrl: ctx.backgroundImageUrl,
+        darkBackgroundImageUrl: ctx.darkBackgroundImageUrl,
           isFootnote: ctx.footnote,
           verticalText: ctx.vertical,
           rtl: ctx.rtl,
@@ -4426,6 +4514,8 @@ bool _emitTextBlock(
           lineHeight: ctx.lineHeight,
           fontFamily: ctx.inline.fontFamily,
           backgroundAssetId: ctx.backgroundAssetId,
+        backgroundImageUrl: ctx.backgroundImageUrl,
+        darkBackgroundImageUrl: ctx.darkBackgroundImageUrl,
           isFootnote: ctx.footnote,
           verticalText: ctx.vertical,
           rtl: ctx.rtl,
@@ -4590,6 +4680,7 @@ List<ContentBlock> htmlToContentBlocks(
   )
   ensureBytesAsset,
   bool fixedLayout = false,
+  bool remoteAssets = false,
 }) {
   final doc = html_parser.parse(htmlText);
   final body = doc.body ?? doc.documentElement;
@@ -4608,6 +4699,7 @@ List<ContentBlock> htmlToContentBlocks(
       ensureAsset: ensureAsset,
       ensureBytesAsset: ensureBytesAsset,
       css: rules,
+      remoteAssets: remoteAssets,
     ),
     ctx: _Ctx(docDir: dir, fixedPage: fixedLayout),
   );
@@ -5028,6 +5120,33 @@ void _walkNodes(
         ctx.inline,
       );
       continue;
+    }
+    // Empty decorative background element (batch111): 番茄 pageBg
+    // `<div class="pageBg"></div>` carries only a CSS
+    // background-image (bd-page-background header artwork). Keep
+    // it as a pageHeader image block the reader paints behind the
+    // first page's title area instead of dropping the artwork.
+    if (node.text.trim().isEmpty && node.children.isEmpty) {
+      final decoCtx = _ctxForElement(ctx, node, decls, block: true, env: env);
+      final decoUrl = decoCtx.backgroundImageUrl;
+      final isPageBg =
+          decls.containsKey('bd-page-background') || env.remoteAssets;
+      if (isPageBg && decoUrl != null && decoUrl.isNotEmpty) {
+        flush();
+        out.add(
+          ContentBlock.image(
+            null,
+            imageUrl: decoUrl,
+            darkBackgroundImageUrl: decoCtx.darkBackgroundImageUrl,
+            imageRole: 'pageHeader',
+            aspectRatio: decoCtx.backgroundAspectRatio,
+            backgroundSize: decoCtx.backgroundSize,
+            backgroundPosition: decoCtx.backgroundPosition,
+            anchorId: _anchorOf(node),
+          ),
+        );
+        continue;
+      }
     }
     // Containers (div/section/figure/…) and unknown elements with block
     // children: recurse with this element's box style applied. Unknown
@@ -5857,6 +5976,8 @@ void _emitList(
           lineHeight: liCtx.lineHeight,
           fontFamily: liCtx.inline.fontFamily,
           backgroundAssetId: liCtx.backgroundAssetId,
+          backgroundImageUrl: liCtx.backgroundImageUrl,
+          darkBackgroundImageUrl: liCtx.darkBackgroundImageUrl,
           isFootnote: liCtx.footnote,
           verticalText: liCtx.vertical,
           rtl: liCtx.rtl,
@@ -6189,6 +6310,8 @@ void _emitTable(
       lineHeight: tableCtx.lineHeight,
       fontFamily: tableCtx.inline.fontFamily,
       backgroundAssetId: tableCtx.backgroundAssetId,
+      backgroundImageUrl: tableCtx.backgroundImageUrl,
+      darkBackgroundImageUrl: tableCtx.darkBackgroundImageUrl,
       isFootnote: tableCtx.footnote,
       verticalText: tableCtx.vertical,
       rtl: tableCtx.rtl,
@@ -6425,9 +6548,16 @@ ContentBlock? _imageBlockForSrc(
       src.startsWith('//')) {
     // Never fetched in a local reader; keep a placeholder block so the
     // renderer can show the alt text instead of a silent gap.
+    // Extension HTML (batch111) keeps the URL for host download.
     return ContentBlock.image(
       null,
-      text: alt.isEmpty ? '图片' : alt,
+      text: alt.isEmpty ? (env.remoteAssets ? '' : '图片') : alt,
+      imageUrl: env.remoteAssets
+          ? (src.startsWith('//') ? 'https:$src' : src)
+          : null,
+      imageCaption: env.remoteAssets && alt.isNotEmpty && alt != '图片'
+          ? alt
+          : null,
       backgroundArgb: ctx.blockBackground,
       anchorId: anchorId,
       floatSide: ctx.floatSide,

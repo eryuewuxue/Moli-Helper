@@ -711,6 +711,11 @@ class ExtensionPanelField {
   static List<List<ExtensionPanelField>> rows(
     List<ExtensionPanelField> fields,
   ) {
+    // 多选项 select/multi（或联动字段）默认独占整行：番茄频道+
+    // 分类曾被默认两个一行并排，分类选项只剩半屏宽被挤成竖线。
+    // 扩展显式写同一 row 时仍尊重声明并排。
+    bool wide(ExtensionPanelField f) =>
+        f.isSelect && (f.options.length > 2 || f.dependsOn != null);
     final out = <List<ExtensionPanelField>>[];
     for (final f in fields) {
       final last = out.isEmpty ? null : out.last;
@@ -718,10 +723,12 @@ class ExtensionPanelField {
         last.add(f);
       } else if (f.row == null &&
           !f.hasDeclaredWeight &&
+          !wide(f) &&
           last != null &&
           last.length == 1 &&
           last.first.row == null &&
-          !last.first.hasDeclaredWeight) {
+          !last.first.hasDeclaredWeight &&
+          !wide(last.first)) {
         last.add(f);
       } else {
         out.add([f]);
@@ -1071,6 +1078,7 @@ class ExtensionChapter {
     this.updateTime,
     this.duration,
     this.volumeName,
+    this.volumeCover,
     this.extra = const {},
   });
   final String id;
@@ -1084,6 +1092,11 @@ class ExtensionChapter {
   /// 目录分卷显示、阅读器出卷扉页。扩展也可直接返回
   /// {isVolume:true,title:卷名} 卷行。
   final String? volumeName;
+
+  /// 卷首图 URL（batch108）：卷行声明 volumeCover/cover/image
+  /// （或 extra.volumeCover）时，阅读器卷扉页全屏显示该图；
+  /// 也可由卷行 getContent 返回 {volumeCover} 现取。
+  final String? volumeCover;
 
   /// 音频章节时长（秒），目录显示用；extra.duration 亦可。
   final double? duration;
@@ -1103,6 +1116,16 @@ class ExtensionChapter {
                 extraMap['volume'])
             ?.toString()
             .trim();
+    final volumeCover =
+        (json['volumeCover'] ??
+                json['volumeCoverUrl'] ??
+                extraMap['volumeCover'] ??
+                extraMap['volumeCoverUrl'] ??
+                ((json['isVolume'] == true || json['kind'] == 'volume')
+                    ? (json['cover'] ?? json['image'] ?? extraMap['cover'])
+                    : null))
+            ?.toString()
+            .trim();
     return ExtensionChapter(
       id: '${json['id']}',
       title: '${json['title']}',
@@ -1115,6 +1138,9 @@ class ExtensionChapter {
       volumeName: (volumeName == null || volumeName.isEmpty)
           ? null
           : volumeName,
+      volumeCover: (volumeCover == null || volumeCover.isEmpty)
+          ? null
+          : volumeCover,
       updateTime: json['updateTime'] as String?,
       duration:
           (json['duration'] as num?)?.toDouble() ??
@@ -1133,6 +1159,7 @@ class ExtensionChapter {
     if (updateTime != null) 'updateTime': updateTime,
     if (duration != null) 'duration': duration,
     if (volumeName != null) 'volumeName': volumeName,
+    if (volumeCover != null) 'volumeCover': volumeCover,
     'extra': extra,
   };
 }
@@ -1161,6 +1188,11 @@ List<ExtensionChapter> withVolumeRows(List<ExtensionChapter> chapters) {
           title: volume,
           isVolume: true,
           volumeName: volume,
+          volumeCover: chapter.volumeCover,
+          extra: {
+            if (chapter.extra['firstChapterId'] != null)
+              'firstChapterId': chapter.extra['firstChapterId'],
+          },
         ),
       );
     }

@@ -1,3 +1,5 @@
+import 'dart:math' as math;
+
 import 'package:flutter/material.dart';
 
 import '../../widgets/moli_sheet.dart';
@@ -31,7 +33,9 @@ class ExtensionFilterSheet extends StatefulWidget {
   final List<ExtensionPanelField> fields;
   final Map<String, dynamic> values;
 
-  /// 同面板可选分类（id + 显示路径 + 权重）；为空时只显筛选字段。
+  /// 同面板可选分类（id + 显示路径 + 权重）；为空或只有一个时
+  /// 只显筛选字段。单分类没有可切换对象，再渲染一行分类胶囊
+  /// （如番茄顶层「发现」）只会与频道/分类筛选重复占位。
   final List<({String id, String label, double? weight})> categories;
 
   /// 面板内换分类：返回该分类筛选字段与已选值。
@@ -56,6 +60,9 @@ class _ExtensionFilterSheetState extends State<ExtensionFilterSheet> {
   bool _switchingCategory = false;
 
   bool get _busy => _linking || _switchingCategory;
+
+  /// 只有多个分类时才需要面板内切换；单个分类不占一行。
+  bool get _showCategories => widget.categories.length > 1;
 
   /// 面板内换分类：解析新分类字段/值原位替换，失败保留原分类不静默。
   Future<void> _selectCategory(String categoryId) async {
@@ -339,122 +346,169 @@ class _ExtensionFilterSheetState extends State<ExtensionFilterSheet> {
     );
   }
 
-  double _bodyHeight(BuildContext context) {
-    final maxBody = MediaQuery.sizeOf(context).height * 0.85 - 72 - 80;
-    final categoryHeight = _categoryRows.fold<double>(
-      0,
-      (sum, r) => sum + (r.title != null ? 38 : 48),
-    );
+  /// 滚动区内容估高（只用于小内容时抽屉贴合高度的上限；
+  /// 真正封顶按抽屉实际可用高在 build 里算，见下）。
+  double _estimatedBodyHeight() {
+    final categoryHeight = !_showCategories
+        ? 0.0
+        : _categoryRows.fold<double>(
+            0,
+            (sum, r) => sum + (r.title != null ? 38 : 48),
+          );
+    // select 多选项按权重行数估高（番茄分类 54 项四列 14 行），
+    // 否则抽屉只开一小截、分类全挤在滚动区里看不见。
+    double fieldHeight(ExtensionPanelField f) {
+      if (!f.isSelect) return 76;
+      var rows = 0;
+      var used = 0.0;
+      for (final o in f.options) {
+        final w = o.hasWeight && o.weight > 0 && o.weight <= 1 ? o.weight : 0.5;
+        if (used == 0 || used + w > 1.001) {
+          rows++;
+          used = w;
+        } else {
+          used += w;
+        }
+      }
+      return 44.0 + rows * 44.0;
+    }
+
     final fieldsHeight = _fields.isEmpty
         ? 32.0
-        : ExtensionPanelField.rows(_fields).length * 76.0 + 24;
-    final estimated =
-        categoryHeight + (widget.categories.isEmpty ? 0 : 12) + fieldsHeight;
-    return estimated < maxBody ? estimated : maxBody;
+        : ExtensionPanelField.rows(_fields).fold<double>(
+                0,
+                (sum, row) =>
+                    sum +
+                    row
+                        .map(fieldHeight)
+                        .fold<double>(0, (a, b) => a > b ? a : b),
+              ) +
+              24;
+    return categoryHeight + (_showCategories ? 12 : 0) + fieldsHeight;
   }
 
   @override
   Widget build(BuildContext context) {
-    return SafeArea(
-      child: ConstrainedBox(
-        constraints: BoxConstraints(
-          maxHeight: MediaQuery.sizeOf(context).height * 0.85,
-        ),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            SheetHeading(title: widget.categories.isEmpty ? '筛选' : '分类'),
-            // 懒构建滚动区：分类行 sliver 只建可见行，内容多
-            // 打开不掉帧；高度按行数估算封顶（小内容贴合）。
-            SizedBox(
-              height: _bodyHeight(context),
-              child: CustomScrollView(
-                scrollCacheExtent: const ScrollCacheExtent.pixels(240),
-                slivers: [
-                  if (widget.categories.isNotEmpty)
-                    SliverList.builder(
-                      itemCount: _categoryRows.length,
-                      itemBuilder: (context, i) =>
-                          _categoryRow(_categoryRows[i]),
-                    ),
-                  SliverToBoxAdapter(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.stretch,
-                      children: [
-                        if (widget.categories.isNotEmpty)
-                          const SizedBox(height: 12),
-                        if (_switchingCategory)
-                          const Padding(
-                            padding: EdgeInsets.fromLTRB(24, 8, 24, 8),
-                            child: Center(
-                              child: SizedBox(
-                                width: 22,
-                                height: 22,
-                                child: MoliSpinner(size: 20, strokeWidth: 2),
-                              ),
-                            ),
-                          )
-                        else if (_fields.isEmpty)
-                          const Padding(
-                            padding: EdgeInsets.fromLTRB(24, 0, 24, 8),
-                            child: Text('该分类未声明筛选'),
-                          )
-                        else
-                          _rowsLayout(),
-                      ],
-                    ),
-                  ),
-                ],
-              ),
-            ),
-            Padding(
-              padding: const EdgeInsets.fromLTRB(24, 14, 24, 16),
-              child: Row(
-                children: [
-                  OutlinedButton(
-                    key: const ValueKey('extension-filter-reset'),
-                    onPressed: _busy
-                        ? null
-                        : () => setState(() {
-                            _values = ExtensionPanelField.defaultValues(
-                              _fields,
-                            );
-                          }),
-                    style: OutlinedButton.styleFrom(
-                      minimumSize: const Size(0, 50),
-                    ),
-                    child: const Text('重置'),
-                  ),
-                  const SizedBox(width: 12),
-                  Expanded(
-                    child: FilledButton(
-                      key: const ValueKey('extension-filter-apply'),
-                      onPressed: _busy
-                          ? null
-                          : () => Navigator.of(context).pop((
-                              categoryId: _categoryId,
-                              values: _collect(),
-                              fields: _fields,
-                            )),
-                      style: FilledButton.styleFrom(
-                        minimumSize: const Size(0, 50),
+    // 底部按钮被挡根因（batch110）：旧实现 SafeArea 默认
+    // top:true，把状态栏高度又算进卡片内部；滚动区按屏高
+    // 85% 固定估高，没扣抽屉手柄/安全区/卡片边距，内容
+    // 总高超过卡片可用高，Column 溢出把重置/确定挤出
+    // 卡片下半截。现按抽屉实际给的可用高封顶：标题与
+    // 底部按钮先占位，滚动区 Flexible 只占剩余空间；
+    // 小内容时按估高贴合，不撑满。SafeArea 只留底部
+    // 手势条（卡片已在状态栏下方，顶部不再重复算）。
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final media = MediaQuery.of(context);
+        final safeBottom = media.padding.bottom;
+        // 标题约 56 + 底部按钮区 80（14+50+16）+ 安全区。
+        final estimatedTotal = 56 + _estimatedBodyHeight() + 80 + safeBottom;
+        final cap = math.min(media.size.height * 0.85, estimatedTotal);
+        final maxContent = constraints.maxHeight.isFinite
+            ? math.min(constraints.maxHeight, cap)
+            : cap;
+        return ConstrainedBox(
+          constraints: BoxConstraints(maxHeight: maxContent),
+          child: SafeArea(
+            top: false,
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                SheetHeading(title: _showCategories ? '分类' : '筛选'),
+                // 懒构建滚动区：分类行 sliver 只建可见行，内容多
+                // 打开不掉帧；只占标题与底部按钮之间的剩余高。
+                Flexible(
+                  child: CustomScrollView(
+                    scrollCacheExtent: const ScrollCacheExtent.pixels(240),
+                    slivers: [
+                      if (_showCategories)
+                        SliverList.builder(
+                          itemCount: _categoryRows.length,
+                          itemBuilder: (context, i) =>
+                              _categoryRow(_categoryRows[i]),
+                        ),
+                      SliverToBoxAdapter(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.stretch,
+                          children: [
+                            if (_showCategories) const SizedBox(height: 12),
+                            if (_switchingCategory)
+                              const Padding(
+                                padding: EdgeInsets.fromLTRB(24, 8, 24, 8),
+                                child: Center(
+                                  child: SizedBox(
+                                    width: 22,
+                                    height: 22,
+                                    child: MoliSpinner(
+                                      size: 20,
+                                      strokeWidth: 2,
+                                    ),
+                                  ),
+                                ),
+                              )
+                            else if (_fields.isEmpty)
+                              const Padding(
+                                padding: EdgeInsets.fromLTRB(24, 0, 24, 8),
+                                child: Text('该分类未声明筛选'),
+                              )
+                            else
+                              _rowsLayout(),
+                          ],
+                        ),
                       ),
-                      child: _busy
-                          ? const SizedBox(
-                              width: 20,
-                              height: 20,
-                              child: MoliSpinner(size: 20, strokeWidth: 2),
-                            )
-                          : const Text('确定'),
-                    ),
+                    ],
                   ),
-                ],
-              ),
+                ),
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(24, 14, 24, 16),
+                  child: Row(
+                    children: [
+                      OutlinedButton(
+                        key: const ValueKey('extension-filter-reset'),
+                        onPressed: _busy
+                            ? null
+                            : () => setState(() {
+                                _values = ExtensionPanelField.defaultValues(
+                                  _fields,
+                                );
+                              }),
+                        style: OutlinedButton.styleFrom(
+                          minimumSize: const Size(0, 50),
+                        ),
+                        child: const Text('重置'),
+                      ),
+                      const SizedBox(width: 12),
+                      Expanded(
+                        child: FilledButton(
+                          key: const ValueKey('extension-filter-apply'),
+                          onPressed: _busy
+                              ? null
+                              : () => Navigator.of(context).pop((
+                                  categoryId: _categoryId,
+                                  values: _collect(),
+                                  fields: _fields,
+                                )),
+                          style: FilledButton.styleFrom(
+                            minimumSize: const Size(0, 50),
+                          ),
+                          child: _busy
+                              ? const SizedBox(
+                                  width: 20,
+                                  height: 20,
+                                  child: MoliSpinner(size: 20, strokeWidth: 2),
+                                )
+                              : const Text('确定'),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ],
             ),
-          ],
-        ),
-      ),
+          ),
+        );
+      },
     );
   }
 }
@@ -691,7 +745,9 @@ class _ExtensionPanelGridState extends State<ExtensionPanelGrid> {
     }
 
     // 选项行：没写 row/weight 默认两个一行等宽、落单占满一行；
-    // 写了 row 的同 row 一行按 weight 分宽。
+    // 写了 row/weight 按权重容量换行（0.25 四个一行、0.5 两个
+    // 一行）——同 row 不是全塞一行，番茄分类 54 个同 row 曾被
+    // 挤成一排竖线。权重和超过 1 即换下一行。
     final rows =
         <
           List<
@@ -707,7 +763,19 @@ class _ExtensionPanelGridState extends State<ExtensionPanelGrid> {
     for (final o in f.options) {
       final last = rows.isEmpty ? null : rows.last;
       if (o.row != null && last != null && last.first.row == o.row) {
-        last.add(o);
+        final used = last.fold<double>(0, (sum, e) => sum + e.weight);
+        // 只有分数权重（<=1，如 0.25）按容量换行；相对权重
+        // （2:1）是同行分宽比例，不换行。
+        final fractional =
+            o.hasWeight &&
+            o.weight > 0 &&
+            o.weight <= 1 &&
+            last.every((e) => e.hasWeight && e.weight > 0 && e.weight <= 1);
+        if (fractional && used + o.weight > 1.001) {
+          rows.add([o]);
+        } else {
+          last.add(o);
+        }
       } else if (o.row == null &&
           !o.hasWeight &&
           last != null &&
@@ -719,6 +787,29 @@ class _ExtensionPanelGridState extends State<ExtensionPanelGrid> {
         rows.add([o]);
       }
     }
+    // 权重行落单保持列宽：均匀权重（0.25）末行只剩 2 个时补
+    // 占位，不让它们撑成半行宽（与分类抽屉落单规则一致）。
+    int placeholdersFor(
+      List<
+        ({
+          String value,
+          String label,
+          double weight,
+          String? row,
+          bool hasWeight,
+        })
+      >
+      row,
+    ) {
+      if (row.isEmpty) return 0;
+      final first = row.first;
+      final w = first.weight;
+      if (!first.hasWeight || w <= 0 || w > 1) return 0;
+      if (!row.every((e) => e.weight == w)) return 0;
+      final capacity = (1.001 / w).floor();
+      return capacity > row.length ? capacity - row.length : 0;
+    }
+
     final options = Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
@@ -735,6 +826,13 @@ class _ExtensionPanelGridState extends State<ExtensionPanelGrid> {
                       width: double.infinity,
                       child: chip(row[i]),
                     ),
+                  ),
+                ],
+                for (var i = 0; i < placeholdersFor(row); i++) ...[
+                  const SizedBox(width: 8),
+                  Expanded(
+                    flex: (row.first.weight * 100).round().clamp(1, 100000),
+                    child: const SizedBox.shrink(),
                   ),
                 ],
               ],

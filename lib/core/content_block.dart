@@ -782,6 +782,9 @@ class ContentBlock {
     this.lineHeight,
     this.fontFamily,
     this.backgroundAssetId,
+    this.backgroundImageUrl,
+    this.darkBackgroundImageUrl,
+    this.darkBackgroundAssetId,
     this.isFootnote = false,
     this.verticalText = false,
     this.rtl = false,
@@ -857,6 +860,9 @@ class ContentBlock {
     this.lineHeight,
     this.fontFamily,
     this.backgroundAssetId,
+    this.backgroundImageUrl,
+    this.darkBackgroundImageUrl,
+    this.darkBackgroundAssetId,
     this.isFootnote = false,
     this.verticalText = false,
     this.rtl = false,
@@ -933,6 +939,9 @@ class ContentBlock {
     this.lineHeight,
     this.fontFamily,
     this.backgroundAssetId,
+    this.backgroundImageUrl,
+    this.darkBackgroundImageUrl,
+    this.darkBackgroundAssetId,
     this.isFootnote = false,
     this.verticalText = false,
     this.rtl = false,
@@ -991,6 +1000,9 @@ class ContentBlock {
     this.backgroundArgb,
     this.imageCaption,
     this.imageUrl,
+    this.backgroundImageUrl,
+    this.darkBackgroundImageUrl,
+    this.darkBackgroundAssetId,
     this.anchorId,
     this.floatSide,
     this.widthFraction,
@@ -1019,10 +1031,10 @@ class ContentBlock {
     this.marginRightEm,
     this.marginBottomEm,
     this.marginLeftEm,
+       this.backgroundSize,
+       this.backgroundRepeat,
+       this.backgroundPosition,
   }) : type = BlockType.image,
-       backgroundSize = null,
-       backgroundRepeat = null,
-       backgroundPosition = null,
        markerColorArgb = null,
        level = null,
        spans = const [],
@@ -1105,6 +1117,9 @@ class ContentBlock {
        lineHeight = null,
        fontFamily = null,
        backgroundAssetId = null,
+       backgroundImageUrl = null,
+       darkBackgroundImageUrl = null,
+       darkBackgroundAssetId = null,
        isFootnote = false,
        verticalText = false,
        rtl = false,
@@ -1164,6 +1179,9 @@ class ContentBlock {
     this.lineHeight,
     this.fontFamily,
     this.backgroundAssetId,
+    this.backgroundImageUrl,
+    this.darkBackgroundImageUrl,
+    this.darkBackgroundAssetId,
     this.isFootnote = false,
     this.verticalText = false,
     this.rtl = false,
@@ -1240,6 +1258,9 @@ class ContentBlock {
     this.lineHeight,
     this.fontFamily,
     this.backgroundAssetId,
+    this.backgroundImageUrl,
+    this.darkBackgroundImageUrl,
+    this.darkBackgroundAssetId,
     this.isFootnote = false,
     this.verticalText = false,
     this.rtl = false,
@@ -1322,6 +1343,9 @@ class ContentBlock {
     this.lineHeight,
     this.fontFamily,
     this.backgroundAssetId,
+    this.backgroundImageUrl,
+    this.darkBackgroundImageUrl,
+    this.darkBackgroundAssetId,
     this.isFootnote = false,
     this.verticalText = false,
     this.rtl = false,
@@ -1394,6 +1418,7 @@ class ContentBlock {
   Set<int> get referencedAssetIds => {
     if (assetId != null) assetId!,
     if (backgroundAssetId != null) backgroundAssetId!,
+    if (darkBackgroundAssetId != null) darkBackgroundAssetId!,
     for (final span in spans)
       if (span.style.inlineImage?.assetId != null)
         span.style.inlineImage!.assetId!,
@@ -1481,6 +1506,18 @@ class ContentBlock {
   /// Asset id of a CSS background-image for this block's box, same id
   /// space as [assetId] (repository remaps both via [remapAssetIds]).
   final int? backgroundAssetId;
+
+  /// Remote CSS background-image URL (batch111, extension HTML
+  /// chapters): the host downloads it into [backgroundAssetId]
+  /// through the extension channel; the URL stays for re-download
+  /// after cache cleanup. [darkBackgroundImageUrl] /
+  /// [darkBackgroundAssetId] are the `@media (prefers-color-scheme:
+  /// dark)` variant the reader swaps in on dark palettes. On a
+  /// pageHeader image block the dark pair carries that artwork's
+  /// night variant.
+  final String? backgroundImageUrl;
+  final String? darkBackgroundImageUrl;
+  final int? darkBackgroundAssetId;
 
   /// Block is footnote/endnote body text (target of a noteref link).
   final bool isFootnote;
@@ -1714,6 +1751,9 @@ class ContentBlock {
     if (lineHeight != null) 'lh': lineHeight,
     if (fontFamily != null) 'ff': fontFamily,
     if (backgroundAssetId != null) 'ba': backgroundAssetId,
+    if (backgroundImageUrl != null) 'biu': backgroundImageUrl,
+    if (darkBackgroundImageUrl != null) 'dbiu': darkBackgroundImageUrl,
+    if (darkBackgroundAssetId != null) 'dba': darkBackgroundAssetId,
     if (isFootnote) 'fn': true,
     if (verticalText) 'vt': true,
     if (rtl) 'rtl': true,
@@ -1808,6 +1848,9 @@ class ContentBlock {
       lineHeight: _asDouble(json['lh']),
       fontFamily: json['ff'] as String?,
       backgroundAssetId: _asInt(json['ba']),
+      backgroundImageUrl: json['biu'] as String?,
+      darkBackgroundImageUrl: json['dbiu'] as String?,
+      darkBackgroundAssetId: _asInt(json['dba']),
       isFootnote: json['fn'] == true,
       verticalText: json['vt'] == true,
       rtl: json['rtl'] == true,
@@ -1933,6 +1976,9 @@ class ContentBlock {
       lineHeight: lineHeight,
       fontFamily: fontFamily,
       backgroundAssetId: backgroundAssetId,
+      backgroundImageUrl: backgroundImageUrl,
+      darkBackgroundImageUrl: darkBackgroundImageUrl,
+      darkBackgroundAssetId: darkBackgroundAssetId,
       isFootnote: isFootnote,
       verticalText: verticalText,
       rtl: rtl,
@@ -1993,6 +2039,15 @@ class ContentBlock {
         aspectRatioOverride: aspect ?? aspectRatio,
       );
 
+  /// Remote CSS background downloaded into the asset table
+  /// (batch111): light variant into [backgroundAssetId], dark
+  /// variant into [darkBackgroundAssetId]; URLs stay for fallback.
+  ContentBlock withDownloadedBackground(int downloadedAssetId) =>
+      _copy(backgroundAssetId: downloadedAssetId);
+
+  ContentBlock withDownloadedDarkBackground(int downloadedAssetId) =>
+      _copy(darkBackgroundAssetId: downloadedAssetId);
+
   /// Copy with [ContentBlock.fixedPage] set — used when the importer
   /// promotes a single-image chapter to a whole fixed page after the
   /// block was already built.
@@ -2008,6 +2063,9 @@ class ContentBlock {
   /// "leave unchanged" distinct from "clear to null".
   ContentBlock copyWith({
     Object? backgroundAssetId = _copyUnset,
+    Object? darkBackgroundAssetId = _copyUnset,
+    Object? backgroundImageUrl = _copyUnset,
+    Object? darkBackgroundImageUrl = _copyUnset,
     Object? backgroundSize = _copyUnset,
     Object? backgroundRepeat = _copyUnset,
     Object? backgroundPosition = _copyUnset,
@@ -2032,6 +2090,9 @@ class ContentBlock {
   }) {
     return _copy(
       backgroundAssetId: backgroundAssetId,
+      darkBackgroundAssetId: darkBackgroundAssetId,
+      backgroundImageUrl: backgroundImageUrl,
+      darkBackgroundImageUrl: darkBackgroundImageUrl,
       backgroundSize: backgroundSize,
       backgroundRepeat: backgroundRepeat,
       backgroundPosition: backgroundPosition,
@@ -2058,6 +2119,9 @@ class ContentBlock {
   ContentBlock _copy({
     Object? assetId = _copyUnset,
     Object? backgroundAssetId = _copyUnset,
+    Object? darkBackgroundAssetId = _copyUnset,
+    Object? backgroundImageUrl = _copyUnset,
+    Object? darkBackgroundImageUrl = _copyUnset,
     Object? imageCaption = _copyUnset,
     bool? fixedPage,
     Object? backgroundSize = _copyUnset,
@@ -2124,6 +2188,15 @@ class ContentBlock {
       backgroundAssetId: identical(backgroundAssetId, _copyUnset)
           ? this.backgroundAssetId
           : backgroundAssetId as int?,
+      backgroundImageUrl: identical(backgroundImageUrl, _copyUnset)
+          ? this.backgroundImageUrl
+          : backgroundImageUrl as String?,
+      darkBackgroundImageUrl: identical(darkBackgroundImageUrl, _copyUnset)
+          ? this.darkBackgroundImageUrl
+          : darkBackgroundImageUrl as String?,
+      darkBackgroundAssetId: identical(darkBackgroundAssetId, _copyUnset)
+          ? this.darkBackgroundAssetId
+          : darkBackgroundAssetId as int?,
       isFootnote: isFootnote,
       verticalText: verticalText,
       rtl: rtl,
@@ -2424,12 +2497,20 @@ final _bareImageUrlRe = RegExp(
 bool _isRemoteImageUrl(String url) =>
     url.startsWith('http://') || url.startsWith('https://');
 
-ContentBlock _remoteImageBlock(String url, String alt) => ContentBlock.image(
-  null,
-  text: alt.trim(),
-  imageUrl: url.trim(),
-  imageCaption: alt.trim().isEmpty || alt.trim() == '图片' ? null : alt.trim(),
-);
+ContentBlock _remoteImageBlock(String url, String alt) {
+  final a = alt.trim();
+  // 卷首图（batch108）：alt 标明卷首图的图片归卷扉页全屏显示，
+  // 不再混在卷首章正文里小图重复出现。
+  final isVolumeCover =
+      a == '卷首图' || a.toLowerCase() == 'volume cover' || a == 'volumeCover';
+  return ContentBlock.image(
+    null,
+    text: a,
+    imageUrl: url.trim(),
+    imageRole: isVolumeCover ? 'volumeCover' : 'inline',
+    imageCaption: a.isEmpty || a == '图片' || isVolumeCover ? null : a,
+  );
+}
 
 /// 一段扩展正文 → blocks（图片段拆出，其余文字成段）。
 List<ContentBlock> extensionParagraphToBlocks(String paragraph) {

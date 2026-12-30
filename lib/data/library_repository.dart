@@ -416,7 +416,18 @@ class LibraryRepository {
     Chapter chapter,
   ) async {
     if (chapter.kind == 'volume') {
-      throw StateError('卷扉页没有正文，无需刷新');
+      // 卷行刷新 = 重取卷首图（batch108）；扩展未声明/取不到
+      // 明确报错且保留旧缓存。
+      final blocksFetcher = extensionChapterBlocksFetcher;
+      if (blocksFetcher == null || chapter.locator == null) {
+        throw StateError('卷扉页没有正文，无需刷新');
+      }
+      final blocks = await blocksFetcher(book.id, chapter.locator!);
+      if (blocks.isEmpty) {
+        throw StateError('该卷未提供卷首图，已保留原卷扉页');
+      }
+      await _storeExtensionChapterText(book.id, chapter.idx, blocks);
+      return;
     }
     final fetcher = extensionChapterFetcher;
     if (fetcher == null || chapter.locator == null) {
@@ -443,12 +454,36 @@ class LibraryRepository {
     Book book,
     Chapter chapter,
   ) async {
-    // 卷行（kind='volume'）只有卷扉页、没有正文：绝不能拿卷行
-    // locator（如番茄 volume:第一卷…）去扩展现取正文，否则扩展
-    // 按章节 id 拉取失败，整本书打开即报「暂时打不开」。
-    // 有存量正文的旧合并卷章（blocksJson 非空）仍走下方存量路径，
-    // 阅读器分页时拆卷扉页+正文。
+    // 卷行（kind='volume'）没有正文：只允许向扩展取卷首图
+    // （batch108，store 层按声明判断、失败回空），绝不能把卷
+    // id 当章节正文拉取报错整本书（batch107）。取到图落缓存，
+    // 重开直接全屏；取不到出卷名扉页。有存量正文的旧合并卷章
+    // （blocksJson 非空）走下方存量路径，分页拆卷扉页+正文。
     if (chapter.kind == 'volume' && chapter.blocksJson.isEmpty) {
+      final blocksFetcher = extensionChapterBlocksFetcher;
+      if (book.format == 'extension' &&
+          blocksFetcher != null &&
+          chapter.locator != null) {
+        try {
+          final blocks = await blocksFetcher(book.id, chapter.locator!);
+          if (blocks.isNotEmpty) {
+            await _storeExtensionChapterText(book.id, chapter.idx, blocks);
+            final assetIds = <int>{
+              for (final block in blocks) ...block.referencedAssetIds,
+            };
+            return LoadedChapterContent(
+              blocks: blocks,
+              assets: assetIds.isEmpty
+                  ? const {}
+                  : await getAssetBytesForIds(assetIds),
+              fonts: const [],
+              fixedLayout: false,
+            );
+          }
+        } catch (_) {
+          // 卷首图取图失败不挡打开：回退卷名扉页。
+        }
+      }
       return const LoadedChapterContent(
         blocks: [],
         assets: {},

@@ -12,6 +12,7 @@ import '../../data/chapter_codec.dart';
 import '../../data/database.dart';
 import '../../data/library_repository.dart';
 import 'extension_aggregate.dart';
+import 'extension_html_content.dart';
 import 'extension_http.dart';
 import 'extension_models.dart';
 import 'extension_runtime.dart';
@@ -1098,11 +1099,63 @@ class ExtensionStore {
     InstalledExtension ext,
     ExtensionChapter chapter,
     ExtensionItem item,
-  ) async => (await getContentData(ext, chapter, item)).text;
+  ) async {
+    final data = await getContentData(ext, chapter, item);
+    if (data.text.trim().isNotEmpty) return data.text;
+    // 只给 html 的扩展：纯文本从解析 blocks 派生（TTS/搜索用）。
+    final html = data.html;
+    if (html != null && html.trim().isNotEmpty) {
+      return extensionHtmlBlocksPlainText(
+        extensionHtmlToBlocks(html, css: data.css, baseUrl: _baseUrlOf(ext)),
+      );
+    }
+    return data.text;
+  }
+
+  String? _baseUrlOf(InstalledExtension ext) =>
+      ext.config.homepage ??
+      (ext.config.raw['baseUrl'] ?? ext.config.raw['url'])?.toString();
+
+  static String? _volumeCoverOf(Map<dynamic, dynamic> map) {
+    final raw =
+        map['volumeCover'] ?? map['volumeCoverUrl'] ?? map['volumePicture'];
+    final url = raw?.toString().trim() ?? '';
+    return url.isEmpty ? null : url;
+  }
+
+  static String? _htmlOf(Map<dynamic, dynamic> map) {
+    final raw = map['html'] ?? map['xhtml'];
+    final html = raw is String ? raw.trim() : '';
+    return html.isEmpty ? null : html;
+  }
+
+  static String? _cssOf(Map<dynamic, dynamic> map) {
+    final raw = map['css'] ?? map['style'];
+    final css = raw is String ? raw.trim() : '';
+    return css.isEmpty ? null : css;
+  }
+
+  ContentBlock _volumeCoverBlock(String url) => ContentBlock.image(
+    null,
+    text: '卷首图',
+    imageUrl: url,
+    imageRole: 'volumeCover',
+  );
 
   /// 书籍正文 + 段评引用：字符串 / {text|content, paragraphComments} /
   /// {paragraphs:[{text,count?,id?,url?,comments?}]} 三种形态。
-  Future<({String text, List<ParagraphCommentRef> paragraphComments})>
+  /// 卷行/卷首章可另带 volumeCover（卷首图 URL，batch108）。
+  /// EPUB 式 XHTML 正文另带 {html, css?}（batch111）：软件按
+  /// EPUB 解析器还原标题背景/装饰图/段落样式，text 走纯文本。
+  Future<
+    ({
+      String text,
+      List<ParagraphCommentRef> paragraphComments,
+      String? volumeCover,
+      String? html,
+      String? css,
+    })
+  >
   getContentData(
     InstalledExtension ext,
     ExtensionChapter chapter,
@@ -1114,8 +1167,15 @@ class ExtensionStore {
       jsItemJson(item),
       null,
     ]);
-    if (value is String)
-      return (text: value, paragraphComments: const <ParagraphCommentRef>[]);
+    if (value is String) {
+      return (
+        text: value,
+        paragraphComments: const <ParagraphCommentRef>[],
+        volumeCover: null,
+        html: null,
+        css: null,
+      );
+    }
     if (value is Map) {
       final map = value.cast<dynamic, dynamic>();
       final paragraphs = map['paragraphs'];
@@ -1139,18 +1199,38 @@ class ExtensionStore {
           );
         }
         if (texts.isNotEmpty) {
-          return (text: texts.join('\n'), paragraphComments: refs);
+          return (
+            text: texts.join('\n'),
+            paragraphComments: refs,
+            volumeCover: _volumeCoverOf(map),
+            html: _htmlOf(map),
+            css: _cssOf(map),
+          );
         }
       }
       final text = map['text'] ?? map['content'];
-      if (text is String) {
+      final html = _htmlOf(map);
+      if (text is String || html != null) {
         return (
-          text: text,
+          text: text is String ? text : '',
           paragraphComments: parseParagraphCommentRefs(
             map['paragraphComments'] ??
                 map['paraComments'] ??
                 map['paragraphComment'],
           ),
+          volumeCover: _volumeCoverOf(map),
+          html: html,
+          css: _cssOf(map),
+        );
+      }
+      final volumeCover = _volumeCoverOf(map);
+      if (volumeCover != null) {
+        return (
+          text: '',
+          paragraphComments: const <ParagraphCommentRef>[],
+          volumeCover: volumeCover,
+          html: null,
+          css: null,
         );
       }
     }
@@ -2027,7 +2107,12 @@ class ExtensionStore {
   /// 解析扩展书上下文（扩展/item/chapter），正文与漫画共用。
   /// 元数据缺失时按 bookId 前缀匹配已安装扩展重建。
   Future<
-    ({InstalledExtension ext, ExtensionItem item, ExtensionChapter chapter})
+    ({
+      InstalledExtension ext,
+      ExtensionItem item,
+      ExtensionChapter chapter,
+      List<ExtensionChapter> chapters,
+    })
   >
   _resolveChapter(String bookId, String chapterId) async {
     var meta = _metaCache[bookId];
@@ -2085,7 +2170,7 @@ class ExtensionStore {
     if (chapter == null) {
       throw ExtensionException('章节 $chapterId 不在目录中，请刷新目录');
     }
-    return (ext: ext, item: item, chapter: chapter);
+    return (ext: ext, item: item, chapter: chapter, chapters: chapters);
   }
 
   /// 阅读器打开扩展书章节时现取正文（repository 回调）。
@@ -2113,8 +2198,18 @@ class ExtensionStore {
     String chapterId,
   ) async {
     final ctx = await _resolveChapter(bookId, chapterId);
-    if (ctx.chapter.isVolume) return const [];
+    if (ctx.chapter.isVolume) {
+      return _fetchVolumeCoverBlocks(bookId, ctx.ext, ctx.chapter, ctx.item);
+    }
     final data = await getContentData(ctx.ext, ctx.chapter, ctx.item);
+    // 卷首章带回卷首图：回填上一卷行缓存，翻回卷扉页全屏显示；
+    // 本章正文不重复显示（扩展应已剥离，旧 alt 卷首图块分页跳过）。
+    final cover = data.volumeCover ?? ctx.chapter.volumeCover;
+    if (cover != null && cover.isNotEmpty) {
+      unawaited(
+        _backfillVolumeCover(bookId, ctx.ext, ctx.chapters, chapterId, cover),
+      );
+    }
     await runtimeFor(ctx.ext).emit('chapter.open', {
       'item': ctx.item.toJson(),
       'chapter': ctx.chapter.toJson(),
@@ -2125,6 +2220,29 @@ class ExtensionStore {
       'chapter': ctx.chapter.toJson(),
       'container': effectiveBookType(ctx.ext, ctx.item),
     });
+    // EPUB 式 XHTML 正文（batch111）：有 html 走富文本还原
+    // （标题背景/页眉装饰/段落样式），解析为空或失败回退
+    // 纯文本并记日志，不静默吞错、不挡正文。
+    final html = data.html;
+    if (html != null && html.trim().isNotEmpty) {
+      try {
+        final htmlBlocks = extensionHtmlToBlocks(
+          html,
+          css: data.css,
+          baseUrl: _baseUrlOf(ctx.ext),
+        );
+        if (htmlBlocks.any((b) => b.isText && b.text.trim().isNotEmpty)) {
+          return await _downloadChapterImages(
+            bookId,
+            ctx.ext,
+            applyParagraphCommentsToBlocks(htmlBlocks, data.paragraphComments),
+          );
+        }
+        _log(ctx.ext.config.id, 'HTML 正文解析为空，回退纯文本：${ctx.chapter.title}');
+      } catch (e) {
+        _log(ctx.ext.config.id, 'HTML 正文解析失败，回退纯文本：${ctx.chapter.title} $e');
+      }
+    }
     final blocks = extensionBlocksWithParagraphComments(
       data.text,
       data.paragraphComments,
@@ -2132,30 +2250,100 @@ class ExtensionStore {
     return _downloadChapterImages(bookId, ctx.ext, blocks);
   }
 
+  /// 卷行取卷首图（batch108）：目录直接声明 volumeCover，或
+  /// extra.firstChapterId 声明可现取时调扩展 getContent(卷行)
+  /// 返回 {volumeCover}。未声明/失败一律回空出卷名扉页，
+  /// 绝不让卷行打开报错（batch107 教训）。
+  Future<List<ContentBlock>> _fetchVolumeCoverBlocks(
+    String bookId,
+    InstalledExtension ext,
+    ExtensionChapter chapter,
+    ExtensionItem item,
+  ) async {
+    var url = chapter.volumeCover?.trim() ?? '';
+    if (url.isEmpty) {
+      final extra = chapter.extra;
+      final declared =
+          extra['firstChapterId'] != null ||
+          extra['firstChapter'] != null ||
+          extra['volumeCover'] != null ||
+          extra['volumeCoverUrl'] != null;
+      if (!declared) return const [];
+      try {
+        final data = await getContentData(ext, chapter, item);
+        url = data.volumeCover?.trim() ?? '';
+        if (url.isEmpty) {
+          // 兼容扩展直接把卷首图写进 text 的 Markdown 图片段。
+          final blocks = extensionTextToContentBlocks(data.text);
+          final cover = blocks
+              .where((b) => b.imageRole == 'volumeCover')
+              .firstOrNull;
+          url = cover?.imageUrl?.trim() ?? '';
+        }
+      } catch (e) {
+        _log(ext.config.id, '卷首图取图失败（回退卷名扉页）：${chapter.title} $e');
+        return const [];
+      }
+    }
+    if (url.isEmpty) return const [];
+    return _downloadChapterImages(bookId, ext, [_volumeCoverBlock(url)]);
+  }
+
+  Future<void> _backfillVolumeCover(
+    String bookId,
+    InstalledExtension ext,
+    List<ExtensionChapter> chapters,
+    String chapterId,
+    String coverUrl,
+  ) async {
+    try {
+      final index = chapters.indexWhere((c) => c.id == chapterId);
+      if (index <= 0) return;
+      // 只回填紧邻的卷首章，避免中段章节误写上一卷。
+      final volume = chapters[index - 1];
+      if (!volume.isVolume) return;
+      final metas = await repository.getChapterMetas(bookId);
+      final meta = metas.where((m) => m.locator == volume.id).firstOrNull;
+      if (meta == null) return;
+      final blocks = await _downloadChapterImages(bookId, ext, [
+        _volumeCoverBlock(coverUrl),
+      ]);
+      await repository.storeExtensionChapterCache(
+        bookId,
+        meta.index,
+        encodeStoredChapterBlocks(blocks),
+        0,
+      );
+    } catch (e) {
+      _log(ext.config.id, '卷首图回填失败（不影响正文）：$e');
+    }
+  }
+
   /// 正文远程图片经扩展通道下载（系统代理+本源 Cookie）落资产表，
-  /// 阅读器按本地图渲染、离线重开也有图。单图失败保留 imageUrl
-  /// 走阅读器网络兜底，不挡正文。最多 24 张、单张 10MB。
+  /// 阅读器按本地图渲染、离线重开也有图。单图失败保留 URL
+  /// 走阅读器网络兜底/不挡正文。最多 24 张、单张 10MB。
+  /// batch111 起含 CSS 背景图与夜间变体图（标题竖线/页眉装饰），
+  /// 同章同 URL 只下载一次。
   Future<List<ContentBlock>> _downloadChapterImages(
     String bookId,
     InstalledExtension ext,
     List<ContentBlock> blocks,
   ) async {
-    if (!blocks.any((b) => b.imageUrl != null && b.assetId == null)) {
-      return blocks;
-    }
-    final out = <ContentBlock>[];
+    bool needsDownload(ContentBlock b) =>
+        (b.imageUrl != null && b.assetId == null) ||
+        (b.backgroundImageUrl != null && b.backgroundAssetId == null) ||
+        (b.darkBackgroundImageUrl != null && b.darkBackgroundAssetId == null);
+    if (!blocks.any(needsDownload)) return blocks;
+    final cache = <String, ({int assetId, double? aspect})?>{};
     var downloaded = 0;
-    for (final block in blocks) {
-      final url = block.imageUrl;
-      if (url == null || block.assetId != null || downloaded >= 24) {
-        out.add(block);
-        continue;
-      }
+    Future<({int assetId, double? aspect})?> download(String url) async {
+      if (cache.containsKey(url)) return cache[url];
+      if (downloaded >= 24) return null;
       try {
         final bytes = Uint8List.fromList(await runtimeFor(ext).fetchBytes(url));
         if (bytes.isEmpty || bytes.length > 10 * 1024 * 1024) {
-          out.add(block);
-          continue;
+          cache[url] = null;
+          return null;
         }
         final assetId = await repository.insertBookAsset(
           bookId,
@@ -2163,27 +2351,119 @@ class ExtensionStore {
           bytes,
         );
         downloaded++;
-        out.add(block.withDownloadedImage(assetId, imageAspectRatio(bytes)));
+        final result = (assetId: assetId, aspect: imageAspectRatio(bytes));
+        cache[url] = result;
+        return result;
       } catch (e) {
         _log(ext.config.id, '正文图片下载失败（保留网络兜底）：$url $e');
-        out.add(block);
+        cache[url] = null;
+        return null;
       }
+    }
+
+    final out = <ContentBlock>[];
+    for (var block in blocks) {
+      final url = block.imageUrl;
+      if (url != null && block.assetId == null) {
+        final got = await download(url);
+        if (got != null) {
+          block = block.withDownloadedImage(got.assetId, got.aspect);
+        }
+      }
+      final bgUrl = block.backgroundImageUrl;
+      if (bgUrl != null && block.backgroundAssetId == null) {
+        final got = await download(bgUrl);
+        if (got != null) block = block.withDownloadedBackground(got.assetId);
+      }
+      final darkUrl = block.darkBackgroundImageUrl;
+      if (darkUrl != null && block.darkBackgroundAssetId == null) {
+        final got = await download(darkUrl);
+        if (got != null) {
+          block = block.withDownloadedDarkBackground(got.assetId);
+        }
+      }
+      out.add(block);
     }
     return out;
   }
 
-  /// 点段评气泡取评论：扩展可选 getParagraphComments(chapter,item,paragraph)
-  /// 返回评论数组/{comments} 走原生抽屉，返回 {openUrl}/网址或气泡自带
-  /// url 走内置浏览器。扩展没实现且气泡无 url 时明确报错，不静默。
+  /// 点段评气泡：打开方式完全尊重扩展声明，软件不根据普通
+  /// `url` 猜浏览器。顺序：气泡显式 open 声明 → paragraphComment.tap
+  /// 自定义事件 → getParagraphComments(chapter,item,paragraph) →
+  /// 气泡内联 comments。扩展返回评论走原生抽屉，只有显式
+  /// `{openUrl}`/`open:{mode:"browser",url}` 才进内置浏览器；
+  /// 也可返回提示、复制或 preventDefault。无声明且扩展不处理时
+  /// 明确报错，指出 url 只是数据、不会默认跳浏览器。
   Future<ParagraphCommentResult> fetchParagraphComments(
     String bookId,
     String chapterId,
     ParagraphCommentRef ref,
   ) async {
-    if (ref.comments.isNotEmpty) {
-      return ParagraphCommentResult(comments: ref.comments, url: ref.url);
-    }
     final ctx = await _resolveChapter(bookId, chapterId);
+    final baseUrl = () {
+      for (final v in [
+        ctx.ext.config.homepage,
+        ctx.ext.config.raw['baseUrl'],
+        ctx.ext.config.raw['url'],
+      ]) {
+        final text = v?.toString().trim() ?? '';
+        if (text.isNotEmpty) return text;
+      }
+      return null;
+    }();
+    Future<ParagraphCommentResult> finish(ParagraphCommentResult result) async {
+      var cookies = result.cookies;
+      final openUrl = result.openUrl;
+      if (openUrl != null && openUrl.isNotEmpty) {
+        try {
+          var uri = Uri.tryParse(openUrl);
+          if (uri != null && !uri.hasScheme && baseUrl != null) {
+            uri = Uri.tryParse(baseUrl)?.resolve(openUrl);
+          }
+          if (uri != null && uri.host.isNotEmpty) {
+            final jar = await runtimeFor(ctx.ext)
+                .cookieHeaderForUrl(uri.toString());
+            if (jar != null && jar.trim().isNotEmpty) {
+              cookies = ExtensionRuntime.mergeCookies(jar, cookies ?? '');
+            }
+          }
+        } catch (_) {
+          // Cookie jar 读取失败不挡扩展声明的打开动作。
+        }
+      }
+      return ParagraphCommentResult(
+        comments: result.comments,
+        openUrl: result.openUrl,
+        cookies: cookies,
+        baseUrl: baseUrl,
+        message: result.message,
+        copyText: result.copyText,
+        handled: result.handled,
+      );
+    }
+
+    final declared = paragraphCommentDeclaredResult(ref);
+    if (declared != null) {
+      if (ref.openMode == ParagraphCommentOpenMode.browser &&
+          (declared.openUrl == null || declared.openUrl!.isEmpty)) {
+        throw ExtensionException(
+          '扩展声明段评用浏览器打开，但没有给 openUrl/url 目标',
+          extensionId: ctx.ext.config.id,
+          functionName: 'getParagraphComments',
+        );
+      }
+      return finish(declared);
+    }
+
+    final paragraph = ref.toJson();
+    final eventValue = await emitEvent(ctx.ext, 'paragraphComment.tap', {
+      'item': jsItemJson(ctx.item),
+      'chapter': ctx.chapter.toJson(),
+      'paragraph': paragraph,
+    });
+    final eventResult = parseParagraphCommentResult(eventValue);
+    if (eventResult != null) return finish(eventResult);
+
     Object? lastError;
     for (final name in [
       'getParagraphComments',
@@ -2192,35 +2472,41 @@ class ExtensionStore {
     ]) {
       dynamic value;
       try {
-        value = await runtimeFor(ctx.ext).call(name, [
-          ctx.chapter.toJson(),
-          jsItemJson(ctx.item),
-          ref.toJson(),
-        ]);
+        value = await runtimeFor(
+          ctx.ext,
+        ).call(name, [ctx.chapter.toJson(), jsItemJson(ctx.item), paragraph]);
       } catch (e) {
         lastError = e;
         continue;
       }
-      final comments = parseParagraphComments(value);
-      if (comments.isNotEmpty) {
-        return ParagraphCommentResult(comments: comments);
-      }
-      final url = value is Map
-          ? (value['openUrl'] ?? value['url'])?.toString()
-          : value is String && value.startsWith('http')
-          ? value
-          : null;
-      if (url != null && url.isNotEmpty) {
-        return ParagraphCommentResult(url: url);
-      }
+      final result = parseParagraphCommentResult(value);
+      if (result != null) return finish(result);
       if (value != null) break;
     }
-    if (ref.url != null && ref.url!.isNotEmpty) {
-      return ParagraphCommentResult(url: ref.url);
+
+    if (ref.comments.isNotEmpty) {
+      return finish(
+        ParagraphCommentResult(
+          comments: ref.comments,
+          message: ref.message,
+          copyText: ref.copyText,
+        ),
+      );
+    }
+    if (ref.message != null || ref.copyText != null) {
+      return finish(
+        ParagraphCommentResult(
+          message: ref.message,
+          copyText: ref.copyText,
+          handled: true,
+        ),
+      );
     }
     throw ExtensionException(
-      '扩展未提供段评内容（getParagraphComments 未实现或返回为空）'
-      '${lastError == null ? '' : '：$lastError'}',
+      '扩展未声明段评打开方式：url 只是数据，软件不会默认跳浏览器；'
+      '请返回 comments、{openUrl}、{message}/{copyText}，'
+      '或在气泡上声明 open'
+      '${lastError == null ? '' : '（扩展处理失败：$lastError）'}',
       extensionId: ctx.ext.config.id,
       functionName: 'getParagraphComments',
     );
