@@ -43,6 +43,22 @@ class ExtensionStore {
   static const comicCacheCapBytes = 512 * 1024 * 1024;
 
   static const _listKey = 'extensions_v1';
+
+  /// 视频地址内存缓存（batch98）：退出重进/上下滑回切同集
+  /// 不再查库+JSON 解码，进程内直接命中；过期按内容
+  /// expiresAt 判定，forceRefresh 绕过并刷新。静态共享，
+  /// ExtensionStore 多处实例化也同一份。
+  static final _videoMemCache = <String, VideoContent>{};
+
+  /// 同集并发取址去重（batch98）：预取与点播同时触发只发
+  /// 一次扩展请求，后到者等同一 Future，不重复签名/取流。
+  static final _videoInFlight = <String, Future<VideoContent>>{};
+
+  static void debugClearVideoMemCache() {
+    _videoMemCache.clear();
+    _videoInFlight.clear();
+  }
+
   static String _storageKey(String id) => 'ext_storage:$id';
   static String bookMetaKey(String bookId) => 'ext_book:$bookId';
 
@@ -1956,6 +1972,48 @@ class ExtensionStore {
   }
 
   Future<VideoContent> fetchChapterVideo(
+    String bookId,
+    String chapterId, {
+    bool forceRefresh = false,
+  }) {
+    final key = '$bookId|$chapterId';
+    if (!forceRefresh) {
+      final mem = _videoMemCache[key];
+      if (mem != null && !mem.cacheExpired) return Future.value(mem);
+      final flying = _videoInFlight[key];
+      if (flying != null) return flying;
+    }
+    final future = _fetchChapterVideoInner(
+      bookId,
+      chapterId,
+      forceRefresh: forceRefresh,
+    );
+    if (!forceRefresh) {
+      _videoInFlight[key] = future;
+      unawaited(
+        future.then(
+          (video) {
+            _videoInFlight.remove(key);
+            // 内存缓存上限 64 集，超限淘汰最早写入。
+            _videoMemCache[key] = video;
+            while (_videoMemCache.length > 64) {
+              _videoMemCache.remove(_videoMemCache.keys.first);
+            }
+          },
+          onError: (_) {
+            _videoInFlight.remove(key);
+          },
+        ),
+      );
+    } else {
+      unawaited(
+        future.then((video) => _videoMemCache[key] = video, onError: (_) {}),
+      );
+    }
+    return future;
+  }
+
+  Future<VideoContent> _fetchChapterVideoInner(
     String bookId,
     String chapterId, {
     bool forceRefresh = false,

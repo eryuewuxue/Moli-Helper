@@ -89,6 +89,9 @@ class AudioPlayerController extends ChangeNotifier with WidgetsBindingObserver {
   AudioContent? content;
   bool loading = false;
 
+  /// 已缓冲比例 0..1（batch98）：进度条缓存段可视化。
+  double buffered = 0;
+
   /// 字幕：扩展有就显示，无开关。
   List<AudioLyricLine> subtitleLines = const [];
   List<AudioLyricLine> get effectiveSubtitles =>
@@ -412,6 +415,9 @@ class AudioPlayerController extends ChangeNotifier with WidgetsBindingObserver {
       }
       final durMs = (snap['durationMs'] as num?)?.toInt() ?? 0;
       if (durMs > 0) duration = Duration(milliseconds: durMs);
+      buffered =
+          ((snap['bufferedPercent'] as num?)?.toDouble() ?? 0).clamp(0, 100) /
+          100;
       if (newState == 'error' && state != 'error') {
         // 地址过期/403：重调 getContent 换地址续播（限 2 次）。
         if (_retryCount < 2) {
@@ -1368,6 +1374,13 @@ class _AudioPlayerScreenState extends State<AudioPlayerScreen> {
                       child: Column(
                         children: [
                           Slider(
+                            // 缓存可视化（batch98）：已缓冲段
+                            // secondary 轨道，与视频同口径。
+                            secondaryTrackValue: _c.buffered.clamp(0.0, 1.0),
+                            secondaryActiveColor: Theme.of(context)
+                                .colorScheme
+                                .primary
+                                .withValues(alpha: 0.35),
                             value: duration > Duration.zero
                                 ? (_dragValue ??
                                           position.inMilliseconds /
@@ -1420,12 +1433,24 @@ class _AudioPlayerScreenState extends State<AudioPlayerScreen> {
                               shape: const CircleBorder(),
                               padding: const EdgeInsets.all(20),
                             ),
-                            // 图标常显：加载中也不消失，点击切换播放/暂停。
-                            onPressed: () => _c.toggle(fromPlayerPage: true),
-                            child: Icon(
-                              _c.isPlaying ? Icons.pause : Icons.play_arrow,
-                              size: 34,
-                            ),
+                            // 加载转动在播放按钮处，加载完变
+                            // 暂停图标（batch98，同视频）。
+                            onPressed: _c.state == 'preparing' || _c.loading
+                                ? null
+                                : () => _c.toggle(fromPlayerPage: true),
+                            child: _c.state == 'preparing' || _c.loading
+                                ? const SizedBox(
+                                    key: ValueKey('audio-spinner'),
+                                    width: 34,
+                                    height: 34,
+                                    child: MoliPageSpinner(color: Colors.white),
+                                  )
+                                : Icon(
+                                    _c.isPlaying
+                                        ? Icons.pause
+                                        : Icons.play_arrow,
+                                    size: 34,
+                                  ),
                           ),
                           const SizedBox(width: 8),
                           IconButton(

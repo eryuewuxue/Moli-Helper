@@ -204,7 +204,37 @@ class ExtensionHttp {
   /// 测试注入：非空时所有请求走注入的传输（通道协议单测用）。
   static ExtensionHttpTransport? debugTransport;
 
-  static void resetForTest() => debugTransport = null;
+  static void resetForTest() {
+    debugTransport = null;
+    debugWarmup = null;
+  }
+
+  /// 测试注入：预热调用记录（batch98）。
+  static void Function(String url, Map<String, String> headers)? debugWarmup;
+
+  /// 视频首片预热（batch98）：邻集地址预取到手后拉首片
+  /// 256KB，暖 DNS/TLS/CDN 边缘缓存，落位切集首帧更快。
+  /// 只走原生 OkHttp 共享连接池；失败静默，不挡播放。
+  static Future<void> warmup(String url, Map<String, String> headers) async {
+    final injected = debugWarmup;
+    if (injected != null) {
+      injected(url, headers);
+      return;
+    }
+    if (!Platform.isAndroid || !url.startsWith('http')) return;
+    try {
+      await SystemProxy.ensureFresh();
+      final proxy = proxyFromDirective(
+        SystemProxy.routeFor(Uri.parse(url)).directive,
+      );
+      await _channel.invokeMethod('warmup', {
+        'url': url,
+        'headers': headers,
+        if (proxy != null) 'proxyHost': proxy.host,
+        if (proxy != null) 'proxyPort': proxy.port,
+      });
+    } catch (_) {}
+  }
 
   /// 优先原生 OkHttp；通道不可用抛 [ExtensionHttpUnavailable]，
   /// 调用方回退 Dart。原生侧网络错误抛 [ExtensionHttpException]

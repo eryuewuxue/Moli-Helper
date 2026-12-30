@@ -74,6 +74,9 @@ class VideoPlayerView(
     private var bufferedPercent = 0
     private var playbackError = false
     private var buffering = false
+    // 首帧真渲染信号（batch98）：Dart 据此撤海报，避免首帧
+    // 未出露出黑屏/解码噪点闪画面。
+    private var firstFrame = false
     private var player: android.media.MediaPlayer? = null
     // 当前实际播放的原始地址（CENC 代理前的地址）：Dart 回
     // 前台靠它+prepared 判断能否 seek 续播免全量重载。
@@ -88,9 +91,12 @@ class VideoPlayerView(
             when (what) {
                 android.media.MediaPlayer.MEDIA_INFO_BUFFERING_START ->
                     buffering = true
-                android.media.MediaPlayer.MEDIA_INFO_BUFFERING_END,
-                android.media.MediaPlayer.MEDIA_INFO_VIDEO_RENDERING_START ->
+                android.media.MediaPlayer.MEDIA_INFO_BUFFERING_END ->
                     buffering = false
+                android.media.MediaPlayer.MEDIA_INFO_VIDEO_RENDERING_START -> {
+                    buffering = false
+                    firstFrame = true
+                }
             }
             false
         }
@@ -164,6 +170,7 @@ class VideoPlayerView(
                     bufferedPercent = 0
                     playbackError = false
                     buffering = true
+                    firstFrame = false
                     videoWidth = 0
                     videoHeight = 0
                     // CENC 加密流：本地解密代理边下边解，
@@ -235,6 +242,7 @@ class VideoPlayerView(
                         "bufferedPercent" to bufferedPercent,
                         "error" to playbackError,
                         "buffering" to buffering,
+                        "firstFrame" to firstFrame,
                         // 回前台续播判定：还 prepared 且地址没变
                         // 就 seek+resume，不重新 setVideoURI。
                         "prepared" to prepared,

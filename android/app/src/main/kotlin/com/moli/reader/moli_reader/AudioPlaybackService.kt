@@ -94,6 +94,7 @@ class AudioPlaybackService : Service() {
     private var volume = 1.0f
     private var error = ""
     private var prepared = false
+    private var bufferedPercent = 0
     private var pendingSeekMs = 0
     private var focusRequest: AudioFocusRequest? = null
     private var artwork: Bitmap? = null
@@ -229,6 +230,7 @@ class AudioPlaybackService : Service() {
         state = "preparing"
         error = ""
         prepared = false
+        bufferedPercent = 0
         val mp = MediaPlayer()
         player = mp
         try { mp.setWakeMode(applicationContext, PowerManager.PARTIAL_WAKE_LOCK) } catch (_: Exception) {}
@@ -238,6 +240,10 @@ class AudioPlaybackService : Service() {
                 .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
                 .build()
         )
+        // 缓冲进度（batch98）：进度条缓存可视化 secondary 段。
+        mp.setOnBufferingUpdateListener { _, percent ->
+            bufferedPercent = percent
+        }
         mp.setOnPreparedListener {
             try {
                 prepared = true
@@ -376,6 +382,7 @@ class AudioPlaybackService : Service() {
         "bookTitle" to bookTitle,
         "error" to error,
         "pendingChapterDelta" to pendingChapterDelta,
+        "bufferedPercent" to bufferedPercent,
     )
 
     private fun updateSession() {

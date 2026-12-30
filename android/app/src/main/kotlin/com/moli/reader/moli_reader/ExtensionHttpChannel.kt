@@ -16,6 +16,7 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import okhttp3.MediaType.Companion.toMediaTypeOrNull
+import okhttp3.ConnectionPool
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
@@ -48,9 +49,23 @@ object ExtensionHttpChannel {
     // 按代理配置缓存 client：连接池/TLS 会话复用，切换代理不串。
     private val clients = ConcurrentHashMap<String, OkHttpClient>()
 
+    // 全局共享连接池（batch98）：不同代理/超时配置的 client
+    // 共用同一池，扩展取流与视频首片预热复用已建连接，
+    // 不再每配置一份池重复 TLS 握手。
+    private val sharedPool = ConnectionPool(8, 5, TimeUnit.MINUTES)
+
     fun register(messenger: io.flutter.plugin.common.BinaryMessenger) {
         MethodChannel(messenger, CHANNEL_NAME).setMethodCallHandler { call, result ->
             when (call.method) {
+                "warmup" -> io.execute {
+                    // 视频首片预热：Range 拉首 256KB 暖连接与
+                    // CDN 边缘，读完即弃；失败静默不回报错误。
+                    try {
+                        warmup(call)
+                    } catch (_: Throwable) {
+                    }
+                    mainHandler.post { result.success(null) }
+                }
                 "request" -> io.execute {
                     try {
                         val response = execute(call)
@@ -88,6 +103,7 @@ object ExtensionHttpChannel {
             "|t=$timeoutMs|r=$followRedirects"
         return clients.getOrPut(key) {
             val builder = OkHttpClient.Builder()
+                .connectionPool(sharedPool)
                 .connectTimeout(timeoutMs, TimeUnit.MILLISECONDS)
                 .readTimeout(timeoutMs, TimeUnit.MILLISECONDS)
                 .writeTimeout(timeoutMs, TimeUnit.MILLISECONDS)
@@ -111,6 +127,36 @@ object ExtensionHttpChannel {
                 builder.proxy(Proxy.NO_PROXY)
             }
             builder.build()
+        }
+    }
+
+    private fun warmup(call: MethodCall) {
+        val url = call.argument<String>("url")?.takeIf { it.isNotBlank() }
+            ?: return
+        val proxyHost = call.argument<String>("proxyHost")
+        val proxyPort = call.argument<Number>("proxyPort")?.toInt() ?: 0
+        val client = clientFor(proxyHost, proxyPort, null, 15_000L, true)
+        val builder = Request.Builder().url(url)
+            .header("Range", "bytes=0-262143")
+        val headers = call.argument<Map<*, *>>("headers") ?: emptyMap<Any, Any>()
+        for ((rawName, rawValue) in headers) {
+            val name = rawName?.toString()?.trim().orEmpty()
+            val value = rawValue?.toString() ?: continue
+            if (name.isEmpty() || name.equals("range", true) ||
+                name.equals("host", true)
+            ) continue
+            builder.header(name, value)
+        }
+        client.newCall(builder.build()).execute().use { response ->
+            val body = response.body ?: return
+            val input = body.byteStream()
+            val buf = ByteArray(32 * 1024)
+            var total = 0
+            while (total < 256 * 1024) {
+                val n = input.read(buf)
+                if (n < 0) break
+                total += n
+            }
         }
     }
 

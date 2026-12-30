@@ -9,7 +9,11 @@ void main() {
       .readAsStringSync();
 
   test('全页只有一个 MoliPageSpinner（加载与缓冲共用）', () {
-    expect('MoliPageSpinner('.allMatches(dart).length, 1);
+    // batch98：按钮处转圈 + 控件隐藏时独立层兜底，两处
+    // 构造互斥（chromeOpacity 门控），同一时刻只有一个。
+    expect('MoliPageSpinner('.allMatches(dart).length, 2);
+    expect(dart, contains('chromeOpacity > 0'));
+    expect(dart, contains('_buttonSpinning'));
     expect(dart, contains("ValueKey('video-spinner')"));
     expect(dart, contains('_spinnerVisible'));
     // 旧双圈接力条件已删。

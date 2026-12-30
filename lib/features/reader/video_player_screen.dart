@@ -15,6 +15,7 @@ import '../../widgets/moli_page_route.dart';
 import '../../widgets/moli_sheet.dart';
 import '../../widgets/moli_snackbar.dart';
 import '../../widgets/moli_spinner.dart';
+import '../extensions/extension_http.dart';
 import '../extensions/extension_models.dart';
 import '../extensions/extension_store.dart';
 import 'audio_player_screen.dart' show formatAudioSpeed, formatAudioTime;
@@ -277,6 +278,12 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
       !_fallbackVisible &&
       !_pageDragging &&
       ((_loading && _loadingSpinnerDelayed) || _buffering);
+
+  /// 按钮处转圈不延时（batch98）：加载一开始暂停/播放
+  /// 按钮就转圈，加载完变暂停图标；延时只管独立光圈层
+  /// 防缓存快切闪圈。
+  bool get _buttonSpinning =>
+      _error == null && !_fallbackVisible && (_loading || _buffering);
 
   /// 入场转场完成 Future：数据/缓存/嗅探立即开始与转场
   /// 并行，只把建平台视图（赋值 _content 触发 AndroidView）
@@ -660,7 +667,11 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
     _posterTimer?.cancel();
     _posterChapter = chapter;
     _posterVisible = true;
-    _posterTimer = Timer(const Duration(seconds: 5), _hidePoster);
+    // 兜底撤海报只在已在播时（batch98）：未出首帧就撤会
+    // 露出黑屏/解码噪点闪画面，宁可海报多盖一会。
+    _posterTimer = Timer(const Duration(seconds: 5), () {
+      if (_playing) _hidePoster();
+    });
   }
 
   void _hidePoster() {
@@ -732,17 +743,29 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
     }
     // 海报集号按真实进度集修正（initState 只知 initialChapter）。
     if (_posterVisible) _posterChapter = start;
-    _speed = double.tryParse(await speedFuture ?? '') ?? 1.0;
-    _danmakuOn = await danmakuOnFuture != '0';
-    _danmakuOpacity =
-        (double.tryParse(await danmakuOpacityFuture ?? '') ?? 0.85).clamp(
-          0.1,
-          1.0,
+    // 设置不挡首帧（batch98）：倍速/弹幕设置后台应用，
+    // 取址播放先行；倍速晚到经 setSpeed 补上。
+    unawaited(() async {
+      _speed = double.tryParse(await speedFuture ?? '') ?? 1.0;
+      _danmakuOn = await danmakuOnFuture != '0';
+      _danmakuOpacity =
+          (double.tryParse(await danmakuOpacityFuture ?? '') ?? 0.85).clamp(
+            0.1,
+            1.0,
+          );
+      _danmakuFontSize = (double.tryParse(await danmakuFontFuture ?? '') ?? 16)
+          .clamp(12, 28);
+      _danmakuArea = (double.tryParse(await danmakuAreaFuture ?? '') ?? 1.0)
+          .clamp(0.25, 1.0);
+      if (_viewId >= 0 && _speed != 1.0) {
+        unawaited(
+          _channel
+              .invokeMethod('setSpeed', {'viewId': _viewId, 'speed': _speed})
+              .catchError((_) {}),
         );
-    _danmakuFontSize = (double.tryParse(await danmakuFontFuture ?? '') ?? 16)
-        .clamp(12, 28);
-    _danmakuArea = (double.tryParse(await danmakuAreaFuture ?? '') ?? 1.0)
-        .clamp(0.25, 1.0);
+      }
+      if (mounted) setState(() {});
+    }());
     await _loadChapter(
       start,
       position: Duration(milliseconds: offsetMs),
@@ -1278,8 +1301,14 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
           consecutivePolls: _bufferingPolls,
         );
         _lastPolledPositionMs = _position.inMilliseconds;
-        // 首帧就绪（在播且不缓冲）：海报交叉淡出到真画面。
-        if (_posterVisible && _playing && !rawBuffering) _hidePoster();
+        // 首帧真渲染（原生 rendering start 信号）才撤海报
+        // 交叉淡入（batch98）：旧判定在播不缓冲就撤，首帧
+        // 未出时露出黑屏/噪点闪一帧。旧原生无信号时回退
+        // 位置推进判定。
+        final firstFrame =
+            snap['firstFrame'] == true ||
+            (_playing && _position.inMilliseconds > 0);
+        if (_posterVisible && firstFrame && !rawBuffering) _hidePoster();
         final bufferingChanged = buffering != _buffering;
         _buffering = buffering;
         if (bufferingChanged) _spinnerTick.value++;
@@ -1348,7 +1377,7 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
     if (_prefetchedNext) return;
     _prefetchedNext = true;
     final forChapter = _chapter;
-    _prefetchTimer = Timer(const Duration(seconds: 2), () {
+    _prefetchTimer = Timer(const Duration(milliseconds: 500), () {
       if (!mounted || _fallbackVisible || _chapter != forChapter) return;
       for (final i in [forChapter - 1, forChapter + 1]) {
         if (i < 0 || i >= _metas.length) continue;
@@ -1357,7 +1386,17 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
         unawaited(
           ExtensionStore(widget.repository)
               .fetchChapterVideo(widget.book.id, locator)
-              .then((_) {}, onError: (_) {}),
+              .then((content) {
+                // 地址到手顺带预热首片（batch98）：暖连接与
+                // CDN 边缘，上下滑落位首帧更快；加密/网页
+                // 形态无直链不预热。
+                final url = content.url;
+                if (url != null &&
+                    content.decryptKey == null &&
+                    !content.needsWebViewSniff) {
+                  unawaited(ExtensionHttp.warmup(url, content.headers));
+                }
+              }, onError: (_) {}),
         );
       }
     });
@@ -2027,6 +2066,7 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
     required VoidCallback? onPressed,
     double size = 52,
     bool primary = false,
+    Widget? child,
   }) {
     return Tooltip(
       message: tooltip,
@@ -2039,11 +2079,13 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
           child: SizedBox(
             width: size,
             height: size,
-            child: Icon(
-              icon,
-              size: primary ? 40 : 28,
-              color: onPressed == null ? Colors.white38 : Colors.white,
-            ),
+            child:
+                child ??
+                Icon(
+                  icon,
+                  size: primary ? 40 : 28,
+                  color: onPressed == null ? Colors.white38 : Colors.white,
+                ),
           ),
         ),
       ),
@@ -2168,7 +2210,11 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
             // 缩放，不再同帧硬跳（contain 比例始终保持）。
             child: AnimatedContainer(
               key: const ValueKey('video-surface'),
-              duration: const Duration(milliseconds: 320),
+              // 尺寸动画只在转屏时（batch98）：加载期尺寸到达
+              // 直接落位，宽高独立插值会让画面短暂拉伸扭曲。
+              duration: _rotating
+                  ? const Duration(milliseconds: 320)
+                  : Duration.zero,
               curve: Curves.easeOutCubic,
               width: surfaceSize.width,
               height: surfaceSize.height,
@@ -2242,7 +2288,14 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
       children: [
         if (_coverBytes != null)
           // 限解码宽：封面原图全尺寸解码在拖动首帧抢帧。
-          Image.memory(_coverBytes!, fit: BoxFit.cover, cacheWidth: 720)
+          Image.memory(
+            _coverBytes!,
+            fit: BoxFit.cover,
+            // 横屏全屏铺放大低清封面会糊成噪点（batch98）：
+            // 解码宽提到 1280 + 高质量过滤。
+            cacheWidth: 1280,
+            filterQuality: FilterQuality.high,
+          )
         else
           Container(
             decoration: const BoxDecoration(
@@ -2485,7 +2538,13 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
               ValueListenableBuilder<int>(
                 valueListenable: _spinnerTick,
                 builder: (context, _, _) {
-                  if (!_spinnerVisible) return const SizedBox.shrink();
+                  // 加载转动在暂停/播放按钮处（batch98）：
+                  // 控件可见时按钮内转圈，独立层只在控件
+                  // 隐藏（缓冲中自动隐菜单）时兜底显示，
+                  // 全页同一时刻只有一个圈。
+                  if (!_spinnerVisible || chromeOpacity > 0) {
+                    return const SizedBox.shrink();
+                  }
                   final showText =
                       _loading &&
                       _content?.url == null &&
@@ -2668,7 +2727,7 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
                           ],
                         ),
                       ),
-                      if (!_loading && _error == null)
+                      if (_error == null)
                         Center(
                           child: Row(
                             mainAxisSize: MainAxisSize.min,
@@ -2688,12 +2747,32 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
                                 onPressed: () => _seekBy(-10),
                               ),
                               const SizedBox(width: 18),
-                              _centerButton(
-                                icon: _playing ? Icons.pause : Icons.play_arrow,
-                                tooltip: _playing ? '暂停' : '播放',
-                                size: 72,
-                                primary: true,
-                                onPressed: _togglePlay,
+                              // 加载转动放暂停/播放按钮处，
+                              // 加载完变暂停图标（batch98）。
+                              ValueListenableBuilder<int>(
+                                valueListenable: _spinnerTick,
+                                builder: (context, _, _) {
+                                  final spinning = _buttonSpinning;
+                                  return _centerButton(
+                                    icon: _playing
+                                        ? Icons.pause
+                                        : Icons.play_arrow,
+                                    tooltip: spinning
+                                        ? '加载中'
+                                        : (_playing ? '暂停' : '播放'),
+                                    size: 72,
+                                    primary: true,
+                                    onPressed: spinning ? null : _togglePlay,
+                                    child: spinning
+                                        ? const Center(
+                                            key: ValueKey('video-spinner'),
+                                            child: MoliPageSpinner(
+                                              color: Colors.white,
+                                            ),
+                                          )
+                                        : null,
+                                  );
+                                },
                               ),
                               const SizedBox(width: 18),
                               _centerButton(
@@ -2742,7 +2821,7 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
                                         trackHeight: 3,
                                         activeTrackColor: Colors.white,
                                         secondaryActiveTrackColor:
-                                            Colors.white38,
+                                            Colors.white54,
                                         inactiveTrackColor: Colors.white24,
                                         thumbColor: Colors.white,
                                         thumbShape: const RoundSliderThumbShape(

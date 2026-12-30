@@ -137,6 +137,24 @@ Future<Widget> buildReaderForBook({
       ? book.format
       : 'book';
   if (bookType == 'video') {
+    // 进页并行预取地址（batch98）：转场期间先取当前集
+    // 地址进内存/章节缓存，播放页取址直接命中，不等进页
+    // 后才开始签名取流。失败静默，播放页会正常重试。
+    if (book.format == 'extension') {
+      unawaited(() async {
+        try {
+          final metas = await repository.getChapterMetas(book.id);
+          var idx = initialChapter ?? 0;
+          if (initialChapter == null) {
+            idx = (await repository.getProgress(book.id))?.chapterIndex ?? 0;
+          }
+          if (idx < 0 || idx >= metas.length) return;
+          final locator = metas[idx].locator;
+          if (locator == null) return;
+          await ExtensionStore(repository).fetchChapterVideo(book.id, locator);
+        } catch (_) {}
+      }());
+    }
     // 默认竖屏进页，横屏由用户手动切换（不自动探测）。
     return VideoPlayerScreen(
       book: book,
