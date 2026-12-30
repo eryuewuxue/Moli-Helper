@@ -99,6 +99,41 @@ class ExtensionHttpResponse {
 
   List<String> get setCookies => headers['set-cookie'] ?? const [];
 
+  /// 内容编码解压：哔哩弹幕 XML 恒定 `Content-Encoding: deflate`
+  /// （不看 Accept-Encoding），OkHttp/Dart HttpClient 只自动解
+  /// gzip，deflate 原样透传会让扩展拿到乱码、弹幕解析 0 条。
+  /// 按头解 deflate（zlib 包装与裸流都试）/gzip，解不开原样
+  /// 返回不阻断；解开后去掉编码头防二次解压。
+  static List<int> decodeContentEncoding(
+    List<int> bytes,
+    Map<String, List<String>> headers,
+  ) {
+    if (bytes.isEmpty) return bytes;
+    final encoding = (headers['content-encoding']?.join(',') ?? '')
+        .toLowerCase();
+    List<int>? decoded;
+    try {
+      if (encoding.contains('deflate')) {
+        try {
+          decoded = ZLibDecoder().convert(bytes);
+        } catch (_) {
+          decoded = ZLibDecoder(raw: true).convert(bytes);
+        }
+      } else if (encoding.contains('gzip') &&
+          bytes.length > 2 &&
+          bytes[0] == 0x1f &&
+          bytes[1] == 0x8b) {
+        decoded = gzip.decode(bytes);
+      }
+    } catch (_) {
+      return bytes;
+    }
+    if (decoded == null) return bytes;
+    headers.remove('content-encoding');
+    headers.remove('content-length');
+    return decoded;
+  }
+
   /// 通道返回解码（纯函数，可测）。字段缺失时给明确错误，
   /// 不静默当空响应。
   static ExtensionHttpResponse fromChannel(Map<dynamic, dynamic> raw) {
@@ -125,13 +160,16 @@ class ExtensionHttpResponse {
       status: status,
       statusText: '${raw['statusText'] ?? ''}',
       headers: headers,
-      bodyBytes: rawBytes is Uint8List
-          ? rawBytes
-          : rawBytes is List
-          ? Uint8List.fromList(rawBytes.cast<int>())
-          : bodyBase64 is String && bodyBase64.isNotEmpty
-          ? base64Decode(bodyBase64)
-          : const [],
+      bodyBytes: decodeContentEncoding(
+        rawBytes is Uint8List
+            ? rawBytes
+            : rawBytes is List
+            ? Uint8List.fromList(rawBytes.cast<int>())
+            : bodyBase64 is String && bodyBase64.isNotEmpty
+            ? base64Decode(bodyBase64)
+            : const [],
+        headers,
+      ),
       url: Uri.parse('${raw['url'] ?? ''}'),
       redirected: raw['redirected'] == true,
       engine: '${raw['engine'] ?? 'okhttp'}',
@@ -240,7 +278,7 @@ class ExtensionHttp {
         status: response.statusCode,
         statusText: response.reasonPhrase,
         headers: headers,
-        bodyBytes: bytes,
+        bodyBytes: ExtensionHttpResponse.decodeContentEncoding(bytes, headers),
         url: finalUrl,
         redirected: response.redirects.isNotEmpty,
         engine: 'dart',

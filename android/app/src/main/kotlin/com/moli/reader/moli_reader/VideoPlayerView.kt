@@ -67,6 +67,7 @@ class VideoPlayerView(
     private var completed = false
     private var prepared = false
     private var pendingPositionMs = 0
+    private var autoplay = true
     private var speed = 1.0f
     private var videoWidth = 0
     private var videoHeight = 0
@@ -111,7 +112,13 @@ class VideoPlayerView(
             buffering = false
             try { mp.playbackParams = mp.playbackParams.setSpeed(speed) } catch (_: Exception) {}
             if (pendingPositionMs > 0) videoView.seekTo(pendingPositionMs)
-            videoView.start()
+            // 切屏回来暂停态重定位：只定位出帧不播放。
+            if (autoplay) {
+                videoView.start()
+            } else {
+                videoView.start()
+                videoView.pause()
+            }
         }
         videoView.setOnCompletionListener { completed = true }
         videoView.setOnErrorListener { _, _, _ ->
@@ -143,6 +150,7 @@ class VideoPlayerView(
                         .mapValues { it.value?.toString() ?: "" }
                     pendingPositionMs =
                         (call.argument<Number>("positionMs"))?.toInt() ?: 0
+                    autoplay = call.argument<Boolean>("autoplay") ?: true
                     speed = (call.argument<Number>("speed"))?.toFloat() ?: 1.0f
                     completed = false
                     prepared = false

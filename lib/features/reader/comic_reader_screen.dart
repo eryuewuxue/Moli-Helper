@@ -297,7 +297,8 @@ class ComicReaderScreen extends StatefulWidget {
   State<ComicReaderScreen> createState() => _ComicReaderScreenState();
 }
 
-class _ComicReaderScreenState extends State<ComicReaderScreen> {
+class _ComicReaderScreenState extends State<ComicReaderScreen>
+    with WidgetsBindingObserver {
   List<ChapterMeta> _metas = const [];
 
   /// 当前章 notifier：条漫拼接滚动跨章时章节胶囊/控件随之
@@ -555,11 +556,29 @@ class _ComicReaderScreenState extends State<ComicReaderScreen> {
       if (!_motionNotifier.value) _pumpFetchQueue();
     });
     _applySystemBars();
+    WidgetsBinding.instance.addObserver(this);
     WidgetsBinding.instance.addPostFrameCallback((_) => _init());
   }
 
   @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.paused ||
+        state == AppLifecycleState.hidden ||
+        state == AppLifecycleState.inactive) {
+      // 切屏立即落盘章+页+页内位置，不等 600ms 防抖
+      // （进程被杀时防抖未触发会回退到旧位置/从头）。
+      _saveTimer?.cancel();
+      _saveProgress();
+    } else if (state == AppLifecycleState.resumed) {
+      // 回前台重申系统栏与亮度（系统可能已恢复默认）。
+      _applySystemBars();
+      _pushBrightness();
+    }
+  }
+
+  @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     _saveTimer?.cancel();
     _prefetchTimer?.cancel();
     _neighborChapterTimer?.cancel();

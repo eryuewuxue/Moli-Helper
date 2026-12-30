@@ -27,6 +27,7 @@ import '../../widgets/moli_loading.dart';
 import '../../widgets/moli_page_route.dart';
 import '../../widgets/moli_sheet.dart';
 import '../../widgets/moli_snackbar.dart';
+import '../reader/change_source.dart';
 import '../reader/contents_sheet.dart';
 import '../reader/comic_reader_screen.dart';
 import '../reader/reader_screen.dart';
@@ -1815,9 +1816,15 @@ class _ExtensionHomePageState extends State<ExtensionHomePage> {
     final leaves = _leaves;
     if (leaves.isNotEmpty) _selected = leaves.first;
     _scrollController.addListener(_onScroll);
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      _load(reset: true);
-      _refreshLoginStatus();
+    // 重活等入场转场播完：红果等大扩展 explore/search 会
+    // ensureLoaded 同步解析上百 KB JS，压在 250ms 转场期
+    // 冻住动画（进扩展列表掉帧没动画，同详情页根因）。
+    // 先骨架入场，转场后再加载列表与登录态。
+    WidgetsBinding.instance.addPostFrameCallback((_) async {
+      await waitForRouteTransition(context);
+      if (!mounted) return;
+      unawaited(_load(reset: true));
+      unawaited(_refreshLoginStatus());
     });
   }
 
@@ -3830,6 +3837,42 @@ class _ExtensionDetailPageState extends State<ExtensionDetailPage> {
     }
   }
 
+  /// 换源（详情页）：书架键上方圆钮入口；先建预览/书架
+  /// 记录拿到 Book 再开抽屉，成功原位换新来源详情。
+  Future<void> _openChangeSource() async {
+    if (_busy) return;
+    final bookId = await _ensureBook();
+    if (bookId == null || !mounted) return;
+    final controller = context.read<LibraryController>();
+    final book = await controller.repository.getBook(bookId);
+    if (book == null || !mounted) return;
+    final progress = await controller.repository.getProgress(bookId);
+    if (!mounted) return;
+    final chapterIndex = progress?.chapterIndex ?? 0;
+    final result = await showChangeSourceSheet(
+      context,
+      store: _store,
+      repository: controller.repository,
+      book: book,
+      currentChapterIndex: chapterIndex,
+      currentChapterTitle: chapterIndex >= 0 && chapterIndex < _chapters.length
+          ? _chapters[chapterIndex].title
+          : '',
+      type: ext.config.type,
+    );
+    if (result == null || !mounted) return;
+    await controller.reload();
+    if (!mounted) return;
+    await Navigator.of(context).pushReplacement(
+      MoliPageRoute<void>(
+        builder: (_) => ExtensionDetailPage(
+          extension: result.candidate.extension,
+          item: result.candidate.item,
+        ),
+      ),
+    );
+  }
+
   Future<void> _tapButton(ExtensionButton button) async {
     final result = await _store.runtimeFor(ext).emit('button.tap', {
       'buttonId': button.id,
@@ -3901,6 +3944,8 @@ class _ExtensionDetailPageState extends State<ExtensionDetailPage> {
       onShelf: _onShelf,
       shelfKey: const ValueKey('extension-detail-add-shelf'),
       onShelfTap: _toggleShelf,
+      changeSourceKey: const ValueKey('extension-detail-change-source'),
+      onChangeSource: _openChangeSource,
       tocKey: const ValueKey('extension-detail-toc'),
       onToc: _openToc,
       readKey: const ValueKey('extension-detail-read'),

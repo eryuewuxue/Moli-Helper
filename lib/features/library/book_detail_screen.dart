@@ -15,6 +15,7 @@ import '../extensions/extension_store.dart';
 import '../reader/contents_sheet.dart';
 import '../reader/comic_reader_screen.dart';
 import '../reader/reader_screen.dart';
+import '../reader/change_source.dart';
 import '../../widgets/book_cover.dart';
 import '../../widgets/moli_floating_page.dart';
 import '../../widgets/floating_button.dart';
@@ -459,6 +460,45 @@ class _BookDetailScreenState extends State<BookDetailScreen> {
     }
   }
 
+  /// 换源（详情页）：书架键上方圆钮入口，抽屉选来源，
+  /// 成功后原位换成新来源详情（进度/书签已迁移）。
+  Future<void> _openChangeSource(BookShelfItem item) async {
+    if (_busy) return;
+    if (item.book.format != 'extension' ||
+        parseExtensionBookId(item.book.id) == null) {
+      showMoliSnackBar(context, '本地书籍不能换源');
+      return;
+    }
+    ExtensionStore store;
+    try {
+      store = _extStore ?? Provider.of<ExtensionStore>(context, listen: false);
+    } catch (_) {
+      store = ExtensionStore(context.read<LibraryController>().repository);
+    }
+    final controller = context.read<LibraryController>();
+    final result = await showChangeSourceSheet(
+      context,
+      store: store,
+      repository: controller.repository,
+      book: item.book,
+      currentChapterIndex: item.progress?.chapterIndex ?? 0,
+      currentChapterTitle: _stats?.currentChapterTitle ?? '',
+      type: _extInstalled?.config.type ?? 'book',
+    );
+    if (result == null || !mounted) return;
+    await controller.reload();
+    if (!mounted) return;
+    await Navigator.of(context).pushReplacement(
+      MoliPageRoute<void>(
+        builder: (_) => BookDetailScreen(
+          bookId: result.bookId,
+          onRead: widget.onRead,
+          onReadChapter: widget.onReadChapter,
+        ),
+      ),
+    );
+  }
+
   /// Top-right 功能收纳键：与扩展详情共用 [showUnifiedBookMoreMenu]
   /// （同一抽屉、同一项序）。抽屉返回动作字符串、关闭后才
   /// 执行，编辑抽屉/删除确认不与菜单叠层。本页已在书架，
@@ -730,6 +770,8 @@ class _BookDetailScreenState extends State<BookDetailScreen> {
       onShelf: true,
       shelfKey: const ValueKey('detail-shelf-circle'),
       onShelfTap: () => _delete(item),
+      changeSourceKey: const ValueKey('detail-change-source-circle'),
+      onChangeSource: () => _openChangeSource(item),
       tocKey: const ValueKey('detail-toc-button'),
       onToc: () => _openToc(item),
       readKey: const ValueKey('detail-read-button'),
@@ -795,6 +837,8 @@ class MoliBookDetailScaffold extends StatelessWidget {
     required this.onShelf,
     required this.shelfKey,
     required this.onShelfTap,
+    this.changeSourceKey,
+    this.onChangeSource,
     required this.tocKey,
     required this.onToc,
     required this.readKey,
@@ -834,6 +878,10 @@ class MoliBookDetailScaffold extends StatelessWidget {
   final Key shelfKey;
   final VoidCallback onShelfTap;
 
+  /// 换源圆钮（书架键正上方同尺寸圆钮）；null 不显示。
+  final Key? changeSourceKey;
+  final VoidCallback? onChangeSource;
+
   final Key tocKey;
   final VoidCallback onToc;
   final Key readKey;
@@ -863,6 +911,38 @@ class MoliBookDetailScaffold extends StatelessWidget {
         mainAxisSize: MainAxisSize.min,
         crossAxisAlignment: CrossAxisAlignment.end,
         children: [
+          if (onChangeSource != null) ...[
+            Semantics(
+              button: true,
+              label: '换源',
+              child: Tooltip(
+                message: '换源',
+                child: Material(
+                  color: scheme.surface,
+                  shape: CircleBorder(
+                    side: BorderSide(color: scheme.outlineVariant),
+                  ),
+                  elevation: 6,
+                  shadowColor: scheme.shadow.withValues(alpha: 0.25),
+                  child: InkWell(
+                    key: changeSourceKey,
+                    customBorder: const CircleBorder(),
+                    onTap: busy ? null : onChangeSource,
+                    child: SizedBox(
+                      width: 54,
+                      height: 54,
+                      child: Icon(
+                        Icons.swap_horiz_rounded,
+                        size: 27,
+                        color: scheme.primary,
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+            const SizedBox(height: 10),
+          ],
           Semantics(
             button: true,
             label: onShelf ? '已在书架，点击移除' : '加入书架',

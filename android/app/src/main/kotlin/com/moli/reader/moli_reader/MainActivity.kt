@@ -403,6 +403,13 @@ class MainActivity : FlutterActivity() {
                                 (call.argument<Number>("speed") ?: 1.0).toDouble())
                             putExtra(AudioPlaybackService.EXTRA_COVER,
                                 call.argument<ByteArray>("coverBytes"))
+                            // 视频后台交接 CENC 加密流：key 透传服务起解密代理。
+                            putExtra(AudioPlaybackService.EXTRA_DECRYPT_SCHEME,
+                                call.argument<String>("decryptScheme") ?: "")
+                            putExtra(AudioPlaybackService.EXTRA_DECRYPT_KEY,
+                                call.argument<String>("decryptKey") ?: "")
+                            putExtra(AudioPlaybackService.EXTRA_DECRYPT_KID,
+                                call.argument<String>("decryptKid") ?: "")
                         }
                         result.success(true)
                     }

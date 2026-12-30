@@ -49,6 +49,9 @@ class AudioPlaybackService : Service() {
         const val EXTRA_SPEED = "speed"
         const val EXTRA_VOLUME = "volume"
         const val EXTRA_COVER = "coverBytes"
+        const val EXTRA_DECRYPT_SCHEME = "decryptScheme"
+        const val EXTRA_DECRYPT_KEY = "decryptKey"
+        const val EXTRA_DECRYPT_KID = "decryptKid"
         private const val CHANNEL_ID = "moli_audio_playback"
         private const val NOTIFICATION_ID = 41376
 
@@ -94,6 +97,7 @@ class AudioPlaybackService : Service() {
     private var pendingSeekMs = 0
     private var focusRequest: AudioFocusRequest? = null
     private var artwork: Bitmap? = null
+    private var cencProxy: CencDecryptProxy? = null
 
     override fun onCreate() {
         super.onCreate()
@@ -258,10 +262,31 @@ class AudioPlaybackService : Service() {
             true
         }
         try {
+            // CENC 加密流（视频后台交接，红果）：本地解密代理边下
+            // 边解，MediaPlayer 只连 127.0.0.1 明文地址，后台不无声。
+            cencProxy?.stop(); cencProxy = null
+            var playUrl = url
+            var playHeaders: Map<String, String> = headers
+            val decryptKey = intent.getStringExtra(EXTRA_DECRYPT_KEY) ?: ""
+            val decryptScheme =
+                (intent.getStringExtra(EXTRA_DECRYPT_SCHEME) ?: "").lowercase()
+            if (!url.isNullOrEmpty() && decryptKey.isNotEmpty() &&
+                (decryptScheme.isEmpty() || decryptScheme == "cenc" ||
+                    decryptScheme == "cens")
+            ) {
+                val keyBytes = CencDecryptProxy.keyBytesOf(decryptKey)
+                    ?: throw IllegalArgumentException(
+                        "decrypt key 须为 32 位 hex 或 16 字节 base64"
+                    )
+                val proxy = CencDecryptProxy(url, headers, keyBytes)
+                playUrl = proxy.start()
+                cencProxy = proxy
+                playHeaders = emptyMap()
+            }
             when {
                 !file.isNullOrEmpty() -> mp.setDataSource(File(file).absolutePath)
-                !url.isNullOrEmpty() ->
-                    mp.setDataSource(applicationContext, Uri.parse(url), headers)
+                !playUrl.isNullOrEmpty() ->
+                    mp.setDataSource(applicationContext, Uri.parse(playUrl), playHeaders)
                 else -> throw IllegalArgumentException("无播放地址")
             }
             mp.prepareAsync()
@@ -326,6 +351,10 @@ class AudioPlaybackService : Service() {
         try { player?.release() } catch (_: Exception) {}
         player = null
         prepared = false
+        // 注意：playInternal 先 releasePlayer 再起新代理，顺序安全；
+        // stop/onDestroy 经此停代理不泄漏本地端口。
+        try { cencProxy?.stop() } catch (_: Exception) {}
+        cencProxy = null
     }
 
     override fun onDestroy() {

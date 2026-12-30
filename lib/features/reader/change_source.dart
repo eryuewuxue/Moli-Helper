@@ -240,7 +240,8 @@ Future<({String bookId, int chapterIndex})> switchBookSource({
 
 /// 换源抽屉：流式列出各扩展的同书来源，点选即切换，
 /// 成功 pop 回 (bookId, chapterIndex)；失败原位报错可重试。
-Future<({String bookId, int chapterIndex})?> showChangeSourceSheet(
+Future<({String bookId, int chapterIndex, ChangeSourceCandidate candidate})?>
+showChangeSourceSheet(
   BuildContext context, {
   required ExtensionStore store,
   required LibraryRepository repository,
@@ -249,7 +250,9 @@ Future<({String bookId, int chapterIndex})?> showChangeSourceSheet(
   required String currentChapterTitle,
   String type = 'book',
 }) {
-  return showMoliSheet<({String bookId, int chapterIndex})>(
+  return showMoliSheet<
+    ({String bookId, int chapterIndex, ChangeSourceCandidate candidate})
+  >(
     context: context,
     builder: (_) => _ChangeSourceSheet(
       store: store,
@@ -354,7 +357,11 @@ class _ChangeSourceSheetState extends State<_ChangeSourceSheet> {
         currentChapterTitle: widget.currentChapterTitle,
       );
       if (!mounted) return;
-      Navigator.of(context).pop(result);
+      Navigator.of(context).pop((
+        bookId: result.bookId,
+        chapterIndex: result.chapterIndex,
+        candidate: candidate,
+      ));
     } catch (e) {
       if (!mounted) return;
       setState(() {

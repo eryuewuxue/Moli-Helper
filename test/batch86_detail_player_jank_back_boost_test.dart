@@ -18,17 +18,18 @@ const _outDir = '/home/hatch/workspace/your_files/screenshots';
 
 void main() {
   test('转场期不做重活：详情与播放器等转场完成再加载', () {
-    final detail = File(
-      'lib/features/extensions/extension_screens.dart',
-    ).readAsStringSync();
+    final detail = File('lib/features/extensions/extension_screens.dart')
+        .readAsStringSync();
     expect(detail, contains('await waitForRouteTransition(context)'));
-    final video = File(
-      'lib/features/reader/video_player_screen.dart',
-    ).readAsStringSync();
+    final video = File('lib/features/reader/video_player_screen.dart')
+        .readAsStringSync();
     expect(video, contains('await waitForRouteTransition(context)'));
     // 横屏返回先竖屏 + 长按松手原始指针兜底。
     expect(video, contains('canPop: !_landscape'));
-    expect(video, contains('onPointerUp: (_) => _setBoost(false)'));
+    expect(
+      video,
+      contains('_setBoost(false);\n        _handleTapUp(event.position);'),
+    );
     expect(video, contains('onLongPressCancel: () => _setBoost(false)'));
   });
 
@@ -124,9 +125,7 @@ void main() {
       final data = await image.toByteData(format: ui.ImageByteFormat.png);
       final png = data!.buffer.asUint8List();
       await Directory(_outDir).create(recursive: true);
-      await File(
-        '$_outDir/batch86-video-back-portrait.png',
-      ).writeAsBytes(png);
+      await File('$_outDir/batch86-video-back-portrait.png').writeAsBytes(png);
       expect(png.length, greaterThan(1000));
     });
     await tester.pumpWidget(const SizedBox.shrink());

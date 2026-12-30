@@ -48,9 +48,29 @@ String formatAudioTime(Duration d) {
 /// 原生前台服务 MediaPlayer 播放，Dart 轮询 snapshot；
 /// 章节无缝：剩余 <60 秒预解析下一章地址，播完自动接。
 /// 进度章+毫秒落库（progress.charOffset=毫秒），断点续播。
-class AudioPlayerController extends ChangeNotifier {
-  AudioPlayerController._();
+class AudioPlayerController extends ChangeNotifier with WidgetsBindingObserver {
   static final instance = AudioPlayerController._();
+
+  AudioPlayerController._() {
+    WidgetsBinding.instance.addObserver(this);
+  }
+
+  /// 原生服务被系统杀掉：snapshot 回 idle/0 时保留 Dart 侧
+  /// 章节与位置，恢复播放时按记录位置重载，不从头播。
+  bool _serviceLost = false;
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.paused ||
+        state == AppLifecycleState.hidden ||
+        state == AppLifecycleState.inactive) {
+      // 切屏立即落盘，不等轮询节流（进程可能被杀）。
+      if (book != null) unawaited(saveProgress());
+    } else if (state == AppLifecycleState.resumed) {
+      // 回前台立即同步原生状态/位置，不等下一轮轮询。
+      unawaited(_poll());
+    }
+  }
 
   @visibleForTesting
   AudioPlayerController.testing();
@@ -374,9 +394,22 @@ class AudioPlayerController extends ChangeNotifier {
         return;
       }
       final newState = '${snap['state'] ?? state}';
-      position = Duration(
-        milliseconds: (snap['positionMs'] as num?)?.toInt() ?? 0,
-      );
+      final snapPosMs = (snap['positionMs'] as num?)?.toInt() ?? 0;
+      // 服务被杀/重置回 idle+0：不冲掉已播位置、不落盘 0，
+      // 标记丢失，恢复播放按记录位置重载本章。
+      if (newState == 'idle' &&
+          snapPosMs == 0 &&
+          position > Duration.zero &&
+          (state == 'playing' || state == 'paused')) {
+        _serviceLost = true;
+        state = 'paused';
+        notifyListeners();
+        return;
+      }
+      // preparing 阶段位置未就绪（0）不回退已记录位置。
+      if (!(newState == 'preparing' && snapPosMs == 0)) {
+        position = Duration(milliseconds: snapPosMs);
+      }
       final durMs = (snap['durationMs'] as num?)?.toInt() ?? 0;
       if (durMs > 0) duration = Duration(milliseconds: durMs);
       if (newState == 'error' && state != 'error') {
@@ -498,6 +531,11 @@ class AudioPlayerController extends ChangeNotifier {
   }
 
   Future<void> resume() async {
+    if (_serviceLost) {
+      _serviceLost = false;
+      await loadChapter(chapter, position: position);
+      return;
+    }
     // 久暂停恢复回退 3 秒接半句。
     if (_pausedAt != null &&
         DateTime.now().difference(_pausedAt!) > const Duration(minutes: 10) &&

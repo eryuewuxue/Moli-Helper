@@ -5,7 +5,11 @@ import android.os.Looper
 import android.util.Base64
 import io.flutter.plugin.common.MethodCall
 import io.flutter.plugin.common.MethodChannel
+import java.io.ByteArrayInputStream
 import java.io.IOException
+import java.util.zip.GZIPInputStream
+import java.util.zip.Inflater
+import java.util.zip.InflaterInputStream
 import java.net.InetSocketAddress
 import java.net.Proxy
 import java.util.concurrent.ConcurrentHashMap
@@ -186,7 +190,11 @@ object ExtensionHttpChannel {
                             "响应体过大（$declared 字节，上限 $MAX_BODY_BYTES）"
                         )
                     }
-                    val read = body.bytes()
+                    // 哔哩弹幕 XML 恒定 deflate 编码，OkHttp 只自动
+                    // 解 gzip；不解压扩展拿到乱码、弹幕 0 条。
+                    val read = decodeContentEncoding(
+                        body.bytes(), response.header("Content-Encoding")
+                    )
                     if (read.size > MAX_BODY_BYTES) {
                         throw ExtensionHttpError(
                             "too_large",
@@ -198,6 +206,12 @@ object ExtensionHttpChannel {
                 val responseHeaders = LinkedHashMap<String, List<String>>()
                 for (name in response.headers.names()) {
                     responseHeaders[name.lowercase()] = response.headers(name)
+                }
+                // 已解压时去掉编码头，防 Dart 侧二次解压。
+                val enc = response.header("Content-Encoding")?.lowercase() ?: ""
+                if (enc.contains("deflate") || enc.contains("gzip")) {
+                    responseHeaders.remove("content-encoding")
+                    responseHeaders.remove("content-length")
                 }
                 val finalUrl = response.request.url.toString()
                 return mapOf(
@@ -221,6 +235,28 @@ object ExtensionHttpChannel {
                 "network",
                 "${error.javaClass.simpleName}：${error.message ?: "网络失败"}"
             )
+        }
+    }
+    /** deflate（zlib 包装/裸流）与 gzip 解压，解不开原样返回。 */
+    private fun decodeContentEncoding(bytes: ByteArray, encoding: String?): ByteArray {
+        if (bytes.isEmpty() || encoding.isNullOrEmpty()) return bytes
+        val enc = encoding.lowercase()
+        return try {
+            when {
+                enc.contains("deflate") -> try {
+                    InflaterInputStream(ByteArrayInputStream(bytes)).readBytes()
+                } catch (_: Exception) {
+                    InflaterInputStream(
+                        ByteArrayInputStream(bytes), Inflater(true)
+                    ).readBytes()
+                }
+                enc.contains("gzip") && bytes.size > 2 &&
+                    bytes[0] == 0x1f.toByte() && bytes[1] == 0x8b.toByte() ->
+                    GZIPInputStream(ByteArrayInputStream(bytes)).readBytes()
+                else -> bytes
+            }
+        } catch (_: Exception) {
+            bytes
         }
     }
 }
