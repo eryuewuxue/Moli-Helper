@@ -112,7 +112,7 @@ void main() {
     expect(parseComicImages({'text': 'x'}), isNull);
   });
 
-  test('comic 可导入、audio 仍报错、getComicImages 全链', () async {
+  test('comic 可导入、video 仍报错、getComicImages 全链', () async {
     final db = AppDatabase(NativeDatabase.memory());
     addTearDown(db.close);
     final repo = LibraryRepository(db);
@@ -120,7 +120,7 @@ void main() {
     final ext = await store.importScript(_comicScript);
     expect(ext.config.type, 'comic');
     await expectLater(
-      store.importScript(_comicScript.replaceAll('"comic"', '"audio"')),
+      store.importScript(_comicScript.replaceAll('"comic"', '"video"')),
       throwsA(isA<FormatException>()),
     );
     final items = await store.search(ext, '星尘', 1);

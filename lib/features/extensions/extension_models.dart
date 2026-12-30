@@ -35,7 +35,7 @@ class ExtensionConfig {
   final String version;
 
   /// book | comic | audio | video（book/comic 已落地容器，
-  /// audio/video 导入时明确报错）。详情页骨架全类型统一，
+  /// video 导入时明确报错）。详情页骨架全类型统一，
   /// 只是开始阅读进入的容器不同。
   final String type;
   final String? author;
@@ -245,8 +245,7 @@ class ExtensionCategory {
   /// 扩展自己把「发现」声明成叶子分类则原样保留。
   List<({ExtensionCategory category, String path})> get leaves {
     if (children.isEmpty) return [(category: this, path: title)];
-    final unwrap =
-        title.trim() == '发现' || id == 'discover' || id == 'explore';
+    final unwrap = title.trim() == '发现' || id == 'discover' || id == 'explore';
     return [
       for (final c in children)
         for (final leaf in c.leaves)
@@ -635,6 +634,7 @@ class ExtensionChapter {
     this.isVolume = false,
     this.isVip = false,
     this.updateTime,
+    this.duration,
     this.extra = const {},
   });
   final String id;
@@ -642,6 +642,9 @@ class ExtensionChapter {
   final bool isVolume;
   final bool isVip;
   final String? updateTime;
+
+  /// 音频章节时长（秒），目录显示用；extra.duration 亦可。
+  final double? duration;
   final Map<String, dynamic> extra;
 
   static ExtensionChapter? tryFromJson(Object? raw) {
@@ -654,6 +657,9 @@ class ExtensionChapter {
       isVolume: json['isVolume'] == true,
       isVip: json['isVip'] == true,
       updateTime: json['updateTime'] as String?,
+      duration:
+          (json['duration'] as num?)?.toDouble() ??
+          ((json['extra'] as Map?)?['duration'] as num?)?.toDouble(),
       extra: json['extra'] is Map
           ? (json['extra'] as Map).cast<String, dynamic>()
           : const {},
@@ -666,6 +672,7 @@ class ExtensionChapter {
     'isVolume': isVolume,
     'isVip': isVip,
     if (updateTime != null) 'updateTime': updateTime,
+    if (duration != null) 'duration': duration,
     'extra': extra,
   };
 }
@@ -940,6 +947,247 @@ String _decodeHtmlEntities(String text) => text
     .replaceAll('&apos;', "'")
     .replaceAll('&lt;', '<')
     .replaceAll('&gt;', '>');
+
+/// 音频歌词一行（LRC 解析后）。
+class AudioLyricLine {
+  const AudioLyricLine({required this.time, required this.text});
+  final Duration time;
+  final String text;
+}
+
+/// audio getContent 归一化结果。自定义解密：扩展可在 JS 内
+/// 解密/签名后返回 url+headers，或把解密后的音频字节以
+/// dataBase64 返回（软件落临时文件播放）；format 声明
+/// mp3/m4a/aac/ogg/opus/flac/wav/m3u8 之一供选解码与后缀。
+class AudioContent {
+  const AudioContent({
+    this.url,
+    this.dataBase64,
+    this.headers = const {},
+    this.duration,
+    this.lyrics = const [],
+    this.title,
+    this.cover,
+    this.expiresAt,
+    this.format,
+  });
+  final String? url;
+  final String? dataBase64;
+  final Map<String, String> headers;
+  final Duration? duration;
+  final List<AudioLyricLine> lyrics;
+  final String? title;
+  final String? cover;
+  final int? expiresAt;
+  final String? format;
+  bool get isHls =>
+      format == 'm3u8' || (url?.toLowerCase().contains('.m3u8') ?? false);
+}
+
+const audioFormats = {
+  'mp3',
+  'm4a',
+  'aac',
+  'ogg',
+  'opus',
+  'flac',
+  'wav',
+  'm3u8',
+};
+
+String? audioFormatOf(String? url, [String? declared]) {
+  final d = declared?.toLowerCase().replaceFirst('.', '');
+  if (d != null && audioFormats.contains(d)) return d;
+  if (url == null) return null;
+  final m = RegExp(
+    r'\.(mp3|m4a|aac|ogg|opus|flac|wav|m3u8)(?:[?#]|$)',
+    caseSensitive: false,
+  ).firstMatch(url);
+  return m?.group(1)?.toLowerCase();
+}
+
+List<AudioLyricLine> parseLrc(String text) {
+  final lines = <AudioLyricLine>[];
+  final tag = RegExp(r'\[(\d+):(\d+(?:\.\d+)?)\]');
+  for (final raw in text.split('\n')) {
+    final matches = tag.allMatches(raw).toList();
+    if (matches.isEmpty) continue;
+    final content = raw.replaceAll(tag, '').trim();
+    if (content.isEmpty) continue;
+    for (final m in matches) {
+      final sec = int.parse(m.group(1)!) * 60 + double.parse(m.group(2)!);
+      lines.add(
+        AudioLyricLine(
+          time: Duration(milliseconds: (sec * 1000).round()),
+          text: content,
+        ),
+      );
+    }
+  }
+  lines.sort((a, b) => a.time.compareTo(b.time));
+  return lines;
+}
+
+/// 字幕/歌词统一解析：LRC / SRT / WebVTT / [{time,text}]。
+List<AudioLyricLine> parseSubtitleLines(Object? value) {
+  if (value is List) {
+    return [
+      for (final raw in value)
+        if (raw is Map && raw['text'] != null)
+          AudioLyricLine(
+            time: Duration(
+              milliseconds:
+                  (((raw['time'] ?? raw['start']) as num?)?.toDouble() ?? 0) *
+                  1000 ~/
+                  1,
+            ),
+            text: '${raw['text']}',
+          ),
+    ]..sort((a, b) => a.time.compareTo(b.time));
+  }
+  if (value is! String) return const [];
+  final lrc = parseLrc(value);
+  if (lrc.isNotEmpty) return lrc;
+  final lines = <AudioLyricLine>[];
+  final timeRe = RegExp(
+    r'(?:(\d+):)?(\d{1,2}):(\d{2})[,.](\d{1,3})\s*-->\s*(?:(\d+):)?(\d{1,2}):(\d{2})[,.](\d{1,3})',
+  );
+  final blocks = value.replaceAll('\r\n', '\n').split(RegExp(r'\n\s*\n'));
+  for (final block in blocks) {
+    final m = timeRe.firstMatch(block);
+    if (m == null) continue;
+    final ms =
+        ((int.parse(m.group(1) ?? '0') * 3600 +
+                int.parse(m.group(2)!) * 60 +
+                int.parse(m.group(3)!)) *
+            1000) +
+        int.parse(m.group(4)!.padRight(3, '0'));
+    final text = block
+        .substring(m.end)
+        .split('\n')
+        .map((e) => e.replaceAll(RegExp(r'<[^>]+>'), '').trim())
+        .where((e) => e.isNotEmpty)
+        .join(' ');
+    if (text.isNotEmpty) {
+      lines.add(
+        AudioLyricLine(
+          time: Duration(milliseconds: ms),
+          text: text,
+        ),
+      );
+    }
+  }
+  lines.sort((a, b) => a.time.compareTo(b.time));
+  return lines;
+}
+
+/// audio getContent 契约归一化：URL 字符串 / JSON 字符串 /
+/// {url|audio|src|playUrl, headers?, duration?, lyric?/lyrics?,
+/// title?, cover?, expiresAt?, format?, dataBase64?}。
+/// 相对 URL 按 [base] 补全；无法识别返回 null。
+AudioContent? parseAudioContent(Object? value, {Uri? base}) {
+  if (value is String) {
+    final text = value.trim();
+    if (text.isEmpty) return null;
+    if (text.startsWith('{')) {
+      try {
+        return parseAudioContent(jsonDecode(text), base: base);
+      } catch (_) {
+        return null;
+      }
+    }
+    if (RegExp(r'\s').hasMatch(text)) return null;
+    var url = text;
+    if (base != null && !url.contains('://') && !url.startsWith('data:')) {
+      url = base.resolve(url).toString();
+    }
+    return AudioContent(url: url, format: audioFormatOf(url));
+  }
+  if (value is! Map) return null;
+  final json = value.cast<String, dynamic>();
+  final inner = json['data'] ?? json['content'];
+  if (inner is Map || (inner is String && inner.trim().startsWith('{'))) {
+    final parsed = parseAudioContent(inner, base: base);
+    if (parsed != null) return parsed;
+  }
+  var url =
+      (json['url'] ??
+              json['audio'] ??
+              json['src'] ??
+              json['playUrl'] ??
+              json['play_url'])
+          ?.toString()
+          .trim();
+  final dataBase64 = (json['dataBase64'] ?? json['bytesBase64'])
+      ?.toString()
+      .trim();
+  if ((url == null || url.isEmpty) &&
+      (dataBase64 == null || dataBase64.isEmpty)) {
+    return null;
+  }
+  if (url != null &&
+      url.isNotEmpty &&
+      base != null &&
+      !url.contains('://') &&
+      !url.startsWith('data:')) {
+    url = base.resolve(url).toString();
+  }
+  var headers = <String, String>{};
+  final h = json['headers'];
+  if (h is Map) {
+    headers = {
+      for (final e in h.entries)
+        if (e.value != null) '${e.key}': '${e.value}',
+    };
+  }
+  final referer = json['referer'] ?? json['referrer'];
+  if (referer != null &&
+      !headers.keys.any((k) => k.toLowerCase() == 'referer')) {
+    headers['Referer'] = '$referer';
+  }
+  final ua = json['userAgent'] ?? json['ua'];
+  if (ua != null && !headers.keys.any((k) => k.toLowerCase() == 'user-agent')) {
+    headers['User-Agent'] = '$ua';
+  }
+  var lyrics = const <AudioLyricLine>[];
+  final lyric =
+      json['lyric'] ??
+      json['lyrics'] ??
+      json['lrc'] ??
+      json['subtitle'] ??
+      json['subtitles'] ??
+      json['srt'] ??
+      json['vtt'];
+  if (lyric is String) {
+    lyrics = parseSubtitleLines(lyric);
+  } else if (lyric is List) {
+    lyrics = [
+      for (final raw in lyric)
+        if (raw is Map && raw['text'] != null)
+          AudioLyricLine(
+            time: Duration(
+              milliseconds: (((raw['time'] as num?)?.toDouble() ?? 0) * 1000)
+                  .round(),
+            ),
+            text: '${raw['text']}',
+          ),
+    ]..sort((a, b) => a.time.compareTo(b.time));
+  }
+  final durationSec = (json['duration'] as num?)?.toDouble();
+  return AudioContent(
+    url: (url == null || url.isEmpty) ? null : url,
+    dataBase64: (dataBase64 == null || dataBase64.isEmpty) ? null : dataBase64,
+    headers: headers,
+    duration: durationSec == null
+        ? null
+        : Duration(milliseconds: (durationSec * 1000).round()),
+    lyrics: lyrics,
+    title: json['title']?.toString(),
+    cover: json['cover']?.toString(),
+    expiresAt: (json['expiresAt'] as num?)?.toInt(),
+    format: audioFormatOf(url, json['format']?.toString()),
+  );
+}
 
 class ExtensionException implements Exception {
   const ExtensionException(this.message, {this.extensionId, this.functionName});

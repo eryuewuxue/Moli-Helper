@@ -15179,48 +15179,65 @@ class _ReaderTopBar extends StatelessWidget {
               const SizedBox(width: 8),
               Expanded(
                 child: MoliFloatingCapsule(
+                  key: const ValueKey('reader-title-capsule'),
                   background: palette.surface,
                   borderColor: border,
                   alignment: Alignment.center,
-                  child: Align(
-                    alignment: Alignment.center,
-                    child: SingleChildScrollView(
-                      key: const ValueKey('reader-title-scroll'),
-                      scrollDirection: Axis.horizontal,
-                      physics: const BouncingScrollPhysics(),
-                      child: Column(
-                        mainAxisSize: MainAxisSize.min,
-                        mainAxisAlignment: MainAxisAlignment.center,
-                        crossAxisAlignment: CrossAxisAlignment.center,
-                        children: [
-                          Text(
-                            book.title,
-                            maxLines: 1,
-                            softWrap: false,
-                            textAlign: TextAlign.center,
-                            style: MoliType.serif(
-                              fontSize: 14.5,
-                              fontWeight: FontWeight.w700,
-                              color: palette.text,
-                              height: 1.15,
-                              letterSpacing: 0.5,
+                  // 书名下章节行在原胶囊内，按胶囊内宽居中
+                  // （不按书名宽度），长名各自左右滑。
+                  child: LayoutBuilder(
+                    builder: (context, constraints) => Column(
+                      mainAxisSize: MainAxisSize.min,
+                      mainAxisAlignment: MainAxisAlignment.center,
+                      crossAxisAlignment: CrossAxisAlignment.center,
+                      children: [
+                        SingleChildScrollView(
+                          key: const ValueKey('reader-title-scroll'),
+                          scrollDirection: Axis.horizontal,
+                          physics: const BouncingScrollPhysics(),
+                          child: ConstrainedBox(
+                            constraints: BoxConstraints(
+                              minWidth: constraints.maxWidth,
                             ),
-                          ),
-                          if (chapterTitle != book.title)
-                            Text(
-                              chapterTitle,
+                            child: Text(
+                              book.title,
                               maxLines: 1,
                               softWrap: false,
                               textAlign: TextAlign.center,
-                              style: MoliType.sans(
-                                fontSize: 10,
-                                color: palette.secondary,
-                                letterSpacing: 0.4,
+                              style: MoliType.serif(
+                                fontSize: 14.5,
+                                fontWeight: FontWeight.w700,
+                                color: palette.text,
                                 height: 1.15,
+                                letterSpacing: 0.5,
                               ),
                             ),
-                        ],
-                      ),
+                          ),
+                        ),
+                        if (chapterTitle != book.title)
+                          SingleChildScrollView(
+                            key: const ValueKey('reader-chapter-scroll'),
+                            scrollDirection: Axis.horizontal,
+                            physics: const BouncingScrollPhysics(),
+                            child: ConstrainedBox(
+                              constraints: BoxConstraints(
+                                minWidth: constraints.maxWidth,
+                              ),
+                              child: Text(
+                                chapterTitle,
+                                maxLines: 1,
+                                softWrap: false,
+                                textAlign: TextAlign.center,
+                                style: MoliType.sans(
+                                  fontSize: 10,
+                                  color: palette.secondary,
+                                  letterSpacing: 0.4,
+                                  height: 1.15,
+                                ),
+                              ),
+                            ),
+                          ),
+                      ],
                     ),
                   ),
                 ),

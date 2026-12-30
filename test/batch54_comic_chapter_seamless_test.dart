@@ -185,7 +185,7 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
-  testWidgets('条漫滚到底接下一章、章首下拉接上一章', (tester) async {
+  testWidgets('条漫拼接连续滚进上下章', (tester) async {
     tester.view.physicalSize = const Size(412 * 2, 915 * 2);
     tester.view.devicePixelRatio = 2;
     addTearDown(tester.view.reset);
@@ -193,12 +193,21 @@ void main() {
     expect(find.byKey(const ValueKey('comic-scroll-view')), findsOneWidget);
     expect(find.textContaining('第2话', skipOffstage: false), findsWidgets);
 
-    // 章首下拉（弹性过滚）接上一章。
-    await tester.dragFrom(const Offset(206, 300), const Offset(0, 360));
+    // 连续下滑滚进上一章（拼接列表，不整章切换）。
+    for (var i = 0; i < 8; i++) {
+      await tester.dragFrom(const Offset(206, 250), const Offset(0, 650));
+      await tester.pump(const Duration(milliseconds: 350));
+      if (find
+          .textContaining('第1话 ·', skipOffstage: false)
+          .evaluate()
+          .isNotEmpty) {
+        break;
+      }
+    }
     await _settle(tester);
-    expect(find.textContaining('第1话', skipOffstage: false), findsWidgets);
+    expect(find.textContaining('第1话 ·', skipOffstage: false), findsWidgets);
 
-    // 滚到底接下一章（回第2话）：多次上滑到底。
+    // 连续上滑滚回第2话。
     for (var i = 0; i < 6; i++) {
       await tester.dragFrom(const Offset(206, 700), const Offset(0, -700));
       await tester.pump(const Duration(milliseconds: 350));

@@ -23,6 +23,7 @@ import '../../widgets/moli_snackbar.dart';
 import '../extensions/extension_screens.dart';
 import '../reader/comic_reader_screen.dart';
 import '../reader/tts_mini_player.dart';
+import '../reader/audio_player_screen.dart';
 import 'book_detail_screen.dart';
 import 'book_file_picker.dart';
 import 'library_controller.dart';
@@ -460,6 +461,7 @@ class _LibraryScreenState extends State<LibraryScreen> {
           // 盖住 shell 时自动不可见，回到根页即出现；非播放
           // 状态内部收缩为零尺寸，不占位、不拦触摸。
           TtsMiniPlayer(repository: controller.repository),
+          const AudioMiniPlayer(),
           Positioned(
             left: 0,
             right: 0,

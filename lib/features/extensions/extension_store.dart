@@ -56,7 +56,7 @@ class ExtensionStore {
   /// 数千章节行（Drift 行映射本身就是掉帧量级）。
   static String tocKey(String bookId) => 'ext_toc:$bookId';
 
-  /// 扩展类型小键（book/comic）：打开时决定进哪个容器，
+  /// 扩展类型小键（book/comic/audio）：打开时决定进哪个容器，
   /// 详情骨架全类型统一、只是容器不同。
   static String typeKey(String bookId) => 'ext_type:$bookId';
 
@@ -138,9 +138,11 @@ class ExtensionStore {
       throw const FormatException('扩展脚本超过 2MB 上限');
     }
     var config = ExtensionRuntime.extractConfig(script);
-    if (config.type != 'book' && config.type != 'comic') {
+    if (config.type != 'book' &&
+        config.type != 'comic' &&
+        config.type != 'audio') {
       throw FormatException(
-        '扩展 ${config.name} 是 ${config.type} 类型，当前只支持 book/comic 类型',
+        '扩展 ${config.name} 是 ${config.type} 类型，当前只支持 book/comic/audio 类型',
       );
     }
     final items = await list();
@@ -346,9 +348,11 @@ class ExtensionStore {
     } else if (config.id != id) {
       throw FormatException('config.id 不能修改（原 $id，新 ${config.id}），未保存');
     }
-    if (config.type != 'book' && config.type != 'comic') {
+    if (config.type != 'book' &&
+        config.type != 'comic' &&
+        config.type != 'audio') {
       throw FormatException(
-        '扩展 ${config.name} 是 ${config.type} 类型，当前只支持 book/comic 类型，未保存',
+        '扩展 ${config.name} 是 ${config.type} 类型，当前只支持 book/comic/audio 类型，未保存',
       );
     }
     final items = await list();
@@ -486,7 +490,9 @@ class ExtensionStore {
         .where(
           (e) =>
               e.enabled &&
-              (e.config.type == 'book' || e.config.type == 'comic') &&
+              (e.config.type == 'book' ||
+                  e.config.type == 'comic' ||
+                  e.config.type == 'audio') &&
               (onlyExtensionIds == null ||
                   onlyExtensionIds.contains(e.config.id)),
         )
@@ -876,6 +882,43 @@ class ExtensionStore {
     return images;
   }
 
+  /// audio getContent：返回播放地址/解密字节（契约见
+  /// parseAudioContent，自定义解密在 JS 内完成）。
+  Future<AudioContent> getAudioContent(
+    InstalledExtension ext,
+    ExtensionChapter chapter,
+    ExtensionItem item,
+  ) async {
+    final value = await runtimeFor(ext)
+        .call('getContent', [chapter.toJson(), item.toJson(), null]);
+    final baseText =
+        ext.config.homepage ??
+        (ext.config.raw['baseUrl'] ?? ext.config.raw['url'])?.toString();
+    final audio = parseAudioContent(
+      value,
+      base: baseText == null ? null : Uri.tryParse(baseText),
+    );
+    if (audio == null) {
+      final rawText = value is String ? value : '$value';
+      final preview = rawText.length > 200
+          ? rawText.substring(0, 200)
+          : rawText;
+      _log(
+        ext.config.id,
+        'audio getContent 无法解析为播放地址'
+        '（实际返回 ${value.runtimeType}），返回前200字：$preview',
+      );
+      throw ExtensionException(
+        'audio getContent 应返回 {url, headers?, duration?, lyric?}、'
+        '音频 URL 或 {dataBase64}，实际返回 ${value.runtimeType}，'
+        '返回前200字：$preview',
+        extensionId: ext.config.id,
+        functionName: 'getContent',
+      );
+    }
+    return audio;
+  }
+
   /// 拉一页漫画图字节：经扩展 fetch（原生 OkHttp 优先、系统
   /// 代理、本源 Cookie jar、默认浏览器 UA），图片自带
   /// headers（Referer/UA 等）显式优先。data: URI 直接解码。
@@ -899,7 +942,7 @@ class ExtensionStore {
     return Uint8List.fromList(bytes);
   }
 
-  /// 扩展书类型（book/comic）：小键优先，旧数据解码 meta，
+  /// 扩展书类型（book/comic/audio）：小键优先，旧数据解码 meta，
   /// 再按 bookId 前缀匹配已装扩展；判不出按 book。
   Future<String> bookType(String bookId) async {
     final marked = await repository.getSetting(typeKey(bookId));
@@ -1038,7 +1081,13 @@ class ExtensionStore {
       if (firstChapter == null) {
         onLine('－ 正文 getContent 跳过：目录为空或只有卷标题');
       } else {
-        if (ext.config.type == 'comic') {
+        if (ext.config.type == 'audio') {
+          await step(
+            '正文 getContent(「${firstChapter.title}」)',
+            () => getAudioContent(ext, firstChapter, detail ?? item),
+            (a) => '音频 ${a.format ?? '未知格式'} ${a.url ?? '解密字节'}',
+          );
+        } else if (ext.config.type == 'comic') {
           await step(
             '正文 getContent(「${firstChapter.title}」)',
             () => getComicImages(ext, firstChapter, detail ?? item),
@@ -1583,6 +1632,37 @@ class ExtensionStore {
       'chapter': ctx.chapter.toJson(),
     });
     return images;
+  }
+
+  /// 音频容器打开章节时现取播放地址。
+  Future<AudioContent> fetchChapterAudio(
+    String bookId,
+    String chapterId,
+  ) async {
+    final ctx = await _resolveChapter(bookId, chapterId);
+    final audio = await getAudioContent(ctx.ext, ctx.chapter, ctx.item);
+    await runtimeFor(ctx.ext).emit('chapter.open', {
+      'item': ctx.item.toJson(),
+      'chapter': ctx.chapter.toJson(),
+    });
+    return audio;
+  }
+
+  /// 自动字幕：扩展可选 getSubtitles(chapter,item) 返回
+  /// LRC/SRT/VTT 字符串或 [{time,text}]（JS 内可调源站字幕/
+  /// 语音识别接口）。未声明返回空，不报错。
+  Future<List<AudioLyricLine>> fetchChapterSubtitles(
+    String bookId,
+    String chapterId,
+  ) async {
+    try {
+      final ctx = await _resolveChapter(bookId, chapterId);
+      final value = await runtimeFor(ctx.ext)
+          .call('getSubtitles', [ctx.chapter.toJson(), ctx.item.toJson()]);
+      return parseSubtitleLines(value);
+    } catch (_) {
+      return const [];
+    }
   }
 
   static String _cacheHash(String text) {

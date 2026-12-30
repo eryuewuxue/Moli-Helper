@@ -21,6 +21,7 @@ import android.system.Os
 import android.system.OsConstants
 import android.util.Log
 import android.media.AudioManager
+import android.speech.SpeechRecognizer
 import android.view.KeyEvent
 import android.view.WindowManager
 import android.widget.Toast
@@ -356,6 +357,90 @@ class MainActivity : FlutterActivity() {
         // on device even via proxy with an okhttp UA). Dart side:
         // extension_http.dart.
         ExtensionHttpChannel.register(flutterEngine.dartExecutor.binaryMessenger)
+        // Audio container bridge: foreground MediaPlayer service.
+        MethodChannel(
+            flutterEngine.dartExecutor.binaryMessenger,
+            "com.moli.reader/audio"
+        ).setMethodCallHandler { call, result ->
+            try {
+                fun send(action: String, fill: Intent.() -> Unit = {}) {
+                    if (Build.VERSION.SDK_INT >= 33 &&
+                        checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) !=
+                        PackageManager.PERMISSION_GRANTED
+                    ) {
+                        requestPermissions(
+                            arrayOf(android.Manifest.permission.POST_NOTIFICATIONS),
+                            41379
+                        )
+                    }
+                    val intent = Intent(this, AudioPlaybackService::class.java)
+                        .setAction(action)
+                    intent.fill()
+                    AudioPlaybackService.send(this, intent)
+                }
+                when (call.method) {
+                    "play" -> {
+                        send(AudioPlaybackService.ACTION_PLAY) {
+                            putExtra(AudioPlaybackService.EXTRA_URL,
+                                call.argument<String>("url"))
+                            putExtra(AudioPlaybackService.EXTRA_FILE,
+                                call.argument<String>("file"))
+                            val headers = call.argument<Map<String, String>>("headers")
+                                ?: emptyMap()
+                            putExtra(AudioPlaybackService.EXTRA_HEADERS,
+                                HashMap(headers))
+                            putExtra(AudioPlaybackService.EXTRA_TITLE,
+                                call.argument<String>("title") ?: "")
+                            putExtra(AudioPlaybackService.EXTRA_BOOK,
+                                call.argument<String>("bookTitle") ?: "")
+                            putExtra(AudioPlaybackService.EXTRA_POSITION,
+                                (call.argument<Number>("positionMs") ?: 0).toInt())
+                            putExtra(AudioPlaybackService.EXTRA_SPEED,
+                                (call.argument<Number>("speed") ?: 1.0).toDouble())
+                        }
+                        result.success(true)
+                    }
+                    "pause" -> { send(AudioPlaybackService.ACTION_PAUSE); result.success(true) }
+                    "resume" -> { send(AudioPlaybackService.ACTION_RESUME); result.success(true) }
+                    "stop" -> { send(AudioPlaybackService.ACTION_STOP); result.success(true) }
+                    "seek" -> {
+                        send(AudioPlaybackService.ACTION_SEEK) {
+                            putExtra(AudioPlaybackService.EXTRA_POSITION,
+                                (call.argument<Number>("positionMs") ?: 0).toInt())
+                        }
+                        result.success(true)
+                    }
+                    "setSpeed" -> {
+                        send(AudioPlaybackService.ACTION_SPEED) {
+                            putExtra(AudioPlaybackService.EXTRA_SPEED,
+                                (call.argument<Number>("speed") ?: 1.0).toDouble())
+                        }
+                        result.success(true)
+                    }
+                    "setVolume" -> {
+                        send(AudioPlaybackService.ACTION_VOLUME) {
+                            putExtra(AudioPlaybackService.EXTRA_VOLUME,
+                                (call.argument<Number>("volume") ?: 1.0).toDouble())
+                        }
+                        result.success(true)
+                    }
+                    // 系统语音识别只能听麦克风、不能转播放文件；
+                    // 仅核查可用性，字幕走扩展 getSubtitles/内置字幕。
+                    "asrCapability" -> result.success(mapOf(
+                        "available" to SpeechRecognizer.isRecognitionAvailable(this),
+                        "onDevice" to (Build.VERSION.SDK_INT >= 31 &&
+                            SpeechRecognizer.isOnDeviceRecognitionAvailable(this)),
+                        "fileInput" to false
+                    ))
+                    "snapshot" -> result.success(AudioPlaybackService.snapshot())
+                    "consumeChapterDelta" ->
+                        result.success(AudioPlaybackService.consumeChapterDelta())
+                    else -> result.notImplemented()
+                }
+            } catch (e: Exception) {
+                result.error("audio", e.message, null)
+            }
+        }
         // System TTS bridge: playback and lock-screen controls live in a
         // foreground service, so audio keeps going with the screen off.
         MethodChannel(

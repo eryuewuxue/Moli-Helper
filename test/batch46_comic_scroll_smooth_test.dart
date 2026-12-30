@@ -107,16 +107,6 @@ double _scrollPixels(WidgetTester tester) {
   return state.position.pixels;
 }
 
-double _maxTransformScale(WidgetTester tester) {
-  var maxScale = 1.0;
-  for (final element in find.byType(Transform).evaluate()) {
-    final widget = element.widget as Transform;
-    final scale = widget.transform.getMaxScaleOnAxis();
-    if (scale > maxScale) maxScale = scale;
-  }
-  return maxScale;
-}
-
 Future<void> _shot(WidgetTester tester, String name) async {
   final boundary = tester.renderObject<RenderRepaintBoundary>(
     find.byKey(const ValueKey('shot')),
@@ -140,7 +130,7 @@ Future<void> _teardown(WidgetTester tester) async {
 void main() {
   testWidgets('条漫物理低阈值且小步拖动立即跟手', (tester) async {
     await _pumpComic(tester);
-    final list = tester.widget<ListView>(
+    final list = tester.widget<CustomScrollView>(
       find.byKey(const ValueKey('comic-scroll-view')),
     );
     // 安卓默认 Clamping 阈值 18dp 起步发滞；Bouncing 3.5dp。

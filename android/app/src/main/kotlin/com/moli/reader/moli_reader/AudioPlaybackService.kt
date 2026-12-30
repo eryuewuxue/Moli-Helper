@@ -1,0 +1,408 @@
+package com.moli.reader.moli_reader
+
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.Service
+import android.content.Context
+import android.content.Intent
+import android.media.AudioAttributes
+import android.media.AudioFocusRequest
+import android.media.AudioManager
+import android.media.MediaMetadata
+import android.media.MediaPlayer
+import android.media.session.MediaSession
+import android.media.session.PlaybackState
+import android.net.Uri
+import android.os.Build
+import android.os.IBinder
+import android.os.PowerManager
+import java.io.File
+
+/**
+ * 音频容器后台播放：前台服务 + MediaPlayer + MediaSession。
+ * 支持 mp3/m4a/aac/ogg/opus/flac/wav 直链与 HLS(m3u8)，
+ * headers（Referer/UA/Cookie）随 setDataSource 带上；
+ * 自定义解密字节由 Dart 落临时文件后以 file 路径传入。
+ * Dart 侧轮询 snapshot（与 TTS 同口径）。
+ */
+class AudioPlaybackService : Service() {
+    companion object {
+        const val ACTION_PLAY = "com.moli.reader.audio.PLAY"
+        const val ACTION_PAUSE = "com.moli.reader.audio.PAUSE"
+        const val ACTION_RESUME = "com.moli.reader.audio.RESUME"
+        const val ACTION_STOP = "com.moli.reader.audio.STOP"
+        const val ACTION_SEEK = "com.moli.reader.audio.SEEK"
+        const val ACTION_SPEED = "com.moli.reader.audio.SPEED"
+        const val ACTION_VOLUME = "com.moli.reader.audio.VOLUME"
+        const val ACTION_NEXT = "com.moli.reader.audio.NEXT"
+        const val ACTION_PREV = "com.moli.reader.audio.PREV"
+        const val EXTRA_URL = "url"
+        const val EXTRA_FILE = "file"
+        const val EXTRA_HEADERS = "headers"
+        const val EXTRA_TITLE = "title"
+        const val EXTRA_BOOK = "book"
+        const val EXTRA_POSITION = "positionMs"
+        const val EXTRA_SPEED = "speed"
+        const val EXTRA_VOLUME = "volume"
+        private const val CHANNEL_ID = "moli_audio_playback"
+        private const val NOTIFICATION_ID = 41376
+
+        @Volatile private var running = false
+        @Volatile private var instance: AudioPlaybackService? = null
+
+        /** 章节切换回调（通知/耳机上一章下一章）：Dart 轮询 snapshot
+         *  的 pendingChapterDelta 消费，服务本身不解析下一章地址。 */
+        @Volatile var pendingChapterDelta = 0
+
+        fun send(context: Context, intent: Intent) {
+            if (running) context.startService(intent)
+            else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O)
+                context.startForegroundService(intent)
+            else context.startService(intent)
+        }
+
+        fun snapshot(): Map<String, Any?> {
+            val s = instance ?: return hashMapOf(
+                "state" to "idle", "positionMs" to 0, "durationMs" to 0,
+                "speed" to 1.0, "title" to "", "bookTitle" to "",
+                "error" to "", "pendingChapterDelta" to pendingChapterDelta,
+            )
+            return s.snapshotInternal()
+        }
+
+        fun consumeChapterDelta(): Int {
+            val d = pendingChapterDelta
+            pendingChapterDelta = 0
+            return d
+        }
+    }
+
+    private var player: MediaPlayer? = null
+    private var session: MediaSession? = null
+    private var state = "idle" // idle|preparing|playing|paused|completed|error
+    private var title = ""
+    private var bookTitle = ""
+    private var speed = 1.0f
+    private var volume = 1.0f
+    private var error = ""
+    private var prepared = false
+    private var pendingSeekMs = 0
+    private var focusRequest: AudioFocusRequest? = null
+
+    override fun onCreate() {
+        super.onCreate()
+        instance = this
+        running = true
+        createChannel()
+        session = MediaSession(this, "MoliAudio").also { ms ->
+            ms.setCallback(object : MediaSession.Callback() {
+                override fun onPlay() = resumeInternal()
+                override fun onPause() = pauseInternal()
+                override fun onStop() = stopInternal()
+                override fun onSeekTo(pos: Long) = seekInternal(pos.toInt())
+                override fun onSkipToNext() { pendingChapterDelta += 1 }
+                override fun onSkipToPrevious() { pendingChapterDelta -= 1 }
+                override fun onFastForward() =
+                    seekInternal(currentPosition() + 15000)
+                override fun onRewind() =
+                    seekInternal((currentPosition() - 15000).coerceAtLeast(0))
+            })
+            ms.isActive = true
+        }
+        startForeground(NOTIFICATION_ID, buildNotification())
+    }
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        when (intent?.action) {
+            ACTION_PLAY -> playInternal(intent)
+            ACTION_PAUSE -> pauseInternal()
+            ACTION_RESUME -> resumeInternal()
+            ACTION_STOP -> stopInternal()
+            ACTION_SEEK -> seekInternal(intent.getIntExtra(EXTRA_POSITION, 0))
+            ACTION_SPEED -> {
+                speed = intent.getDoubleExtra(EXTRA_SPEED, 1.0).toFloat()
+                    .coerceIn(0.5f, 3.0f)
+                applySpeed()
+            }
+            ACTION_VOLUME -> {
+                volume = intent.getDoubleExtra(EXTRA_VOLUME, 1.0).toFloat()
+                    .coerceIn(0f, 1f)
+                player?.setVolume(volume, volume)
+            }
+            ACTION_NEXT -> pendingChapterDelta += 1
+            ACTION_PREV -> pendingChapterDelta -= 1
+        }
+        return START_STICKY
+    }
+
+    private fun requestFocus(): Boolean {
+        val am = getSystemService(AUDIO_SERVICE) as AudioManager
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val req = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
+                .setAudioAttributes(
+                    AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_MEDIA)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                        .build()
+                )
+                .setOnAudioFocusChangeListener { change ->
+                    if (change == AudioManager.AUDIOFOCUS_LOSS ||
+                        change == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT
+                    ) pauseInternal()
+                }
+                .build()
+            focusRequest = req
+            am.requestAudioFocus(req) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
+        } else {
+            @Suppress("DEPRECATION")
+            am.requestAudioFocus(
+                null, AudioManager.STREAM_MUSIC, AudioManager.AUDIOFOCUS_GAIN
+            ) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
+        }
+    }
+
+    private fun playInternal(intent: Intent) {
+        title = intent.getStringExtra(EXTRA_TITLE) ?: ""
+        bookTitle = intent.getStringExtra(EXTRA_BOOK) ?: ""
+        speed = intent.getDoubleExtra(EXTRA_SPEED, 1.0).toFloat()
+            .coerceIn(0.5f, 3.0f)
+        pendingSeekMs = intent.getIntExtra(EXTRA_POSITION, 0)
+        val url = intent.getStringExtra(EXTRA_URL)
+        val file = intent.getStringExtra(EXTRA_FILE)
+        @Suppress("UNCHECKED_CAST")
+        val headers = intent.getSerializableExtra(EXTRA_HEADERS)
+            as? HashMap<String, String> ?: hashMapOf()
+        requestFocus()
+        releasePlayer()
+        state = "preparing"
+        error = ""
+        prepared = false
+        val mp = MediaPlayer()
+        player = mp
+        mp.setWakeMode(applicationContext, PowerManager.PARTIAL_WAKE_LOCK)
+        mp.setAudioAttributes(
+            AudioAttributes.Builder()
+                .setUsage(AudioAttributes.USAGE_MEDIA)
+                .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                .build()
+        )
+        mp.setOnPreparedListener {
+            prepared = true
+            if (pendingSeekMs > 0) it.seekTo(pendingSeekMs)
+            applySpeed()
+            it.setVolume(volume, volume)
+            it.start()
+            state = "playing"
+            updateSession(); notifyUpdate()
+        }
+        mp.setOnCompletionListener {
+            state = "completed"
+            updateSession(); notifyUpdate()
+        }
+        mp.setOnErrorListener { _, what, extra ->
+            state = "error"
+            error = "播放失败（$what/$extra），地址可能已过期或格式不支持"
+            updateSession(); notifyUpdate()
+            true
+        }
+        try {
+            when {
+                !file.isNullOrEmpty() -> mp.setDataSource(File(file).absolutePath)
+                !url.isNullOrEmpty() ->
+                    mp.setDataSource(applicationContext, Uri.parse(url), headers)
+                else -> throw IllegalArgumentException("无播放地址")
+            }
+            mp.prepareAsync()
+        } catch (e: Exception) {
+            state = "error"
+            error = "播放失败：${e.message}"
+        }
+        updateSession(); notifyUpdate()
+    }
+
+    private fun applySpeed() {
+        val mp = player ?: return
+        if (!prepared) return
+        try {
+            mp.playbackParams = mp.playbackParams.setSpeed(speed)
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun currentPosition(): Int =
+        try { player?.currentPosition ?: 0 } catch (_: Exception) { 0 }
+
+    private fun pauseInternal() {
+        try {
+            if (player?.isPlaying == true) player?.pause()
+        } catch (_: Exception) {
+        }
+        if (state == "playing") state = "paused"
+        updateSession(); notifyUpdate()
+    }
+
+    private fun resumeInternal() {
+        requestFocus()
+        try {
+            player?.start()
+            if (prepared) state = "playing"
+        } catch (_: Exception) {
+        }
+        updateSession(); notifyUpdate()
+    }
+
+    private fun seekInternal(positionMs: Int) {
+        val target = positionMs.coerceAtLeast(0)
+        if (!prepared) {
+            pendingSeekMs = target
+            return
+        }
+        try { player?.seekTo(target) } catch (_: Exception) {}
+        updateSession()
+    }
+
+    private fun stopInternal() {
+        releasePlayer()
+        state = "idle"
+        updateSession()
+        stopForeground(STOP_FOREGROUND_REMOVE)
+        stopSelf()
+    }
+
+    private fun releasePlayer() {
+        try { player?.stop() } catch (_: Exception) {}
+        try { player?.release() } catch (_: Exception) {}
+        player = null
+        prepared = false
+    }
+
+    override fun onDestroy() {
+        releasePlayer()
+        session?.release()
+        if (instance === this) instance = null
+        running = false
+        super.onDestroy()
+    }
+
+    private fun snapshotInternal(): Map<String, Any?> = hashMapOf(
+        "state" to state,
+        "positionMs" to currentPosition(),
+        "durationMs" to (try {
+            if (prepared) player?.duration ?: 0 else 0
+        } catch (_: Exception) { 0 }),
+        "speed" to speed.toDouble(),
+        "title" to title,
+        "bookTitle" to bookTitle,
+        "error" to error,
+        "pendingChapterDelta" to pendingChapterDelta,
+    )
+
+    private fun updateSession() {
+        val ms = session ?: return
+        ms.setMetadata(
+            MediaMetadata.Builder()
+                .putString(MediaMetadata.METADATA_KEY_TITLE, title)
+                .putString(MediaMetadata.METADATA_KEY_ALBUM, bookTitle)
+                .putLong(
+                    MediaMetadata.METADATA_KEY_DURATION,
+                    (snapshotInternal()["durationMs"] as Int).toLong()
+                )
+                .build()
+        )
+        val pbState = when (state) {
+            "playing" -> PlaybackState.STATE_PLAYING
+            "paused" -> PlaybackState.STATE_PAUSED
+            "preparing" -> PlaybackState.STATE_BUFFERING
+            else -> PlaybackState.STATE_STOPPED
+        }
+        ms.setPlaybackState(
+            PlaybackState.Builder()
+                .setState(pbState, currentPosition().toLong(), speed)
+                .setActions(
+                    PlaybackState.ACTION_PLAY or PlaybackState.ACTION_PAUSE or
+                        PlaybackState.ACTION_STOP or PlaybackState.ACTION_SEEK_TO or
+                        PlaybackState.ACTION_SKIP_TO_NEXT or
+                        PlaybackState.ACTION_SKIP_TO_PREVIOUS or
+                        PlaybackState.ACTION_FAST_FORWARD or
+                        PlaybackState.ACTION_REWIND
+                )
+                .build()
+        )
+    }
+
+    private fun createChannel() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
+        val manager = getSystemService(NotificationManager::class.java)
+        manager.createNotificationChannel(
+            NotificationChannel(
+                CHANNEL_ID, "音频播放", NotificationManager.IMPORTANCE_LOW
+            )
+        )
+    }
+
+    private fun servicePending(action: String, code: Int): PendingIntent =
+        PendingIntent.getService(
+            this, code,
+            Intent(this, AudioPlaybackService::class.java).setAction(action),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
+    private fun buildNotification(): Notification {
+        val openIntent = PendingIntent.getActivity(
+            this, 0,
+            Intent(this, MainActivity::class.java)
+                .addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        val builder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O)
+            Notification.Builder(this, CHANNEL_ID)
+        else Notification.Builder(this)
+        return builder
+            .setContentTitle(title.ifEmpty { bookTitle.ifEmpty { "茉莉音频" } })
+            .setContentText(bookTitle)
+            .setSmallIcon(android.R.drawable.ic_media_play)
+            .setContentIntent(openIntent)
+            .setVisibility(Notification.VISIBILITY_PUBLIC)
+            .setCategory(Notification.CATEGORY_TRANSPORT)
+            .setOngoing(state == "playing" || state == "preparing")
+            .addAction(
+                Notification.Action.Builder(
+                    android.R.drawable.ic_media_previous, "上一章",
+                    servicePending(ACTION_PREV, 1)
+                ).build()
+            )
+            .addAction(
+                if (state == "playing")
+                    Notification.Action.Builder(
+                        android.R.drawable.ic_media_pause, "暂停",
+                        servicePending(ACTION_PAUSE, 2)
+                    ).build()
+                else
+                    Notification.Action.Builder(
+                        android.R.drawable.ic_media_play, "播放",
+                        servicePending(ACTION_RESUME, 3)
+                    ).build()
+            )
+            .addAction(
+                Notification.Action.Builder(
+                    android.R.drawable.ic_media_next, "下一章",
+                    servicePending(ACTION_NEXT, 4)
+                ).build()
+            )
+            .setStyle(
+                Notification.MediaStyle()
+                    .setMediaSession(session?.sessionToken)
+                    .setShowActionsInCompactView(0, 1, 2)
+            )
+            .build()
+    }
+
+    private fun notifyUpdate() {
+        val manager = getSystemService(NotificationManager::class.java)
+        manager.notify(NOTIFICATION_ID, buildNotification())
+    }
+}

@@ -27,6 +27,7 @@ import '../../widgets/moli_sheet.dart';
 import '../../widgets/moli_snackbar.dart';
 import '../extensions/extension_models.dart';
 import '../extensions/extension_store.dart';
+import 'audio_player_screen.dart';
 import 'contents_sheet.dart';
 import 'reader_screen.dart';
 
@@ -123,8 +124,18 @@ Future<Widget> buildReaderForBook({
   int? initialOffset,
   Future<String?> Function()? onReselectSource,
 }) async {
-  if (book.format == 'extension' &&
-      await ExtensionStore(repository).bookType(book.id) == 'comic') {
+  final bookType = book.format == 'extension'
+      ? await ExtensionStore(repository).bookType(book.id)
+      : 'book';
+  if (bookType == 'audio') {
+    return AudioPlayerScreen(
+      book: book,
+      repository: repository,
+      initialChapter: initialChapter,
+      initialOffsetMs: initialChapter == null ? null : initialOffset,
+    );
+  }
+  if (bookType == 'comic') {
     return ComicReaderScreen(
       book: book,
       repository: repository,
@@ -270,7 +281,12 @@ class ComicReaderScreen extends StatefulWidget {
 
 class _ComicReaderScreenState extends State<ComicReaderScreen> {
   List<ChapterMeta> _metas = const [];
-  int _chapter = 0;
+
+  /// 当前章 notifier：条漫拼接滚动跨章时章节胶囊/控件随之
+  /// 更新，不重建图片层。
+  final _chapterNotifier = ValueNotifier<int>(0);
+  int get _chapter => _chapterNotifier.value;
+  set _chapter(int v) => _chapterNotifier.value = v;
 
   /// 页码只驱动底栏胶囊文字：用 notifier 局部更新，滚动/翻页
   /// 落页时不再 setState 整页重建（缓存区全部图片重建是
@@ -363,12 +379,18 @@ class _ComicReaderScreenState extends State<ComicReaderScreen> {
   /// 哨兵页直接显示邻章边界图，落稳换章零等待不跳。
   final Map<int, List<ComicImage>> _neighborChapterImages = {};
   final Set<int> _neighborPrefetching = {};
-  bool _autoNextFired = false;
-  bool _autoPrevFired = false;
+
+  /// 条漫多章连续拼接：已加载章节段（章下标 -> 图片列表），
+  /// 上下滑动直接滚进邻章图片，不整章切换、不回顶跳位。
+  /// 锚点章是 CustomScrollView 的 center 段：往前拼上一章
+  /// 时视口位置由锚点锁定，当前画面不动。
+  final Map<int, List<ComicImage>> _stripChapters = {};
+  final Set<int> _stripLoading = {};
+  int? _stripAnchorChapter;
   bool _chapterTransitioning = false;
   Offset? _tapDownPos;
   Duration? _tapDownAt;
-  final Map<int, GlobalKey> _pageKeys = {};
+  final Map<String, GlobalKey> _pageKeys = {};
   Timer? _saveTimer;
   bool _restoringScroll = false;
 
@@ -524,6 +546,7 @@ class _ComicReaderScreenState extends State<ComicReaderScreen> {
     _prefetchTimer?.cancel();
     _neighborChapterTimer?.cancel();
     _pageNotifier.dispose();
+    _chapterNotifier.dispose();
     _chromeNotifier.dispose();
     _overlayNotifier.dispose();
     _motionNotifier.dispose();
@@ -605,8 +628,6 @@ class _ComicReaderScreenState extends State<ComicReaderScreen> {
     _prefetchGen++;
     _prefetched.clear();
     _flipTarget = null;
-    _autoNextFired = false;
-    _autoPrevFired = false;
     // 旧章图片列表留作新章的邻章预取：刚翻过来的方向
     // 立刻能无缝翻回去，不用重新拉列表/末页图。
     if (_images.isNotEmpty && chapter != _chapter) {
@@ -626,6 +647,11 @@ class _ComicReaderScreenState extends State<ComicReaderScreen> {
       _scrollFraction = page < 0 ? 1 : 0;
     }
     _chapterLoadedOnce = true;
+    // 显式落章重置条漫拼接窗口（新章为锚点）；同章刷新
+    // 保留已拼邻章，只换本章段。
+    if (chapter != _chapter || _stripAnchorChapter == null) {
+      _resetStrip(chapter);
+    }
     setState(() {
       _chapter = chapter;
       _page = page < 0 ? 0 : page;
@@ -668,6 +694,7 @@ class _ComicReaderScreenState extends State<ComicReaderScreen> {
       if (!mounted) return;
       setState(() {
         _images = images;
+        _stripChapters[chapter] = images;
         _page = page < 0
             ? (images.isEmpty ? 0 : images.length - 1)
             : page.clamp(0, images.isEmpty ? 0 : images.length - 1);
@@ -695,6 +722,9 @@ class _ComicReaderScreenState extends State<ComicReaderScreen> {
       }
       _applySystemBars();
       _saveProgress();
+      // 条漫立即拼双向邻章段：滚到章界时邻章图片已在
+      // 列表里连续滚动，不整章切换跳位。
+      _ensureStripNeighbors();
       // 落页即预取邻页（取字节+预解码），翻过去时已就绪。
       _schedulePrefetch(_page, delay: const Duration(milliseconds: 60));
       // 邻章预取延后到阅读间隙：落章即拉邻章边界图与
@@ -727,7 +757,7 @@ class _ComicReaderScreenState extends State<ComicReaderScreen> {
   }
 
   void _scrollToPage(int page) {
-    final ctx = _pageKeys[page]?.currentContext;
+    final ctx = _pageKeys['$_chapter:$page']?.currentContext;
     if (ctx != null) {
       Scrollable.ensureVisible(ctx, alignment: 0);
     }
@@ -743,7 +773,7 @@ class _ComicReaderScreenState extends State<ComicReaderScreen> {
       _restoringScroll = false;
       return;
     }
-    final ctx = _pageKeys[page]?.currentContext;
+    final ctx = _pageKeys['$_chapter:$page']?.currentContext;
     final box = ctx?.findRenderObject() as RenderBox?;
     if (box != null && box.attached && _scrollController.hasClients) {
       Scrollable.ensureVisible(ctx!, alignment: 0);
@@ -766,7 +796,12 @@ class _ComicReaderScreenState extends State<ComicReaderScreen> {
     // 估算页高（屏宽/典型宽高比）跳到目标附近触发构建，
     // 下一帧再精确落位。
     final width = MediaQuery.sizeOf(context).width;
-    final estimated = page * width / _typicalAspect;
+    // 拼接列表以锚点章首为偏移原点：目标页相对锚点的
+    // 全局序号差估算落点（锚点前段为负偏移）。
+    final anchor = _stripAnchorChapter ?? _chapter;
+    final relative =
+        _stripGlobalIndex(_chapter, page) - _stripGlobalIndex(anchor, 0);
+    final estimated = relative * width / _typicalAspect;
     final pos = _scrollController.position;
     _scrollController.jumpTo(
       estimated.clamp(pos.minScrollExtent, pos.maxScrollExtent),
@@ -778,25 +813,30 @@ class _ComicReaderScreenState extends State<ComicReaderScreen> {
 
   void _onScroll() {
     if (_mode != 'scroll' || _restoringScroll || _images.isEmpty) return;
-    // 每帧通知都扫页码是纯浪费：位移不足 2px 且未近底
-    // 直接跳过（慢滚靠累积位移触发，不丢页码更新）。
+    // 每帧通知都扫页码是纯浪费：位移不足 2px 直接跳过
+    // （慢滚靠累积位移触发，不丢页码更新）。
     final pixels = _scrollController.position.pixels;
-    final nearBottom =
-        pixels >= _scrollController.position.maxScrollExtent - 600;
-    if (!nearBottom && pixels >= 0 && (pixels - _lastScrollPixels).abs() < 2) {
-      return;
-    }
+    if ((pixels - _lastScrollPixels).abs() < 2) return;
     _lastScrollPixels = pixels;
-    // 以视口顶部最近的页为当前页。只扫当前页附近窗口
-    // （旧逻辑每帧全章 localToGlobal，长章滚动掉帧）；
-    // 快速甩动跳多页时窗口向前扩展到越过视口顶为止。
-    var current = _page;
-    final start = (_page - 2).clamp(0, _images.length - 1);
-    for (var i = start; i < _images.length; i++) {
+    // 以视口顶部最近的条目为当前页，条目跨章连续：滚过
+    // 章界当前章/页自然切换，图片列表本身不换、不跳位。
+    // 只扫当前条目附近窗口（cacheExtent 外未构建即停）。
+    final entries = _stripEntries;
+    if (entries.isEmpty) return;
+    final currentGlobal = _stripGlobalIndex(
+      _chapter,
+      _page,
+    ).clamp(0, entries.length - 1);
+    var current = currentGlobal;
+    final start = (currentGlobal - 3).clamp(0, entries.length - 1);
+    for (var i = start; i < entries.length; i++) {
+      final entry = entries[i];
       final box =
-          _pageKeys[i]?.currentContext?.findRenderObject() as RenderBox?;
+          _pageKeys['${entry.chapter}:${entry.page}']?.currentContext
+                  ?.findRenderObject()
+              as RenderBox?;
       if (box == null || !box.attached) {
-        if (i > _page + 4) break;
+        if (i > currentGlobal + 4) break;
         continue;
       }
       final top = box.localToGlobal(Offset.zero).dy;
@@ -806,39 +846,45 @@ class _ComicReaderScreenState extends State<ComicReaderScreen> {
         break;
       }
     }
-    // 页内比例：当前页顶越过视口顶的比例，退出重进恢复。
+    final entry = entries[current];
     final currentBox =
-        _pageKeys[current]?.currentContext?.findRenderObject() as RenderBox?;
+        _pageKeys['${entry.chapter}:${entry.page}']?.currentContext
+                ?.findRenderObject()
+            as RenderBox?;
     if (currentBox != null &&
         currentBox.attached &&
         currentBox.size.height > 0) {
       final top = currentBox.localToGlobal(Offset.zero).dy;
       _scrollFraction = (-top / currentBox.size.height).clamp(0.0, 1.0);
     }
-    if (current != _page) {
-      _page = current;
-      _scheduleSave();
-      _schedulePrefetch(current, delay: const Duration(milliseconds: 300));
-    } else {
-      _scheduleSave();
+    if (entry.chapter != _chapter) {
+      // 跨章：只更新当前章口径（胶囊/进度/控件），列表
+      // 不重建换章；新章的下一邻章提前拼入。
+      _chapter = entry.chapter;
+      _images = _stripChapters[entry.chapter] ?? _images;
+      _typicalAspectCache = null;
+      _ensureStripNeighbors();
     }
-    // 条漫滚到底自动接下一章（旧逻辑离底 500 就换章，
-    // 人还在看末页中段整章被换掉=跳一下；改真正到底
-    // 才接，首图已预载、落章首同帧回顶）。
+    if (current != currentGlobal) {
+      _page = entry.page;
+      _schedulePrefetch(entry.page, delay: const Duration(milliseconds: 300));
+    }
+    _scheduleSave();
+    // 边界兜底：邻章段还没拼上（拉取失败/未就绪）且已滚
+    // 到拼接列表边缘时再拉一次，拼上后继续连续滚动；
+    // 不再整章切换。已拼上的方向不触发。
     final pos = _scrollController.position;
-    if (!_autoNextFired &&
-        pos.maxScrollExtent > 0 &&
-        pos.pixels >= pos.maxScrollExtent - 80 &&
-        _adjacentChapter(1) != null) {
-      _autoNextFired = true;
-      unawaited(_goChapter(1));
-      return;
+    final nextChapter = _adjacentChapter(1);
+    if (nextChapter != null &&
+        !_stripChapters.containsKey(nextChapter) &&
+        pos.pixels >= pos.maxScrollExtent - 600) {
+      unawaited(_ensureStripSegment(nextChapter));
     }
-    // 条漫在章首下拉（弹性过滚）接上一章末页底部，
-    // 往回翻不再翻不动。
-    if (!_autoPrevFired && pos.pixels < -90 && _adjacentChapter(-1) != null) {
-      _autoPrevFired = true;
-      unawaited(_goChapter(-1));
+    final prevChapter = _adjacentChapter(-1);
+    if (prevChapter != null &&
+        !_stripChapters.containsKey(prevChapter) &&
+        pos.pixels <= pos.minScrollExtent + 600) {
+      unawaited(_ensureStripSegment(prevChapter));
     }
   }
 
@@ -927,24 +973,26 @@ class _ComicReaderScreenState extends State<ComicReaderScreen> {
   }
 
   void _pumpFetchQueue() {
+    // 条漫队列 index 是拼接全局序号，翻页是章内页码。
+    final currentIndex = _mode == 'scroll'
+        ? _stripGlobalIndex(_chapter, _page)
+        : _page;
     while (_fetchActive < 2 && _fetchQueue.isNotEmpty) {
       // 离当前页最近的先取：快速甩动后可见页不被远页堵住。
       var best = 0;
       for (var i = 1; i < _fetchQueue.length; i++) {
-        if ((_fetchQueue[i].index - _page).abs() <
-            (_fetchQueue[best].index - _page).abs()) {
+        if ((_fetchQueue[i].index - currentIndex).abs() <
+            (_fetchQueue[best].index - currentIndex).abs()) {
           best = i;
         }
       }
-      // 滚动运动中只取可见窗口（当前页 -1..+2）：cacheExtent
-      // 预构建的远页取图/解码与滚动光栅抢帧，停稳再续
-      // （ScrollEnd 时 _pumpFetchQueue 恢复）。下一章预取
-      // index 在本章之外，同样等停稳。
+      // 滚动运动中只取可见窗口（全局 -2..+4，含邻章边界
+      // 页）：cacheExtent 预构建的远页取图/解码与滚动光栅
+      // 抢帧，停稳再续（ScrollEnd 时 _pumpFetchQueue 恢复）。
       if (_motionNotifier.value &&
           _mode == 'scroll' &&
-          (_fetchQueue[best].chapter != _chapter ||
-              _fetchQueue[best].index < _page - 1 ||
-              _fetchQueue[best].index > _page + 2)) {
+          (_fetchQueue[best].index < currentIndex - 2 ||
+              _fetchQueue[best].index > currentIndex + 4)) {
         return;
       }
       final job = _fetchQueue.removeAt(best);
@@ -1034,12 +1082,37 @@ class _ComicReaderScreenState extends State<ComicReaderScreen> {
           : const [1, 2, 3, 4, -1];
       for (final off in offsets) {
         if (!mounted || gen != _prefetchGen) return;
-        final i = center + off;
-        if (i < 0 || i >= _images.length) continue;
-        final image = _images[i];
+        // 条漫预取跨章：以拼接全局序号取邻条目，章界后
+        // 的首图提前就绪，滚过去不转圈。
+        final ComicImage image;
+        final int queueIndex;
+        final int? chapterIndex;
+        final int pageIndex;
+        if (_mode == 'scroll') {
+          final entries = _stripEntries;
+          final global = _stripGlobalIndex(_chapter, center) + off;
+          if (global < 0 || global >= entries.length) continue;
+          final entry = entries[global];
+          image = entry.image;
+          queueIndex = global;
+          chapterIndex = entry.chapter;
+          pageIndex = entry.page;
+        } else {
+          final i = center + off;
+          if (i < 0 || i >= _images.length) continue;
+          image = _images[i];
+          queueIndex = i;
+          chapterIndex = null;
+          pageIndex = i;
+        }
         if (!_prefetched.add(image.url)) continue;
         try {
-          final bytes = await _bytesFor(image, index: i);
+          final bytes = await _bytesFor(
+            image,
+            index: queueIndex,
+            chapter: chapterIndex,
+            page: pageIndex,
+          );
           if (!mounted || gen != _prefetchGen) return;
           await precacheImage(
             _providerFor(image, bytes),
@@ -1062,6 +1135,97 @@ class _ComicReaderScreenState extends State<ComicReaderScreen> {
       i += delta;
     }
     return null;
+  }
+
+  /// 条漫拼接的扁平条目（章序 -> 页序），滚动扫描/取图
+  /// 队列距离/预取跨章都以它为准。
+  List<({int chapter, int page, ComicImage image})> get _stripEntries => [
+    for (final chapter in _stripChapters.keys.toList()..sort())
+      for (var page = 0; page < _stripChapters[chapter]!.length; page++)
+        (chapter: chapter, page: page, image: _stripChapters[chapter]![page]),
+  ];
+
+  int _stripGlobalIndex(int chapter, int page) {
+    var index = page;
+    for (final entry in _stripChapters.entries) {
+      if (entry.key < chapter) index += entry.value.length;
+    }
+    return index;
+  }
+
+  GlobalKey _pageKey(int chapter, int page) =>
+      _pageKeys.putIfAbsent('$chapter:$page', () => GlobalKey());
+
+  /// 取一章图片列表（缓存 -> 扩展），条漫拼接邻章与邻章
+  /// 预取共用；列表落库不阻塞出图。
+  Future<List<ComicImage>> _loadChapterImages(int chapter) async {
+    final neighbor = _neighborChapterImages[chapter];
+    if (neighbor != null && neighbor.isNotEmpty) return neighbor;
+    if (widget.debugImages != null) return widget.debugImages!;
+    final row = await widget.repository.getChapter(widget.book.id, chapter);
+    final cached = _decodeCached(row?.blocksJson ?? '');
+    if (cached != null && cached.isNotEmpty) return cached;
+    final store = _store;
+    final locator = chapter >= 0 && chapter < _metas.length
+        ? _metas[chapter].locator
+        : null;
+    if (store == null || locator == null) {
+      throw StateError('扩展引擎未就绪，无法打开漫画');
+    }
+    final images = await store.fetchChapterImages(widget.book.id, locator);
+    unawaited(
+      widget.repository
+          .storeExtensionChapterCache(
+            widget.book.id,
+            chapter,
+            'comic:${jsonEncode([for (final i in images) i.toJson()])}',
+            images.length,
+          )
+          .catchError((Object _) {}),
+    );
+    return images;
+  }
+
+  /// 把邻章图片段拼进条漫列表：往后拼不影响位置，往前拼
+  /// 由 center 锚点锁定视口，当前画面不跳。失败静默，
+  /// 滚到边界时再重试（见 _onScroll 边界兜底）。
+  Future<void> _ensureStripSegment(int chapter) async {
+    if (_stripChapters.containsKey(chapter) || !_stripLoading.add(chapter)) {
+      return;
+    }
+    try {
+      final images = await _loadChapterImages(chapter);
+      if (!mounted || images.isEmpty) return;
+      _neighborChapterImages[chapter] = images;
+      setState(() {
+        _stripChapters[chapter] = images;
+        if (chapter == _chapter) _images = images;
+      });
+    } catch (_) {
+      // 失败静默：边界兜底再拉。
+    } finally {
+      _stripLoading.remove(chapter);
+    }
+  }
+
+  /// 当前章双向邻章都拼上：滚到章界时邻章图片已在列表里，
+  /// 连续滚动无缝跨章，不等加载、不整章切换。
+  void _ensureStripNeighbors() {
+    if (_mode != 'scroll') return;
+    for (final delta in const [-1, 1]) {
+      final target = _adjacentChapter(delta);
+      if (target != null) unawaited(_ensureStripSegment(target));
+    }
+  }
+
+  /// 显式跳章/刷新/切模式时重置拼接窗口：新章作锚点，
+  /// 邻章随后重新拼入。
+  void _resetStrip(int chapter, [List<ComicImage>? images]) {
+    _stripAnchorChapter = chapter;
+    _stripChapters.clear();
+    if (images != null && images.isNotEmpty) {
+      _stripChapters[chapter] = images;
+    }
   }
 
   /// 翻页模式 PageView 下标偏移：有上一章时第 0 页是
@@ -1219,8 +1383,17 @@ class _ComicReaderScreenState extends State<ComicReaderScreen> {
     if (mode == 'page') {
       _pageController?.dispose();
       _pageController = PageController(initialPage: _page + _pageViewOffset);
-    } else if (_page > 0) {
-      WidgetsBinding.instance.addPostFrameCallback((_) => _scrollToPage(_page));
+    } else {
+      // 切回条漫以当前章为锚点重建拼接窗口并拼邻章，
+      // 落回当前页（页内比例一并恢复）。
+      _resetStrip(_chapter, _images);
+      _ensureStripNeighbors();
+      if (_page > 0 || _scrollFraction > 0) {
+        _restoringScroll = true;
+        WidgetsBinding.instance.addPostFrameCallback(
+          (_) => _restoreScrollPosition(_page, _scrollFraction, 0),
+        );
+      }
     }
   }
 
@@ -1313,8 +1486,15 @@ class _ComicReaderScreenState extends State<ComicReaderScreen> {
       // 接下一章，页码也会被位置扫描覆盖。
       _restoringScroll = true;
       final pos = _scrollController.position;
-      final fraction = _images.length <= 1 ? 0.0 : page / (_images.length - 1);
-      _scrollController.jumpTo(pos.maxScrollExtent * fraction);
+      // 拼接列表偏移原点在锚点章首：按相对全局序号估算。
+      final anchor = _stripAnchorChapter ?? _chapter;
+      final relative =
+          _stripGlobalIndex(_chapter, page) - _stripGlobalIndex(anchor, 0);
+      final estimated =
+          relative * MediaQuery.sizeOf(context).width / _typicalAspect;
+      _scrollController.jumpTo(
+        estimated.clamp(pos.minScrollExtent, pos.maxScrollExtent),
+      );
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (!mounted) return;
         _scrollToPage(page);
@@ -2187,39 +2367,92 @@ class _ComicReaderScreenState extends State<ComicReaderScreen> {
             _toggleChrome();
           }
         },
-        child: ListView.builder(
-          key: const ValueKey('comic-scroll-view'),
-          controller: _scrollController,
-          physics: const _ComicScrollPhysics(),
-          // 与书籍阅读器一致：内容从落指点跟随，不等越过
-          // slop 才跳一截（默认 start 是起步不跟手主因）。
-          dragStartBehavior: DragStartBehavior.down,
-          // 视口外预构建约一屏半（缩小会触发 sliver 与
-          // 页码 GlobalKey 的断言，勿动）；预构建触发的
-          // 取图由限并发队列控帧，不再五六张同时抢。
-          scrollCacheExtent: const ScrollCacheExtent.pixels(1400),
-          padding: EdgeInsets.zero,
-          itemCount: _images.length + 1,
-          itemBuilder: (context, i) {
-            if (i == _images.length) {
-              final next = _adjacentChapter(1);
-              return Padding(
-                padding: const EdgeInsets.symmetric(vertical: 28),
-                child: Center(
-                  child: Text(
-                    next != null ? '下一章 · ${_metas[next].title}' : '已经是最后一章',
-                    style: const TextStyle(color: Colors.grey, fontSize: 13),
-                  ),
-                ),
-              );
-            }
-            return KeyedSubtree(
-              key: _pageKeys.putIfAbsent(i, () => GlobalKey()),
-              child: _imageView(_images[i], i, paged: false),
-            );
-          },
-        ),
+        child: _stripScrollView(),
       ),
+    );
+  }
+
+  /// 条漫多章连续拼接列表：已加载章节段图片首尾相接，
+  /// 上下滑动直接滚进邻章，不整章切换/回顶。锚点章段是
+  /// center sliver，往前拼上一章时视口锁定当前画面不跳；
+  /// center 前的段按章序排列、段内页序倒置供给（反向
+  /// sliver 的视觉顺序才是正序，探针实测）。
+  Widget _stripScrollView() {
+    final anchor = _stripAnchorChapter ?? _chapter;
+    if (!_stripChapters.containsKey(anchor)) {
+      _stripChapters[anchor] = _images;
+    }
+    final chapters = _stripChapters.keys.toList()..sort();
+    Widget segmentSliver(int chapter, {required bool reversed}) {
+      final images = _stripChapters[chapter]!;
+      return SliverList.builder(
+        key: chapter == anchor
+            ? const ValueKey('comic-strip-center')
+            : ValueKey('comic-strip-chapter-$chapter'),
+        itemCount: images.length,
+        itemBuilder: (context, i) {
+          final page = reversed ? images.length - 1 - i : i;
+          return KeyedSubtree(
+            key: _pageKey(chapter, page),
+            child: _imageView(
+              images[page],
+              page,
+              paged: false,
+              chapterIndex: chapter,
+              queueIndex: _stripGlobalIndex(chapter, page),
+            ),
+          );
+        },
+      );
+    }
+
+    final lastChapter = chapters.isEmpty ? _chapter : chapters.last;
+    final next = _adjacentChapterFrom(lastChapter, 1);
+    final firstChapter = chapters.isEmpty ? _chapter : chapters.first;
+    final prev = _adjacentChapterFrom(firstChapter, -1);
+    return CustomScrollView(
+      key: const ValueKey('comic-scroll-view'),
+      controller: _scrollController,
+      physics: const _ComicScrollPhysics(),
+      // 与书籍阅读器一致：内容从落指点跟随，不等越过
+      // slop 才跳一截（默认 start 是起步不跟手主因）。
+      dragStartBehavior: DragStartBehavior.down,
+      // 视口外预构建约一屏半；预构建触发的取图由限并发
+      // 队列控帧，不再五六张同时抢。
+      scrollCacheExtent: const ScrollCacheExtent.pixels(1400),
+      center: const ValueKey('comic-strip-center'),
+      slivers: [
+        // 章首提示（上一章未拼上时）：反向段，供给顺序
+        // 与视觉相反，单条目无影响。
+        if (prev != null)
+          SliverToBoxAdapter(
+            child: Padding(
+              padding: const EdgeInsets.symmetric(vertical: 28),
+              child: Center(
+                child: Text(
+                  '上一章 · ${_metas[prev].title}',
+                  style: const TextStyle(color: Colors.grey, fontSize: 13),
+                ),
+              ),
+            ),
+          ),
+        for (final chapter in chapters.where((c) => c < anchor))
+          segmentSliver(chapter, reversed: true),
+        segmentSliver(anchor, reversed: false),
+        for (final chapter in chapters.where((c) => c > anchor))
+          segmentSliver(chapter, reversed: false),
+        SliverToBoxAdapter(
+          child: Padding(
+            padding: const EdgeInsets.symmetric(vertical: 28),
+            child: Center(
+              child: Text(
+                next != null ? '下一章 · ${_metas[next].title}' : '已经是最后一章',
+                style: const TextStyle(color: Colors.grey, fontSize: 13),
+              ),
+            ),
+          ),
+        ),
+      ],
     );
   }
 
@@ -2752,48 +2985,69 @@ class _ComicReaderScreenState extends State<ComicReaderScreen> {
                               key: const ValueKey('comic-title-capsule'),
                               height: 48,
                               alignment: Alignment.center,
-                              child: Align(
-                                alignment: Alignment.center,
-                                child: SingleChildScrollView(
-                                  key: const ValueKey('comic-title-scroll'),
-                                  scrollDirection: Axis.horizontal,
-                                  physics: const BouncingScrollPhysics(),
-                                  child: Column(
-                                    mainAxisSize: MainAxisSize.min,
-                                    mainAxisAlignment: MainAxisAlignment.center,
-                                    crossAxisAlignment:
-                                        CrossAxisAlignment.center,
-                                    children: [
-                                      Text(
-                                        widget.book.title,
-                                        maxLines: 1,
-                                        softWrap: false,
-                                        textAlign: TextAlign.center,
-                                        style: TextStyle(
-                                          color: scheme.onSurface,
-                                          fontSize: 13.5,
-                                          fontWeight: FontWeight.w600,
-                                          height: 1.15,
+                              // 书名下章节行在原胶囊内，按胶囊
+                              // 内宽居中（不按书名宽度），长名
+                              // 各自左右滑。
+                              child: LayoutBuilder(
+                                builder: (context, constraints) => Column(
+                                  mainAxisSize: MainAxisSize.min,
+                                  mainAxisAlignment: MainAxisAlignment.center,
+                                  crossAxisAlignment: CrossAxisAlignment.center,
+                                  children: [
+                                    SingleChildScrollView(
+                                      key: const ValueKey('comic-title-scroll'),
+                                      scrollDirection: Axis.horizontal,
+                                      physics: const BouncingScrollPhysics(),
+                                      child: ConstrainedBox(
+                                        constraints: BoxConstraints(
+                                          minWidth: constraints.maxWidth,
                                         ),
-                                      ),
-                                      ValueListenableBuilder<int>(
-                                        valueListenable: _pageNotifier,
-                                        builder: (context, page, _) => Text(
-                                          _images.isEmpty
-                                              ? (_meta?.title ?? '')
-                                              : '${_meta?.title ?? ''} · ${page + 1}/${_images.length} 页',
+                                        child: Text(
+                                          widget.book.title,
                                           maxLines: 1,
                                           softWrap: false,
                                           textAlign: TextAlign.center,
                                           style: TextStyle(
-                                            color: scheme.onSurfaceVariant,
-                                            fontSize: 10.5,
+                                            color: scheme.onSurface,
+                                            fontSize: 13.5,
+                                            fontWeight: FontWeight.w600,
                                             height: 1.15,
                                           ),
                                         ),
                                       ),
-                                    ],
-                                  ),
+                                    ),
+                                    SingleChildScrollView(
+                                      key: const ValueKey(
+                                        'comic-chapter-scroll',
+                                      ),
+                                      scrollDirection: Axis.horizontal,
+                                      physics: const BouncingScrollPhysics(),
+                                      child: ConstrainedBox(
+                                        constraints: BoxConstraints(
+                                          minWidth: constraints.maxWidth,
+                                        ),
+                                        child: ListenableBuilder(
+                                          listenable: Listenable.merge([
+                                            _pageNotifier,
+                                            _chapterNotifier,
+                                          ]),
+                                          builder: (context, _) => Text(
+                                            _images.isEmpty
+                                                ? (_meta?.title ?? '')
+                                                : '${_meta?.title ?? ''} · ${_page + 1}/${_images.length} 页',
+                                            maxLines: 1,
+                                            softWrap: false,
+                                            textAlign: TextAlign.center,
+                                            style: TextStyle(
+                                              color: scheme.onSurfaceVariant,
+                                              fontSize: 10.5,
+                                              height: 1.15,
+                                            ),
+                                          ),
+                                        ),
+                                      ),
+                                    ),
+                                  ],
                                 ),
                               ),
                             ),
