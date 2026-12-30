@@ -8,6 +8,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:moli_reader/core/app_theme.dart';
+import 'package:moli_reader/core/content_block.dart';
 import 'package:moli_reader/data/database.dart';
 import 'package:moli_reader/data/library_repository.dart';
 import 'package:moli_reader/features/extensions/extension_models.dart';
@@ -61,7 +62,7 @@ void main() {
     final db = AppDatabase(NativeDatabase.memory());
     addTearDown(db.close);
     final store = ExtensionStore(LibraryRepository(db));
-    late List<dynamic> blocks;
+    late List<ContentBlock> blocks;
     await tester.runAsync(() async {
       final ext = await store.importScript('''
 var config = { id: "com.demo.para", name: "段评示例", version: "1", type: "book" };
