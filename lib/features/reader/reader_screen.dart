@@ -28,7 +28,8 @@ import '../../import/parsed_book.dart' show ParsedFont;
 import '../../import/woff2_decoder.dart';
 import '../../widgets/book_cover.dart';
 import '../../widgets/edge_blur_band.dart';
-import '../../widgets/export_text.dart' show saveImageToGallery;
+import '../../widgets/export_text.dart'
+    show saveBytesViaNativeSavePicker, saveImageToGallery;
 import '../../widgets/moli_dialog.dart';
 import '../../widgets/floating_button.dart';
 import '../../widgets/moli_sheet.dart';
@@ -3598,7 +3599,8 @@ class _ReaderScreenState extends State<ReaderScreen>
     );
   }
 
-  /// Image long-press (1.0.25): menu with 查看大图 / 保存图片.
+  /// Image long-press (1.0.25): menu with 查看大图 / 保存到相册 /
+  /// 保存到文件 (batch52, same choices as the comic container).
   /// Single taps on illustrations belong to the nine-grid tap
   /// state machine like any text tap (the image carries no tap
   /// recognizer any more). Arena priority by deadline: the
@@ -3878,9 +3880,14 @@ class _ReaderScreenState extends State<ReaderScreen>
                 onTap: () => Navigator.of(sheetContext).pop('view'),
               ),
               ListTile(
-                leading: const Icon(Icons.download_rounded),
-                title: const Text('保存图片'),
-                onTap: () => Navigator.of(sheetContext).pop('save'),
+                leading: const Icon(Icons.photo_library_outlined),
+                title: const Text('保存到相册'),
+                onTap: () => Navigator.of(sheetContext).pop('gallery'),
+              ),
+              ListTile(
+                leading: const Icon(Icons.save_alt_rounded),
+                title: const Text('保存到文件'),
+                onTap: () => Navigator.of(sheetContext).pop('file'),
               ),
             ],
           ),
@@ -3896,17 +3903,28 @@ class _ReaderScreenState extends State<ReaderScreen>
           svgText: block.svgText,
           isSvg: block.isSvg || (bytes != null && looksLikeSvgBytes(bytes)),
           caption: block.imageCaption,
+          onSaveToGallery: () => _saveReaderImage(block, bytes, gallery: true),
+          onSaveToFile: () => _saveReaderImage(block, bytes, gallery: false),
         );
-      case 'save':
-        await _saveReaderImage(block, bytes);
+      case 'gallery':
+        await _saveReaderImage(block, bytes, gallery: true);
+      case 'file':
+        await _saveReaderImage(block, bytes, gallery: false);
     }
   }
 
-  /// 保存图片 (1.0.25): original bytes to the gallery through
-  /// the existing MediaStore path (Android 10+ no permission;
+  /// 保存图片 (1.0.25; batch52 adds 保存到文件 like the comic
+  /// container): original bytes to the gallery through the
+  /// existing MediaStore path (Android 10+ no permission;
   /// Android <= 9 the native side requests WRITE_EXTERNAL_STORAGE
-  /// at save time, same as share-card 存图）.
-  Future<void> _saveReaderImage(ContentBlock block, Uint8List? bytes) async {
+  /// at save time, same as share-card 存图）, or to a user-picked
+  /// file through the native SAF save picker. A missing gallery
+  /// channel falls back to the file picker, as in comic save.
+  Future<void> _saveReaderImage(
+    ContentBlock block,
+    Uint8List? bytes, {
+    required bool gallery,
+  }) async {
     final svgText = block.svgText;
     final data =
         bytes ??
@@ -3920,19 +3938,33 @@ class _ReaderScreenState extends State<ReaderScreen>
       isSvg: block.isSvg,
       bytes: data,
     );
-    final status = await saveImageToGallery(
-      data,
-      '茉莉-插图-${DateTime.now().millisecondsSinceEpoch}.$ext',
-      mimeType,
-    );
-    if (!mounted) return;
-    switch (status) {
-      case 'saved':
-        _toast('图片已保存到相册');
-      case 'permissionDenied':
-        _toast('没有存储权限，图片未能保存；请在系统设置里允许茉莉的存储权限后重试');
-      default:
-        _toast('保存图片失败，请检查存储空间和相册权限后重试');
+    final name = '茉莉-插图-${DateTime.now().millisecondsSinceEpoch}.$ext';
+    if (gallery) {
+      final status = await saveImageToGallery(data, name, mimeType);
+      if (!mounted) return;
+      switch (status) {
+        case 'saved':
+          _toast('图片已保存到相册');
+          return;
+        case 'permissionDenied':
+          _toast('没有存储权限，图片未能保存；请在系统设置里允许茉莉的存储权限后重试');
+          return;
+        case null:
+          break; // 通道缺失走 SAF 文件保存兜底（同漫画）
+        default:
+          _toast('保存图片失败，请检查存储空间和相册权限后重试');
+          return;
+      }
+    }
+    try {
+      final saved = await saveBytesViaNativeSavePicker(
+        bytes: data,
+        fileName: name,
+        mimeType: mimeType,
+      );
+      if (mounted && saved) _toast('图片已保存');
+    } catch (_) {
+      if (mounted) _toast('保存图片失败，请检查存储空间后重试');
     }
   }
 
@@ -8873,9 +8905,17 @@ class _ReaderScreenState extends State<ReaderScreen>
           if (c is Map &&
               (locator != null ? '${c['id']}' == locator : i == chapterIndex)) {
             final extra = c['extra'];
-            if (extra is Map && extra['url'] != null) {
-              url = '${extra['url']}';
-            } else if ('${c['id']}'.startsWith('http')) {
+            // 本章 API/原文地址声明优先（extra 任一键）。
+            if (extra is Map) {
+              for (final key in ['url', 'href', 'link', 'apiUrl', 'api']) {
+                final v = extra[key]?.toString();
+                if (v != null && v.startsWith('http')) {
+                  url = v;
+                  break;
+                }
+              }
+            }
+            if (url == null && '${c['id']}'.startsWith('http')) {
               url = '${c['id']}';
             }
             break;
@@ -8898,12 +8938,13 @@ class _ReaderScreenState extends State<ReaderScreen>
             final chapterId = (locator != null && locator.isNotEmpty)
                 ? locator
                 : '${chapterIndex + 1}';
-            return '${base.replaceAll(RegExp(r'/+$'), '')} · 章节 $chapterId';
+            // API 型无声明地址：拼 homepage + 章节 id。
+            return '${base.replaceAll(RegExp(r'/+$'), '')}/${chapterId.replaceAll(RegExp(r'^/+'), '')}';
           }
         }
         final extensionId = meta['extensionId']?.toString();
         if (extensionId != null && extensionId.isNotEmpty) {
-          return '来源：$extensionId · 章节 ${locator ?? chapterIndex + 1}';
+          return '$extensionId · 章节 ${locator ?? chapterIndex + 1}';
         }
       }
     } catch (_) {}
@@ -9031,7 +9072,11 @@ class _ReaderScreenState extends State<ReaderScreen>
                                     child: Align(
                                       alignment: Alignment.centerLeft,
                                       child: Text(
-                                        hasUrl ? url : '原文网址',
+                                        hasUrl
+                                            ? url
+                                            : widget.book.format == 'extension'
+                                            ? '原文网址'
+                                            : '本地书籍',
                                         maxLines: 1,
                                         softWrap: false,
                                         style: MoliType.sans(

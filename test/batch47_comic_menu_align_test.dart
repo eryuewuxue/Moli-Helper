@@ -293,7 +293,7 @@ void main() {
     );
     expect(copyC.dx, lessThan(urlC.dx));
     expect(urlC.dx, lessThan(refreshC.dx));
-    expect(find.text('原文网址'), findsOneWidget);
+    expect(find.text('本地书籍'), findsOneWidget); // 本地书胶囊显本地书籍
     expect(
       find.byKey(const ValueKey('reader-chapter-url-scroll')),
       findsOneWidget,

@@ -201,7 +201,7 @@ void main() {
     expect(refresh.top, closeTo(urlCapsule.top, 1));
 
     // 原文胶囊显来源地址（homepage + 章节 id），不空白。
-    const sourceText = 'https://m.example.com · 章节 7078280876018270727';
+    const sourceText = 'https://m.example.com/7078280876018270727';
     expect(find.text(sourceText), findsOneWidget);
     await _shot(tester, 'batch51-comic-menu.png');
 
@@ -211,7 +211,10 @@ void main() {
       find.byKey(const ValueKey('comic-chapter-url-scroll')),
       findsOneWidget,
     );
-    await tester.tap(find.text(sourceText));
+    // 点网址框可见区（长地址文字中心已超出胶囊，属空白区）。
+    await tester.tapAt(
+      tester.getCenter(find.byKey(const ValueKey('comic-chapter-url-scroll'))),
+    );
     await tester.pump(const Duration(milliseconds: 300));
     expect(clipboardWrites, isEmpty);
     final urlTextBefore = tester.getRect(find.text(sourceText));

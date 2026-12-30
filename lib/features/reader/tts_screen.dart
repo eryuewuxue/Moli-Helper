@@ -259,24 +259,22 @@ class _TtsScreenState extends State<TtsScreen> {
     );
   }
 
-  /// Floating header row: back circle on the left, the 朗读 capsule
-  /// centred on the screen axis.
+  /// Floating header: 与其它二级页（MoliFloatingScaffold）完全同
+  /// 构造——左圆形返回钮 48、间隔 10、中间标题胶囊 Expanded、
+  /// 间隔 10、右 48 占位；外层 Positioned 同为 top+8/左右 14。
   Widget _buildHeader(BuildContext context, MoliSemanticColors colors) {
-    return Stack(
+    final scheme = Theme.of(context).colorScheme;
+    return Row(
       children: [
-        Align(
-          alignment: Alignment.centerLeft,
-          child: MoliFloatingButton(
-            icon: Icons.arrow_back_rounded,
-            tooltip: '返回',
-            onPressed: () => Navigator.of(context).maybePop(),
-          ),
+        MoliFloatingButton(
+          icon: Icons.arrow_back_rounded,
+          tooltip: '返回',
+          onPressed: () => Navigator.of(context).maybePop(),
         ),
-        Center(
+        const SizedBox(width: 10),
+        Expanded(
           child: MoliFloatingCapsule(
-            hugWidth: true,
             alignment: Alignment.center,
-            padding: const EdgeInsets.symmetric(horizontal: 20),
             child: Text(
               '朗读',
               maxLines: 1,
@@ -285,11 +283,13 @@ class _TtsScreenState extends State<TtsScreen> {
               style: MoliType.serif(
                 fontSize: 16,
                 fontWeight: FontWeight.w700,
-                color: colors.ink,
+                color: scheme.onSurface,
               ),
             ),
           ),
         ),
+        const SizedBox(width: 10),
+        const SizedBox(width: 48),
       ],
     );
   }

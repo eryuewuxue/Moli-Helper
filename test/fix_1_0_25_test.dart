@@ -378,7 +378,7 @@ void main() {
       expect(tester.takeException(), isNull);
     });
 
-    testWidgets('长按图片弹菜单，保存图片走存图通道', (tester) async {
+    testWidgets('长按图片弹菜单，保存到相册走存图通道', (tester) async {
       await openImageReader(tester, 'image-save');
       final calls = <MethodCall>[];
       tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
@@ -399,9 +399,10 @@ void main() {
       await tester.longPressAt(Offset(195, centre.dy));
       await tester.pumpAndSettle(const Duration(milliseconds: 40));
       expect(find.text('查看大图'), findsOneWidget);
-      expect(find.text('保存图片'), findsOneWidget);
+      expect(find.text('保存到相册'), findsOneWidget);
+      expect(find.text('保存到文件'), findsOneWidget);
       expect(find.text('复制'), findsNothing, reason: '图片长按不选文');
-      await tester.tap(find.text('保存图片'));
+      await tester.tap(find.text('保存到相册'));
       await tester.pumpAndSettle(const Duration(milliseconds: 40));
       expect(calls, hasLength(1));
       expect(calls.single.method, 'saveImageToGallery');

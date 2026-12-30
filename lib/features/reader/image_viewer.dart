@@ -67,6 +67,8 @@ class ReaderImageViewer extends StatefulWidget {
     this.svgText,
     this.isSvg = false,
     this.caption,
+    this.onSaveToGallery,
+    this.onSaveToFile,
   });
 
   /// Raster or SVG asset bytes; null when only [svgText] is available.
@@ -76,6 +78,11 @@ class ReaderImageViewer extends StatefulWidget {
   final String? svgText;
   final bool isSvg;
   final String? caption;
+
+  /// Batch52: bottom 保存到相册 / 保存到文件 actions, same as the
+  /// comic preview. Null (table viewer / other callers) hides them.
+  final Future<void> Function()? onSaveToGallery;
+  final Future<void> Function()? onSaveToFile;
 
   @override
   State<ReaderImageViewer> createState() => _ReaderImageViewerState();
@@ -137,6 +144,8 @@ class _ReaderImageViewerState extends State<ReaderImageViewer> {
   Widget build(BuildContext context) {
     return _ZoomableScaffold(
       caption: widget.caption,
+      onSaveToGallery: widget.onSaveToGallery,
+      onSaveToFile: widget.onSaveToFile,
       closeTooltip: '关闭图片',
       // The image fills the viewport (contain); fit scale is 1.
       naturalSize: null,
@@ -190,6 +199,8 @@ class _ZoomableScaffold extends StatefulWidget {
     required this.maxScale,
     required this.closeTooltip,
     this.caption,
+    this.onSaveToGallery,
+    this.onSaveToFile,
   });
 
   final Widget Function(BuildContext context, Size viewport) childBuilder;
@@ -197,6 +208,8 @@ class _ZoomableScaffold extends StatefulWidget {
   final double maxScale;
   final String closeTooltip;
   final String? caption;
+  final Future<void> Function()? onSaveToGallery;
+  final Future<void> Function()? onSaveToFile;
 
   @override
   State<_ZoomableScaffold> createState() => _ZoomableScaffoldState();
@@ -343,13 +356,54 @@ class _ZoomableScaffoldState extends State<_ZoomableScaffold>
               ),
             ),
           ),
+          if (widget.onSaveToGallery != null || widget.onSaveToFile != null)
+            SafeArea(
+              top: false,
+              child: Align(
+                alignment: Alignment.bottomCenter,
+                child: Padding(
+                  padding: const EdgeInsets.only(bottom: 18),
+                  child: Row(
+                    mainAxisAlignment: MainAxisAlignment.center,
+                    children: [
+                      if (widget.onSaveToGallery != null)
+                        FilledButton.tonalIcon(
+                          onPressed: () => widget.onSaveToGallery!(),
+                          icon: const Icon(
+                            Icons.photo_library_outlined,
+                            size: 18,
+                          ),
+                          label: const Text('保存到相册'),
+                        ),
+                      if (widget.onSaveToGallery != null &&
+                          widget.onSaveToFile != null)
+                        const SizedBox(width: 12),
+                      if (widget.onSaveToFile != null)
+                        FilledButton.tonalIcon(
+                          onPressed: () => widget.onSaveToFile!(),
+                          icon: const Icon(Icons.save_alt_rounded, size: 18),
+                          label: const Text('保存到文件'),
+                        ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
           if (caption != null && caption.isNotEmpty)
             SafeArea(
               top: false,
               child: Align(
                 alignment: Alignment.bottomCenter,
                 child: Padding(
-                  padding: const EdgeInsets.fromLTRB(24, 0, 24, 24),
+                  padding: EdgeInsets.fromLTRB(
+                    24,
+                    0,
+                    24,
+                    (widget.onSaveToGallery != null ||
+                            widget.onSaveToFile != null)
+                        ? 84
+                        : 24,
+                  ),
                   child: Text(
                     caption,
                     textAlign: TextAlign.center,
@@ -375,6 +429,8 @@ Future<void> showReaderImageViewer(
   String? svgText,
   bool isSvg = false,
   String? caption,
+  Future<void> Function()? onSaveToGallery,
+  Future<void> Function()? onSaveToFile,
 }) {
   return Navigator.of(context).push<void>(
     MoliPageRoute<void>(
@@ -389,6 +445,8 @@ Future<void> showReaderImageViewer(
         svgText: svgText,
         isSvg: isSvg,
         caption: caption,
+        onSaveToGallery: onSaveToGallery,
+        onSaveToFile: onSaveToFile,
       ),
     ),
   );

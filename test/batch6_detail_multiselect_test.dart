@@ -240,6 +240,17 @@ void main() {
 
     // ---- 扩展目录：未入架点目录 -> 入架 + 阅读器目录抽屉选章 ----
     // 先移除本地种子书，回到未入架状态（同 id）。
+    // 删除前必须交替真实等待 + pump 排空：详情页/目录抽屉在
+    // 假异步区发起的 Drift 查询，其完成回调也排在假区并占着
+    // Drift 串行执行锁；若直接 runAsync 等删除，期间不 pump，
+    // 回调永不执行，deleteBook 排在锁后死等（多版全量在此
+    // 挂起的根因，单独复现 180 秒不返回）。
+    for (var i = 0; i < 20; i++) {
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 100)),
+      );
+      await tester.pump(const Duration(milliseconds: 100));
+    }
     await tester.runAsync(() async {
       await repo.deleteBook(_bookId);
       await controller.reload();

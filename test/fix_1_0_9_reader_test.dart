@@ -617,7 +617,8 @@ void main() {
       await tester.longPressAt(Offset(72, imageCenter.dy));
       await settle(tester, 500);
       expect(find.text('查看大图'), findsOneWidget);
-      expect(find.text('保存图片'), findsOneWidget);
+      expect(find.text('保存到相册'), findsOneWidget);
+      expect(find.text('保存到文件'), findsOneWidget);
       await tester.tap(find.text('查看大图'));
       await settle(tester, 500);
       expect(find.byType(ReaderImageViewer), findsOneWidget);

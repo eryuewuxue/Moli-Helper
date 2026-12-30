@@ -1721,16 +1721,14 @@ class ExtensionStore {
     }
     final bytes = await fetchComicImageBytes(ext, image);
     if (cacheFile != null && bytes.isNotEmpty) {
-      // 落盘+清理全后台：旧逻辑等写完再扫全目录算总量才
-      // 返回字节，出图被磁盘 IO 与目录遍历堵住。
+      // 落盘写完再返回（保证重开/删扩展后命中），总量清理
+      // 后台限频：旧逻辑等扫全目录算总量才返回堵出图。
       final file = cacheFile;
-      unawaited(() async {
-        try {
-          await file.parent.create(recursive: true);
-          await file.writeAsBytes(bytes, flush: false);
-          await _trimComicCacheThrottled();
-        } catch (_) {}
-      }());
+      try {
+        await file.parent.create(recursive: true);
+        await file.writeAsBytes(bytes, flush: false);
+      } catch (_) {}
+      unawaited(_trimComicCacheThrottled());
     }
     return bytes;
   }
