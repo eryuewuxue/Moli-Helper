@@ -227,7 +227,7 @@ void main() {
       final handle = tester.ensureSemantics();
       await pumpShelf(tester);
       expect(find.bySemanticsLabel('茉莉，本地书架'), findsOneWidget);
-      expect(find.bySemanticsLabel('导入本地书籍'), findsWidgets);
+      expect(find.bySemanticsLabel('导入本地文件'), findsWidgets);
 
       await tester.runAsync(() => controller.importSample());
       await tester.pump();
@@ -416,7 +416,7 @@ void main() {
         // 设置）: pin their absence so they cannot creep back.
         expect(find.byTooltip('划线与笔记'), findsNothing);
         expect(find.byTooltip('数据备份与恢复'), findsNothing);
-        for (final tooltip in ['导入本地书籍']) {
+        for (final tooltip in ['导入本地文件']) {
           final rect = tester.getRect(find.byTooltip(tooltip).first);
           expect(rect.left, greaterThanOrEqualTo(0), reason: tooltip);
           expect(rect.right, lessThanOrEqualTo(320), reason: tooltip);

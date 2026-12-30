@@ -351,7 +351,7 @@ class _LibraryScreenState extends State<LibraryScreen> {
     if (mounted && outcomes.length > 1) _announceOutcomes(outcomes);
   }
 
-  /// 书架 +：与扩展页同一个导入抽屉（导入本地书籍 / 导入 JS 扩展）。
+  /// 书架 +：与扩展页同一个导入抽屉（导入本地文件 / 导入 JS 扩展）。
   Future<void> _openImportSheet() async {
     await showMoliImportDrawer(context, onImportBook: _importLocal);
   }
@@ -2146,7 +2146,7 @@ class _EmptyText extends StatelessWidget {
         ConstrainedBox(
           constraints: const BoxConstraints(maxWidth: 470),
           child: Text(
-            '导入你的 TXT 或 EPUB。书籍、书签与阅读进度，都只保存在这台设备上。',
+            '导入书籍、音频、视频或漫画。文件、书签与进度，都只保存在这台设备上。',
             textAlign: alignText,
             style: MoliType.sans(
               fontSize: 13.5,
@@ -2175,7 +2175,7 @@ class _EmptyText extends StatelessWidget {
                       ),
                     )
                   : const Icon(Icons.add_rounded, size: 19),
-              label: Text(importing ? '正在导入…' : '导入本地书籍'),
+              label: Text(importing ? '正在导入…' : '导入本地文件'),
             ),
             TextButton.icon(
               onPressed: importing ? null : onSample,

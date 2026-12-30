@@ -737,6 +737,7 @@ class LibraryRepository {
         'ext_shelf:$id',
         'ext_item:$id',
         'ext_toc:$id',
+        'ext_type:$id',
       };
       // 编辑原文快照 chapter_original:<id>:<idx> 逐章多键，按前缀
       // 过滤（id 含 _ 等 LIKE 通配符，不用 LIKE 匹配）。
@@ -768,9 +769,16 @@ class LibraryRepository {
       }
       await (db.delete(db.books)..where((t) => t.id.equals(id))).go();
     });
-    final sourcePath = existing?.format == 'online'
+    final rawSourcePath = existing?.format == 'online'
         ? null
         : existing?.sourcePath;
+    // 在线音视频 sourcePath 为链接，删书不碰文件系统。
+    final sourcePath =
+        (rawSourcePath != null &&
+            (rawSourcePath.startsWith('http://') ||
+                rawSourcePath.startsWith('https://')))
+        ? null
+        : rawSourcePath;
     if (sourcePath != null && sourceAccess.isExternalReference(sourcePath)) {
       // The file is the user's, in their chosen location: deleting
       // the shelf entry must never delete it. Only the persistable
@@ -779,7 +787,13 @@ class LibraryRepository {
     } else if (sourcePath != null) {
       try {
         final file = File(sourcePath);
-        if (await file.exists()) await file.delete();
+        if (await file.exists()) {
+          await file.delete();
+        } else {
+          // 本地漫画图片目录：整目录随书删除。
+          final dir = Directory(sourcePath);
+          if (await dir.exists()) await dir.delete(recursive: true);
+        }
       } catch (_) {
         // A locked/missing original must not resurrect a deleted shelf entry.
       }
@@ -1170,6 +1184,50 @@ class LibraryRepository {
       bookmarkCount: bookmarkRow.read(bookmarkCount) ?? 0,
       currentChapterTitle: currentChapterTitle,
     );
+  }
+
+  /// 本地媒体（音频/视频/漫画）落书架：一本书 + 一章，
+  /// 章节 payload 与扩展容器同槽（audio:/video:/comic: 前缀），
+  /// 容器打开直接命中 payload，不经扩展。format 即容器类型
+  /// （audio/video/comic），sourcePath 为引用 URI 或应用内副本
+  /// 路径（漫画为图片目录），删书时随行清理。
+  Future<void> insertLocalMediaBook({
+    required String id,
+    required String title,
+    required String format,
+    required String fileName,
+    required String sourcePath,
+    required int sourceBytes,
+    required String chapterTitle,
+    required String locator,
+    required String payload,
+  }) async {
+    await db.transaction(() async {
+      await db
+          .into(db.books)
+          .insert(
+            BooksCompanion.insert(
+              id: id,
+              title: title,
+              format: format,
+              fileName: fileName,
+              addedAt: DateTime.now().millisecondsSinceEpoch,
+              sourcePath: Value(sourcePath),
+              sourceBytes: Value(sourceBytes),
+            ),
+          );
+      await db
+          .into(db.chapters)
+          .insert(
+            ChaptersCompanion.insert(
+              bookId: id,
+              idx: 0,
+              title: chapterTitle,
+              blocksJson: payload,
+              locator: Value(locator),
+            ),
+          );
+    });
   }
 
   /// Persists a parsed book and all of its assets atomically.
@@ -1747,7 +1805,10 @@ class LibraryRepository {
             check.size != book.sourceBytes) {
           return true;
         }
-      } else if (!await File(sourcePath).exists()) {
+      } else if (!sourcePath.startsWith('http://') &&
+          !sourcePath.startsWith('https://') &&
+          !await File(sourcePath).exists()) {
+        // 在线音视频链接不查本地文件，章节行在即健康。
         return true;
       }
     }

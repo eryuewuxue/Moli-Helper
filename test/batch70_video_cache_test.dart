@@ -153,10 +153,7 @@ void main() {
       ),
     );
     await _settle(tester);
-    expect(
-      find.byKey(const ValueKey('video-function-capsule')),
-      findsOneWidget,
-    );
+    expect(find.byKey(const ValueKey('video-function-row')), findsOneWidget);
     expect(find.text('选集'), findsOneWidget);
     expect(find.text('画质'), findsOneWidget);
     final boundary = tester.renderObject<RenderRepaintBoundary>(
@@ -196,8 +193,12 @@ void main() {
       find.descendant(of: capsule, matching: find.text('书签')),
       findsNothing,
     );
+    // batch77 起底部除倍速外纯图标：目录为图标无文字。
     expect(
-      find.descendant(of: capsule, matching: find.text('目录')),
+      find.descendant(
+        of: capsule,
+        matching: find.byIcon(Icons.format_list_bulleted_rounded),
+      ),
       findsOneWidget,
     );
   });

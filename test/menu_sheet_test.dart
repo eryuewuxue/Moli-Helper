@@ -17,7 +17,7 @@ void main() {
                 MoliMenuItem(
                   key: const ValueKey('menu-book'),
                   icon: Icons.menu_book_outlined,
-                  label: '导入本地书籍',
+                  label: '导入本地文件',
                   onTap: () => tapped = 'book',
                 ),
                 MoliMenuItem(

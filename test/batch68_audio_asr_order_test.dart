@@ -127,22 +127,22 @@ void main() {
     expect(coverRect.width, closeTo(260, 1));
     expect(coverRect.center.dx, closeTo(206, 1));
     expect(functionRect.center.dx, closeTo(206, 1));
-    for (final label in ['1.0×', '定时', '目录']) {
-      expect(find.text(label), findsOneWidget, reason: label);
-    }
-    final rowY = tester.getRect(find.text('目录')).center.dy;
-    for (final label in ['1.0×', '定时', '目录']) {
-      expect(
-        tester.getRect(find.text(label)).center.dy,
-        closeTo(rowY, 1),
-        reason: label,
-      );
-    }
-    // 目录与倍速换位：目录 / 定时 / 倍速。
-    final xs = [
-      for (final label in ['目录', '定时', '1.0×'])
-        tester.getRect(find.text(label)).center.dx,
+    // 底部四项：目录/日夜/定时图标 + 倍速文字，同行。
+    final items = <Finder>[
+      find.byIcon(Icons.format_list_bulleted_rounded),
+      find.byIcon(Icons.dark_mode_outlined),
+      find.byIcon(Icons.schedule_rounded),
+      find.text('1.0×'),
     ];
+    for (final item in items) {
+      expect(item, findsOneWidget);
+    }
+    final rowY = tester.getRect(items.first).center.dy;
+    for (final item in items) {
+      expect(tester.getRect(item).center.dy, closeTo(rowY, 1));
+    }
+    // 底部顺序：目录 / 日夜 / 定时 / 倍速。
+    final xs = [for (final item in items) tester.getRect(item).center.dx];
     for (var i = 1; i < xs.length; i++) {
       expect(xs[i], greaterThan(xs[i - 1]), reason: 'order $i');
     }

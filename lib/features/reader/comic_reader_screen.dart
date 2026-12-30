@@ -26,6 +26,7 @@ import '../../widgets/moli_loading.dart';
 import '../../widgets/moli_sheet.dart';
 import '../../widgets/moli_snackbar.dart';
 import '../extensions/extension_models.dart';
+import '../library/book_detail_opener.dart';
 import '../extensions/extension_store.dart';
 import 'audio_player_screen.dart';
 import 'contents_sheet.dart';
@@ -125,15 +126,23 @@ Future<Widget> buildReaderForBook({
   int? initialOffset,
   Future<String?> Function()? onReselectSource,
 }) async {
+  // 本地媒体 format 即容器类型；扩展书查扩展声明类型。
   final bookType = book.format == 'extension'
       ? await ExtensionStore(repository).bookType(book.id)
-      : 'book';
+      : (book.format == 'audio' ||
+                book.format == 'video' ||
+                book.format == 'comic')
+            ? book.format
+            : 'book';
   if (bookType == 'video') {
+    // 进页前按上次方向定横竖，首帧前应用，不先竖后横翻转。
+    final saved = await repository.getSetting('video_landscape:${book.id}');
     return VideoPlayerScreen(
       book: book,
       repository: repository,
       initialChapter: initialChapter,
       initialOffsetMs: initialChapter == null ? null : initialOffset,
+      initialLandscape: saved == null ? null : saved == '1',
     );
   }
   if (bookType == 'audio') {
@@ -676,7 +685,9 @@ class _ComicReaderScreenState extends State<ComicReaderScreen> {
         images = widget.debugImages!;
       } else {
         final row = await widget.repository.getChapter(widget.book.id, chapter);
-        final cached = refresh ? null : _decodeCached(row?.blocksJson ?? '');
+        final cached = (refresh && widget.book.format == 'extension')
+            ? null
+            : _decodeCached(row?.blocksJson ?? '');
         if (cached != null && cached.isNotEmpty) {
           images = cached;
         } else {
@@ -1680,8 +1691,8 @@ class _ComicReaderScreenState extends State<ComicReaderScreen> {
     );
   }
 
-  /// 右上角竖三点「更多功能」只留加入/取消书签（当前章+页，
-  /// 与目录书签页签同一份数据）；进度条模式/翻页方式在
+  /// 右上角竖三点「更多功能」：进入详情页 + 加入/取消书签
+  /// （当前章+页，与目录书签页签同一份数据）；进度条模式/翻页方式在
   /// 底栏「设置」里，不重复。
   Future<void> _openMoreMenu() async {
     final bookmarks = await widget.repository.listBookmarks(widget.book.id);
@@ -1696,6 +1707,25 @@ class _ComicReaderScreenState extends State<ComicReaderScreen> {
         builder: (ctx) => MoliMenuSheet(
           title: '更多功能',
           items: [
+            MoliMenuItem(
+              key: const ValueKey('comic-open-detail'),
+              icon: Icons.info_outline_rounded,
+              label: '进入详情页',
+              onTap: () {
+                Navigator.pop(ctx);
+                WidgetsBinding.instance.addPostFrameCallback((_) {
+                  if (mounted) {
+                    unawaited(
+                      openBookDetailPage(
+                        context,
+                        book: widget.book,
+                        repository: widget.repository,
+                      ),
+                    );
+                  }
+                });
+              },
+            ),
             MoliMenuItem(
               key: const ValueKey('comic-add-bookmark'),
               icon: bookmarked

@@ -91,7 +91,7 @@ void main() {
     // + 抽屉与「我的」页同一个导入抽屉，无管理/布局/分类、无小字。
     await tester.tap(plus);
     await tester.pumpAndSettle();
-    expect(find.text('导入本地书籍'), findsOneWidget);
+    expect(find.text('导入本地文件'), findsOneWidget);
     expect(find.text('导入 JS 扩展'), findsOneWidget);
     expect(find.text('扩展管理'), findsNothing);
     expect(find.text('扩展布局'), findsNothing);

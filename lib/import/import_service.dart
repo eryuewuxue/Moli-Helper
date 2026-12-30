@@ -1,8 +1,10 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 import 'dart:isolate';
 import 'dart:typed_data';
 
+import 'package:archive/archive.dart';
 import 'package:crypto/crypto.dart';
 import 'package:path/path.dart' as p;
 
@@ -33,6 +35,47 @@ const Set<String> kSupportedBookExtensions = {
 
 bool isSupportedBookExtension(String extension) =>
     kSupportedBookExtensions.contains(extension.toLowerCase());
+
+/// 本地媒体扩展名 → 容器类型。音频/视频为原生播放器可播格式
+/// （avi/flv/rmvb/wmv 等不支持，明确报错）；漫画为 cbz/zip
+/// 图片包与单张图片。
+const Map<String, String> kLocalMediaTypeByExtension = {
+  '.mp3': 'audio',
+  '.m4a': 'audio',
+  '.m4b': 'audio',
+  '.aac': 'audio',
+  '.ogg': 'audio',
+  '.opus': 'audio',
+  '.flac': 'audio',
+  '.wav': 'audio',
+  '.amr': 'audio',
+  '.mp4': 'video',
+  '.m4v': 'video',
+  '.webm': 'video',
+  '.mkv': 'video',
+  '.mov': 'video',
+  '.ts': 'video',
+  '.3gp': 'video',
+  '.cbz': 'comic',
+  '.zip': 'comic',
+  '.jpg': 'comic',
+  '.jpeg': 'comic',
+  '.png': 'comic',
+  '.webp': 'comic',
+  '.gif': 'comic',
+  '.bmp': 'comic',
+  '.avif': 'comic',
+};
+
+String? localMediaTypeForExtension(String extension) =>
+    kLocalMediaTypeByExtension[extension.toLowerCase()];
+
+bool isSupportedLocalFileExtension(String extension) =>
+    isSupportedBookExtension(extension) ||
+    localMediaTypeForExtension(extension) != null;
+
+const String kUnsupportedLocalFileMessage =
+    '请选择书籍（TXT、EPUB、Markdown、MOBI、AZW3）、音频、视频或漫画（CBZ/ZIP/图片）文件';
 
 class ImportOutcome {
   const ImportOutcome._({
@@ -386,6 +429,12 @@ class ImportService {
     // remote URL, not a local file).
     if (book.format == 'online') return '在线书籍已随书源功能移除';
     final sourcePath = book.sourcePath;
+    // 在线音视频 sourcePath 为链接，不查本地文件。
+    if (sourcePath != null &&
+        (sourcePath.startsWith('http://') ||
+            sourcePath.startsWith('https://'))) {
+      return null;
+    }
     if (sourcePath != null) {
       if (sourceAccess.isExternalReference(sourcePath)) {
         // Referenced EPUB (1.0.6): the document lives in the user's
@@ -405,6 +454,13 @@ class ImportService {
           return '原书文件不完整（大小与导入时不一致），请重新选择文件恢复';
         }
         return null;
+      }
+      // 本地漫画图片目录：目录在且非空即健康。
+      if (book.format == 'comic' && await Directory(sourcePath).exists()) {
+        final hasPage = await Directory(sourcePath)
+            .list()
+            .any((e) => e is File);
+        return hasPage ? null : '漫画图片已不在设备上';
       }
       final file = File(sourcePath);
       if (!await file.exists()) return '原书文件已不在设备上';
@@ -788,6 +844,143 @@ class ImportService {
     return ImportOutcome.imported(bookId: parsed.id, title: parsed.title);
   }
 
+  // ---- 本地媒体（音频/视频/漫画）----
+  // 一本书 + 一章落书架，format 即容器类型，章节 payload 与
+  // 扩展容器同槽，打开直接进对应容器。音频/视频引用原文件
+  // （SAF 长期授权）或落应用内副本；漫画图片解出落应用内
+  // 目录（删书整目录清理）。
+
+  String _mediaTitle(String displayName) {
+    final base = p.basenameWithoutExtension(displayName).trim();
+    return base.isEmpty ? '未命名文件' : base;
+  }
+
+  String _mediaPayload(String type, String ext, String locator) {
+    final format = ext.startsWith('.') ? ext.substring(1) : ext;
+    return '$type:${jsonEncode({'url': locator, 'format': format})}';
+  }
+
+  /// 重复检查后才 materialize（落副本/解图），重复不写文件。
+  /// 须在 digest 锁内调用。
+  Future<ImportOutcome> _importLocalMediaLocked({
+    required String digest,
+    required String displayName,
+    required String type,
+    required Future<({String sourcePath, String locator, String payload})>
+    Function()
+    materialize,
+    required int sourceBytes,
+  }) async {
+    final existing = await repository.getBook(digest);
+    if (existing != null && await brokenReasonOf(existing) == null) {
+      return ImportOutcome.duplicate(existing.title);
+    }
+    if (existing != null) await _deleteBrokenPreservingRecords(digest);
+    final m = await materialize();
+    final title = _mediaTitle(displayName);
+    await repository.insertLocalMediaBook(
+      id: digest,
+      title: title,
+      format: type,
+      fileName: p.basename(displayName),
+      sourcePath: m.sourcePath,
+      sourceBytes: sourceBytes,
+      chapterTitle: title,
+      locator: m.locator,
+      payload: m.payload,
+    );
+    await _backfillPreservedRecords();
+    return ImportOutcome.imported(bookId: digest, title: title);
+  }
+
+  Future<Directory> _localMediaDir(Directory booksDirectory) async {
+    final dir = Directory(p.join(booksDirectory.path, 'local_media'));
+    await dir.create(recursive: true);
+    return dir;
+  }
+
+  /// 漫画图片落盘：cbz/zip 解出图片条目（自然序），单图原样。
+  /// 返回图片目录与 comic payload。无图片条目明确报错。
+  Future<({String sourcePath, String locator, String payload})>
+  _materializeComic({
+    required String digest,
+    required String ext,
+    required Uint8List bytes,
+    required Directory booksDirectory,
+  }) async {
+    final mediaDir = await _localMediaDir(booksDirectory);
+    final dir = Directory(p.join(mediaDir.path, digest));
+    final imageExts = {
+      '.jpg',
+      '.jpeg',
+      '.png',
+      '.webp',
+      '.gif',
+      '.bmp',
+      '.avif',
+    };
+    final pages = <({String name, Uint8List bytes})>[];
+    if (ext == '.cbz' || ext == '.zip') {
+      final archive = ZipDecoder().decodeBytes(bytes, verify: false);
+      for (final entry in archive) {
+        if (!entry.isFile) continue;
+        final name = entry.name.replaceAll('\\', '/');
+        if (name.startsWith('__MACOSX/')) continue;
+        final e = p.extension(name).toLowerCase();
+        if (!imageExts.contains(e)) continue;
+        pages.add((name: name, bytes: Uint8List.fromList(entry.content)));
+      }
+      pages.sort((a, b) => _naturalCompare(a.name, b.name));
+      if (pages.isEmpty) {
+        throw BookImportException(
+          '这个压缩包里没有漫画图片（JPG/PNG/WebP 等），无法作为漫画导入',
+          kind: BookImportFailureKind.unsupported,
+        );
+      }
+    } else {
+      pages.add((name: 'page$ext', bytes: bytes));
+    }
+    if (await dir.exists()) await dir.delete(recursive: true);
+    await dir.create(recursive: true);
+    final urls = <String>[];
+    for (var i = 0; i < pages.length; i++) {
+      final e = p.extension(pages[i].name).toLowerCase();
+      final file = File(
+        p.join(dir.path, '${(i + 1).toString().padLeft(4, '0')}$e'),
+      );
+      await file.writeAsBytes(pages[i].bytes, flush: true);
+      urls.add(file.path);
+    }
+    return (
+      sourcePath: dir.path,
+      locator: dir.path,
+      payload:
+          'comic:${jsonEncode([
+            for (final u in urls) {'url': u},
+          ])}',
+    );
+  }
+
+  static int _naturalCompare(String a, String b) {
+    final ra = RegExp(r'\d+|\D+')
+        .allMatches(a)
+        .map((m) => m.group(0)!)
+        .toList();
+    final rb = RegExp(r'\d+|\D+')
+        .allMatches(b)
+        .map((m) => m.group(0)!)
+        .toList();
+    for (var i = 0; i < ra.length && i < rb.length; i++) {
+      final na = int.tryParse(ra[i]);
+      final nb = int.tryParse(rb[i]);
+      final c = (na != null && nb != null)
+          ? na.compareTo(nb)
+          : ra[i].compareTo(rb[i]);
+      if (c != 0) return c;
+    }
+    return ra.length.compareTo(rb.length);
+  }
+
   Future<List<ImportOutcome>> importFiles(
     Iterable<ImportFileData> files, {
     Directory? booksDirectory,
@@ -850,10 +1043,47 @@ class ImportService {
         );
       }
       final ext = p.extension(file.name).toLowerCase();
-      if (!isSupportedBookExtension(ext)) {
+      final mediaType = localMediaTypeForExtension(ext);
+      if (!isSupportedBookExtension(ext) && mediaType == null) {
         return ImportOutcome.failed(
-          '暂不支持「${p.basename(file.name)}」，请选择 TXT、EPUB、Markdown、MOBI 或 AZW3 文件',
+          '暂不支持「${p.basename(file.name)}」，$kUnsupportedLocalFileMessage',
           failureKind: BookImportFailureKind.unsupported,
+        );
+      }
+      if (mediaType != null) {
+        if (booksDirectory == null) {
+          return const ImportOutcome.failed(
+            '本地媒体需要应用存储目录，当前环境无法导入',
+            failureKind: BookImportFailureKind.storage,
+          );
+        }
+        final digest = await _digestOfBytes(file.bytes);
+        return await _withDigestLock(
+          digest,
+          () => _importLocalMediaLocked(
+            digest: digest,
+            displayName: file.name,
+            type: mediaType,
+            sourceBytes: file.bytes.length,
+            materialize: () async {
+              if (mediaType == 'comic') {
+                return _materializeComic(
+                  digest: digest,
+                  ext: ext,
+                  bytes: file.bytes,
+                  booksDirectory: booksDirectory,
+                );
+              }
+              final dir = await _localMediaDir(booksDirectory);
+              final dest = File(p.join(dir.path, '$digest$ext'));
+              await dest.writeAsBytes(file.bytes, flush: true);
+              return (
+                sourcePath: dest.path,
+                locator: dest.path,
+                payload: _mediaPayload(mediaType, ext, dest.path),
+              );
+            },
+          ),
         );
       }
       if (ext == '.txt' && file.bytes.length > TxtParser.maxBytes) {
@@ -965,10 +1195,11 @@ class ImportService {
         );
       }
       final ext = p.extension(displayName).toLowerCase();
-      if (!isSupportedBookExtension(ext)) {
+      final mediaType = localMediaTypeForExtension(ext);
+      if (!isSupportedBookExtension(ext) && mediaType == null) {
         await _deleteQuietly(file);
         return ImportOutcome.failed(
-          '暂不支持「${p.basename(displayName)}」，请选择 TXT、EPUB、Markdown、MOBI 或 AZW3 文件',
+          '暂不支持「${p.basename(displayName)}」，$kUnsupportedLocalFileMessage',
           failureKind: BookImportFailureKind.unsupported,
         );
       }
@@ -1000,6 +1231,41 @@ class ImportService {
         );
       }
       final digest = (await sha256.bind(file.openRead()).first).toString();
+      if (mediaType != null) {
+        final outcome = await _withDigestLock(
+          digest,
+          () => _importLocalMediaLocked(
+            digest: digest,
+            displayName: displayName,
+            type: mediaType,
+            sourceBytes: size,
+            materialize: () async {
+              if (mediaType == 'comic') {
+                return _materializeComic(
+                  digest: digest,
+                  ext: ext,
+                  bytes: await file.readAsBytes(),
+                  booksDirectory: booksDirectory,
+                );
+              }
+              final dir = await _localMediaDir(booksDirectory);
+              final dest = File(p.join(dir.path, '$digest$ext'));
+              try {
+                await file.rename(dest.path);
+              } on FileSystemException {
+                await file.copy(dest.path);
+              }
+              return (
+                sourcePath: dest.path,
+                locator: dest.path,
+                payload: _mediaPayload(mediaType, ext, dest.path),
+              );
+            },
+          ),
+        );
+        await _deleteQuietly(file);
+        return outcome;
+      }
       // The streamed digest is reused below; the file is never re-hashed.
       final outcome = await _withDigestLock(digest, () async {
         if (ext == '.epub' && size > lazyEpubThresholdBytes) {
@@ -1102,9 +1368,10 @@ class ImportService {
   }) async {
     try {
       final ext = p.extension(displayName).toLowerCase();
-      if (!isSupportedBookExtension(ext)) {
+      final mediaType = localMediaTypeForExtension(ext);
+      if (!isSupportedBookExtension(ext) && mediaType == null) {
         return ImportOutcome.failed(
-          '暂不支持「${p.basename(displayName)}」，请选择 TXT、EPUB、Markdown、MOBI 或 AZW3 文件',
+          '暂不支持「${p.basename(displayName)}」，$kUnsupportedLocalFileMessage',
           failureKind: BookImportFailureKind.unsupported,
         );
       }
@@ -1195,6 +1462,54 @@ class ImportService {
             await sourceAccess.releasePersistable(uri);
           }
           return ImportOutcome.duplicate(existing.title);
+        }
+        if (mediaType != null) {
+          // 音频/视频引用原文件播放（长期授权已由调用方取得）；
+          // 漫画图片解出落应用内目录后释放授权。
+          return _importLocalMediaLocked(
+            digest: digest,
+            displayName: displayName,
+            type: mediaType,
+            sourceBytes: size,
+            materialize: () async {
+              if (mediaType == 'comic') {
+                if (booksDirectory == null) {
+                  throw BookImportException(
+                    '本地漫画需要应用存储目录，当前环境无法导入',
+                    kind: BookImportFailureKind.storage,
+                  );
+                }
+                final tempPath = await sourceAccess.copyToTemp(
+                  uri,
+                  displayName,
+                );
+                if (tempPath == null) {
+                  throw BookImportException(
+                    '无法读取所选文件，可能已被移动或授权已失效，请重新选择文件',
+                    kind: BookImportFailureKind.unreadable,
+                  );
+                }
+                final temp = File(tempPath);
+                try {
+                  final m = await _materializeComic(
+                    digest: digest,
+                    ext: ext,
+                    bytes: await temp.readAsBytes(),
+                    booksDirectory: booksDirectory,
+                  );
+                  await sourceAccess.releasePersistable(uri);
+                  return m;
+                } finally {
+                  await _deleteQuietly(temp);
+                }
+              }
+              return (
+                sourcePath: uri,
+                locator: uri,
+                payload: _mediaPayload(mediaType, ext, uri),
+              );
+            },
+          );
         }
         if (ext == '.txt') {
           // _importEncoded re-checks the shelf under the lock and
@@ -1357,6 +1672,17 @@ class ImportService {
       sourcePath: newSource,
       sourceBytes: size,
     );
+    // 本地音视频重新关联：播放 payload 同步新地址（locator
+    // 保持原值，缓存按 locator 定位章节行）。
+    if (book.format == 'audio' || book.format == 'video') {
+      final ext = p.extension(book.fileName).toLowerCase();
+      await repository.storeExtensionChapterCache(
+        book.id,
+        0,
+        _mediaPayload(book.format, ext, newSource),
+        0,
+      );
+    }
     await _markBroken(book.id, null);
     if (oldSource == null || oldSource == newSource) return;
     if (!sourceAccess.isExternalReference(oldSource) &&

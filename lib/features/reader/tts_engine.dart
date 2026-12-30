@@ -5,6 +5,7 @@ import 'package:flutter/services.dart';
 
 import '../../core/content_block.dart';
 import '../../data/library_repository.dart';
+import 'cover_artwork.dart';
 
 @immutable
 class TtsVoiceInfo {
@@ -97,6 +98,7 @@ class SystemTtsBridge {
     required int index,
     required double speed,
     required String voice,
+    Uint8List? coverBytes,
   }) => _channel.invokeMethod<void>('play', {
     'title': title,
     'bookTitle': bookTitle,
@@ -104,6 +106,8 @@ class SystemTtsBridge {
     'index': index,
     'speed': speed,
     'voice': voice,
+    // 岛/通知封面：书籍封面字节（无封面为 null，系统默认图）。
+    'coverBytes': coverBytes,
   });
 
   Future<void> pause() => _channel.invokeMethod<void>('pause');
@@ -487,6 +491,10 @@ class TtsReadingController extends ChangeNotifier {
     try {
       await _bridge.prepare();
       if (!_isCurrent(epoch)) return;
+      final cover = await artworkBytes(
+        await loadBookCoverBytes(repository, book),
+      );
+      if (!_isCurrent(epoch)) return;
       await _bridge.play(
         title: chapterTitle,
         bookTitle: book.title,
@@ -494,6 +502,7 @@ class TtsReadingController extends ChangeNotifier {
         index: _chunkIndex,
         speed: speed,
         voice: voiceName,
+        coverBytes: cover,
       );
       if (!_isCurrent(epoch)) return;
       state = 'speaking';

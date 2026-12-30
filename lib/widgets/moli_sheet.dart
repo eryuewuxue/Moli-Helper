@@ -59,8 +59,12 @@ import 'moli_page_route.dart';
 Future<T?> showMoliSheet<T>({
   required BuildContext context,
   required WidgetBuilder builder,
+
+  /// 黑底抽屉（视频播放器体系：黑底白字，不用白卡）。
+  bool dark = false,
 }) {
-  return Navigator.of(context).push<T>(MoliSheetRoute<T>(builder: builder));
+  return Navigator.of(context)
+      .push<T>(MoliSheetRoute<T>(builder: builder, dark: dark));
 }
 
 /// The one sheet route (1.0.16): a [PageRoute] carrying
@@ -80,13 +84,16 @@ class MoliSheetRoute<T> extends PageRoute<T>
         MaterialRouteTransitionMixin<T>,
         MoliRouteScrim<T>,
         MoliImmediatePredictiveBack<T> {
-  MoliSheetRoute({required this.builder});
+  MoliSheetRoute({required this.builder, this.dark = false});
+
+  final bool dark;
 
   /// Builds the sheet content inside [_MoliSheetPage].
   final WidgetBuilder builder;
 
   @override
-  Widget buildContent(BuildContext context) => _MoliSheetPage(builder: builder);
+  Widget buildContent(BuildContext context) =>
+      _MoliSheetPage(builder: builder, dark: dark);
 
   @override
   bool get opaque => false;
@@ -110,9 +117,10 @@ class MoliSheetRoute<T> extends PageRoute<T>
 }
 
 class _MoliSheetPage extends StatefulWidget {
-  const _MoliSheetPage({required this.builder});
+  const _MoliSheetPage({required this.builder, this.dark = false});
 
   final WidgetBuilder builder;
+  final bool dark;
 
   @override
   State<_MoliSheetPage> createState() => _MoliSheetPageState();
@@ -296,7 +304,9 @@ class _MoliSheetPageState extends State<_MoliSheetPage>
                         child: RepaintBoundary(
                           child: Material(
                             key: _cardKey,
-                            color: scheme.surfaceContainerLowest,
+                            color: widget.dark
+                                ? Colors.black
+                                : scheme.surfaceContainerLowest,
                             elevation: 0,
                             borderRadius: const BorderRadius.vertical(
                               top: Radius.circular(MoliRadius.large),
@@ -306,8 +316,9 @@ class _MoliSheetPageState extends State<_MoliSheetPage>
                             child: DecoratedBox(
                               decoration: BoxDecoration(
                                 border: Border.all(
-                                  color: MoliSemanticColors.of(context)
-                                      .hairline,
+                                  color: widget.dark
+                                      ? Colors.white24
+                                      : MoliSemanticColors.of(context).hairline,
                                 ),
                                 borderRadius: const BorderRadius.vertical(
                                   top: Radius.circular(MoliRadius.large),

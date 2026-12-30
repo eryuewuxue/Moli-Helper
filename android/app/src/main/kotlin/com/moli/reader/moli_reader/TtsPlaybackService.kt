@@ -7,6 +7,7 @@ import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.graphics.Bitmap
 import android.media.MediaMetadata
 import android.media.session.MediaSession
 import android.media.session.PlaybackState
@@ -37,6 +38,7 @@ class TtsPlaybackService : Service(), TextToSpeech.OnInitListener {
         const val EXTRA_SPEED = "speed"
         const val EXTRA_VOICE = "voice"
         const val EXTRA_INDEX = "index"
+        const val EXTRA_COVER = "coverBytes"
         private const val CHANNEL_ID = "moli_tts_playback"
         private const val NOTIFICATION_ID = 41375
         private const val UTTERANCE = "moli-tts-"
@@ -85,6 +87,7 @@ class TtsPlaybackService : Service(), TextToSpeech.OnInitListener {
     private var voice = ""
     private var error = ""
     private var session: MediaSession? = null
+    private var artwork: Bitmap? = null
 
     override fun onCreate() {
         super.onCreate()
@@ -177,6 +180,9 @@ class TtsPlaybackService : Service(), TextToSpeech.OnInitListener {
                 index = intent.getIntExtra(EXTRA_INDEX, 0).coerceIn(0, maxOf(0, chapters.size - 1))
                 title = intent.getStringExtra(EXTRA_TITLE).orEmpty()
                 bookTitle = intent.getStringExtra(EXTRA_BOOK).orEmpty()
+                // 岛/通知封面：带字节才更新，无字节保留旧图。
+                CoverArtwork.decode(intent.getByteArrayExtra(EXTRA_COVER))
+                    ?.let { artwork = it }
                 speed = (intent.getDoubleExtra(EXTRA_SPEED, speed.toDouble()).toFloat()).coerceIn(0.5f, 2.5f)
                 val incomingVoice = intent.getStringExtra(EXTRA_VOICE)
                 if (incomingVoice != null) voice = incomingVoice
@@ -396,6 +402,13 @@ class TtsPlaybackService : Service(), TextToSpeech.OnInitListener {
                 .putString(MediaMetadata.METADATA_KEY_TITLE, title.ifBlank { bookTitle.ifBlank { "朗读" } })
                 .putString(MediaMetadata.METADATA_KEY_ARTIST, bookTitle.ifBlank { "茉莉" })
                 .putLong(MediaMetadata.METADATA_KEY_TRACK_NUMBER, (index + 1).toLong())
+                .apply {
+                    artwork?.let {
+                        putBitmap(MediaMetadata.METADATA_KEY_ART, it)
+                        putBitmap(MediaMetadata.METADATA_KEY_ALBUM_ART, it)
+                        putBitmap(MediaMetadata.METADATA_KEY_DISPLAY_ICON, it)
+                    }
+                }
                 .build()
         )
     }
@@ -443,6 +456,7 @@ class TtsPlaybackService : Service(), TextToSpeech.OnInitListener {
             @Suppress("DEPRECATION")
             Notification.Builder(this)
         }
+        artwork?.let { builder.setLargeIcon(it) }
         builder
             .setSmallIcon(android.R.drawable.ic_media_play)
             .setContentTitle("茉莉 · 朗读")

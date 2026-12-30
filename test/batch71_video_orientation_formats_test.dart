@@ -45,7 +45,6 @@ void main() {
       'asf',
       'mpeg',
       'mpg',
-      'm4v',
       'vob',
       'f4v',
       'divx',
@@ -55,7 +54,7 @@ void main() {
       expect(v?.format, f, reason: f);
       expect(videoIsUnsupported(v?.format), isTrue, reason: f);
     }
-    for (final f in ['mp4', 'webm', 'mkv', 'mov', 'm3u8', 'ts', '3gp']) {
+    for (final f in ['mp4', 'm4v', 'webm', 'mkv', 'mov', 'm3u8', 'ts', '3gp']) {
       expect(
         videoIsUnsupported(parseVideoContent('https://x.com/a.$f')?.format),
         isFalse,

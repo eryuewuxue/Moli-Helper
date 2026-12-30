@@ -20,8 +20,13 @@ import 'package:file_selector/file_selector.dart';
 const pickerMimeAll = '*/*';
 
 const bookPickerGroup = XTypeGroup(
-  label: '电子书',
-  extensions: ['txt', 'epub', 'md', 'markdown', 'mobi', 'azw3'],
+  label: '本地文件',
+  extensions: [
+    'txt', 'epub', 'md', 'markdown', 'mobi', 'azw3',
+    'mp3', 'm4a', 'm4b', 'aac', 'ogg', 'opus', 'flac', 'wav',
+    'mp4', 'm4v', 'webm', 'mkv', 'mov', 'ts', '3gp',
+    'cbz', 'zip', 'jpg', 'jpeg', 'png', 'webp', 'gif', 'bmp', 'avif',
+  ],
   mimeTypes: [pickerMimeAll],
   uniformTypeIdentifiers: ['public.plain-text', 'org.idpf.epub-container'],
 );

@@ -1718,7 +1718,9 @@ class ExtensionStore {
     String chapterId, {
     bool forceRefresh = false,
   }) async {
-    if (!forceRefresh) {
+    // 本地音频 payload 即本体，刷新也直接命中，不走扩展。
+    final isLocal = (await repository.getBook(bookId))?.format == 'audio';
+    if (!forceRefresh || isLocal) {
       final cached = await _readChapterPayload(bookId, chapterId, 'audio:');
       if (cached != null) {
         try {
@@ -1746,7 +1748,8 @@ class ExtensionStore {
     String chapterId, {
     bool forceRefresh = false,
   }) async {
-    if (!forceRefresh) {
+    final isLocal = (await repository.getBook(bookId))?.format == 'video';
+    if (!forceRefresh || isLocal) {
       final cached = await _readChapterPayload(bookId, chapterId, 'video:');
       if (cached != null) {
         try {
@@ -1803,6 +1806,53 @@ class ExtensionStore {
         if (lines.isNotEmpty) return lines;
         final url = subtitleUrlOf(value);
         if (url != null) {
+          final downloaded = await fromUrl(url);
+          if (downloaded.isNotEmpty) return downloaded;
+        }
+      }
+      return const [];
+    } catch (_) {
+      return const [];
+    }
+  }
+
+  /// 弹幕：getContent.danmakuUrl 先拉；没有再问扩展可选
+  /// getDanmaku(chapter,item)，返回数组/JSON/XML 或弹幕地址。
+  /// 拿不到返回空（播放页不显示弹幕，不报错）。
+  Future<List<DanmakuItem>> fetchChapterDanmaku(
+    String bookId,
+    String chapterId, {
+    String? danmakuUrl,
+    Map<String, String> headers = const {},
+  }) async {
+    try {
+      final ctx = await _resolveChapter(bookId, chapterId);
+      Future<List<DanmakuItem>> fromUrl(String url) async {
+        final bytes = await runtimeFor(ctx.ext)
+            .fetchBytes(url, headers: headers);
+        return parseDanmaku(utf8.decode(bytes, allowMalformed: true));
+      }
+
+      if (danmakuUrl != null && danmakuUrl.isNotEmpty) {
+        final items = await fromUrl(danmakuUrl);
+        if (items.isNotEmpty) return items;
+      }
+      for (final name in ['getDanmaku', 'getDanmakus', 'getComments']) {
+        Object? value;
+        try {
+          value = await runtimeFor(ctx.ext)
+              .call(name, [ctx.chapter.toJson(), ctx.item.toJson()]);
+        } catch (_) {
+          continue;
+        }
+        final items = parseDanmaku(value);
+        if (items.isNotEmpty) return items;
+        final url = value is Map
+            ? (value['danmakuUrl'] ?? value['url'])?.toString()
+            : value is String && value.startsWith('http')
+            ? value
+            : null;
+        if (url != null && url.isNotEmpty) {
           final downloaded = await fromUrl(url);
           if (downloaded.isNotEmpty) return downloaded;
         }
@@ -1940,6 +1990,17 @@ class ExtensionStore {
       }
     } catch (_) {
       cacheFile = null;
+    }
+    // 本地漫画图片文件直接读，不经扩展。
+    if (image.url.startsWith('/') || image.url.startsWith('file://')) {
+      final path = image.url.startsWith('file://')
+          ? Uri.parse(image.url).toFilePath()
+          : image.url;
+      final bytes = await File(path).readAsBytes();
+      if (bytes.isEmpty) {
+        throw const ExtensionException('本地漫画图片读取失败');
+      }
+      return bytes;
     }
     final ext = (await list())
         .where((e) => bookId.startsWith('ext:${e.config.id}:'))

@@ -683,13 +683,22 @@ class _BookDetailScreenState extends State<BookDetailScreen> {
               : '扩展书籍'}';
     } else {
       authorLine = book.author.isNotEmpty ? book.author : null;
+      final isOnlineMedia =
+          (book.sourcePath?.startsWith('http://') ?? false) ||
+          (book.sourcePath?.startsWith('https://') ?? false);
+      final mediaLabel = switch (book.format) {
+        'audio' => isOnlineMedia ? '在线音频' : '本地音频',
+        'video' => isOnlineMedia ? '在线视频' : '本地视频',
+        'comic' => '本地漫画',
+        _ => '本地藏书',
+      };
       metaItems = [
-        '本地藏书 · ${book.format.toUpperCase()}',
+        '$mediaLabel · ${book.fileName.split('.').last.toUpperCase()}',
         if (book.totalWords > 0) formatWordCount(book.totalWords),
         if (stats != null) '共 ${stats.chapterCount} 章',
         status,
       ];
-      sourceLine = '来源：本地书架';
+      sourceLine = isOnlineMedia ? '来源：在线链接' : '来源：本地书架';
     }
     return MoliBookDetailScaffold(
       cover: BookCover(
@@ -724,7 +733,9 @@ class _BookDetailScreenState extends State<BookDetailScreen> {
       tocKey: const ValueKey('detail-toc-button'),
       onToc: () => _openToc(item),
       readKey: const ValueKey('detail-read-button'),
-      readLabel: item.isUnread ? '开始阅读' : '继续阅读',
+      readLabel: (book.format == 'audio' || book.format == 'video')
+          ? (item.isUnread ? '开始播放' : '继续播放')
+          : (item.isUnread ? '开始阅读' : '继续阅读'),
       onRead: () => _readItem(item),
       moreKey: const ValueKey('detail-more-button'),
       onMore: () => _showActions(item),

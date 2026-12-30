@@ -34,11 +34,31 @@ class VideoPlayerView(
     private var speed = 1.0f
     private var videoWidth = 0
     private var videoHeight = 0
+    private var bufferedPercent = 0
+    private var playbackError = false
+    private var buffering = false
+    private var player: android.media.MediaPlayer? = null
 
     init {
         channel.setMethodCallHandler(this)
         videoView.setOnPreparedListener { mp ->
+            player = mp
             prepared = true
+            mp.setOnBufferingUpdateListener { _, percent ->
+                bufferedPercent = percent
+            }
+            // 缓冲起止上报：Dart 只在状态变化时刷新光圈，
+            // 不靠轮询猜缓冲，避免加载期反复重绘。
+            mp.setOnInfoListener { _, what, _ ->
+                when (what) {
+                    android.media.MediaPlayer.MEDIA_INFO_BUFFERING_START ->
+                        buffering = true
+                    android.media.MediaPlayer.MEDIA_INFO_BUFFERING_END ->
+                        buffering = false
+                }
+                false
+            }
+            try { mp.setScreenOnWhilePlaying(true) } catch (_: Exception) {}
             videoWidth = mp.videoWidth
             videoHeight = mp.videoHeight
             mp.setOnVideoSizeChangedListener { _, w, h ->
@@ -50,7 +70,10 @@ class VideoPlayerView(
             videoView.start()
         }
         videoView.setOnCompletionListener { completed = true }
-        videoView.setOnErrorListener { _, _, _ -> true }
+        videoView.setOnErrorListener { _, _, _ ->
+            playbackError = true
+            true
+        }
     }
 
     override fun getView(): View = videoView
@@ -77,6 +100,9 @@ class VideoPlayerView(
                     speed = (call.argument<Number>("speed"))?.toFloat() ?: 1.0f
                     completed = false
                     prepared = false
+                    bufferedPercent = 0
+                    playbackError = false
+                    buffering = true
                     videoWidth = 0
                     videoHeight = 0
                     if (headers.isEmpty()) {
@@ -96,6 +122,9 @@ class VideoPlayerView(
                 }
                 "setSpeed" -> {
                     speed = (call.argument<Number>("speed"))?.toFloat() ?: 1.0f
+                    try {
+                        player?.let { it.playbackParams = it.playbackParams.setSpeed(speed) }
+                    } catch (_: Exception) {}
                     result.success(null)
                 }
                 "stop" -> { videoView.stopPlayback(); result.success(null) }
@@ -106,7 +135,10 @@ class VideoPlayerView(
                         "playing" to videoView.isPlaying,
                         "completed" to completed,
                         "videoWidth" to videoWidth,
-                        "videoHeight" to videoHeight
+                        "videoHeight" to videoHeight,
+                        "bufferedPercent" to bufferedPercent,
+                        "error" to playbackError,
+                        "buffering" to buffering
                     )
                 )
                 else -> result.notImplemented()

@@ -235,7 +235,7 @@ void main() {
     expect(controller.skipIntroSec, 30);
     expect(await repo.getSetting('audio_skip_intro:audio67'), '30');
     // 睡眠定时自定义分钟。
-    await tester.tap(find.text('定时'));
+    await tester.tap(find.byIcon(Icons.schedule_rounded));
     await _pumpAudio(tester);
     expect(find.text('自定义分钟'), findsOneWidget);
     await tester.tap(find.text('自定义分钟'));

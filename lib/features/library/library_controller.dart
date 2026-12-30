@@ -719,7 +719,7 @@ class LibraryController extends ChangeNotifier {
     if (file.isPending) {
       // The picker hands over a candidate; no second import-mode prompt.
       if (!file.referenceable) {
-        return '只有 EPUB 支持直接引用原文件；其他格式导入时不保留副本，无需重新关联';
+        return '只有 EPUB、音频、视频支持直接引用原文件；其他格式导入时不保留副本，无需重新关联';
       }
       if (!file.persistable) {
         final granted = await NativeBookPicker.takePersistable(file.uri);

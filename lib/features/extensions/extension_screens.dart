@@ -36,10 +36,12 @@ import 'extension_panels.dart';
 import 'extension_runtime.dart';
 import 'extension_store.dart';
 import 'extension_terminal_page.dart';
+import 'online_media_import.dart';
 
 ExtensionStore? _fallbackStore;
 
-/// 「我的」页与扩展页共用的 + 导入抽屉：导入本地书籍 / 导入 JS 扩展。
+/// 「我的」页与扩展页共用的 + 导入抽屉：导入本地文件 /
+/// 导入在线音视频（单入口自动识别）/ 导入 JS 扩展。
 /// 返回 true 表示刚导入了 JS 扩展（调用方刷新扩展列表）。
 Future<bool> showMoliImportDrawer(
   BuildContext context, {
@@ -51,9 +53,14 @@ Future<bool> showMoliImportDrawer(
       title: '导入',
       items: [
         MoliMenuItem(
-          icon: Icons.menu_book_outlined,
-          label: '导入本地书籍',
+          icon: Icons.folder_open_outlined,
+          label: '导入本地文件',
           onTap: () => Navigator.pop(ctx, 'book'),
+        ),
+        MoliMenuItem(
+          icon: Icons.link_rounded,
+          label: '导入在线音视频',
+          onTap: () => Navigator.pop(ctx, 'online-media'),
         ),
         MoliMenuItem(
           icon: Icons.extension_outlined,
@@ -66,6 +73,27 @@ Future<bool> showMoliImportDrawer(
   if (!context.mounted || action == null) return false;
   if (action == 'book') {
     await onImportBook();
+    return false;
+  }
+  if (action == 'online-media') {
+    final result = await Navigator.of(context).push<OnlineMediaImportResult>(
+      MoliPageRoute<OnlineMediaImportResult>(
+        builder: (_) => const OnlineMediaImportPage(),
+      ),
+    );
+    if (result == null || !context.mounted) return false;
+    // 落书架后直接进对应播放器（重复链接打开已有条目）。
+    final controller = context.read<LibraryController>();
+    await controller.reload();
+    final book = await controller.repository.getBook(result.bookId);
+    if (book == null || !context.mounted) return false;
+    await Navigator.of(context).push(
+      MoliPageRoute<void>(
+        builder: (_) =>
+            ReaderContainer(book: book, repository: controller.repository),
+      ),
+    );
+    if (context.mounted) await controller.reload();
     return false;
   }
   final imported = await Navigator.of(context).push<bool>(
@@ -397,7 +425,7 @@ class _ExtensionDiscoverPageState extends State<ExtensionDiscoverPage> {
     if (mounted) await _reload();
   }
 
-  /// +：与「我的」页同一个导入抽屉（导入本地书籍 / 导入 JS 扩展）。
+  /// +：与「我的」页同一个导入抽屉（导入本地文件 / 导入 JS 扩展）。
   Future<void> _openPlus() async {
     if (widget.onPlus != null) {
       await widget.onPlus!.call();
@@ -1407,6 +1435,133 @@ class _ExtensionImportPageState extends State<ExtensionImportPage> {
             _resultsSection('paste'),
           ],
         ),
+      ),
+    );
+  }
+}
+
+/// 导入在线音视频：单入口填链接，自动识别音频/视频落书架，
+/// 成功返回结果由导入抽屉直接打开对应播放器。
+class OnlineMediaImportPage extends StatefulWidget {
+  const OnlineMediaImportPage({super.key});
+  @override
+  State<OnlineMediaImportPage> createState() => _OnlineMediaImportPageState();
+}
+
+class _OnlineMediaImportPageState extends State<OnlineMediaImportPage> {
+  final _linkController = TextEditingController();
+  final _titleController = TextEditingController();
+  bool _busy = false;
+  String? _error;
+
+  @override
+  void dispose() {
+    _linkController.dispose();
+    _titleController.dispose();
+    super.dispose();
+  }
+
+  Future<void> _submit() async {
+    if (_busy) return;
+    final url = _linkController.text.trim();
+    if (url.isEmpty) {
+      setState(() => _error = '请输入链接');
+      return;
+    }
+    setState(() {
+      _busy = true;
+      _error = null;
+    });
+    try {
+      final controller = context.read<LibraryController>();
+      final result = await importOnlineMedia(
+        controller.repository,
+        url,
+        title: _titleController.text,
+      );
+      if (!mounted) return;
+      Navigator.of(context).pop(result);
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _busy = false;
+        _error = '导入失败：$e';
+      });
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return MoliFloatingScaffold(
+      title: '导入在线音视频',
+      onBack: () => Navigator.of(context).pop(),
+      body: ListView(
+        padding: EdgeInsets.fromLTRB(
+          18,
+          MoliFloatingScaffold.topPadding(context),
+          18,
+          MoliFloatingScaffold.bottomPadding(context),
+        ),
+        children: [
+          Text(
+            '音视频链接',
+            style: MoliType.serif(fontSize: 16, fontWeight: FontWeight.w700),
+          ),
+          const SizedBox(height: 8),
+          TextField(
+            key: const ValueKey('online-media-link'),
+            controller: _linkController,
+            minLines: 3,
+            maxLines: null,
+            scrollPhysics: const NeverScrollableScrollPhysics(),
+            keyboardType: TextInputType.url,
+            decoration: const InputDecoration(
+              hintText: 'https://…/movie.mp4 或播放网页链接\n自动识别音频/视频',
+              border: OutlineInputBorder(),
+            ),
+          ),
+          const SizedBox(height: 16),
+          Text(
+            '标题（可选）',
+            style: MoliType.serif(fontSize: 16, fontWeight: FontWeight.w700),
+          ),
+          const SizedBox(height: 8),
+          TextField(
+            key: const ValueKey('online-media-title'),
+            controller: _titleController,
+            decoration: const InputDecoration(
+              hintText: '不填按链接文件名',
+              border: OutlineInputBorder(),
+            ),
+          ),
+          const SizedBox(height: 14),
+          FilledButton.tonal(
+            key: const ValueKey('online-media-confirm'),
+            onPressed: _busy ? () {} : _submit,
+            child: _busy
+                ? const Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      SizedBox(
+                        width: 18,
+                        height: 18,
+                        child: MoliSpinner(size: 18, strokeWidth: 2),
+                      ),
+                      SizedBox(width: 8),
+                      Text('识别导入中…'),
+                    ],
+                  )
+                : const Text('确认导入'),
+          ),
+          if (_error != null) ...[
+            const SizedBox(height: 12),
+            Text(
+              _error!,
+              key: const ValueKey('online-media-error'),
+              style: TextStyle(color: Theme.of(context).colorScheme.error),
+            ),
+          ],
+        ],
       ),
     );
   }

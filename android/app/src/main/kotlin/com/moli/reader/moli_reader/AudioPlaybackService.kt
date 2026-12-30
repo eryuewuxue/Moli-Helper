@@ -8,6 +8,7 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.graphics.Bitmap
 import android.media.AudioAttributes
 import android.media.AudioFocusRequest
 import android.media.AudioManager
@@ -47,6 +48,7 @@ class AudioPlaybackService : Service() {
         const val EXTRA_POSITION = "positionMs"
         const val EXTRA_SPEED = "speed"
         const val EXTRA_VOLUME = "volume"
+        const val EXTRA_COVER = "coverBytes"
         private const val CHANNEL_ID = "moli_audio_playback"
         private const val NOTIFICATION_ID = 41376
 
@@ -91,6 +93,7 @@ class AudioPlaybackService : Service() {
     private var prepared = false
     private var pendingSeekMs = 0
     private var focusRequest: AudioFocusRequest? = null
+    private var artwork: Bitmap? = null
 
     override fun onCreate() {
         super.onCreate()
@@ -206,6 +209,9 @@ class AudioPlaybackService : Service() {
     private fun playInternal(intent: Intent) {
         title = intent.getStringExtra(EXTRA_TITLE) ?: ""
         bookTitle = intent.getStringExtra(EXTRA_BOOK) ?: ""
+        // 岛/通知封面：带字节才更新（切章重发同封面），无字节保留旧图。
+        CoverArtwork.decode(intent.getByteArrayExtra(EXTRA_COVER))
+            ?.let { artwork = it }
         speed = intent.getDoubleExtra(EXTRA_SPEED, 1.0).toFloat()
             .coerceIn(0.5f, 3.0f)
         pendingSeekMs = intent.getIntExtra(EXTRA_POSITION, 0)
@@ -353,6 +359,14 @@ class AudioPlaybackService : Service() {
             MediaMetadata.Builder()
                 .putString(MediaMetadata.METADATA_KEY_TITLE, title)
                 .putString(MediaMetadata.METADATA_KEY_ALBUM, bookTitle)
+                .putString(MediaMetadata.METADATA_KEY_ARTIST, bookTitle)
+                .apply {
+                    artwork?.let {
+                        putBitmap(MediaMetadata.METADATA_KEY_ART, it)
+                        putBitmap(MediaMetadata.METADATA_KEY_ALBUM_ART, it)
+                        putBitmap(MediaMetadata.METADATA_KEY_DISPLAY_ICON, it)
+                    }
+                }
                 .putLong(
                     MediaMetadata.METADATA_KEY_DURATION,
                     (snapshotInternal()["durationMs"] as Int).toLong()
@@ -411,6 +425,7 @@ class AudioPlaybackService : Service() {
             .setContentTitle(title.ifEmpty { bookTitle.ifEmpty { "茉莉音频" } })
             .setContentText(bookTitle)
             .setSmallIcon(android.R.drawable.ic_media_play)
+            .apply { artwork?.let { setLargeIcon(it) } }
             .setContentIntent(openIntent)
             .setVisibility(Notification.VISIBILITY_PUBLIC)
             .setCategory(Notification.CATEGORY_TRANSPORT)

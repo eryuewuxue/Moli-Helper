@@ -797,7 +797,7 @@ void main() {
       // Import stays on the shelf; both deleted entries live in
       // 设置 (backup restore there reloads the shelf through
       // onDataChanged and re-reads appearance in _load).
-      expect(shelf, contains('导入本地书籍'));
+      expect(shelf, contains('导入本地文件'));
       expect(shelf, contains('导入 JS 扩展'));
       final settings = File('lib/features/library/settings_screen.dart')
           .readAsStringSync();

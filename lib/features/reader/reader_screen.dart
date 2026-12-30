@@ -34,6 +34,7 @@ import '../../widgets/moli_dialog.dart';
 import '../../widgets/floating_button.dart';
 import '../../widgets/moli_sheet.dart';
 import '../../widgets/moli_snackbar.dart';
+import '../library/book_detail_opener.dart';
 import '../library/highlights_screen.dart';
 import '../library/user_error.dart';
 import 'book_search_screen.dart';
@@ -8787,6 +8788,18 @@ class _ReaderScreenState extends State<ReaderScreen>
                   ),
                 ),
                 action(
+                  key: const ValueKey('reader-open-detail'),
+                  icon: Icons.info_outline_rounded,
+                  label: '进入详情页',
+                  onTap: () => unawaited(
+                    openBookDetailPage(
+                      _readerContext,
+                      book: widget.book,
+                      repository: widget.repository,
+                    ),
+                  ),
+                ),
+                action(
                   key: const ValueKey('reader-add-bookmark'),
                   icon: bookmarked
                       ? Icons.bookmark_remove_outlined
@@ -9233,6 +9246,7 @@ class _ReaderScreenState extends State<ReaderScreen>
           book: widget.book,
           chapterIndex: _chapterIndex,
           chapterSource: _buildTtsChapterSource(),
+          fromReader: true,
         ),
       ),
     );

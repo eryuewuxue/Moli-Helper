@@ -9,7 +9,10 @@ import '../../data/library_repository.dart';
 import '../../widgets/edge_blur_band.dart';
 import '../../widgets/floating_button.dart';
 import '../../widgets/moli_floating_page.dart';
+import '../../widgets/moli_page_route.dart';
 import '../../widgets/moli_sheet.dart';
+import '../library/book_detail_opener.dart';
+import 'comic_reader_screen.dart' show ReaderContainer;
 import 'tts_engine.dart';
 
 /// Full-screen reading-voice controls. It deliberately uses the same soft
@@ -21,6 +24,7 @@ class TtsScreen extends StatefulWidget {
     required this.book,
     required this.chapterIndex,
     this.chapterSource,
+    this.fromReader = false,
   });
 
   final LibraryRepository repository;
@@ -30,6 +34,10 @@ class TtsScreen extends StatefulWidget {
   /// Supplied by the reader: the local chapter list + current chapter blocks
   /// so playback starts speaking at once without a repository read.
   final TtsChapterSource? chapterSource;
+
+  /// 从阅读器进入时「回到原文」直接返回阅读器；从迷你条进入
+  /// 时按当前朗读章打开阅读器。
+  final bool fromReader;
 
   @override
   State<TtsScreen> createState() => _TtsScreenState();
@@ -71,6 +79,56 @@ class _TtsScreenState extends State<TtsScreen> {
         chapterSource: widget.chapterSource,
       );
     });
+  }
+
+  Future<void> _backToOriginal() async {
+    if (widget.fromReader) {
+      await Navigator.of(context).maybePop();
+      return;
+    }
+    final chapter = _controller.currentChapter?.index ?? widget.chapterIndex;
+    await Navigator.of(context).push<void>(
+      MoliPageRoute<void>(
+        builder: (_) => ReaderContainer(
+          book: widget.book,
+          repository: widget.repository,
+          initialChapter: chapter,
+        ),
+      ),
+    );
+  }
+
+  void _openMore() {
+    showMoliSheet<void>(
+      context: context,
+      builder: (sheetContext) => MoliMenuSheet(
+        title: '更多功能',
+        items: [
+          MoliMenuItem(
+            key: const ValueKey('tts-back-original'),
+            icon: Icons.chrome_reader_mode_outlined,
+            label: '回到原文',
+            onTap: () {
+              Navigator.pop(sheetContext);
+              _backToOriginal();
+            },
+          ),
+          MoliMenuItem(
+            key: const ValueKey('tts-open-detail'),
+            icon: Icons.info_outline_rounded,
+            label: '进入详情页',
+            onTap: () {
+              Navigator.pop(sheetContext);
+              openBookDetailPage(
+                context,
+                book: widget.book,
+                repository: widget.repository,
+              );
+            },
+          ),
+        ],
+      ),
+    );
   }
 
   Future<void> _openVoices() async {
@@ -261,7 +319,7 @@ class _TtsScreenState extends State<TtsScreen> {
 
   /// Floating header: 与其它二级页（MoliFloatingScaffold）完全同
   /// 构造——左圆形返回钮 48、间隔 10、中间标题胶囊 Expanded、
-  /// 间隔 10、右 48 占位；外层 Positioned 同为 top+8/左右 14。
+  /// 间隔 10、右竖三点更多功能圆钮 48；外层同 top+8/左右 14。
   Widget _buildHeader(BuildContext context, MoliSemanticColors colors) {
     final scheme = Theme.of(context).colorScheme;
     return Row(
@@ -289,7 +347,12 @@ class _TtsScreenState extends State<TtsScreen> {
           ),
         ),
         const SizedBox(width: 10),
-        const SizedBox(width: 48),
+        MoliFloatingButton(
+          key: const ValueKey('tts-more'),
+          icon: Icons.more_vert_rounded,
+          tooltip: '更多功能',
+          onPressed: _openMore,
+        ),
       ],
     );
   }

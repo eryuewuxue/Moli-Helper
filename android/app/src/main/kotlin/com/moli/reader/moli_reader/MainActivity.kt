@@ -401,6 +401,8 @@ class MainActivity : FlutterActivity() {
                                 (call.argument<Number>("positionMs") ?: 0).toInt())
                             putExtra(AudioPlaybackService.EXTRA_SPEED,
                                 (call.argument<Number>("speed") ?: 1.0).toDouble())
+                            putExtra(AudioPlaybackService.EXTRA_COVER,
+                                call.argument<ByteArray>("coverBytes"))
                         }
                         result.success(true)
                     }
@@ -497,6 +499,10 @@ class MainActivity : FlutterActivity() {
                             .putExtra(
                                 TtsPlaybackService.EXTRA_VOICE,
                                 call.argument<String>("voice") ?: ""
+                            )
+                            .putExtra(
+                                TtsPlaybackService.EXTRA_COVER,
+                                call.argument<ByteArray>("coverBytes")
                             )
                         TtsPlaybackService.send(this, intent)
                         result.success(true)
@@ -1250,11 +1256,11 @@ class MainActivity : FlutterActivity() {
             if (result != null) {
                 result.error(
                     "too_many",
-                    "一次最多导入 $maxPickCount 本书，请分批选择",
+                    "一次最多导入 $maxPickCount 个文件，请分批选择",
                     null
                 )
             } else {
-                toast("一次最多导入 $maxPickCount 本书，请分批选择")
+                toast("一次最多导入 $maxPickCount 个文件，请分批选择")
             }
             return
         }
@@ -1302,6 +1308,32 @@ class MainActivity : FlutterActivity() {
             lower.endsWith(".mobi") || lower.endsWith(".azw") ||
             lower.endsWith(".azw3")
 
+    // 本地媒体：音频/视频进播放器、漫画（cbz/zip/图片）进漫画
+    // 容器，与 Dart kLocalMediaTypeByExtension 同口径。
+    private val localMediaExtensions = listOf(
+        ".mp3", ".m4a", ".m4b", ".aac", ".ogg", ".opus", ".flac",
+        ".wav", ".amr",
+        ".mp4", ".m4v", ".webm", ".mkv", ".mov", ".ts", ".3gp",
+        ".cbz", ".zip", ".jpg", ".jpeg", ".png", ".webp", ".gif",
+        ".bmp", ".avif"
+    )
+
+    private fun isLocalMediaFileName(lower: String): Boolean =
+        localMediaExtensions.any { lower.endsWith(it) }
+
+    private fun isSupportedLocalFileName(lower: String): Boolean =
+        isSupportedBookFileName(lower) || isLocalMediaFileName(lower)
+
+    // 音频/视频可引用原文件播放（长期授权）；漫画图片解出落
+    // 应用内，不需要长期授权。
+    private fun isReferenceableLocalFile(lower: String): Boolean =
+        lower.endsWith(".epub") ||
+            listOf(
+                ".mp3", ".m4a", ".m4b", ".aac", ".ogg", ".opus",
+                ".flac", ".wav", ".amr",
+                ".mp4", ".m4v", ".webm", ".mkv", ".mov", ".ts", ".3gp"
+            ).any { lower.endsWith(it) }
+
     // .txt stays a book (ambiguous); only .js/.mjs route to the
     // extension import confirmation, never auto-installed.
     private fun isExtensionFileName(lower: String): Boolean =
@@ -1314,7 +1346,7 @@ class MainActivity : FlutterActivity() {
      * suffix instead of rejecting the file as an unknown format.
      */
     private fun fileNameWithMimeFallback(displayName: String, mimeType: String?): String {
-        if (isSupportedBookFileName(displayName.lowercase()) ||
+        if (isSupportedLocalFileName(displayName.lowercase()) ||
             isExtensionFileName(displayName.lowercase())) return displayName
         val mime = mimeType?.lowercase().orEmpty()
         val suffix = when {
@@ -1325,6 +1357,27 @@ class MainActivity : FlutterActivity() {
                 mime.contains("amazon.ebook") -> ".mobi"
             mime.contains("javascript") -> ".js"
             mime.contains("markdown") -> ".md"
+            mime == "audio/mpeg" -> ".mp3"
+            mime == "audio/mp4" || mime == "audio/x-m4a" -> ".m4a"
+            mime == "audio/aac" -> ".aac"
+            mime == "audio/ogg" -> ".ogg"
+            mime == "audio/opus" -> ".opus"
+            mime == "audio/flac" || mime == "audio/x-flac" -> ".flac"
+            mime == "audio/wav" || mime == "audio/x-wav" -> ".wav"
+            mime == "video/mp4" -> ".mp4"
+            mime == "video/webm" -> ".webm"
+            mime == "video/x-matroska" -> ".mkv"
+            mime == "video/quicktime" -> ".mov"
+            mime == "video/mp2t" -> ".ts"
+            mime == "video/3gpp" -> ".3gp"
+            mime == "application/vnd.comicbook+zip" -> ".cbz"
+            mime == "application/zip" -> ".zip"
+            mime == "image/jpeg" -> ".jpg"
+            mime == "image/png" -> ".png"
+            mime == "image/webp" -> ".webp"
+            mime == "image/gif" -> ".gif"
+            mime == "image/bmp" -> ".bmp"
+            mime == "image/avif" -> ".avif"
             mime.startsWith("text/") -> ".txt"
             else -> return displayName
         }
@@ -1371,11 +1424,11 @@ class MainActivity : FlutterActivity() {
                 )
                 val lower = displayName.lowercase()
                 val isExtension = isExtensionFileName(lower)
-                if (!isExtension && !isSupportedBookFileName(lower)) {
+                if (!isExtension && !isSupportedLocalFileName(lower)) {
                     fail(
                         displayName,
                         "unsupported",
-                        "「$displayName」不是支持的电子书或 JS 扩展格式，已跳过"
+                        "「$displayName」不是支持的书籍、音频、视频、漫画或 JS 扩展格式，已跳过"
                     )
                     continue
                 }
@@ -1414,20 +1467,22 @@ class MainActivity : FlutterActivity() {
                     }
                     val size = declaredSize ?: 0L
                     batchBytes += size
-                    val isEpub = lower.endsWith(".epub")
+                    val referenceable = isReferenceableLocalFile(lower)
                     picked.add(
                         mapOf(
                             // No local copy yet: this is only a
                             // candidate waiting for Dart's answer.
                             "path" to "",
                             "uri" to uri.toString(),
-                            // Already-covered EPUB keeps its persisted
-                            // grant so a repeated pick imports silently.
-                            "persistable" to (isEpub && hasPersistable(uri)),
+                            // Already-covered referenced file keeps its
+                            // persisted grant so a repeated pick imports
+                            // silently.
+                            "persistable" to
+                                (referenceable && hasPersistable(uri)),
                             "pending" to true,
-                            // Only EPUB can stay referenced (read from
-                            // the user's file chapter by chapter).
-                            "referenceable" to isEpub,
+                            // EPUB/音频/视频引用原文件；其余解析或
+                            // 解图落应用内，不留长期授权。
+                            "referenceable" to referenceable,
                             "kind" to if (isExtension) "extension" else "book",
                             "name" to displayName,
                             "size" to size
@@ -2070,6 +2125,27 @@ class MainActivity : FlutterActivity() {
             lower.endsWith(".azw3") -> "application/vnd.amazon.mobi8-ebook"
             lower.endsWith(".mobi") || lower.endsWith(".azw") ->
                 "application/x-mobipocket-ebook"
+            lower.endsWith(".mp3") -> "audio/mpeg"
+            lower.endsWith(".m4a") || lower.endsWith(".m4b") -> "audio/mp4"
+            lower.endsWith(".aac") -> "audio/aac"
+            lower.endsWith(".ogg") -> "audio/ogg"
+            lower.endsWith(".opus") -> "audio/opus"
+            lower.endsWith(".flac") -> "audio/flac"
+            lower.endsWith(".wav") -> "audio/wav"
+            lower.endsWith(".mp4") || lower.endsWith(".m4v") -> "video/mp4"
+            lower.endsWith(".webm") -> "video/webm"
+            lower.endsWith(".mkv") -> "video/x-matroska"
+            lower.endsWith(".mov") -> "video/quicktime"
+            lower.endsWith(".ts") -> "video/mp2t"
+            lower.endsWith(".3gp") -> "video/3gpp"
+            lower.endsWith(".cbz") -> "application/vnd.comicbook+zip"
+            lower.endsWith(".zip") -> "application/zip"
+            lower.endsWith(".jpg") || lower.endsWith(".jpeg") -> "image/jpeg"
+            lower.endsWith(".png") -> "image/png"
+            lower.endsWith(".webp") -> "image/webp"
+            lower.endsWith(".gif") -> "image/gif"
+            lower.endsWith(".bmp") -> "image/bmp"
+            lower.endsWith(".avif") -> "image/avif"
             else -> "application/octet-stream"
         }
     }
@@ -2095,7 +2171,7 @@ class MainActivity : FlutterActivity() {
      */
     private fun sanitizeIncomingName(displayName: String): String {
         var cleaned = safeName(displayName).trim().trimStart('.').trim()
-        if (!isSupportedBookFileName(cleaned.lowercase()) &&
+        if (!isSupportedLocalFileName(cleaned.lowercase()) &&
             !isExtensionFileName(cleaned.lowercase())) {
             val ext = displayName.substringAfterLast('.', "")
                 .lowercase()
@@ -2228,7 +2304,7 @@ class MainActivity : FlutterActivity() {
                     uri = uri.toString(),
                     persistable = true,
                     referenceable =
-                        reusable.name.lowercase().endsWith(".epub"),
+                        isReferenceableLocalFile(reusable.name.lowercase()),
                     name = reusable.name,
                     size = reusable.size ?: sourceSize ?: 0L
                 )
@@ -2283,7 +2359,7 @@ class MainActivity : FlutterActivity() {
             path = "",
             uri = created.toString(),
             persistable = true,
-            referenceable = actualName.lowercase().endsWith(".epub"),
+            referenceable = isReferenceableLocalFile(actualName.lowercase()),
             name = actualName,
             size = total
         )

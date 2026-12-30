@@ -108,8 +108,10 @@ async function getContent(ch,item){return {
     expect(find.text('星尘电台'), findsWidgets);
     expect(find.text('第1集 星尘之旅'), findsOneWidget);
     expect(find.text('https://x.com/ep1.mp3'), findsOneWidget);
-    expect(find.text('目录'), findsOneWidget);
-    expect(find.text('定时'), findsOneWidget);
+    // 底部四项：目录/日夜/定时图标 + 倍速文字。
+    expect(find.byIcon(Icons.format_list_bulleted_rounded), findsOneWidget);
+    expect(find.byIcon(Icons.dark_mode_outlined), findsOneWidget);
+    expect(find.byIcon(Icons.schedule_rounded), findsOneWidget);
 
     final boundary = tester.renderObject<RenderRepaintBoundary>(
       find.byKey(const ValueKey('shot')),
@@ -134,8 +136,17 @@ async function getContent(ch,item){return {
       ),
     );
     await tester.pump();
-    expect(find.text('星尘电台'), findsOneWidget);
-    expect(find.byIcon(Icons.pause), findsOneWidget);
-    expect(find.byIcon(Icons.skip_next), findsOneWidget);
+    // 迷你悬浮窗与 TTS 一致：无文字、圆形封面+圆角图标。
+    // 生成封面内含书名文字，只断言迷你窗无独立标题行。
+    expect(
+      find.descendant(
+        of: find.byKey(const ValueKey('audio-mini-player')),
+        matching: find.text('第1集'),
+      ),
+      findsNothing,
+    );
+    expect(find.byKey(const ValueKey('audio-mini-player')), findsOneWidget);
+    expect(find.byIcon(Icons.pause_rounded), findsOneWidget);
+    expect(find.byIcon(Icons.skip_next_rounded), findsOneWidget);
   });
 }

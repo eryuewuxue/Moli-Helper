@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math' as math;
 import 'dart:typed_data';
 import 'dart:ui' as ui;
 
@@ -9,15 +10,20 @@ import 'package:flutter/services.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:webview_flutter/webview_flutter.dart';
 
+import '../../core/app_theme.dart';
 import '../../data/library_repository.dart';
 import '../../widgets/book_cover.dart';
 import '../../widgets/edge_blur_band.dart';
 import '../../widgets/floating_button.dart';
+import '../../widgets/moli_page_route.dart';
 import '../../widgets/moli_sheet.dart';
+import '../../widgets/moli_spinner.dart';
 import '../../widgets/moli_snackbar.dart';
 import '../extensions/extension_models.dart';
 import '../extensions/extension_store.dart';
+import '../library/book_detail_opener.dart';
 import 'contents_sheet.dart';
+import 'cover_artwork.dart';
 import 'tts_engine.dart';
 
 /// 倍速完整显示：1.0× / 1.25× / 0.5×，不截断不带多余标点。
@@ -109,6 +115,15 @@ class AudioPlayerController extends ChangeNotifier {
   bool _prefetchingNext = false;
   DateTime? _pausedAt;
 
+  /// 在播放页点暂停后为 true：离开播放页不弹迷你悬浮窗。
+  /// 在迷你窗自身点暂停不置位，浮窗保留。恢复播放即清除。
+  /// 与 TTS 朗读 miniPlayerHidden 逻辑完全一致。
+  bool _miniPlayerSuppressed = false;
+
+  bool get miniPlayerHidden => _miniPlayerSuppressed && state == 'paused';
+
+  bool get canNextChapter => _nextPlayable(chapter + 1, 1) != null;
+
   /// WebView 嗅探器注册表：播放页/迷你条的隐藏 WebView 宿主
   /// 注册，扩展只给播放网页时由此嗅探真实音频地址。
   final List<Future<String?> Function(String, Map<String, String>)> _sniffers =
@@ -129,7 +144,7 @@ class AudioPlayerController extends ChangeNotifier {
 
   Future<AudioContent> _resolveWebView(AudioContent audio) async {
     if (!audio.needsWebViewSniff) return audio;
-    final page = audio.webviewUrl!;
+    final page = audio.webviewUrl ?? audio.webviewHtml!;
     final sniffer = debugSniffer ?? (_sniffers.isEmpty ? null : _sniffers.last);
     if (sniffer == null) {
       throw const ExtensionException('播放网页嗅探未就绪，请打开播放页重试');
@@ -147,7 +162,8 @@ class AudioPlayerController extends ChangeNotifier {
       url: found,
       headers: {
         ...audio.headers,
-        if (!audio.headers.keys.any((k) => k.toLowerCase() == 'referer'))
+        if (audio.webviewUrl != null &&
+            !audio.headers.keys.any((k) => k.toLowerCase() == 'referer'))
           'Referer': page,
       },
       duration: audio.duration,
@@ -156,7 +172,9 @@ class AudioPlayerController extends ChangeNotifier {
       cover: audio.cover,
       expiresAt: audio.expiresAt,
       format: audio.format ?? audioFormatOf(found),
-      webviewUrl: page,
+      webviewUrl: audio.webviewUrl,
+      webviewHtml: audio.webviewHtml,
+      webviewBaseUrl: audio.webviewBaseUrl,
     );
   }
 
@@ -239,6 +257,7 @@ class AudioPlayerController extends ChangeNotifier {
       return;
     }
     chapter = index.clamp(0, metas.length - 1);
+    _miniPlayerSuppressed = false;
     _outroSkippedChapter = -1;
     if (skipIntroSec > 0 && position < Duration(seconds: skipIntroSec)) {
       position = Duration(seconds: skipIntroSec);
@@ -280,12 +299,17 @@ class AudioPlayerController extends ChangeNotifier {
         await file.writeAsBytes(base64Decode(audio.dataBase64!), flush: true);
         filePath = file.path;
       }
+      // 岛/通知封面：书籍封面优先，章节封面地址兜底。
+      final cover =
+          await loadBookCoverBytes(repository!, book!) ??
+          await downloadCoverBytes(audio.cover, headers: audio.headers);
       await _channel.invokeMethod<void>('play', {
         'url': audio.url,
         'file': filePath,
         'headers': audio.headers,
         'title': audio.title ?? meta?.title ?? '',
         'bookTitle': book!.title,
+        'coverBytes': await artworkBytes(cover),
         'positionMs': position.inMilliseconds,
         'speed': speed,
       });
@@ -364,6 +388,7 @@ class AudioPlayerController extends ChangeNotifier {
         error = '${snap['error'] ?? '播放失败'}';
       }
       state = newState;
+      if (state == 'playing') _miniPlayerSuppressed = false;
       if (state == 'completed') {
         await _onChapterCompleted();
         return;
@@ -449,15 +474,18 @@ class AudioPlayerController extends ChangeNotifier {
     await loadChapter(target);
   }
 
-  Future<void> toggle() async {
+  Future<void> toggle({bool fromPlayerPage = false}) async {
     if (isPlaying) {
-      await pause();
+      await pause(fromPlayerPage: fromPlayerPage);
     } else {
       await resume();
     }
   }
 
-  Future<void> pause() async {
+  /// [fromPlayerPage] 为 true 表示在播放页暂停：之后离开播放页
+  /// 不弹迷你悬浮窗。迷你窗自身暂停传 false，浮窗保留。
+  Future<void> pause({bool fromPlayerPage = false}) async {
+    _miniPlayerSuppressed = fromPlayerPage;
     _pausedAt = DateTime.now();
     try {
       await _channel.invokeMethod<void>('pause');
@@ -475,6 +503,7 @@ class AudioPlayerController extends ChangeNotifier {
       await seek(position - const Duration(seconds: 3));
     }
     _pausedAt = null;
+    _miniPlayerSuppressed = false;
     try {
       await _channel.invokeMethod<void>('resume');
     } on MissingPluginException {}
@@ -568,6 +597,7 @@ class AudioPlayerController extends ChangeNotifier {
       await _channel.invokeMethod<void>('stop');
     } on MissingPluginException {}
     state = 'idle';
+    _miniPlayerSuppressed = false;
     book = null;
     content = null;
     notifyListeners();
@@ -736,6 +766,20 @@ class _AudioPlayerScreenState extends State<AudioPlayerScreen> {
     super.dispose();
   }
 
+  /// 黑夜/白天切换：同阅读器日夜逻辑，全局外观即时切换并持久化。
+  void _toggleDayNight() {
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    final next = isDark ? MoliAppearanceMode.light : MoliAppearanceMode.dark;
+    MoliAppearance.mode.value = next;
+    unawaited(
+      widget.repository
+          .setSetting(MoliAppearance.settingKey, next.id)
+          .catchError((Object _) {
+            if (mounted) showMoliSnackBar(context, '外观保存失败，重启后可能恢复');
+          }),
+    );
+  }
+
   Future<void> _openContents() async {
     await showMoliSheet<void>(
       context: context,
@@ -836,6 +880,21 @@ class _AudioPlayerScreenState extends State<AudioPlayerScreen> {
               style: TextStyle(fontSize: 20, fontWeight: FontWeight.w700),
             ),
             const SizedBox(height: 8),
+            ListTile(
+              key: const ValueKey('audio-open-detail'),
+              leading: const Icon(Icons.info_outline_rounded),
+              title: const Text('进入详情页'),
+              onTap: () {
+                Navigator.pop(sheetContext);
+                unawaited(
+                  openBookDetailPage(
+                    context,
+                    book: widget.book,
+                    repository: widget.repository,
+                  ),
+                );
+              },
+            ),
             ListTile(
               leading: const Icon(Icons.bookmark_add_outlined),
               title: const Text('加入书签'),
@@ -1022,7 +1081,14 @@ class _AudioPlayerScreenState extends State<AudioPlayerScreen> {
         listenable: _c,
         builder: (context, _) {
           final chapterTitle = _c.meta?.title ?? '';
-          final urlText = _c.content?.url ?? _c.content?.webviewUrl ?? '本地书籍';
+          final rawUrl = _c.content?.url ?? _c.content?.webviewUrl;
+          final urlText =
+              (rawUrl == null ||
+                  rawUrl.startsWith('/') ||
+                  rawUrl.startsWith('content://') ||
+                  rawUrl.startsWith('file://'))
+              ? '本地文件'
+              : rawUrl;
           final duration = _c.duration;
           final position = _dragValue != null
               ? Duration(
@@ -1264,7 +1330,7 @@ class _AudioPlayerScreenState extends State<AudioPlayerScreen> {
                               padding: const EdgeInsets.all(20),
                             ),
                             // 图标常显：加载中也不消失，点击切换播放/暂停。
-                            onPressed: _c.toggle,
+                            onPressed: () => _c.toggle(fromPlayerPage: true),
                             child: Icon(
                               _c.isPlaying ? Icons.pause : Icons.play_arrow,
                               size: 34,
@@ -1304,13 +1370,30 @@ class _AudioPlayerScreenState extends State<AudioPlayerScreen> {
                         padding: const EdgeInsets.symmetric(horizontal: 6),
                         child: Row(
                           children: [
+                            // 除倍速外都图标显示，沿用旧图标：
+                            // 目录/日夜同阅读器底栏，定时同统计页。
                             _AudioCapsuleButton(
-                              label: '目录',
+                              icon: Icons.format_list_bulleted_rounded,
+                              tooltip: '目录',
                               onPressed: _openContents,
                             ),
                             _AudioCapsuleButton(
-                              label: _c.sleepAtChapterEnd
-                                  ? '本章结束停'
+                              icon:
+                                  Theme.of(context).brightness ==
+                                      Brightness.dark
+                                  ? Icons.light_mode_outlined
+                                  : Icons.dark_mode_outlined,
+                              tooltip:
+                                  Theme.of(context).brightness ==
+                                      Brightness.dark
+                                  ? '切换到白天'
+                                  : '切换到黑夜',
+                              onPressed: _toggleDayNight,
+                            ),
+                            _AudioCapsuleButton(
+                              icon: Icons.schedule_rounded,
+                              tooltip: _c.sleepAtChapterEnd
+                                  ? '定时：本章结束停'
                                   : _c.sleepDeadline != null
                                   ? '定时中'
                                   : '定时',
@@ -1321,6 +1404,7 @@ class _AudioPlayerScreenState extends State<AudioPlayerScreen> {
                             ),
                             _AudioCapsuleButton(
                               label: formatAudioSpeed(_c.speed),
+                              tooltip: '倍速',
                               onPressed: _pickSpeed,
                             ),
                           ],
@@ -1363,16 +1447,20 @@ class _CapsuleScrollText extends StatelessWidget {
   }
 }
 
-/// 底部长胶囊内的功能项（目录/定时/倍速），
+/// 底部长胶囊内的功能项（目录/日夜/定时图标 + 倍速文字），
 /// 选中项以主色小胶囊高亮。
 class _AudioCapsuleButton extends StatelessWidget {
   const _AudioCapsuleButton({
-    required this.label,
+    this.label,
+    this.icon,
+    required this.tooltip,
     required this.onPressed,
     this.selected = false,
-  });
+  }) : assert(label != null || icon != null);
 
-  final String label;
+  final String? label;
+  final IconData? icon;
+  final String tooltip;
   final VoidCallback onPressed;
   final bool selected;
 
@@ -1384,25 +1472,36 @@ class _AudioCapsuleButton extends StatelessWidget {
         color: selected ? scheme.primaryContainer : Colors.transparent,
         shape: const StadiumBorder(),
         clipBehavior: Clip.antiAlias,
-        child: InkWell(
-          onTap: onPressed,
-          child: ConstrainedBox(
-            constraints: const BoxConstraints(minHeight: 44),
-            child: Center(
-              child: FittedBox(
-                fit: BoxFit.scaleDown,
-                child: Text(
-                  label,
-                  maxLines: 1,
-                  softWrap: false,
-                  style: TextStyle(
-                    fontSize: 13.5,
-                    fontWeight: FontWeight.w600,
-                    color: selected
-                        ? scheme.onPrimaryContainer
-                        : scheme.onSurface,
-                  ),
-                ),
+        child: Tooltip(
+          message: tooltip,
+          child: InkWell(
+            onTap: onPressed,
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(minHeight: 44),
+              child: Center(
+                child: icon != null
+                    ? Icon(
+                        icon,
+                        size: 24,
+                        color: selected
+                            ? scheme.onPrimaryContainer
+                            : scheme.onSurface,
+                      )
+                    : FittedBox(
+                        fit: BoxFit.scaleDown,
+                        child: Text(
+                          label!,
+                          maxLines: 1,
+                          softWrap: false,
+                          style: TextStyle(
+                            fontSize: 13.5,
+                            fontWeight: FontWeight.w600,
+                            color: selected
+                                ? scheme.onPrimaryContainer
+                                : scheme.onSurface,
+                          ),
+                        ),
+                      ),
               ),
             ),
           ),
@@ -1412,105 +1511,375 @@ class _AudioCapsuleButton extends StatelessWidget {
   }
 }
 
-/// 音频迷你条：离开播放页后底部悬浮（封面+播放/暂停+下一章+X），
-/// 与 TTS 迷你条同形态、互斥播放。
-class AudioMiniPlayer extends StatelessWidget {
-  const AudioMiniPlayer({super.key, this.controller});
+/// 音频迷你悬浮窗位置持久化键（与 TTS 同逻辑、独立位置）。
+const audioMiniPlayerPosKey = 'audio_mini_player_pos_v1';
+
+/// 音频迷你悬浮窗：与 TTS 朗读迷你条完全一致——紧凑条只保留
+/// 圆形封面、播放/暂停、下一章、关闭，无文字；点圆形封面回
+/// 播放页；可拖动，松手吸附左/右边缘、纵向停在松手处，位置
+/// 持久化。playing/paused/preparing 时显示，停止/完成/出错消失；
+/// 在播放页点暂停后离开不弹（[AudioPlayerController.miniPlayerHidden]），
+/// 在迷你窗自身点暂停保留浮窗；关闭 = 停止播放。
+///
+/// 挂载点是 shell（LibraryScreen）Stack，推入的播放页盖住它，
+/// 回到根页重新出现。隐藏 WebView 嗅探宿主常驻（切章嗅探）。
+class AudioMiniPlayer extends StatefulWidget {
+  const AudioMiniPlayer({super.key, this.controller, this.onOpen});
+
+  /// 测试注入；默认全局单例。
   final AudioPlayerController? controller;
+
+  /// 点击封面回调；默认推入播放页。
+  final VoidCallback? onOpen;
+
+  @override
+  State<AudioMiniPlayer> createState() => _AudioMiniPlayerState();
+}
+
+class _AudioMiniPlayerState extends State<AudioMiniPlayer> {
+  static const _visibleStates = {'playing', 'paused', 'preparing'};
+  static const _barHeight = 58.0;
+  static const _barWidth = 190.0;
+
+  bool? _snapRight;
+  double _topRatio = 1;
+  Offset? _dragPos;
+  Offset _dragStartGlobal = Offset.zero;
+  Offset _dragStartPos = Offset.zero;
+  bool _userMoved = false;
+
+  String? _coverBookId;
+  Uint8List? _coverBytes;
+  String? _itemCoverUrl;
+
+  AudioPlayerController get _controller =>
+      widget.controller ?? AudioPlayerController.instance;
+
+  @override
+  void initState() {
+    super.initState();
+    _restorePosition();
+  }
+
+  Future<void> _restorePosition() async {
+    try {
+      final raw = await _controller.repository?.getSetting(
+        audioMiniPlayerPosKey,
+      );
+      if (!mounted || _userMoved || raw == null) return;
+      final parts = raw.split(':');
+      if (parts.length != 2) return;
+      final ratio = double.tryParse(parts[1]);
+      if (ratio == null) return;
+      setState(() {
+        _snapRight = parts[0] == 'right';
+        _topRatio = ratio.clamp(0.0, 1.0);
+      });
+    } catch (_) {}
+  }
+
+  void _persistPosition() {
+    final repo = _controller.repository;
+    if (repo == null || _snapRight == null) return;
+    unawaited(
+      repo
+          .setSetting(
+            audioMiniPlayerPosKey,
+            '${_snapRight! ? 'right' : 'left'}:${_topRatio.toStringAsFixed(4)}',
+          )
+          .catchError((_) {}),
+    );
+  }
+
+  /// 圆形封面字节：书籍封面优先，扩展 item 封面地址次之，
+  /// 都没有用 BookCover 生成式默认图（同播放页封面链）。
+  void _ensureCover(Book book) {
+    if (_coverBookId == book.id) return;
+    _coverBookId = book.id;
+    _coverBytes = null;
+    _itemCoverUrl = null;
+    final repo = _controller.repository;
+    if (repo == null) return;
+    unawaited(() async {
+      final bytes = await loadBookCoverBytes(repo, book);
+      if (!mounted || _coverBookId != book.id) return;
+      if (bytes != null) {
+        setState(() => _coverBytes = bytes);
+        return;
+      }
+      try {
+        final raw = await repo.getSetting(ExtensionStore.itemKey(book.id));
+        if (raw == null || !mounted || _coverBookId != book.id) return;
+        final item = (jsonDecode(raw) as Map).cast<String, dynamic>();
+        final cover = (item['cover'] as String?)?.trim();
+        if (cover != null && cover.isNotEmpty) {
+          setState(() => _itemCoverUrl = cover);
+        }
+      } catch (_) {}
+    }());
+  }
+
+  Widget _circularCover(Book book) {
+    final fallback = BookCover(
+      title: book.title,
+      author: book.author,
+      seed: book.id,
+      borderRadius: BorderRadius.zero,
+      shadows: const [],
+    );
+    final coverUrl = (_itemCoverUrl ?? _controller.content?.cover)?.trim();
+    final Widget inner;
+    if (_coverBytes != null) {
+      inner = BookCover(
+        title: book.title,
+        author: book.author,
+        seed: book.id,
+        imageBytes: _coverBytes,
+        borderRadius: BorderRadius.zero,
+        shadows: const [],
+      );
+    } else if (coverUrl != null &&
+        (coverUrl.startsWith('http://') || coverUrl.startsWith('https://'))) {
+      inner = Image.network(
+        coverUrl,
+        fit: BoxFit.cover,
+        width: 44,
+        height: 66,
+        headers: _controller.content?.headers,
+        gaplessPlayback: true,
+        loadingBuilder: (_, child, progress) =>
+            progress == null ? child : fallback,
+        errorBuilder: (_, _, _) => fallback,
+      );
+    } else {
+      inner = fallback;
+    }
+    // BookCover 按 2:3 书封绘制，先 44x66 满幅再 cover 裁进圆形。
+    return SizedBox(
+      width: 44,
+      height: 44,
+      child: ClipOval(
+        child: FittedBox(
+          fit: BoxFit.cover,
+          child: SizedBox(width: 44, height: 66, child: inner),
+        ),
+      ),
+    );
+  }
 
   @override
   Widget build(BuildContext context) {
-    final c = controller ?? AudioPlayerController.instance;
-    return ListenableBuilder(
-      listenable: c,
-      builder: (context, _) {
-        if (!c.isActive || c.book == null) {
-          return Stack(children: [AudioWebViewSniffHost(controller: c)]);
-        }
-        final scheme = Theme.of(context).colorScheme;
-        final insets = MediaQuery.paddingOf(context);
-        return Stack(
-          children: [
-            AudioWebViewSniffHost(controller: c),
-            Positioned(
-              left: 16,
-              right: 16,
-              bottom: insets.bottom + 86,
-              child: Material(
-                color: scheme.surfaceContainerLowest,
-                elevation: 6,
-                borderRadius: BorderRadius.circular(28),
-                child: InkWell(
-                  borderRadius: BorderRadius.circular(28),
-                  onTap: () {
-                    final repo = c.repository;
-                    final book = c.book;
-                    if (repo == null || book == null) return;
-                    Navigator.of(context).push(
-                      MaterialPageRoute<void>(
-                        builder: (_) =>
-                            AudioPlayerScreen(book: book, repository: repo),
-                      ),
-                    );
-                  },
-                  child: Padding(
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 10,
-                      vertical: 6,
-                    ),
-                    child: Row(
-                      children: [
-                        CircleAvatar(
-                          child: Text(
-                            c.book!.title.characters.firstOrNull ?? '音',
-                          ),
-                        ),
-                        const SizedBox(width: 10),
-                        Expanded(
-                          child: Column(
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              Text(
-                                c.book!.title,
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                              ),
-                              Text(
-                                c.meta?.title ?? '',
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: TextStyle(
-                                  fontSize: 12,
-                                  color: scheme.onSurfaceVariant,
-                                ),
-                              ),
-                            ],
-                          ),
-                        ),
-                        IconButton(
-                          icon: Icon(
-                            c.isPlaying ? Icons.pause : Icons.play_arrow,
-                          ),
-                          onPressed: c.toggle,
-                        ),
-                        IconButton(
-                          icon: const Icon(Icons.skip_next),
-                          onPressed: () => c.skipChapter(1),
-                        ),
-                        IconButton(
-                          icon: const Icon(Icons.close),
-                          onPressed: c.stop,
-                        ),
-                      ],
-                    ),
-                  ),
+    final c = _controller;
+    return Stack(
+      children: [
+        AudioWebViewSniffHost(controller: c),
+        ListenableBuilder(
+          listenable: c,
+          builder: (context, _) {
+            final book = c.book;
+            if (book == null ||
+                !_visibleStates.contains(c.state) ||
+                c.miniPlayerHidden) {
+              return const SizedBox.shrink();
+            }
+            _ensureCover(book);
+            final size = MediaQuery.sizeOf(context);
+            final insets = MediaQuery.paddingOf(context);
+            const barWidth = _barWidth;
+            final minTop = insets.top + 12;
+            final maxTop = math.max(
+              minTop,
+              size.height - insets.bottom - 80 - _barHeight,
+            );
+            const leftEdge = 18.0;
+            final rightEdge = size.width - 18 - barWidth;
+            final restingLeft = _snapRight == false ? leftEdge : rightEdge;
+            final defaultTop = (size.height - insets.bottom - 240 - _barHeight)
+                .clamp(minTop, maxTop);
+            final restingTop = _snapRight == null
+                ? defaultTop
+                : minTop + _topRatio * (maxTop - minTop);
+            final pos = _dragPos ?? Offset(restingLeft, restingTop);
+
+            void onPanStart(DragStartDetails details) {
+              _dragStartGlobal = details.globalPosition;
+              _dragStartPos = Offset(restingLeft, restingTop);
+              setState(() => _dragPos = _dragStartPos);
+            }
+
+            void onPanUpdate(DragUpdateDetails details) {
+              final delta = details.globalPosition - _dragStartGlobal;
+              setState(() {
+                _dragPos = Offset(
+                  (_dragStartPos.dx + delta.dx).clamp(leftEdge, rightEdge),
+                  (_dragStartPos.dy + delta.dy).clamp(minTop, maxTop),
+                );
+              });
+            }
+
+            void onPanEnd([DragEndDetails? _]) {
+              final dropped = _dragPos;
+              if (dropped == null) return;
+              _userMoved = true;
+              setState(() {
+                _snapRight = dropped.dx + barWidth / 2 >= size.width / 2;
+                _topRatio = maxTop > minTop
+                    ? ((dropped.dy - minTop) / (maxTop - minTop)).clamp(
+                        0.0,
+                        1.0,
+                      )
+                    : 1;
+                _dragPos = null;
+              });
+              _persistPosition();
+            }
+
+            return AnimatedPositioned(
+              duration: _dragPos != null ? Duration.zero : MoliMotion.normal,
+              curve: MoliMotion.curve,
+              left: pos.dx,
+              top: pos.dy,
+              width: barWidth,
+              child: _bar(
+                context,
+                book: book,
+                onPanStart: onPanStart,
+                onPanUpdate: onPanUpdate,
+                onPanEnd: onPanEnd,
+              ),
+            );
+          },
+        ),
+      ],
+    );
+  }
+
+  Widget _bar(
+    BuildContext context, {
+    required Book book,
+    required GestureDragStartCallback onPanStart,
+    required GestureDragUpdateCallback onPanUpdate,
+    required void Function([DragEndDetails?]) onPanEnd,
+  }) {
+    final c = _controller;
+    final semantic = MoliSemanticColors.of(context);
+    final scheme = Theme.of(context).colorScheme;
+    final playing = c.isPlaying;
+    final preparing = c.state == 'preparing';
+    return TweenAnimationBuilder<double>(
+      tween: Tween(begin: 0, end: 1),
+      duration: MoliMotion.normal,
+      curve: MoliMotion.curve,
+      builder: (context, t, child) => Opacity(
+        opacity: t,
+        child: Transform.translate(
+          offset: Offset(0, 12 * (1 - t)),
+          child: child,
+        ),
+      ),
+      child: Material(
+        color: Colors.transparent,
+        borderRadius: BorderRadius.circular(28),
+        child: Container(
+          height: _barHeight,
+          padding: const EdgeInsets.fromLTRB(6, 6, 2, 6),
+          decoration: BoxDecoration(
+            color: semantic.card,
+            borderRadius: BorderRadius.circular(28),
+            border: Border.all(color: semantic.hairline),
+            boxShadow: MoliShadow.floating(Theme.of(context).brightness),
+          ),
+          child: Row(
+            children: [
+              GestureDetector(
+                key: const ValueKey('audio-mini-player'),
+                behavior: HitTestBehavior.opaque,
+                onTap: widget.onOpen ?? () => _openPlayer(context),
+                onPanStart: onPanStart,
+                onPanUpdate: onPanUpdate,
+                onPanEnd: onPanEnd,
+                onPanCancel: () => onPanEnd(),
+                child: Semantics(
+                  button: true,
+                  label: '回到播放页，《${book.title}》',
+                  child: _circularCover(book),
                 ),
               ),
-            ),
-          ],
-        );
-      },
+              const SizedBox(width: 8),
+              IconButton(
+                key: const ValueKey('audio-mini-player-toggle'),
+                tooltip: playing ? '暂停播放' : '继续播放',
+                onPressed: preparing ? null : () => c.toggle(),
+                style: IconButton.styleFrom(
+                  backgroundColor: semantic.accent,
+                  foregroundColor: scheme.onPrimary,
+                  disabledBackgroundColor: semantic.accent.withValues(
+                    alpha: 0.35,
+                  ),
+                  minimumSize: const Size(44, 44),
+                  maximumSize: const Size(44, 44),
+                  padding: EdgeInsets.zero,
+                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                ),
+                icon: preparing
+                    ? SizedBox(
+                        width: 18,
+                        height: 18,
+                        child: MoliSpinner(
+                          strokeWidth: 2.2,
+                          color: scheme.onPrimary,
+                        ),
+                      )
+                    : Icon(
+                        playing
+                            ? Icons.pause_rounded
+                            : Icons.play_arrow_rounded,
+                        size: 24,
+                      ),
+              ),
+              IconButton(
+                key: const ValueKey('audio-mini-player-next'),
+                tooltip: '下一章',
+                onPressed: preparing || !c.canNextChapter
+                    ? null
+                    : () => c.skipChapter(1),
+                style: IconButton.styleFrom(
+                  foregroundColor: scheme.onSurface,
+                  minimumSize: const Size(40, 44),
+                  maximumSize: const Size(40, 44),
+                  padding: EdgeInsets.zero,
+                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                ),
+                icon: const Icon(Icons.skip_next_rounded, size: 26),
+              ),
+              IconButton(
+                key: const ValueKey('audio-mini-player-close'),
+                tooltip: '停止播放',
+                onPressed: c.stop,
+                style: IconButton.styleFrom(
+                  foregroundColor: scheme.onSurfaceVariant,
+                  minimumSize: const Size(36, 44),
+                  maximumSize: const Size(36, 44),
+                  padding: EdgeInsets.zero,
+                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                ),
+                icon: const Icon(Icons.close_rounded, size: 20),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  void _openPlayer(BuildContext context) {
+    final repo = _controller.repository;
+    final book = _controller.book;
+    if (repo == null || book == null) return;
+    Navigator.of(context).push<void>(
+      MoliPageRoute<void>(
+        builder: (_) => AudioPlayerScreen(book: book, repository: repo),
+      ),
     );
   }
 }
@@ -1607,7 +1976,13 @@ class _AudioWebViewSniffHostState extends State<AudioWebViewSniffHost> {
             }
             final uri = Uri.tryParse(request.url);
             return (uri != null &&
-                    (uri.scheme == 'http' || uri.scheme == 'https'))
+                    const {
+                      'http',
+                      'https',
+                      'data',
+                      'about',
+                      'blob',
+                    }.contains(uri.scheme))
                 ? NavigationDecision.navigate
                 : NavigationDecision.prevent;
           },
@@ -1624,7 +1999,17 @@ class _AudioWebViewSniffHostState extends State<AudioWebViewSniffHost> {
         },
       );
     if (mounted) setState(() => _web = web);
-    await web.loadRequest(Uri.parse(page), headers: headers);
+    try {
+      final playerHtml = decodeCustomPlayerHtml(page);
+      if (playerHtml != null) {
+        await web.loadHtmlString(playerHtml);
+      } else {
+        await web.loadRequest(Uri.parse(page), headers: headers);
+      }
+    } catch (_) {
+      _finish('');
+      return null;
+    }
     return completer.future;
   }
 

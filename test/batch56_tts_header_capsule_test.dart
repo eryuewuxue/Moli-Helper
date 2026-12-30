@@ -67,11 +67,17 @@ void main() {
 
     // 与其它二级页完全同几何：左圆形返回 48、间隔 10、标题
     // 胶囊 Expanded（412-28-48-10-10-48=268）、右占位 48。
-    final back = tester.getRect(find.byType(MoliFloatingButton));
+    final back = tester.getRect(find.byType(MoliFloatingButton).first);
     expect(back.left, 14);
     expect(back.width, 48);
     expect(back.height, 48);
     expect(find.byIcon(Icons.arrow_back_rounded), findsOneWidget);
+    // 右竖三点更多功能圆钮与返回同几何。
+    final more = tester.getRect(find.byType(MoliFloatingButton).last);
+    expect(more.width, 48);
+    expect(more.height, 48);
+    expect(more.right, 412 - 14);
+    expect(find.byIcon(Icons.more_vert_rounded), findsOneWidget);
 
     final capsule = tester.getRect(find.byType(MoliFloatingCapsule));
     expect(capsule.left, back.right + 10);

@@ -971,6 +971,8 @@ class AudioContent {
     this.expiresAt,
     this.format,
     this.webviewUrl,
+    this.webviewHtml,
+    this.webviewBaseUrl,
     this.subtitleUrl,
   });
   final String? url;
@@ -978,11 +980,18 @@ class AudioContent {
   /// WebView 兜底：扩展只给播放网页时，软件用 WebView 加载
   /// 该页嗅探真实音频地址，再进原生播放器。
   final String? webviewUrl;
+
+  /// 自定义播放器页 HTML 原文（data:text/html 等解码后）：
+  /// WebView loadHtmlString 加载执行其解密/播放逻辑后嗅探。
+  final String? webviewHtml;
+
+  /// 播放器页相对资源基准（扩展 homepage/baseUrl）。
+  final String? webviewBaseUrl;
   bool get needsWebViewSniff =>
       (url == null || url!.isEmpty) &&
       (dataBase64 == null || dataBase64!.isEmpty) &&
-      webviewUrl != null &&
-      webviewUrl!.isNotEmpty;
+      ((webviewUrl != null && webviewUrl!.isNotEmpty) ||
+          (webviewHtml != null && webviewHtml!.isNotEmpty));
   final String? dataBase64;
   final Map<String, String> headers;
   final Duration? duration;
@@ -1008,6 +1017,8 @@ class AudioContent {
     'expiresAt': expiresAt,
     'format': format,
     'webviewUrl': webviewUrl,
+    'webviewHtml': webviewHtml,
+    'webviewBaseUrl': webviewBaseUrl,
     'subtitleUrl': subtitleUrl,
   };
 
@@ -1039,6 +1050,8 @@ class AudioContent {
       expiresAt: (j['expiresAt'] as num?)?.toInt(),
       format: j['format']?.toString(),
       webviewUrl: j['webviewUrl']?.toString(),
+      webviewHtml: j['webviewHtml']?.toString(),
+      webviewBaseUrl: j['webviewBaseUrl']?.toString(),
       subtitleUrl: j['subtitleUrl']?.toString(),
     );
   }
@@ -1048,6 +1061,131 @@ class AudioContent {
 }
 
 /// video getContent 归一化结果，与音频同构多画质档位。
+
+/// 一条弹幕：出现时间、文本、颜色（ARGB，缺省白）、模式
+/// （scroll 滚动 / top 顶部固定 / bottom 底部固定）。
+class DanmakuItem {
+  const DanmakuItem({
+    required this.time,
+    required this.text,
+    this.color = 0xFFFFFFFF,
+    this.mode = 'scroll',
+  });
+  final Duration time;
+  final String text;
+  final int color;
+  final String mode;
+
+  Map<String, dynamic> toJson() => {
+    'timeMs': time.inMilliseconds,
+    'text': text,
+    'color': color,
+    'mode': mode,
+  };
+
+  static DanmakuItem? tryFromJson(Object? raw) {
+    if (raw is! Map) return null;
+    final j = raw.cast<String, dynamic>();
+    final text = '${j['text'] ?? j['content'] ?? j['message'] ?? ''}'.trim();
+    if (text.isEmpty) return null;
+    final timeMs = j['timeMs'] ?? j['time_ms'];
+    final timeSec = j['time'] ?? j['at'] ?? j['second'] ?? j['seconds'];
+    final ms = timeMs is num
+        ? timeMs.toInt()
+        : timeSec is num
+        ? (timeSec * 1000).round()
+        : int.tryParse('${timeMs ?? ''}') ??
+              ((double.tryParse('${timeSec ?? ''}') ?? 0) * 1000).round();
+    var color = 0xFFFFFFFF;
+    final c = j['color'] ?? j['colour'];
+    if (c is num) {
+      color = 0xFF000000 | (c.toInt() & 0xFFFFFF);
+    } else if (c is String && c.isNotEmpty) {
+      final hex = c.replaceFirst('#', '');
+      final v = int.tryParse(hex, radix: 16);
+      if (v != null) color = hex.length <= 6 ? 0xFF000000 | v : v;
+    }
+    final modeRaw = '${j['mode'] ?? j['type'] ?? 'scroll'}'.toLowerCase();
+    final mode = switch (modeRaw) {
+      'top' || '5' => 'top',
+      'bottom' || '4' => 'bottom',
+      _ => 'scroll',
+    };
+    return DanmakuItem(
+      time: Duration(milliseconds: ms < 0 ? 0 : ms),
+      text: text,
+      color: color,
+      mode: mode,
+    );
+  }
+}
+
+/// 弹幕解析：数组 / {danmaku:[...]} / JSON 字符串 / B站 XML
+/// （<d p="秒,模式,字号,颜色,...">文本</d>）。按时间排序，
+/// 上限 20000 条防恶意大包拖垮渲染。
+List<DanmakuItem> parseDanmaku(Object? value) {
+  final items = <DanmakuItem>[];
+  void addAll(Iterable<Object?> list) {
+    for (final e in list) {
+      final item = DanmakuItem.tryFromJson(e);
+      if (item != null) items.add(item);
+      if (items.length >= 20000) return;
+    }
+  }
+
+  if (value is List) {
+    addAll(value);
+  } else if (value is Map) {
+    final inner =
+        value['danmaku'] ??
+        value['danmakus'] ??
+        value['comments'] ??
+        value['data'];
+    if (inner is List) addAll(inner);
+  } else if (value is String) {
+    final text = value.trim();
+    if (text.startsWith('[') || text.startsWith('{')) {
+      try {
+        return parseDanmaku(jsonDecode(text));
+      } catch (_) {
+        return const [];
+      }
+    }
+    // B站 XML 弹幕。
+    final re = RegExp(r'<d\s+p="([^"]*)"[^>]*>([^<]*)</d>');
+    for (final m in re.allMatches(text)) {
+      final parts = m.group(1)!.split(',');
+      final sec = double.tryParse(parts.isEmpty ? '' : parts[0]) ?? 0;
+      final modeNum = parts.length > 1 ? parts[1].trim() : '1';
+      final colorNum = parts.length > 3 ? int.tryParse(parts[3].trim()) : null;
+      final content = m
+          .group(2)!
+          .replaceAll('&lt;', '<')
+          .replaceAll('&gt;', '>')
+          .replaceAll('&amp;', '&')
+          .trim();
+      if (content.isEmpty) continue;
+      items.add(
+        DanmakuItem(
+          time: Duration(milliseconds: (sec * 1000).round()),
+          text: content,
+          color: colorNum == null
+              ? 0xFFFFFFFF
+              : 0xFF000000 | (colorNum & 0xFFFFFF),
+          mode: modeNum == '5'
+              ? 'top'
+              : modeNum == '4'
+              ? 'bottom'
+              : 'scroll',
+        ),
+      );
+      if (items.length >= 20000) break;
+    }
+  }
+  items.sort((a, b) => a.time.compareTo(b.time));
+  return items;
+}
+
 class VideoContent {
   const VideoContent({
     this.url,
@@ -1059,11 +1197,15 @@ class VideoContent {
     this.expiresAt,
     this.format,
     this.webviewUrl,
+    this.webviewHtml,
+    this.webviewBaseUrl,
     this.subtitleUrl,
     this.qualities = const [],
     this.width,
     this.height,
     this.dataBase64,
+    this.danmaku = const [],
+    this.danmakuUrl,
   });
   final String? url;
   final Map<String, String> headers;
@@ -1074,6 +1216,10 @@ class VideoContent {
   final int? expiresAt;
   final String? format;
   final String? webviewUrl;
+
+  /// 自定义播放器页 HTML 原文（同音频）：loadHtmlString 后嗅探。
+  final String? webviewHtml;
+  final String? webviewBaseUrl;
   final String? subtitleUrl;
   final List<({String label, String url})> qualities;
 
@@ -1085,11 +1231,16 @@ class VideoContent {
   /// 自定义解密（同音频）：JS 解密/签名后给 url+headers，
   /// 或把解密字节以 dataBase64 返回，软件落临时文件播放。
   final String? dataBase64;
+
+  /// 弹幕：getContent 直接给的列表，或弹幕文件地址（软件拉取
+  /// 解析）；也可由扩展可选 getDanmaku(chapter,item) 提供。
+  final List<DanmakuItem> danmaku;
+  final String? danmakuUrl;
   bool get needsWebViewSniff =>
       (url == null || url!.isEmpty) &&
       (dataBase64 == null || dataBase64!.isEmpty) &&
-      webviewUrl != null &&
-      webviewUrl!.isNotEmpty;
+      ((webviewUrl != null && webviewUrl!.isNotEmpty) ||
+          (webviewHtml != null && webviewHtml!.isNotEmpty));
   bool get cacheExpired =>
       expiresAt != null && expiresAt! <= DateTime.now().millisecondsSinceEpoch;
   Map<String, dynamic> toCacheJson() => {
@@ -1104,6 +1255,8 @@ class VideoContent {
     'expiresAt': expiresAt,
     'format': format,
     'webviewUrl': webviewUrl,
+    'webviewHtml': webviewHtml,
+    'webviewBaseUrl': webviewBaseUrl,
     'subtitleUrl': subtitleUrl,
     'qualities': [
       for (final q in qualities) {'label': q.label, 'url': q.url},
@@ -1111,6 +1264,8 @@ class VideoContent {
     'width': width,
     'height': height,
     'dataBase64': dataBase64,
+    'danmaku': [for (final d in danmaku) d.toJson()],
+    'danmakuUrl': danmakuUrl,
   };
   static VideoContent? fromCacheJson(Object? value) {
     if (value is! Map) return null;
@@ -1139,6 +1294,8 @@ class VideoContent {
       expiresAt: (j['expiresAt'] as num?)?.toInt(),
       format: j['format']?.toString(),
       webviewUrl: j['webviewUrl']?.toString(),
+      webviewHtml: j['webviewHtml']?.toString(),
+      webviewBaseUrl: j['webviewBaseUrl']?.toString(),
       subtitleUrl: j['subtitleUrl']?.toString(),
       qualities: [
         for (final q in (j['qualities'] as List? ?? const []))
@@ -1148,12 +1305,23 @@ class VideoContent {
       width: (j['width'] as num?)?.toInt(),
       height: (j['height'] as num?)?.toInt(),
       dataBase64: j['dataBase64']?.toString(),
+      danmaku: parseDanmaku(j['danmaku']),
+      danmakuUrl: j['danmakuUrl']?.toString(),
     );
   }
 }
 
 /// 系统 VideoView/MediaPlayer 可播格式。
-const nativeVideoFormats = {'mp4', 'webm', 'mkv', 'mov', 'm3u8', 'ts', '3gp'};
+const nativeVideoFormats = {
+  'mp4',
+  'm4v',
+  'webm',
+  'mkv',
+  'mov',
+  'm3u8',
+  'ts',
+  '3gp',
+};
 
 /// 系统解码不支持的格式：识别后明确报错，不引入大体积解码库。
 const unsupportedVideoFormats = {
@@ -1165,7 +1333,6 @@ const unsupportedVideoFormats = {
   'asf',
   'mpeg',
   'mpg',
-  'm4v',
   'vob',
   'f4v',
   'divx',
@@ -1199,10 +1366,16 @@ String? pickSniffedVideoUrl(Iterable<String> candidates) {
   }
   for (final u in urls) {
     final f = videoFormatOf(u);
-    if (f != null && f != 'm3u8' && !videoIsUnsupported(f)) return u;
+    if (f != null && f != 'm3u8' && f != 'ts' && !videoIsUnsupported(f)) {
+      return u;
+    }
   }
   for (final u in urls) {
     if (videoFormatOf(u) == 'm3u8') return u;
+  }
+  // ts 多为 HLS 分片，最后才选，避免误切到单个分片。
+  for (final u in urls) {
+    if (videoFormatOf(u) == 'ts') return u;
   }
   return null;
 }
@@ -1236,6 +1409,43 @@ bool isAudioWebPageUrl(String? url) {
     r'\.(html?|php|aspx?|jsp)(?:[?#]|$)',
     caseSensitive: false,
   ).hasMatch(url.trim());
+}
+
+/// 自定义播放器页解码：扩展把整个播放器 HTML 以
+/// data:text/html（百分号编码/base64/原文）、百分号编码
+/// HTML（%3C...）或原始 HTML 返回时，解码出 HTML 原文，
+/// 软件用 WebView loadHtmlString 加载后嗅探真实地址。
+/// 不是播放器页返回 null。
+String? decodeCustomPlayerHtml(String? value) {
+  if (value == null) return null;
+  final text = value.trim();
+  if (text.isEmpty) return null;
+  if (text.startsWith('<')) return text;
+  final lower = text.toLowerCase();
+  if (lower.startsWith('data:')) {
+    final comma = text.indexOf(',');
+    if (comma < 0) return null;
+    final meta = lower.substring(5, comma);
+    if (!meta.contains('text/html') && meta.isNotEmpty) return null;
+    final payload = text.substring(comma + 1);
+    try {
+      final html = meta.contains('base64')
+          ? utf8.decode(base64Decode(payload.trim()), allowMalformed: true)
+          : Uri.decodeComponent(payload);
+      return html.trim().startsWith('<') ? html : null;
+    } catch (_) {
+      return null;
+    }
+  }
+  if (lower.startsWith('%3c')) {
+    try {
+      final html = Uri.decodeComponent(text);
+      return html.trim().startsWith('<') ? html : null;
+    } catch (_) {
+      return null;
+    }
+  }
+  return null;
 }
 
 /// WebView 嗅探候选里挑真实音频地址：优先已知音频格式，
@@ -1466,6 +1676,13 @@ AudioContent? parseAudioContent(Object? value, {Uri? base}) {
         return null;
       }
     }
+    final playerHtml = decodeCustomPlayerHtml(text);
+    if (playerHtml != null) {
+      return AudioContent(
+        webviewHtml: playerHtml,
+        webviewBaseUrl: base?.toString(),
+      );
+    }
     if (RegExp(r'\s').hasMatch(text)) return null;
     var url = text;
     if (base != null && !url.contains('://') && !url.startsWith('data:')) {
@@ -1503,9 +1720,25 @@ AudioContent? parseAudioContent(Object? value, {Uri? base}) {
   final dataBase64 = (json['dataBase64'] ?? json['bytesBase64'])
       ?.toString()
       .trim();
+  // 自定义播放器页：url/webview 为 data:text/html、编码 HTML
+  // 或原始 HTML，或直接 {html: 播放器页}；解码后 loadHtmlString
+  // 执行其解密逻辑再嗅探。已有直链 url 时直链优先。
+  var webviewHtml =
+      decodeCustomPlayerHtml(url) ?? decodeCustomPlayerHtml(webviewUrl);
+  if (webviewHtml != null) {
+    if (decodeCustomPlayerHtml(url) != null) url = null;
+    webviewUrl = null;
+  } else if (url == null || url.isEmpty) {
+    final htmlField = (json['html'] ?? json['webviewHtml'])?.toString();
+    webviewHtml =
+        decodeCustomPlayerHtml(htmlField) ??
+        ((htmlField != null && htmlField.contains('<')) ? htmlField : null);
+    if (webviewHtml != null) webviewUrl = null;
+  }
   if ((url == null || url.isEmpty) &&
       (dataBase64 == null || dataBase64.isEmpty) &&
-      (webviewUrl == null || webviewUrl.isEmpty)) {
+      (webviewUrl == null || webviewUrl.isEmpty) &&
+      (webviewHtml == null || webviewHtml.isEmpty)) {
     return null;
   }
   if (webviewUrl != null &&
@@ -1567,6 +1800,8 @@ AudioContent? parseAudioContent(Object? value, {Uri? base}) {
     expiresAt: (json['expiresAt'] as num?)?.toInt(),
     format: audioFormatOf(url, json['format']?.toString()),
     webviewUrl: (webviewUrl == null || webviewUrl.isEmpty) ? null : webviewUrl,
+    webviewHtml: webviewHtml,
+    webviewBaseUrl: webviewHtml == null ? null : base?.toString(),
     subtitleUrl: subtitleUrl,
   );
 }
@@ -1612,11 +1847,21 @@ VideoContent? parseVideoContent(Object? value, {Uri? base}) {
       audio.format ?? (value is Map ? value['format']?.toString() : null),
     ),
     webviewUrl: audio.webviewUrl,
+    webviewHtml: audio.webviewHtml,
+    webviewBaseUrl: audio.webviewBaseUrl,
     subtitleUrl: audio.subtitleUrl,
     qualities: qualities,
     width: dim('width', 'videoWidth'),
     height: dim('height', 'videoHeight'),
     dataBase64: audio.dataBase64,
+    danmaku: value is Map
+        ? parseDanmaku(
+            value['danmaku'] ?? value['danmakus'] ?? value['comments'],
+          )
+        : const [],
+    danmakuUrl: value is Map
+        ? (value['danmakuUrl'] ?? value['danmaku_url'])?.toString()
+        : null,
   );
 }
 
