@@ -140,9 +140,10 @@ class ExtensionStore {
     var config = ExtensionRuntime.extractConfig(script);
     if (config.type != 'book' &&
         config.type != 'comic' &&
-        config.type != 'audio') {
+        config.type != 'audio' &&
+        config.type != 'video') {
       throw FormatException(
-        '扩展 ${config.name} 是 ${config.type} 类型，当前只支持 book/comic/audio 类型',
+        '扩展 ${config.name} 是 ${config.type} 类型，当前只支持 book/comic/audio/video 类型',
       );
     }
     final items = await list();
@@ -350,9 +351,10 @@ class ExtensionStore {
     }
     if (config.type != 'book' &&
         config.type != 'comic' &&
-        config.type != 'audio') {
+        config.type != 'audio' &&
+        config.type != 'video') {
       throw FormatException(
-        '扩展 ${config.name} 是 ${config.type} 类型，当前只支持 book/comic/audio 类型，未保存',
+        '扩展 ${config.name} 是 ${config.type} 类型，当前只支持 book/comic/audio/video 类型，未保存',
       );
     }
     final items = await list();
@@ -492,7 +494,8 @@ class ExtensionStore {
               e.enabled &&
               (e.config.type == 'book' ||
                   e.config.type == 'comic' ||
-                  e.config.type == 'audio') &&
+                  e.config.type == 'audio' ||
+                  e.config.type == 'video') &&
               (onlyExtensionIds == null ||
                   onlyExtensionIds.contains(e.config.id)),
         )
