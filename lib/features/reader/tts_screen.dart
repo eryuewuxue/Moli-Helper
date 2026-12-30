@@ -134,26 +134,119 @@ class _TtsScreenState extends State<TtsScreen> {
   Future<void> _openVoices() async {
     final chosen = await showMoliSheet<String>(
       context: context,
-      builder: (sheetContext) => Column(
-        mainAxisSize: MainAxisSize.min,
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          const Padding(
-            padding: EdgeInsets.fromLTRB(24, 4, 24, 8),
-            child: Text(
-              '选择声音',
-              style: TextStyle(fontSize: 22, fontWeight: FontWeight.w800),
+      builder: (sheetContext) => ListenableBuilder(
+        listenable: _controller,
+        builder: (context, _) {
+          final colors = MoliSemanticColors.of(context);
+          Widget voiceRow({
+            required String id,
+            required String title,
+            required String subtitle,
+          }) {
+            final selected = _controller.voiceName == id;
+            final previewing = _controller.previewingVoiceId == id;
+            return ListTile(
+              key: ValueKey('tts-voice-${id.isEmpty ? 'system-default' : id}'),
+              leading: Icon(
+                id.isEmpty
+                    ? Icons.record_voice_over_rounded
+                    : Icons.graphic_eq_rounded,
+                color: selected ? colors.accent : null,
+              ),
+              title: Text(
+                title,
+                style: TextStyle(
+                  fontWeight: selected ? FontWeight.w800 : FontWeight.w600,
+                ),
+              ),
+              subtitle: Text(subtitle),
+              trailing: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  IconButton(
+                    key: ValueKey(
+                      'tts-voice-preview-${id.isEmpty ? 'system' : id}',
+                    ),
+                    tooltip: previewing ? '停止试听' : '试听',
+                    icon: Icon(
+                      previewing
+                          ? Icons.stop_circle_rounded
+                          : Icons.play_circle_outline_rounded,
+                      color: colors.accent,
+                    ),
+                    onPressed: () => previewing
+                        ? _controller.cancelPreview()
+                        : _controller.previewVoice(id),
+                  ),
+                  if (selected)
+                    Icon(Icons.check_rounded, color: colors.accent)
+                  else
+                    const SizedBox(width: 24),
+                ],
+              ),
+              onTap: () => Navigator.of(sheetContext).pop(id),
+            );
+          }
+
+          return ConstrainedBox(
+            constraints: BoxConstraints(
+              maxHeight: MediaQuery.sizeOf(context).height * 0.78,
             ),
-          ),
-          ListTile(
-            key: const ValueKey('tts-voice-system-default'),
-            leading: const Icon(Icons.record_voice_over_rounded),
-            title: const Text('系统默认'),
-            trailing: const Icon(Icons.check_rounded),
-            onTap: () => Navigator.of(sheetContext).pop(''),
-          ),
-          const SizedBox(height: 12),
-        ],
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                const Padding(
+                  padding: EdgeInsets.fromLTRB(24, 4, 24, 8),
+                  child: Text(
+                    '选择声音',
+                    style: TextStyle(fontSize: 22, fontWeight: FontWeight.w800),
+                  ),
+                ),
+                if (_controller.notice.isNotEmpty)
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(24, 0, 24, 8),
+                    child: Text(
+                      _controller.notice,
+                      key: const ValueKey('tts-voice-notice'),
+                      style: TextStyle(color: colors.secondary, height: 1.4),
+                    ),
+                  ),
+                Flexible(
+                  child: SingleChildScrollView(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        voiceRow(
+                          id: '',
+                          title: '系统默认',
+                          subtitle: '手机系统语音 · 离线可用',
+                        ),
+                        Padding(
+                          padding: const EdgeInsets.fromLTRB(24, 14, 24, 4),
+                          child: Text(
+                            '微软神经语音（在线）',
+                            style: TextStyle(
+                              color: colors.secondary,
+                              fontWeight: FontWeight.w700,
+                            ),
+                          ),
+                        ),
+                        for (final voice in kEdgeTtsVoices)
+                          voiceRow(
+                            id: voice.id,
+                            title: voice.name,
+                            subtitle: voice.description,
+                          ),
+                        const SizedBox(height: 12),
+                      ],
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          );
+        },
       ),
     );
     if (chosen != null && mounted) {
@@ -162,7 +255,7 @@ class _TtsScreenState extends State<TtsScreen> {
   }
 
   String _voiceLabel() {
-    return '系统默认音色';
+    return edgeTtsVoiceById(_controller.voiceName)?.label ?? '系统默认音色';
   }
 
   Future<void> _togglePlayback() async {
@@ -695,6 +788,40 @@ class _TtsScreenState extends State<TtsScreen> {
             style: const TextStyle(fontWeight: FontWeight.w700),
           ),
         ),
+        if (_controller.notice.isNotEmpty) ...[
+          const SizedBox(height: 10),
+          Container(
+            key: const ValueKey('tts-notice'),
+            padding: const EdgeInsets.fromLTRB(14, 10, 6, 10),
+            decoration: BoxDecoration(
+              color: colors.accentSoft,
+              borderRadius: BorderRadius.circular(16),
+              border: Border.all(color: colors.hairline),
+            ),
+            child: Row(
+              children: [
+                Icon(
+                  Icons.info_outline_rounded,
+                  size: 19,
+                  color: colors.accent,
+                ),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    _controller.notice,
+                    style: TextStyle(color: colors.ink, height: 1.4),
+                  ),
+                ),
+                IconButton(
+                  tooltip: '关闭提示',
+                  visualDensity: VisualDensity.compact,
+                  icon: const Icon(Icons.close_rounded, size: 18),
+                  onPressed: _controller.clearNotice,
+                ),
+              ],
+            ),
+          ),
+        ],
         const SizedBox(height: 6),
         SwitchListTile(
           dense: true,

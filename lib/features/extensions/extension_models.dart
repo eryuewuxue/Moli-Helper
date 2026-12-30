@@ -21,6 +21,7 @@ class ExtensionConfig {
     this.login,
     this.filters = const [],
     this.buttons = const [],
+    this.sources = const [],
     this.raw = const {},
     this.idGenerated = false,
   });
@@ -34,10 +35,29 @@ class ExtensionConfig {
   final String name;
   final String version;
 
-  /// book | comic | audio | video（book/comic 已落地容器，
-  /// video 已落地容器）。详情页骨架全类型统一，
-  /// 只是开始阅读进入的容器不同。
+  /// book | comic | audio | video | aggregate。
+  /// aggregate（别名 mixed/all/multi）：聚合扩展，一个扩展内
+  /// 多个子源（config.sources）且/或混合四类内容，搜索由扩展
+  /// 自控返回，软件按条目 type 或正文内容自动识别容器。
+  /// 详情页骨架全类型统一，只是开始阅读进入的容器不同。
   final String type;
+
+  /// 聚合子源声明（config.sources，兼容 subSources/sites）：
+  /// [{id, name, homepage?, type?}]。非空且多于一个时扩展页
+  /// 显示子源切换行（全部聚合/各子源），搜索/发现按选中子源
+  /// 调用，全部聚合时软件并发扇出各子源合并去重。
+  final List<ExtensionSubSource> sources;
+
+  bool get isAggregate => type == 'aggregate' || sources.length > 1;
+  bool get isMixedType => type == 'aggregate';
+
+  ExtensionSubSource? sourceById(String? id) {
+    for (final s in sources) {
+      if (s.id == id) return s;
+    }
+    return null;
+  }
+
   final String? author;
 
   final String? description;
@@ -73,10 +93,23 @@ class ExtensionConfig {
       return v.trim();
     }
 
-    final type = req('type');
-    if (!const {'book', 'comic', 'audio', 'video'}.contains(type)) {
-      throw FormatException('扩展 config.type 不合法：$type');
+    final rawType = req('type').toLowerCase();
+    final type = switch (rawType) {
+      'mixed' || 'all' || 'multi' || 'aggregate' => 'aggregate',
+      _ => rawType,
+    };
+    if (!const {
+      'book',
+      'comic',
+      'audio',
+      'video',
+      'aggregate',
+    }.contains(type)) {
+      throw FormatException('扩展 config.type 不合法：$rawType');
     }
+    final sources = ExtensionSubSource.parseList(
+      json['sources'] ?? json['subSources'] ?? json['sites'],
+    );
     final search = json['search'];
     final name = req('name');
     // config.id 可选：未写/空白时按名称+站点域名稳定自动生成，
@@ -122,6 +155,7 @@ class ExtensionConfig {
         for (final b in (json['buttons'] as List? ?? const []))
           if (b is Map) ExtensionButton.fromJson(b.cast<String, dynamic>()),
       ],
+      sources: sources,
       raw: json,
     );
   }
@@ -144,6 +178,7 @@ class ExtensionConfig {
     login: login,
     filters: filters,
     buttons: buttons,
+    sources: sources,
     raw: raw,
     idGenerated: idGenerated,
   );
@@ -162,6 +197,189 @@ class ExtensionConfig {
           if (icon != null) 'icon': icon,
           'permissions': permissions,
         };
+}
+
+/// 聚合扩展的一个子源。type 可选：该子源固定内容类型时声明，
+/// 条目未带 type 时软件按它选容器；不声明则按正文内容识别。
+class ExtensionSubSource {
+  const ExtensionSubSource({
+    required this.id,
+    required this.name,
+    this.homepage,
+    this.type,
+  });
+  final String id;
+  final String name;
+  final String? homepage;
+  final String? type;
+
+  static List<ExtensionSubSource> parseList(Object? raw) {
+    if (raw == null) return const [];
+    if (raw is! List) {
+      throw const FormatException('扩展 config.sources 应为数组');
+    }
+    final seen = <String>{};
+    final out = <ExtensionSubSource>[];
+    for (final e in raw) {
+      if (e is! Map) {
+        throw const FormatException('扩展 config.sources 每项应为对象');
+      }
+      final json = e.cast<String, dynamic>();
+      final id = '${json['id'] ?? json['key'] ?? ''}'.trim();
+      final name = '${json['name'] ?? json['title'] ?? id}'.trim();
+      if (id.isEmpty || name.isEmpty) {
+        throw const FormatException('扩展 config.sources 每项必须有 id 和 name');
+      }
+      if (!seen.add(id)) {
+        throw FormatException('扩展 config.sources 子源 id 重复：$id');
+      }
+      out.add(
+        ExtensionSubSource(
+          id: id,
+          name: name,
+          homepage: (json['homepage'] ?? json['url'] ?? json['baseUrl'])
+              ?.toString(),
+          type: normalizeExtensionContentType(json['type']?.toString()),
+        ),
+      );
+    }
+    return out;
+  }
+
+  Map<String, dynamic> toJson() => {
+    'id': id,
+    'name': name,
+    if (homepage != null) 'homepage': homepage,
+    if (type != null) 'type': type,
+  };
+}
+
+/// 内容类型归一化：novel/text→book，manga/image→comic，
+/// music/sound→audio，movie/tv→video；不认识返回 null。
+String? normalizeExtensionContentType(String? raw) {
+  return switch (raw?.trim().toLowerCase()) {
+    'book' || 'novel' || 'text' || 'txt' || 'epub' => 'book',
+    'comic' || 'manga' || 'image' || 'images' || 'manhua' => 'comic',
+    'audio' || 'music' || 'sound' || 'podcast' => 'audio',
+    'video' || 'movie' || 'tv' || 'film' || 'drama' => 'video',
+    _ => null,
+  };
+}
+
+const _audioExts = {
+  'mp3',
+  'm4a',
+  'm4b',
+  'aac',
+  'ogg',
+  'opus',
+  'flac',
+  'wav',
+  'amr',
+  'wma',
+};
+const _videoExts = {
+  'mp4',
+  'm4v',
+  'webm',
+  'mkv',
+  'mov',
+  'ts',
+  '3gp',
+  'avi',
+  'flv',
+  'wmv',
+};
+const _imageExts = {'jpg', 'jpeg', 'png', 'webp', 'gif', 'bmp', 'avif'};
+
+String? _urlExtType(String url) {
+  final path = Uri.tryParse(url.trim())?.path.toLowerCase() ?? '';
+  final dot = path.lastIndexOf('.');
+  if (dot < 0) return null;
+  final ext = path.substring(dot + 1);
+  if (_audioExts.contains(ext)) return 'audio';
+  if (_videoExts.contains(ext)) return 'video';
+  if (_imageExts.contains(ext)) return 'comic';
+  if (ext == 'm3u8') return 'video';
+  return null;
+}
+
+/// 按 getContent 返回内容自动识别容器类型（聚合/混合扩展用）：
+/// {images/pages}→comic，{text}→book，url 按扩展名，
+/// qualities/danmaku/webview 播放页→video，lyric→audio，
+/// dataBase64 按 format 扩展名，长文本→book，HTML 含 img→comic。
+/// 判不出返回 null（调用方回退 book 并记日志，不静默猜）。
+String? classifyExtensionContent(Object? value, {int depth = 0}) {
+  if (depth > 3 || value == null) return null;
+  if (value is List) {
+    if (value.isEmpty) return null;
+    // 图片数组（字符串 URL 或 {url} 且为图片）→漫画。
+    final first = value.first;
+    if (first is String) return _urlExtType(first) ?? 'comic';
+    if (first is Map) {
+      final u = (first['url'] ?? first['src'] ?? first['image'])?.toString();
+      if (u != null) return _urlExtType(u) ?? 'comic';
+    }
+    return null;
+  }
+  if (value is Map) {
+    final json = value.cast<String, dynamic>();
+    final declared = normalizeExtensionContentType(
+      (json['type'] ?? json['kind'])?.toString(),
+    );
+    if (declared != null) return declared;
+    if (json['images'] is List || json['pages'] is List) return 'comic';
+    if (json['text'] is String && (json['text'] as String).isNotEmpty) {
+      return 'book';
+    }
+    if (json['qualities'] != null ||
+        json['danmaku'] != null ||
+        json['danmakuUrl'] != null ||
+        json['video'] != null) {
+      return 'video';
+    }
+    if (json['lyric'] != null ||
+        json['lyrics'] != null ||
+        json['audio'] != null) {
+      return 'audio';
+    }
+    final format = json['format']?.toString().toLowerCase();
+    if (format != null && format.isNotEmpty) {
+      final byFormat = _urlExtType('x.$format');
+      if (byFormat != null) return byFormat;
+    }
+    final url = (json['url'] ?? json['src'] ?? json['playUrl'])?.toString();
+    if (url != null && url.isNotEmpty) {
+      final byExt = _urlExtType(url);
+      if (byExt != null) return byExt;
+      // 无扩展名直链：带字幕多为视频，带歌词已在上面判音频。
+      if (json['subtitle'] != null || json['subtitles'] != null) {
+        return 'video';
+      }
+      return null;
+    }
+    final webview = (json['webview'] ?? json['html'])?.toString();
+    if (webview != null && webview.isNotEmpty) return 'video';
+    if (json['dataBase64'] != null) return null;
+    return null;
+  }
+  if (value is String) {
+    final text = value.trim();
+    if (text.isEmpty) return null;
+    if (text.startsWith('{') || text.startsWith('[')) {
+      try {
+        return classifyExtensionContent(jsonDecode(text), depth: depth + 1);
+      } catch (_) {
+        return 'book';
+      }
+    }
+    if (text.startsWith('http://') || text.startsWith('https://')) {
+      return _urlExtType(text);
+    }
+    if (text.contains('<img')) return 'comic';
+    return 'book';
+  }
+  return null;
 }
 
 /// config 未写 id 时稳定自动生成：站点域名（homepage/baseUrl）
@@ -215,9 +433,13 @@ class ExtensionCategory {
     required this.title,
     this.children = const [],
     this.filters = const [],
+    this.weight,
+    this.row,
   });
   final String id;
   final String title;
+  final double? weight;
+  final String? row;
   final List<ExtensionCategory> children;
 
   /// 筛选组原始声明，面板渲染见 ExtensionPanelField。
@@ -238,6 +460,9 @@ class ExtensionCategory {
           for (final f in (json['filters'] as List? ?? const []))
             if (f is Map) f.cast<String, dynamic>(),
         ],
+        weight: extensionNumOrNull(json['weight'] ?? json['flexBasisPercent'])
+            ?.toDouble(),
+        row: json['row']?.toString(),
       );
 
   /// 叶子分类（可直接 explore 的节点），层级路径标题拼好。
@@ -490,6 +715,70 @@ class ExtensionButton {
 
 bool _isScalar(Object? v) => v is String || v is num;
 
+/// 扩展数值字段容错：数字字符串/空串/带单位文本都归一，
+/// 不让 String 强转 num 抛错整页失败（爱丽丝 wordCount:''）。
+num? extensionNumOrNull(Object? v) {
+  if (v is num) return v;
+  if (v is String) {
+    final t = v.trim().replaceAll(',', '');
+    if (t.isEmpty) return null;
+    return num.tryParse(t) ??
+        num.tryParse(RegExp(r'-?\d+(?:\.\d+)?').firstMatch(t)?.group(0) ?? '');
+  }
+  return null;
+}
+
+/// 最新章节文案归一化（batch95）：契约字段是 latest，但不少扩展
+/// （含自带模板）返回 latestChapter / lastChapter /
+/// latestChapterName / last_chapter_title 等别名，或对象形式
+/// {title/name/chapterName/cname}。只认 latest 会把真实最新章节
+/// 丢掉（换源抽屉第三行缺失或只剩被塞进 latest 的评分等非章节
+/// 文案），对象/数字形式还会让 `as String?` 强转抛错整条丢弃。
+/// 章节命名的别名优先于 latest（latest 可能被扩展挪作评分/集数），
+/// 空串归一为 null（免得 merge 用空串盖掉真实值、各页显「最新：」）。
+String? latestChapterText(Map<String, dynamic> json) {
+  String? textOf(Object? v, {bool allowNum = false}) {
+    if (v is String) {
+      final t = v.trim();
+      return t.isEmpty ? null : t;
+    }
+    if (allowNum && v is num) return '$v';
+    if (v is Map) {
+      for (final key in const [
+        'title',
+        'name',
+        'chapterName',
+        'cname',
+        'text',
+      ]) {
+        final t = textOf(v[key]);
+        if (t != null) return t;
+      }
+    }
+    return null;
+  }
+
+  for (final key in const [
+    'latestChapter',
+    'lastChapter',
+    'latestChapterName',
+    'lastChapterName',
+    'latestChapterTitle',
+    'lastChapterTitle',
+    'latest_chapter_title',
+    'last_chapter_title',
+    'latest_chapter',
+    'last_chapter',
+    'newChapter',
+    'updateChapter',
+  ]) {
+    // 别名是数字多半是章节 id/章数，不是章名，不当文案显示。
+    final t = textOf(json[key]);
+    if (t != null) return t;
+  }
+  return textOf(json['latest'], allowNum: true);
+}
+
 class ExtensionItem {
   const ExtensionItem({
     required this.id,
@@ -502,11 +791,25 @@ class ExtensionItem {
     this.latest,
     this.wordCount,
     this.score,
+    this.type,
+    this.sourceId,
+    this.sourceName,
     this.extra = const {},
     this.sections = const [],
   });
   final String id;
   final String title;
+
+  /// 条目内容类型（聚合/混合扩展自控搜索时逐条声明）：
+  /// book/comic/audio/video。未声明时软件按子源 type 或
+  /// 正文内容自动识别容器。
+  final String? type;
+
+  /// 聚合子源标记：条目来自哪个子源（软件扇出搜索时打标，
+  /// 扩展也可自己声明）。id 已带 `sourceId::` 前缀防撞，
+  /// 原始 id 在 extra.rawId，传回 JS 前软件还原。
+  final String? sourceId;
+  final String? sourceName;
   final String? author;
   final String? cover;
   final String? intro;
@@ -515,6 +818,9 @@ class ExtensionItem {
   /// 分类/标签（扩展 tags/tag/category/categories 归一化；详情页
   /// 居中胶囊显示，空则不显示不占位）。
   final List<String> tags;
+
+  /// 最新章节文案（latest 及 latestChapter/lastChapter 等别名
+  /// 归一化，见 [latestChapterText]；空串为 null）。
   final String? latest;
   final int? wordCount;
   final double? score;
@@ -562,14 +868,31 @@ class ExtensionItem {
     return ExtensionItem(
       id: '$id',
       title: '$title',
-      author: json['author'] as String?,
-      cover: json['cover'] as String?,
-      intro: json['intro'] as String?,
+      author: json['author']?.toString(),
+      cover: json['cover']?.toString(),
+      intro: json['intro']?.toString(),
       kind: kind is List ? kind.join(' · ') : kind as String?,
       tags: tags,
-      latest: json['latest'] as String?,
-      wordCount: (json['wordCount'] as num?)?.toInt(),
-      score: (json['score'] as num?)?.toDouble(),
+      latest: latestChapterText(json),
+      wordCount: extensionNumOrNull(json['wordCount'])?.toInt(),
+      score: extensionNumOrNull(json['score'])?.toDouble(),
+      type: normalizeExtensionContentType(
+        (json['type'] ??
+                (json['extra'] is Map ? (json['extra'] as Map)['type'] : null))
+            ?.toString(),
+      ),
+      sourceId:
+          (json['sourceId'] ??
+                  (json['extra'] is Map
+                      ? (json['extra'] as Map)['sourceId']
+                      : null))
+              ?.toString(),
+      sourceName:
+          (json['sourceName'] ??
+                  (json['extra'] is Map
+                      ? (json['extra'] as Map)['sourceName']
+                      : null))
+              ?.toString(),
       extra: json['extra'] is Map
           ? (json['extra'] as Map).cast<String, dynamic>()
           : const {},
@@ -598,9 +921,40 @@ class ExtensionItem {
     latest: other.latest ?? latest,
     wordCount: other.wordCount ?? wordCount,
     score: other.score ?? score,
+    type: other.type ?? type,
+    sourceId: other.sourceId ?? sourceId,
+    sourceName: other.sourceName ?? sourceName,
     extra: {...extra, ...other.extra},
     sections: other.sections.isNotEmpty ? other.sections : sections,
   );
+
+  /// 打子源标记：id 加 `sourceId::` 前缀（已带不重复），
+  /// 原始 id 存 extra.rawId，type 未声明时用子源 type。
+  ExtensionItem withSource(ExtensionSubSource source) {
+    final prefix = '${source.id}::';
+    return ExtensionItem(
+      id: id.startsWith(prefix) ? id : '$prefix$id',
+      title: title,
+      author: author,
+      cover: cover,
+      intro: intro,
+      kind: kind,
+      tags: tags,
+      latest: latest,
+      wordCount: wordCount,
+      score: score,
+      type: type ?? source.type,
+      sourceId: source.id,
+      sourceName: source.name,
+      extra: {
+        ...extra,
+        'sourceId': source.id,
+        'sourceName': source.name,
+        'rawId': extra['rawId'] ?? id,
+      },
+      sections: sections,
+    );
+  }
 
   Map<String, dynamic> toJson() => {
     'id': id,
@@ -613,6 +967,9 @@ class ExtensionItem {
     if (latest != null) 'latest': latest,
     if (wordCount != null) 'wordCount': wordCount,
     if (score != null) 'score': score,
+    if (type != null) 'type': type,
+    if (sourceId != null) 'sourceId': sourceId,
+    if (sourceName != null) 'sourceName': sourceName,
     'extra': extra,
   };
 

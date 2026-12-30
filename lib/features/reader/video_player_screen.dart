@@ -69,6 +69,79 @@ bool videoBufferingVisible({
   return consecutivePolls >= 2;
 }
 
+/// 回前台是否必须重新 setVideoURI 全量重载：原生播放器还
+/// prepared、地址没变、无错误时只需 seek+resume 同位置续播
+/// （缓冲数据还在），全量重载会黑屏转圈从头缓冲——切后台
+/// 回来重新加载的根因。只有播放器已死/报错/地址对不上
+/// 才重载。位置漂移由 seek 修正，不构成重载理由。
+bool videoResumeNeedsReload({
+  required bool prepared,
+  required bool error,
+  required int durationMs,
+  required String? nativeUrl,
+  required String? expectedUrl,
+}) {
+  if (!prepared || error || durationMs <= 0) return true;
+  if (expectedUrl == null || expectedUrl.isEmpty) return true;
+  // 旧原生未回 currentUrl 时不误判重载（prepared 已证明活着）。
+  if (nativeUrl != null && nativeUrl.isNotEmpty && nativeUrl != expectedUrl) {
+    return true;
+  }
+  return false;
+}
+
+/// 嗅探到的真实地址落章节缓存的有效期：签名地址寿命未知，
+/// 扩展自带 expiresAt 时用扩展的；没有则给 6 小时，过期
+/// 自动重嗅探。旧实现嗅探结果只活在内存，退出重进每章
+/// 重新嗅探（最长 12 秒）——退出重进重新加载的根因之一。
+int videoSniffedCacheExpiryMs(int nowMs) =>
+    nowMs + const Duration(hours: 6).inMilliseconds;
+
+/// 复制 VideoContent 并替换部分字段，其余（fallbackHtml/
+/// 画质/弹幕/解密/封面等）全部保留。旧嗅探路径手写新对象
+/// 丢 fallbackHtml/qualities，原生失败无兜底、画质消失。
+VideoContent videoContentWith(
+  VideoContent from, {
+  String? url,
+  Map<String, String>? headers,
+  int? expiresAt,
+  List<AudioLyricLine>? lyrics,
+  List<DanmakuItem>? danmaku,
+}) {
+  return VideoContent(
+    url: url ?? from.url,
+    headers: headers ?? from.headers,
+    duration: from.duration,
+    lyrics: lyrics ?? from.lyrics,
+    title: from.title,
+    cover: from.cover,
+    expiresAt: expiresAt ?? from.expiresAt,
+    format: url != null ? videoFormatOf(url) : from.format,
+    webviewUrl: from.webviewUrl,
+    webviewHtml: from.webviewHtml,
+    webviewBaseUrl: from.webviewBaseUrl,
+    subtitleUrl: from.subtitleUrl,
+    qualities: from.qualities,
+    width: from.width,
+    height: from.height,
+    dataBase64: from.dataBase64,
+    danmaku: danmaku ?? from.danmaku,
+    danmakuUrl: from.danmakuUrl,
+    decryptScheme: from.decryptScheme,
+    decryptKey: from.decryptKey,
+    decryptKid: from.decryptKid,
+    fallbackHtml: from.fallbackHtml,
+  );
+}
+
+/// 控件层不透明度：上下滑拖动/转屏期间淡出，画面跟手时
+/// 控件不钉在原地与滑动画面割裂；落位/转完淡回。
+double videoChromeOpacity({
+  required bool controlsVisible,
+  required bool pageDragging,
+  required bool rotating,
+}) => (controlsVisible && !pageDragging && !rotating) ? 1 : 0;
+
 String videoErrorText(Object error) {
   var text = '$error'.trim();
   if (text.contains('Missing scheme') ||
@@ -195,14 +268,47 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
   final ValueNotifier<int> _spinnerTick = ValueNotifier(0);
   Timer? _loadingSpinnerTimer;
   bool _loadingSpinnerDelayed = false;
+
+  /// 光圈一律延时 450ms 才亮（首进也一样）：章节缓存命中
+  /// 的退出重进在 450ms 内出画面，不再闪一圈「重新加载」；
+  /// 真慢（现取/嗅探）才亮圈。海报层盖住等待期，不黑屏。
   bool get _spinnerVisible =>
       _error == null &&
       !_fallbackVisible &&
       !_pageDragging &&
-      ((_loading &&
-              ((_content?.url == null && widget.debugContent == null) ||
-                  _loadingSpinnerDelayed)) ||
-          _buffering);
+      ((_loading && _loadingSpinnerDelayed) || _buffering);
+
+  /// 入场转场完成 Future：数据/缓存/嗅探立即开始与转场
+  /// 并行，只把建平台视图（赋值 _content 触发 AndroidView）
+  /// 压到转场后——旧实现整段初始化等转场播完才启动，
+  /// 退出重进白等一遍转场+串行查库，像重新加载。
+  Future<void>? _entranceDone;
+
+  /// 海报交叉淡入层：首进/切集时封面海报盖住黑屏/旧集
+  /// 最后一帧，新集首帧就绪（播放且不缓冲）后淡出到真
+  /// 画面，不再海报→黑屏→画面的硬切闪动割裂。
+  int? _posterChapter;
+  bool _posterVisible = false;
+  Timer? _posterTimer;
+
+  /// 转屏中：控件淡出、画面盒尺寸动画过渡，转完淡回。
+  bool _rotating = false;
+  Timer? _rotateTimer;
+
+  /// 后台世代：切后台/回前台各 +1，交接异步流程回来发现
+  /// 世代已变（用户已回前台）就放弃，不把已续播的画面
+  /// 再暂停/把后台音频服务起在前台上。
+  int _bgGen = 0;
+  bool _resuming = false;
+
+  /// 已对某平台视图下达 play 的（viewId|集|地址）：建视图
+  /// 回调与 _loadChapter 谁先谁后只播一次，防同地址连发
+  /// 两次 setVideoURI 二次缓冲。
+  String? _playedKey;
+  bool _alreadyPlayed(int viewId, int chapter, String url) =>
+      _playedKey == '$viewId|$chapter|$url';
+  void _markPlayed(int viewId, int chapter, String url) =>
+      _playedKey = '$viewId|$chapter|$url';
   int _lastSubtitleIndex = -2;
   bool _buffering = false;
   int _bufferingPolls = 0;
@@ -266,22 +372,40 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
       // main 的 onResume 会把系统栏改回 edgeToEdge；本页
       // 观察者注册更晚、回调更晚，强制重申当前栏状态。
       _syncBars(_desiredBars, force: true);
+      // 没真切过后台（只是 inactive：下拉通知栏/权限弹窗/
+      // 分屏焦点变化）回来什么都不做，画面原样续播。旧实现
+      // inactive 也标 _backgrounded、resumed 无条件重新
+      // setVideoURI，下拉一下通知栏回来就全量重新加载。
+      if (!_backgrounded) return;
       _backgrounded = false;
+      _bgGen++;
       _resumeFromBackground();
+    } else if (state == AppLifecycleState.inactive) {
+      // 瞬态失焦：只落盘进度，不标后台、不交接、不停轮询。
+      _saveProgress();
     } else if (state == AppLifecycleState.paused ||
-        state == AppLifecycleState.hidden ||
-        state == AppLifecycleState.inactive) {
+        state == AppLifecycleState.hidden) {
       if (!_backgrounded) {
         _backgrounded = true;
+        _bgGen++;
         _resumePosition = _position;
         _wasPlayingBeforeBg = _playing;
         // 立即落盘当前进度，不等 5 秒节流（切屏后进程可能被杀）。
         _saveProgress();
-      }
-      if (state != AppLifecycleState.inactive) {
         _handoffToBackground();
       }
     }
+  }
+
+  @override
+  void didChangeMetrics() {
+    // 转屏尺寸落定后再等一小段让 surface 适配完，控件
+    // 才淡回，不与画面拉伸/黑闪同帧出现。
+    if (!_rotating) return;
+    _rotateTimer?.cancel();
+    _rotateTimer = Timer(const Duration(milliseconds: 380), () {
+      if (mounted && _rotating) setState(() => _rotating = false);
+    });
   }
 
   /// 后台播放上岛：切后台/息屏时把播放交给音频前台服务
@@ -293,6 +417,7 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
     if (_backgroundActive || !_playing || _fallbackVisible || url == null) {
       return;
     }
+    final gen = _bgGen;
     _backgroundActive = true;
     try {
       // 封面等预载完成（限时 3 秒），无书籍封面再下章节封面，
@@ -310,6 +435,11 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
         headers: content?.headers ?? const {},
       ).timeout(const Duration(seconds: 3), onTimeout: () => null);
       if (cover != null) _coverBytes = cover;
+      // 等封面期间用户已回前台：放弃交接，不暂停已续播画面。
+      if (gen != _bgGen || !_backgrounded) {
+        _backgroundActive = false;
+        return;
+      }
       // 先起后台服务再停画面：顺序反了中间有一段无声空窗。
       await _audioChannel.invokeMethod<void>('play', {
         'url': url,
@@ -325,6 +455,12 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
         'decryptKey': _activeDecryptKey ?? content?.decryptKey ?? '',
         'decryptKid': _activeDecryptKid ?? content?.decryptKid ?? '',
       });
+      if (gen != _bgGen || !_backgrounded) {
+        // 起服务期间回了前台：停掉刚起的后台服务，画面不暂停。
+        _backgroundActive = false;
+        await _audioChannel.invokeMethod<void>('stop').catchError((_) {});
+        return;
+      }
       await _channel.invokeMethod('pause', {'viewId': _viewId});
     } catch (_) {
       _backgroundActive = false;
@@ -332,47 +468,94 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
   }
 
   Future<void> _resumeFromBackground() async {
-    final content = _content;
-    if (_fallbackVisible || content?.url == null || _viewId < 0) {
-      _backgroundActive = false;
-      return;
-    }
-    var posMs = _resumePosition.inMilliseconds;
-    var wasPlaying = _wasPlayingBeforeBg;
-    if (_backgroundActive) {
-      _backgroundActive = false;
-      try {
-        final snap = await _audioChannel.invokeMapMethod<String, dynamic>(
-          'snapshot',
-        );
-        final audioPos = (snap?['positionMs'] as num?)?.toInt() ?? 0;
-        // 后台音频位置只进不退：服务被杀/未准备时 snapshot
-        // 为 0，不得把切屏前位置冲掉从头播。
-        if (audioPos > posMs) posMs = audioPos;
-        wasPlaying = snap?['state'] == 'playing' || wasPlaying;
-      } catch (_) {}
-    }
-    // surface 销毁后原生播放器可能已重置：seek+resume 无效
-    // 会从头播。按记录位置重新 setVideoURI 播放（暂停态
-    // autoplay=false 只定位不播）。
-    _position = Duration(milliseconds: posMs);
+    if (_resuming) return;
+    _resuming = true;
     try {
-      await _channel.invokeMethod('play', {
-        'viewId': _viewId,
-        'url': _activeUrl ?? content!.url,
-        'headers': content!.headers,
-        'positionMs': posMs,
-        'speed': _speed,
-        'autoplay': wasPlaying,
-        'decryptScheme': _activeDecryptScheme ?? content.decryptScheme ?? '',
-        'decryptKey': _activeDecryptKey ?? content.decryptKey ?? '',
-        'decryptKid': _activeDecryptKid ?? content.decryptKid ?? '',
-      });
-      // 画面接回后再停后台服务，不留无声空窗。
-      await _audioChannel.invokeMethod<void>('stop');
-    } catch (_) {}
-    if (mounted) setState(() => _playing = wasPlaying);
-    _startPoller();
+      final content = _content;
+      if (_fallbackVisible || content?.url == null || _viewId < 0) {
+        if (_backgroundActive) {
+          _backgroundActive = false;
+          await _audioChannel.invokeMethod<void>('stop').catchError((_) {});
+        }
+        _startPoller();
+        return;
+      }
+      var posMs = _resumePosition.inMilliseconds;
+      var wasPlaying = _wasPlayingBeforeBg;
+      final hadBackground = _backgroundActive;
+      if (hadBackground) {
+        _backgroundActive = false;
+        try {
+          final snap = await _audioChannel.invokeMapMethod<String, dynamic>(
+            'snapshot',
+          );
+          final audioPos = (snap?['positionMs'] as num?)?.toInt() ?? 0;
+          // 后台音频位置只进不退：服务被杀/未准备时 snapshot
+          // 为 0，不得把切屏前位置冲掉从头播。
+          if (audioPos > posMs) posMs = audioPos;
+          wasPlaying = snap?['state'] == 'playing' || wasPlaying;
+        } catch (_) {}
+      }
+      _position = Duration(milliseconds: posMs);
+      // 先问原生播放器还活着没：还 prepared 就 seek+resume
+      // 同位置续播（缓冲还在、不黑屏不转圈）；旧实现不问
+      // 直接重新 setVideoURI，每次切后台回来全量重新加载。
+      Map<String, dynamic>? snap;
+      try {
+        snap = await _channel.invokeMapMethod<String, dynamic>('snapshot', {
+          'viewId': _viewId,
+        });
+      } catch (_) {}
+      final expectedUrl = _activeUrl ?? content!.url;
+      final needsReload = videoResumeNeedsReload(
+        prepared: snap?['prepared'] == true,
+        error: snap?['error'] == true,
+        durationMs: (snap?['durationMs'] as num?)?.toInt() ?? 0,
+        nativeUrl: snap?['currentUrl'] as String?,
+        expectedUrl: expectedUrl,
+      );
+      try {
+        if (!needsReload) {
+          final nativePos = (snap?['positionMs'] as num?)?.toInt() ?? 0;
+          // 位置漂移（后台音频已推进）才 seek；暂停态也 seek
+          // 一次让 surface 重绘当前帧，不留黑屏。
+          if ((nativePos - posMs).abs() > 1200 || !wasPlaying) {
+            await _channel.invokeMethod('seek', {
+              'viewId': _viewId,
+              'positionMs': posMs,
+            });
+          }
+          await _channel.invokeMethod(wasPlaying ? 'resume' : 'pause', {
+            'viewId': _viewId,
+          });
+        } else {
+          await _channel.invokeMethod('play', {
+            'viewId': _viewId,
+            'url': expectedUrl,
+            'headers': content!.headers,
+            'positionMs': posMs,
+            'speed': _speed,
+            'autoplay': wasPlaying,
+            'decryptScheme':
+                _activeDecryptScheme ?? content.decryptScheme ?? '',
+            'decryptKey': _activeDecryptKey ?? content.decryptKey ?? '',
+            'decryptKid': _activeDecryptKid ?? content.decryptKid ?? '',
+          });
+          if (expectedUrl != null) {
+            _markPlayed(_viewId, _chapter, expectedUrl);
+          }
+        }
+        // 画面接回后再停后台服务，不留无声空窗。
+        if (hadBackground) {
+          await _audioChannel.invokeMethod<void>('stop');
+        }
+      } catch (_) {}
+      if (mounted) setState(() => _playing = wasPlaying);
+      _progressTick.value++;
+      _startPoller();
+    } finally {
+      _resuming = false;
+    }
   }
 
   @override
@@ -384,11 +567,21 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
     _pageController = PageController(initialPage: widget.initialChapter ?? 0);
     _landscape = widget.initialLandscape ?? false;
     _applyOrientation(_landscape);
-    // 重活（查库/扩展取地址/建平台视图/CENC 代理）等入场
-    // 转场播完再做：压在转场期会冻住动画、进播放器卡顿。
-    // 先黑底+光圈入场，转场后才初始化。
-    WidgetsBinding.instance.addPostFrameCallback((_) async {
-      await waitForRouteTransition(context);
+    // 首进先上海报层（封面随后预载到自动补图），等待期
+    // 不是黑屏+光圈；首帧就绪淡出。
+    _posterChapter = widget.debugContent == null
+        ? (widget.initialChapter ?? 0)
+        : null;
+    _posterVisible = widget.debugContent == null;
+    _armLoadingSpinner();
+    // 查库/章节缓存/嗅探立即开始与入场转场并行（退出重进
+    // 不再白等转场+串行查库）；只有建平台视图压到转场后
+    // （_loadChapter 内 await _entranceDone 再赋值 _content），
+    // 转场动画不被平台视图创建抢帧。
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _entranceDone = () async {
+        await waitForRouteTransition(context);
+      }();
       if (mounted) unawaited(_init());
     });
   }
@@ -403,6 +596,8 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
     _subtitleTick.dispose();
     _spinnerTick.dispose();
     _loadingSpinnerTimer?.cancel();
+    _posterTimer?.cancel();
+    _rotateTimer?.cancel();
     _hideTimer?.cancel();
     _seekHintTimer?.cancel();
     _saveProgress();
@@ -448,10 +643,45 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
     if (mounted) setState(() {});
   }
 
-  /// 方向按钮两档切换：竖屏 ⇄ 横屏。
+  /// 光圈延时亮：450ms 内出画面（缓存命中）不闪圈。
+  void _armLoadingSpinner() {
+    _loadingSpinnerTimer?.cancel();
+    _loadingSpinnerDelayed = false;
+    _loadingSpinnerTimer = Timer(const Duration(milliseconds: 450), () {
+      if (!mounted || !_loading) return;
+      _loadingSpinnerDelayed = true;
+      _spinnerTick.value++;
+    });
+  }
+
+  /// 海报层上/下：切集/首进盖住，首帧就绪淡出；5 秒兜底
+  /// 淡出防首帧信号丢失时海报常驻盖住真画面。
+  void _showPoster(int chapter) {
+    _posterTimer?.cancel();
+    _posterChapter = chapter;
+    _posterVisible = true;
+    _posterTimer = Timer(const Duration(seconds: 5), _hidePoster);
+  }
+
+  void _hidePoster() {
+    _posterTimer?.cancel();
+    if (!mounted || !_posterVisible) return;
+    setState(() => _posterVisible = false);
+  }
+
+  /// 方向按钮两档切换：竖屏 ⇄ 横屏。转屏期间控件先淡出、
+  /// 画面盒尺寸动画过渡，尺寸落定（didChangeMetrics）后
+  /// 控件淡回——不再控件/画面同帧硬跳割裂。
   void _cycleOrientation() {
-    setState(() => _landscape = !_landscape);
+    setState(() {
+      _landscape = !_landscape;
+      _rotating = true;
+    });
     _applyOrientation(_landscape);
+    _rotateTimer?.cancel();
+    _rotateTimer = Timer(const Duration(milliseconds: 900), () {
+      if (mounted && _rotating) setState(() => _rotating = false);
+    });
     _armHide();
   }
 
@@ -467,48 +697,52 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
     unawaited(
       _coverFuture!.then((bytes) {
         _coverBytes = bytes;
+        // 海报层/邻集页等封面到了补图（首进海报先黑后图）。
+        if (mounted && bytes != null) setState(() {});
       }),
     );
-    _metas =
-        widget.debugMetas ??
-        await widget.repository.getChapterMetas(widget.book.id);
+    // 目录/进度/倍速/弹幕设置并行查库：旧实现 7 次串行
+    // await，退出重进每多一次往返就晚一帧出画面。
+    final metasFuture = widget.debugMetas != null
+        ? Future.value(widget.debugMetas!)
+        : widget.repository.getChapterMetas(widget.book.id);
+    final progressFuture = widget.initialChapter == null
+        ? widget.repository.getProgress(widget.book.id)
+        : Future.value(null);
+    final speedFuture = widget.repository.getSetting(
+      'video_speed:${widget.book.id}',
+    );
+    final danmakuOnFuture = widget.repository.getSetting('video_danmaku_on');
+    final danmakuOpacityFuture = widget.repository.getSetting(
+      'video_danmaku_opacity',
+    );
+    final danmakuFontFuture = widget.repository.getSetting(
+      'video_danmaku_font',
+    );
+    final danmakuAreaFuture = widget.repository.getSetting(
+      'video_danmaku_area',
+    );
+    _metas = await metasFuture;
     var start = widget.initialChapter ?? 0;
     var offsetMs = widget.initialOffsetMs ?? 0;
-    if (widget.initialChapter == null) {
-      final progress = await widget.repository.getProgress(widget.book.id);
-      if (progress != null) {
-        start = progress.chapterIndex;
-        offsetMs = progress.charOffset;
-      }
+    final progress = await progressFuture;
+    if (progress != null) {
+      start = progress.chapterIndex;
+      offsetMs = progress.charOffset;
     }
-    _speed =
-        double.tryParse(
-          await widget.repository.getSetting('video_speed:${widget.book.id}') ??
-              '',
-        ) ??
-        1.0;
-    _danmakuOn = await widget.repository.getSetting('video_danmaku_on') != '0';
+    // 海报集号按真实进度集修正（initState 只知 initialChapter）。
+    if (_posterVisible) _posterChapter = start;
+    _speed = double.tryParse(await speedFuture ?? '') ?? 1.0;
+    _danmakuOn = await danmakuOnFuture != '0';
     _danmakuOpacity =
-        (double.tryParse(
-                  await widget.repository.getSetting('video_danmaku_opacity') ??
-                      '',
-                ) ??
-                0.85)
-            .clamp(0.1, 1.0);
-    _danmakuFontSize =
-        (double.tryParse(
-                  await widget.repository.getSetting('video_danmaku_font') ??
-                      '',
-                ) ??
-                16)
-            .clamp(12, 28);
-    _danmakuArea =
-        (double.tryParse(
-                  await widget.repository.getSetting('video_danmaku_area') ??
-                      '',
-                ) ??
-                1.0)
-            .clamp(0.25, 1.0);
+        (double.tryParse(await danmakuOpacityFuture ?? '') ?? 0.85).clamp(
+          0.1,
+          1.0,
+        );
+    _danmakuFontSize = (double.tryParse(await danmakuFontFuture ?? '') ?? 16)
+        .clamp(12, 28);
+    _danmakuArea = (double.tryParse(await danmakuAreaFuture ?? '') ?? 1.0)
+        .clamp(0.25, 1.0);
     await _loadChapter(
       start,
       position: Duration(milliseconds: offsetMs),
@@ -533,7 +767,14 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
       });
       return;
     }
+    final prevChapter = _chapter;
+    final firstLoad = _content == null && debugContent == null;
     _chapter = index.clamp(0, _metas.length - 1);
+    // 切集/首进上海报层交叉淡入（同集刷新/换画质不盖，
+    // 画面原地续播不闪海报）。
+    if (debugContent == null && (firstLoad || _chapter != prevChapter)) {
+      _showPoster(_chapter);
+    }
     // 非滑动入口（选集/上下集/自动下一集）同步页码；
     // 滑动落位时页码已是目标集，不重复跳。
     if (_pageController.hasClients &&
@@ -541,15 +782,9 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
       _pageController.jumpToPage(_chapter);
     }
     _fallbackTried = false;
-    // 切集保画面时先不亮圈（缓存命中快切无闪烁），取地址
-    // 超 450ms 才在旧画面上亮同一光圈，不再全程无指示。
-    _loadingSpinnerTimer?.cancel();
-    _loadingSpinnerDelayed = false;
-    _loadingSpinnerTimer = Timer(const Duration(milliseconds: 450), () {
-      if (!mounted || !_loading) return;
-      _loadingSpinnerDelayed = true;
-      _spinnerTick.value++;
-    });
+    // 先不亮圈（缓存命中快切无闪烁），取地址超 450ms
+    // 才在海报/旧画面上亮同一光圈，不再全程无指示。
+    _armLoadingSpinner();
     _prefetchedNext = false;
     _prefetchTimer?.cancel();
     _buffering = false;
@@ -577,6 +812,7 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
         _danmaku = const [];
       }
     });
+    VideoContent? fetched;
     try {
       var content = debugContent;
       if (content == null) {
@@ -588,7 +824,9 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
           forceRefresh: forceRefresh,
         );
       }
-      _content = content;
+      fetched = content;
+      // 不提前赋值 _content：赋值即建 AndroidView，首进要
+      // 等转场播完（下方 _entranceDone 门），取址先并行。
       // 嗅探/兜底前先按声明尺寸定方向，进页不翻转。
       _onVideoSize(content.width, content.height);
       if (content.needsWebViewSniff) {
@@ -610,7 +848,8 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
           await _openFallback(content);
           return;
         }
-        content = VideoContent(
+        content = videoContentWith(
+          content,
           url: found,
           headers: {
             ...content.headers,
@@ -618,16 +857,17 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
                 !content.headers.keys.any((k) => k.toLowerCase() == 'referer'))
               'Referer': content.webviewUrl!,
           },
-          duration: content.duration,
-          lyrics: content.lyrics,
-          subtitleUrl: content.subtitleUrl,
-          format: videoFormatOf(found),
-          width: content.width,
-          height: content.height,
-          danmaku: content.danmaku,
-          danmakuUrl: content.danmakuUrl,
+          expiresAt:
+              content.expiresAt ??
+              videoSniffedCacheExpiryMs(DateTime.now().millisecondsSinceEpoch),
         );
+        // 嗅探结果落章节缓存：退出重进直接命中真地址，
+        // 不再每章重新嗅探（旧实现只活在内存）。
+        unawaited(_persistChapterCache(content));
       }
+      // 首进：取址已与转场并行完成，建平台视图等转场播完
+      // 再赋值触发，避免转场期建 AndroidView 抢帧。
+      if (firstLoad && _entranceDone != null) await _entranceDone;
       _content = content;
       // 不清旧尺寸：新集尺寸未到时 contain 盒保持旧比例，
       // 避免盒子先撑满再缩回的画面跳变/割裂。
@@ -635,8 +875,12 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
       _subtitles = content.lyrics;
       _danmaku = content.danmaku;
       if (content.duration != null) _duration = content.duration!;
-      if (_subtitles.isEmpty) unawaited(_fetchSubtitles(_chapter));
-      if (_danmaku.isEmpty) unawaited(_fetchDanmaku(_chapter));
+      if (_subtitles.isEmpty) {
+        unawaited(_fetchSubtitles(_chapter, force: forceRefresh));
+      }
+      if (_danmaku.isEmpty) {
+        unawaited(_fetchDanmaku(_chapter, force: forceRefresh));
+      }
       var url = urlOverride ?? content.url;
       final format =
           content.format ?? videoFormatOf(url) ?? (url == null ? 'mp4' : null);
@@ -679,7 +923,10 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
             ? overrideDecryptKid
             : content.decryptKid;
       }
-      if (url != null && _viewId >= 0) {
+      if (url != null &&
+          _viewId >= 0 &&
+          !_alreadyPlayed(_viewId, _chapter, url)) {
+        _markPlayed(_viewId, _chapter, url);
         await _channel.invokeMethod('play', {
           'viewId': _viewId,
           'url': url,
@@ -701,45 +948,109 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
       _playing = false;
     } catch (e) {
       // 原生解密不支持/失败且扩展给了播放器页：回退可见播放。
-      if (!_fallbackTried && _content?.fallbackHtml != null) {
+      final fallbackSource = fetched ?? _content;
+      if (!_fallbackTried && fallbackSource?.fallbackHtml != null) {
         _fallbackTried = true;
-        await _openFallbackHtml(_content!);
+        _content = fallbackSource;
+        await _openFallbackHtml(fallbackSource!);
       } else {
         _error = videoErrorText(e);
       }
     } finally {
       _loadingSpinnerTimer?.cancel();
       _loadingSpinnerDelayed = false;
+      // 出错/兜底/测试环境海报立即撤，不盖错误页与截图画面；
+      // 正常播放等首帧信号（poller）淡出。
+      if (_error != null || _fallbackVisible || debugContent != null) {
+        _posterVisible = false;
+        _posterChapter = null;
+        _posterTimer?.cancel();
+      }
       if (mounted) setState(() => _loading = false);
       _scheduleNeighborPrefetch();
     }
   }
 
-  Future<void> _fetchSubtitles(int forChapter) async {
+  /// 章节缓存落盘（与 ExtensionStore 同槽同前缀 'video:'）：
+  /// 嗅探真地址/字幕/弹幕补齐后写回，退出重进直接命中，
+  /// 不再重新嗅探/重新向扩展取字幕弹幕。只写扩展书，
+  /// 本地视频 payload 是本体绝不覆盖。
+  Future<void> _persistChapterCache(VideoContent content) async {
+    if (widget.book.format != 'extension' || widget.debugContent != null) {
+      return;
+    }
+    try {
+      await widget.repository.storeExtensionChapterCache(
+        widget.book.id,
+        _chapter,
+        'video:${jsonEncode(content.toCacheJson())}',
+        0,
+      );
+    } catch (_) {}
+  }
+
+  /// 字幕/弹幕负缓存：本集确认没有就 7 天内不再问扩展
+  /// （旧实现每进一章都跑一遍扩展 getSubtitles/getDanmaku
+  /// JS+网络，退出重进像重新加载）。手动重新取地址 force
+  /// 时绕过。
+  Future<bool> _auxNoneCached(String kind, int chapter) async {
+    final raw = await widget.repository.getSetting(
+      'video_aux_none:$kind:${widget.book.id}:$chapter',
+    );
+    final at = int.tryParse(raw ?? '') ?? 0;
+    return DateTime.now().millisecondsSinceEpoch - at <
+        const Duration(days: 7).inMilliseconds;
+  }
+
+  Future<void> _markAuxNone(String kind, int chapter, bool none) async {
+    await widget.repository.setSetting(
+      'video_aux_none:$kind:${widget.book.id}:$chapter',
+      none ? '${DateTime.now().millisecondsSinceEpoch}' : '',
+    );
+  }
+
+  Future<void> _fetchSubtitles(int forChapter, {bool force = false}) async {
     final locator = _metas[forChapter].locator;
     if (locator == null) return;
+    if (!force && await _auxNoneCached('sub', forChapter)) return;
     final lines = await ExtensionStore(widget.repository).fetchChapterSubtitles(
       widget.book.id,
       locator,
       subtitleUrl: _content?.subtitleUrl,
       headers: _content?.headers ?? const {},
     );
+    unawaited(_markAuxNone('sub', forChapter, lines.isEmpty));
     if (mounted && _chapter == forChapter && lines.isNotEmpty) {
       setState(() => _subtitles = lines);
+      // 字幕并入章节缓存，下次进直接有字幕不现取。
+      final content = _content;
+      if (content != null) {
+        final merged = videoContentWith(content, lyrics: lines);
+        _content = merged;
+        unawaited(_persistChapterCache(merged));
+      }
     }
   }
 
-  Future<void> _fetchDanmaku(int forChapter) async {
+  Future<void> _fetchDanmaku(int forChapter, {bool force = false}) async {
     final locator = _metas[forChapter].locator;
     if (locator == null) return;
+    if (!force && await _auxNoneCached('dan', forChapter)) return;
     final items = await ExtensionStore(widget.repository).fetchChapterDanmaku(
       widget.book.id,
       locator,
       danmakuUrl: _content?.danmakuUrl,
       headers: _content?.headers ?? const {},
     );
+    unawaited(_markAuxNone('dan', forChapter, items.isEmpty));
     if (mounted && _chapter == forChapter && items.isNotEmpty) {
       setState(() => _danmaku = items);
+      final content = _content;
+      if (content != null) {
+        final merged = videoContentWith(content, danmaku: items);
+        _content = merged;
+        unawaited(_persistChapterCache(merged));
+      }
     }
   }
 
@@ -967,6 +1278,8 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
           consecutivePolls: _bufferingPolls,
         );
         _lastPolledPositionMs = _position.inMilliseconds;
+        // 首帧就绪（在播且不缓冲）：海报交叉淡出到真画面。
+        if (_posterVisible && _playing && !rawBuffering) _hidePoster();
         final bufferingChanged = buffering != _buffering;
         _buffering = buffering;
         if (bufferingChanged) _spinnerTick.value++;
@@ -1082,6 +1395,7 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
     // 点按/双击暂停显得不跟手）。
     final target = !_playing;
     setState(() => _playing = target);
+    if (!target) _saveProgress();
     _armHide();
     try {
       await _channel.invokeMethod(target ? 'resume' : 'pause', {
@@ -1115,8 +1429,15 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
   /// 系统返回手势/按键走 PopScope，顶栏返回钮走这里。
   void _handleBack() {
     if (_landscape) {
-      setState(() => _landscape = false);
+      setState(() {
+        _landscape = false;
+        _rotating = true;
+      });
       _applyOrientation(false);
+      _rotateTimer?.cancel();
+      _rotateTimer = Timer(const Duration(milliseconds: 900), () {
+        if (mounted && _rotating) setState(() => _rotating = false);
+      });
       _armHide();
       return;
     }
@@ -1459,7 +1780,8 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
   /// 兜底期间嗅到真实地址：关可见 WebView，切原生播放。
   Future<void> _playSniffed(String found, VideoContent from) async {
     if (!_fallbackVisible) return;
-    final content = VideoContent(
+    final content = videoContentWith(
+      from,
       url: found,
       headers: {
         ...from.headers,
@@ -1467,13 +1789,13 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
             !from.headers.keys.any((k) => k.toLowerCase() == 'referer'))
           'Referer': from.webviewUrl!,
       },
-      duration: from.duration,
-      lyrics: from.lyrics,
-      subtitleUrl: from.subtitleUrl,
-      format: videoFormatOf(found),
-      width: from.width,
-      height: from.height,
+      expiresAt:
+          from.expiresAt ??
+          videoSniffedCacheExpiryMs(DateTime.now().millisecondsSinceEpoch),
     );
+    // 兜底期间嗅到的真地址同样落缓存，重进不再走兜底页。
+    unawaited(_persistChapterCache(content));
+    _showPoster(_chapter);
     if (mounted) {
       setState(() {
         _fallbackVisible = false;
@@ -1484,7 +1806,9 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
       });
     }
     _onVideoSize(content.width, content.height);
-    if (_viewId >= 0) {
+    _activeUrl = found;
+    if (_viewId >= 0 && !_alreadyPlayed(_viewId, _chapter, found)) {
+      _markPlayed(_viewId, _chapter, found);
       try {
         await _channel.invokeMethod('play', {
           'viewId': _viewId,
@@ -1840,8 +2164,12 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
             _videoHeight,
           );
           return Center(
-            child: SizedBox(
+            // 画面盒尺寸动画过渡：转屏/视频尺寸到达时平滑
+            // 缩放，不再同帧硬跳（contain 比例始终保持）。
+            child: AnimatedContainer(
               key: const ValueKey('video-surface'),
+              duration: const Duration(milliseconds: 320),
+              curve: Curves.easeOutCubic,
               width: surfaceSize.width,
               height: surfaceSize.height,
               child: widget.debugContent == null && _content?.url == null
@@ -1865,8 +2193,13 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
                       viewType: 'moli/video_view',
                       onPlatformViewCreated: (id) {
                         _viewId = id;
-                        final url = _content?.url;
-                        if (url != null && !_backgrounded) {
+                        final url = _activeUrl ?? _content?.url;
+                        // 与 _loadChapter 只播一次：谁先下达
+                        // play 另一方跳过，防同地址二次缓冲。
+                        if (url != null &&
+                            !_backgrounded &&
+                            !_alreadyPlayed(id, _chapter, url)) {
+                          _markPlayed(id, _chapter, url);
                           _channel
                               .invokeMethod('play', {
                                 'viewId': id,
@@ -1874,9 +2207,18 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
                                 'headers': _content!.headers,
                                 'positionMs': _position.inMilliseconds,
                                 'speed': _speed,
-                                'decryptScheme': _content!.decryptScheme ?? '',
-                                'decryptKey': _content!.decryptKey ?? '',
-                                'decryptKid': _content!.decryptKid ?? '',
+                                'decryptScheme':
+                                    _activeDecryptScheme ??
+                                    _content!.decryptScheme ??
+                                    '',
+                                'decryptKey':
+                                    _activeDecryptKey ??
+                                    _content!.decryptKey ??
+                                    '',
+                                'decryptKid':
+                                    _activeDecryptKid ??
+                                    _content!.decryptKid ??
+                                    '',
                               })
                               .catchError((_) {});
                         }
@@ -1889,59 +2231,91 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
     );
   }
 
-  /// 邻集预加载页：封面铺满+集名，上下滑时跟指滑入；
-  /// 地址已预取，落位切集直接播。只建封面不建第二个
-  /// 解码器，避免双解码抢资源掉帧。
-  Widget _neighborPoster(int index) {
+  /// 海报画面（邻集页与切集海报层共用同一视觉）：封面
+  /// 压暗铺满+底部渐变集名，接近真画面明暗；上下滑落位
+  /// 后海报层同图接管再交叉淡入真画面，不再大图标海报
+  /// →黑屏→画面的硬切割裂。
+  Widget _posterArt(int index) {
     final title = index < _metas.length ? _metas[index].title : '';
-    return RepaintBoundary(
-      child: Stack(
-        key: ValueKey('video-neighbor-$index'),
-        fit: StackFit.expand,
-        children: [
-          if (_coverBytes != null)
-            // 限解码宽：封面原图全尺寸解码在拖动首帧抢帧。
-            Image.memory(_coverBytes!, fit: BoxFit.cover, cacheWidth: 720)
-          else
-            Container(
-              decoration: const BoxDecoration(
-                gradient: LinearGradient(
-                  begin: Alignment.topCenter,
-                  end: Alignment.bottomCenter,
-                  colors: [Color(0xFF1E293B), Color(0xFF0F766E)],
-                ),
+    return Stack(
+      fit: StackFit.expand,
+      children: [
+        if (_coverBytes != null)
+          // 限解码宽：封面原图全尺寸解码在拖动首帧抢帧。
+          Image.memory(_coverBytes!, fit: BoxFit.cover, cacheWidth: 720)
+        else
+          Container(
+            decoration: const BoxDecoration(
+              gradient: LinearGradient(
+                begin: Alignment.topCenter,
+                end: Alignment.bottomCenter,
+                colors: [Color(0xFF1E293B), Color(0xFF0F766E)],
               ),
             ),
-          Container(color: Colors.black.withValues(alpha: 0.45)),
-          Center(
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                const Icon(
-                  Icons.play_circle_outline,
-                  color: Colors.white70,
-                  size: 64,
-                ),
-                const SizedBox(height: 14),
-                Padding(
-                  padding: const EdgeInsets.symmetric(horizontal: 32),
-                  child: Text(
-                    title,
-                    maxLines: 2,
-                    overflow: TextOverflow.ellipsis,
-                    textAlign: TextAlign.center,
-                    style: const TextStyle(
-                      color: Colors.white,
-                      fontSize: 17,
-                      fontWeight: FontWeight.w700,
-                      shadows: [Shadow(color: Colors.black, blurRadius: 8)],
-                    ),
-                  ),
-                ),
-              ],
+          ),
+        Container(color: Colors.black.withValues(alpha: 0.45)),
+        Positioned(
+          left: 0,
+          right: 0,
+          bottom: 0,
+          child: Container(
+            padding: const EdgeInsets.fromLTRB(24, 48, 24, 72),
+            decoration: const BoxDecoration(
+              gradient: LinearGradient(
+                begin: Alignment.topCenter,
+                end: Alignment.bottomCenter,
+                colors: [Color(0x00000000), Color(0xB3000000)],
+              ),
+            ),
+            child: Text(
+              title,
+              maxLines: 2,
+              overflow: TextOverflow.ellipsis,
+              style: const TextStyle(
+                color: Colors.white,
+                fontSize: 17,
+                fontWeight: FontWeight.w700,
+                shadows: [Shadow(color: Colors.black, blurRadius: 8)],
+              ),
             ),
           ),
-        ],
+        ),
+      ],
+    );
+  }
+
+  /// 邻集预加载页：上下滑时跟指滑入；地址已预取，落位
+  /// 切集直接播。只建封面不建第二个解码器，避免双解码
+  /// 抢资源掉帧。
+  Widget _neighborPoster(int index) {
+    return RepaintBoundary(
+      child: KeyedSubtree(
+        key: ValueKey('video-neighbor-$index'),
+        child: _posterArt(index),
+      ),
+    );
+  }
+
+  /// 切集/首进海报交叉淡入层：盖在 PageView 之上、控件
+  /// 之下；首帧就绪 AnimatedOpacity 淡出，不拦截手势。
+  Widget _posterOverlay() {
+    final chapter = _posterChapter;
+    if (chapter == null) return const SizedBox.shrink();
+    return Positioned.fill(
+      child: IgnorePointer(
+        child: AnimatedOpacity(
+          key: const ValueKey('video-poster-overlay'),
+          opacity: _posterVisible ? 1 : 0,
+          duration: const Duration(milliseconds: 380),
+          curve: Curves.easeOut,
+          // 淡出播完才撤层（提前撤子节点就没有交叉淡入）。
+          onEnd: () {
+            if (!_posterVisible && mounted) {
+              setState(() => _posterChapter = null);
+            }
+          },
+          child: _posterArt(chapter),
+        ),
       ),
     );
   }
@@ -1955,6 +2329,12 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
         _content?.webviewUrl ??
         (_content?.webviewHtml != null ? '自定义播放器页' : '');
     final controlsVisible = _showControls || !_playing;
+    // 拖动切集/转屏期间控件与渐变淡出，落位/转完淡回。
+    final chromeOpacity = videoChromeOpacity(
+      controlsVisible: controlsVisible,
+      pageDragging: _pageDragging,
+      rotating: _rotating,
+    );
     _syncBars(controlsVisible || _loading || _error != null);
     return PopScope(
       // 横屏系统返回先回竖屏不退出；竖屏正常退出。
@@ -2020,11 +2400,16 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
               NotificationListener<ScrollNotification>(
                 onNotification: (n) {
                   if (n is ScrollStartNotification && n.dragDetails != null) {
-                    _pageDragging = true;
+                    if (!_pageDragging) {
+                      setState(() => _pageDragging = true);
+                    }
                     _spinnerTick.value++;
                   } else if (n is ScrollEndNotification) {
-                    _pageDragging = false;
+                    if (_pageDragging) {
+                      setState(() => _pageDragging = false);
+                    }
                     _spinnerTick.value++;
+                    _armHide();
                   }
                   return false;
                 },
@@ -2046,11 +2431,12 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
                   ),
                 ),
               ),
+              _posterOverlay(),
               // 上下渐变遮罩：控件浮在画面上也清晰。
               IgnorePointer(
                 child: RepaintBoundary(
                   child: AnimatedOpacity(
-                    opacity: controlsVisible ? 1 : 0,
+                    opacity: chromeOpacity,
                     duration: const Duration(milliseconds: 220),
                     child: Column(
                       children: [
@@ -2218,13 +2604,17 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
                           .clamp(0.0, double.infinity) *
                       _danmakuArea,
                   child: IgnorePointer(
-                    child: DanmakuOverlay(
-                      items: _danmaku,
-                      position: _position,
-                      playing: _playing,
-                      speed: _speed,
-                      opacity: _danmakuOpacity,
-                      fontSize: _danmakuFontSize,
+                    child: AnimatedOpacity(
+                      opacity: (_pageDragging || _rotating) ? 0 : 1,
+                      duration: const Duration(milliseconds: 180),
+                      child: DanmakuOverlay(
+                        items: _danmaku,
+                        position: _position,
+                        playing: _playing,
+                        speed: _speed,
+                        opacity: _danmakuOpacity,
+                        fontSize: _danmakuFontSize,
+                      ),
                     ),
                   ),
                 ),
@@ -2233,24 +2623,30 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
                 right: 16,
                 bottom: insets.bottom + 205,
                 child: IgnorePointer(
-                  child: RepaintBoundary(
-                    child: ValueListenableBuilder<int>(
-                      valueListenable: _subtitleTick,
-                      builder: (_, _, _) => _subtitleThreeLines(),
+                  child: AnimatedOpacity(
+                    opacity: (_pageDragging || _rotating) ? 0 : 1,
+                    duration: const Duration(milliseconds: 180),
+                    child: RepaintBoundary(
+                      child: ValueListenableBuilder<int>(
+                        valueListenable: _subtitleTick,
+                        builder: (_, _, _) => _subtitleThreeLines(),
+                      ),
                     ),
                   ),
                 ),
               ),
               IgnorePointer(
-                ignoring: !controlsVisible,
+                ignoring: chromeOpacity == 0,
                 child: AnimatedOpacity(
                   key: const ValueKey('video-controls'),
-                  opacity: controlsVisible ? 1 : 0,
+                  opacity: chromeOpacity,
                   duration: const Duration(milliseconds: 220),
                   child: Stack(
                     fit: StackFit.expand,
                     children: [
-                      Positioned(
+                      AnimatedPositioned(
+                        duration: const Duration(milliseconds: 320),
+                        curve: Curves.easeOutCubic,
                         top: insets.top + 10,
                         left: 16,
                         right: 16,
@@ -2317,7 +2713,9 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
                             ],
                           ),
                         ),
-                      Positioned(
+                      AnimatedPositioned(
+                        duration: const Duration(milliseconds: 320),
+                        curve: Curves.easeOutCubic,
                         left: 16,
                         right: 16,
                         bottom: insets.bottom + 14,

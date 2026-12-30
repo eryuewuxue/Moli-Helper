@@ -137,13 +137,17 @@ class ExtensionStore {
     if (script.length > 2 * 1024 * 1024) {
       throw const FormatException('扩展脚本超过 2MB 上限');
     }
+    _rejectLegadoAggregateJson(script);
     var config = ExtensionRuntime.extractConfig(script);
-    if (config.type != 'book' &&
-        config.type != 'comic' &&
-        config.type != 'audio' &&
-        config.type != 'video') {
+    if (!const {
+      'book',
+      'comic',
+      'audio',
+      'video',
+      'aggregate',
+    }.contains(config.type)) {
       throw FormatException(
-        '扩展 ${config.name} 是 ${config.type} 类型，当前只支持 book/comic/audio/video 类型',
+        '扩展 ${config.name} 是 ${config.type} 类型，当前只支持 book/comic/audio/video/aggregate 类型',
       );
     }
     final items = await list();
@@ -349,12 +353,15 @@ class ExtensionStore {
     } else if (config.id != id) {
       throw FormatException('config.id 不能修改（原 $id，新 ${config.id}），未保存');
     }
-    if (config.type != 'book' &&
-        config.type != 'comic' &&
-        config.type != 'audio' &&
-        config.type != 'video') {
+    if (!const {
+      'book',
+      'comic',
+      'audio',
+      'video',
+      'aggregate',
+    }.contains(config.type)) {
       throw FormatException(
-        '扩展 ${config.name} 是 ${config.type} 类型，当前只支持 book/comic/audio/video 类型，未保存',
+        '扩展 ${config.name} 是 ${config.type} 类型，当前只支持 book/comic/audio/video/aggregate 类型，未保存',
       );
     }
     final items = await list();
@@ -446,11 +453,137 @@ class ExtensionStore {
     return items;
   }
 
+  /// Legado 聚合书源 JSON 数组识别：茉莉不跑 Legado 规则引擎，
+  /// 明确报错并指引聚合 JS 契约（config.sources），不静默拆分
+  /// 也不把 JSON 当 JS 解析出看不懂的语法错误。
+  static void _rejectLegadoAggregateJson(String script) {
+    final text = script.trim();
+    if (!text.startsWith('[') && !text.startsWith('{')) return;
+    Object? decoded;
+    try {
+      decoded = jsonDecode(text);
+    } catch (_) {
+      return;
+    }
+    final list = decoded is List ? decoded : [decoded];
+    final legado = list.where(
+      (e) =>
+          e is Map &&
+          (e.containsKey('bookSourceName') ||
+              e.containsKey('bookSourceUrl') ||
+              e.containsKey('ruleSearch')),
+    );
+    if (legado.isNotEmpty) {
+      throw FormatException(
+        '这是 Legado 聚合书源 JSON（${legado.length} 个源），茉莉不直接运行 '
+        'Legado 规则。请转成一个聚合 JS 扩展：config.type 写 aggregate、'
+        'config.sources 声明各子源，软件负责子源切换与聚合搜索，不用拆开导入。',
+      );
+    }
+  }
+
+  // ---- 聚合子源选择 ----
+
+  static String sourceKey(String extensionId) =>
+      'extension_source_v1:$extensionId';
+
+  /// 当前选中子源 id：'' = 全部聚合（默认），否则子源 id。
+  /// 已删/改名的子源回退全部聚合。
+  Future<String> selectedSource(InstalledExtension ext) async {
+    if (!ext.config.isAggregate) return '';
+    final saved = await repository.getSetting(sourceKey(ext.config.id));
+    if (saved == null || saved.isEmpty) return '';
+    return ext.config.sourceById(saved) == null ? '' : saved;
+  }
+
+  Future<void> setSelectedSource(InstalledExtension ext, String sourceId) =>
+      repository.setSetting(sourceKey(ext.config.id), sourceId);
+
+  Map<String, dynamic> _sourceContext(
+    InstalledExtension ext,
+    ExtensionSubSource? source,
+  ) => {
+    'sourceId': source?.id,
+    'sourceName': source?.name,
+    'aggregate': source == null,
+    'sources': [for (final s in ext.config.sources) s.toJson()],
+  };
+
+  /// 单子源调用并打标；条目自带 sourceId 且与当前子源一致时
+  /// 同样补前缀防撞。
+  Future<List<ExtensionItem>> _itemsFromSource(
+    InstalledExtension ext,
+    String fn,
+    List<dynamic> args,
+    ExtensionSubSource source,
+  ) async {
+    final items = await _items(ext, fn, [...args, _sourceContext(ext, source)]);
+    return [for (final item in items) item.withSource(source)];
+  }
+
+  /// 聚合扇出：各子源并发调用，谁先返回谁先合并，同书
+  /// （书名+作者+类型）去重保留先到来源；单子源失败不拖垮
+  /// 整体，全部失败才抛第一个错误。
+  Future<List<ExtensionItem>> _fanOut(
+    InstalledExtension ext,
+    String fn,
+    List<dynamic> args,
+  ) async {
+    final merged = <ExtensionItem>[];
+    final seen = <String>{};
+    Object? firstError;
+    var succeeded = 0;
+    await Future.wait([
+      for (final source in ext.config.sources)
+        () async {
+          try {
+            final items = await _itemsFromSource(ext, fn, args, source);
+            succeeded++;
+            for (final item in items) {
+              final key =
+                  '${item.title.trim().toLowerCase()}|'
+                  '${(item.author ?? '').trim().toLowerCase()}|'
+                  '${item.type ?? ''}';
+              if (seen.add(key)) merged.add(item);
+            }
+          } catch (e) {
+            firstError ??= e;
+            _log(ext.config.id, '子源「${source.name}」$fn 失败：$e');
+          }
+        }(),
+    ]);
+    if (succeeded == 0 && firstError != null) throw firstError!;
+    return merged;
+  }
+
+  /// 解析调用目标子源：显式 sourceId（''=全部聚合）优先，
+  /// 未传用持久化选择；非聚合扩展恒为单源直调。
+  Future<List<ExtensionItem>> _dispatchItems(
+    InstalledExtension ext,
+    String fn,
+    List<dynamic> args, {
+    String? sourceId,
+  }) async {
+    if (!ext.config.isAggregate || ext.config.sources.isEmpty) {
+      // 混合类型但未声明子源：扩展自控搜索，上下文告知聚合态。
+      if (ext.config.isMixedType) {
+        return _items(ext, fn, [...args, _sourceContext(ext, null)]);
+      }
+      return _items(ext, fn, args);
+    }
+    final target = sourceId ?? await selectedSource(ext);
+    if (target.isEmpty) return _fanOut(ext, fn, args);
+    final source = ext.config.sourceById(target);
+    if (source == null) return _fanOut(ext, fn, args);
+    return _itemsFromSource(ext, fn, args, source);
+  }
+
   Future<List<ExtensionItem>> search(
     InstalledExtension ext,
     String key,
-    int page,
-  ) => _items(ext, 'search', [key, page]);
+    int page, {
+    String? sourceId,
+  }) => _dispatchItems(ext, 'search', [key, page], sourceId: sourceId);
 
   // ---- 扩展页偏好（布局/分类，持久化） ----
 
@@ -495,7 +628,8 @@ class ExtensionStore {
               (e.config.type == 'book' ||
                   e.config.type == 'comic' ||
                   e.config.type == 'audio' ||
-                  e.config.type == 'video') &&
+                  e.config.type == 'video' ||
+                  e.config.type == 'aggregate') &&
               (onlyExtensionIds == null ||
                   onlyExtensionIds.contains(e.config.id)),
         )
@@ -508,7 +642,7 @@ class ExtensionStore {
           try {
             final items = searchFn != null
                 ? await searchFn(ext)
-                : await search(ext, key, page);
+                : await search(ext, key, page, sourceId: '');
             merge.addAll(ext, items);
           } catch (e) {
             onError?.call(ext.config.name, e);
@@ -525,8 +659,13 @@ class ExtensionStore {
     InstalledExtension ext,
     String categoryId,
     Map<String, dynamic> filters,
-    int page,
-  ) => _items(ext, 'explore', [categoryId, filters, page]);
+    int page, {
+    String? sourceId,
+  }) => _dispatchItems(ext, 'explore', [
+    categoryId,
+    filters,
+    page,
+  ], sourceId: sourceId);
 
   // ---- 声明式面板：筛选 / 登录 ----
 
@@ -735,13 +874,22 @@ class ExtensionStore {
     }
   }
 
+  /// 传回 JS 的条目：id 还原为子源原始 id（extra.rawId），
+  /// sourceId/sourceName/type 保留，扩展按 sourceId 分发。
+  static Map<String, dynamic> jsItemJson(ExtensionItem item) {
+    final json = item.toJson();
+    final rawId = item.extra['rawId'];
+    if (rawId != null) json['id'] = rawId;
+    return json;
+  }
+
   Future<ExtensionItem> getDetail(
     InstalledExtension ext,
     ExtensionItem item,
   ) async {
     final runtime = runtimeFor(ext);
     try {
-      final value = await runtime.call('getDetail', [item.toJson()]);
+      final value = await runtime.call('getDetail', [jsItemJson(item)]);
       final detail = ExtensionItem.tryFromJson(value);
       if (detail == null) return item;
       return item.merge(detail);
@@ -756,7 +904,7 @@ class ExtensionStore {
     ExtensionItem item,
   ) async {
     final runtime = runtimeFor(ext);
-    final value = await runtime.call('getChapters', [item.toJson()]);
+    final value = await runtime.call('getChapters', [jsItemJson(item)]);
     if (value is! List) {
       throw ExtensionException(
         'getChapters 应返回数组，实际返回 ${value.runtimeType}',
@@ -786,7 +934,7 @@ class ExtensionStore {
     Object? cursor;
     for (var page = 0; page < 200; page++) {
       final value = await runtime.call('getChapters', [
-        item.toJson(),
+        jsItemJson(item),
         {'partial': true, 'cursor': cursor},
       ]);
       final List<dynamic> rawList;
@@ -830,7 +978,7 @@ class ExtensionStore {
     final runtime = runtimeFor(ext);
     final value = await runtime.call('getContent', [
       chapter.toJson(),
-      item.toJson(),
+      jsItemJson(item),
       null,
     ]);
     if (value is String) return value;
@@ -851,7 +999,7 @@ class ExtensionStore {
     final runtime = runtimeFor(ext);
     final value = await runtime.call('getContent', [
       chapter.toJson(),
-      item.toJson(),
+      jsItemJson(item),
       null,
     ]);
     final baseText =
@@ -893,7 +1041,7 @@ class ExtensionStore {
     ExtensionItem item,
   ) async {
     final value = await runtimeFor(ext)
-        .call('getContent', [chapter.toJson(), item.toJson(), null]);
+        .call('getContent', [chapter.toJson(), jsItemJson(item), null]);
     final baseText =
         ext.config.homepage ??
         (ext.config.raw['baseUrl'] ?? ext.config.raw['url'])?.toString();
@@ -928,7 +1076,7 @@ class ExtensionStore {
     ExtensionItem item,
   ) async {
     final value = await runtimeFor(ext)
-        .call('getContent', [chapter.toJson(), item.toJson(), null]);
+        .call('getContent', [chapter.toJson(), jsItemJson(item), null]);
     final baseText =
         ext.config.homepage ??
         (ext.config.raw['baseUrl'] ?? ext.config.raw['url'])?.toString();
@@ -980,8 +1128,71 @@ class ExtensionStore {
     return Uint8List.fromList(bytes);
   }
 
-  /// 扩展书类型（book/comic/audio）：小键优先，旧数据解码 meta，
-  /// 再按 bookId 前缀匹配已装扩展；判不出按 book。
+  /// 条目有效容器类型：条目 type > 子源 type > 扩展 type。
+  /// 聚合扩展条目未声明类型时为 'aggregate'，打开时按正文
+  /// 内容探测（见 resolveBookType）。
+  static String effectiveBookType(InstalledExtension ext, ExtensionItem item) =>
+      item.type ??
+      ext.config.sourceById(item.sourceId)?.type ??
+      ext.config.type;
+
+  /// 解析书籍容器类型：已确定直接返回；aggregate 未定型时
+  /// 取首章（或指定章）getContent 按内容分类并缓存定型，
+  /// 音视频顺带写章节缓存免容器重取。判不出回退 book 并记日志。
+  Future<String> resolveBookType(String bookId, {int? chapterIndex}) async {
+    final marked = await bookType(bookId);
+    if (marked != 'aggregate') return marked;
+    try {
+      final raw = await repository.getSetting(bookMetaKey(bookId));
+      final meta = raw == null
+          ? <String, dynamic>{}
+          : (jsonDecode(raw) as Map).cast<String, dynamic>();
+      final chapters = [
+        for (final c in (meta['chapters'] as List? ?? const []))
+          if (ExtensionChapter.tryFromJson(c) case final chapter?) chapter,
+      ];
+      final playable = chapters.where((c) => !c.isVolume).toList();
+      if (playable.isEmpty) return 'book';
+      final idx = (chapterIndex ?? 0).clamp(0, playable.length - 1);
+      final chapter = playable[idx];
+      final ctx = await _resolveChapter(bookId, chapter.id);
+      final value = await runtimeFor(ctx.ext)
+          .call('getContent', [chapter.toJson(), jsItemJson(ctx.item), null]);
+      final detected = classifyExtensionContent(value);
+      if (detected == null) {
+        _log(ctx.ext.config.id, '聚合条目《${ctx.item.title}》正文内容判不出容器类型，回退书籍阅读器');
+        return 'book';
+      }
+      await repository.setSetting(typeKey(bookId), detected);
+      // 音视频探测结果写章节缓存，容器打开直接命中不重取。
+      if (detected == 'audio') {
+        final audio = parseAudioContent(value);
+        if (audio != null) {
+          await _writeChapterPayload(
+            bookId,
+            chapter.id,
+            'audio:${jsonEncode(audio.toCacheJson())}',
+          );
+        }
+      } else if (detected == 'video') {
+        final video = parseVideoContent(value);
+        if (video != null) {
+          await _writeChapterPayload(
+            bookId,
+            chapter.id,
+            'video:${jsonEncode(video.toCacheJson())}',
+          );
+        }
+      }
+      return detected;
+    } catch (e) {
+      _log(bookId, '聚合条目容器探测失败，回退书籍阅读器：$e');
+      return 'book';
+    }
+  }
+
+  /// 扩展书类型（book/comic/audio/video/aggregate）：小键优先，
+  /// 旧数据解码 meta，再按 bookId 前缀匹配已装扩展；判不出按 book。
   Future<String> bookType(String bookId) async {
     final marked = await repository.getSetting(typeKey(bookId));
     if (marked != null && marked.isNotEmpty) return marked;
@@ -1119,19 +1330,20 @@ class ExtensionStore {
       if (firstChapter == null) {
         onLine('－ 正文 getContent 跳过：目录为空或只有卷标题');
       } else {
-        if (ext.config.type == 'audio') {
+        final debugType = effectiveBookType(ext, detail ?? item);
+        if (debugType == 'audio') {
           await step(
             '正文 getContent(「${firstChapter.title}」)',
             () => getAudioContent(ext, firstChapter, detail ?? item),
             (a) => '音频 ${a.format ?? '未知格式'} ${a.url ?? '解密字节'}',
           );
-        } else if (ext.config.type == 'video') {
+        } else if (debugType == 'video') {
           await step(
             '正文 getContent(「${firstChapter.title}」)',
             () => getVideoContent(ext, firstChapter, detail ?? item),
             (v) => '视频 ${v.format ?? '未知格式'} ${v.url ?? v.webviewUrl ?? ''}',
           );
-        } else if (ext.config.type == 'comic') {
+        } else if (debugType == 'comic') {
           await step(
             '正文 getContent(「${firstChapter.title}」)',
             () => getComicImages(ext, firstChapter, detail ?? item),
@@ -1316,7 +1528,7 @@ class ExtensionStore {
         bookMetaKey(bookId),
         jsonEncode({
           'extensionId': ext.config.id,
-          'type': ext.config.type,
+          'type': effectiveBookType(ext, item),
           // 来源地址：API 型章节只是 id 时，原文胶囊显
           // homepage/baseUrl + 章节标识，不空白。
           if (ext.config.homepage != null) 'homepage': ext.config.homepage,
@@ -1339,7 +1551,7 @@ class ExtensionStore {
     if (storedFingerprint != fingerprint) {
       await repository.setSetting(tocKey(bookId), fingerprint);
     }
-    await repository.setSetting(typeKey(bookId), ext.config.type);
+    await repository.setSetting(typeKey(bookId), effectiveBookType(ext, item));
     // 先建 runtime，封面失败日志才能落进扩展日志页可见的 runtime logs。
     runtimeFor(ext);
     final existingCoverId = (await repository.getBook(bookId))?.coverAssetId;
@@ -1798,7 +2010,7 @@ class ExtensionStore {
         Object? value;
         try {
           value = await runtimeFor(ctx.ext)
-              .call(name, [ctx.chapter.toJson(), ctx.item.toJson()]);
+              .call(name, [ctx.chapter.toJson(), jsItemJson(ctx.item)]);
         } catch (_) {
           continue;
         }
@@ -1841,7 +2053,7 @@ class ExtensionStore {
         Object? value;
         try {
           value = await runtimeFor(ctx.ext)
-              .call(name, [ctx.chapter.toJson(), ctx.item.toJson()]);
+              .call(name, [ctx.chapter.toJson(), jsItemJson(ctx.item)]);
         } catch (_) {
           continue;
         }

@@ -75,6 +75,9 @@ class VideoPlayerView(
     private var playbackError = false
     private var buffering = false
     private var player: android.media.MediaPlayer? = null
+    // 当前实际播放的原始地址（CENC 代理前的地址）：Dart 回
+    // 前台靠它+prepared 判断能否 seek 续播免全量重载。
+    private var currentUrl = ""
     private var cencProxy: CencDecryptProxy? = null
 
     init {
@@ -123,6 +126,7 @@ class VideoPlayerView(
         videoView.setOnCompletionListener { completed = true }
         videoView.setOnErrorListener { _, _, _ ->
             playbackError = true
+            prepared = false
             true
         }
     }
@@ -130,6 +134,8 @@ class VideoPlayerView(
     override fun getView(): View = container
 
     override fun dispose() {
+        prepared = false
+        currentUrl = ""
         try { videoView.stopPlayback() } catch (_: Exception) {}
         cencProxy?.stop()
         cencProxy = null
@@ -154,6 +160,7 @@ class VideoPlayerView(
                     speed = (call.argument<Number>("speed"))?.toFloat() ?: 1.0f
                     completed = false
                     prepared = false
+                    currentUrl = url
                     bufferedPercent = 0
                     playbackError = false
                     buffering = true
@@ -189,8 +196,10 @@ class VideoPlayerView(
                     videoView.requestFocus()
                     result.success(null)
                 }
-                "pause" -> { if (videoView.isPlaying) videoView.pause(); result.success(null) }
-                "resume" -> { videoView.start(); result.success(null) }
+                // prepared 时 pause 即使已暂停也执行：回前台
+                // 暂停态靠 seek+pause 重绘当前帧不留黑屏。
+                "pause" -> { if (prepared) videoView.pause(); result.success(null) }
+                "resume" -> { if (prepared) videoView.start(); result.success(null) }
                 "seek" -> {
                     val pos = (call.argument<Number>("positionMs"))?.toInt() ?: 0
                     if (prepared) videoView.seekTo(pos) else pendingPositionMs = pos
@@ -204,6 +213,8 @@ class VideoPlayerView(
                     result.success(null)
                 }
                 "stop" -> {
+                    prepared = false
+                    currentUrl = ""
                     videoView.stopPlayback()
                     cencProxy?.stop()
                     cencProxy = null
@@ -223,7 +234,11 @@ class VideoPlayerView(
                             ?: videoHeight),
                         "bufferedPercent" to bufferedPercent,
                         "error" to playbackError,
-                        "buffering" to buffering
+                        "buffering" to buffering,
+                        // 回前台续播判定：还 prepared 且地址没变
+                        // 就 seek+resume，不重新 setVideoURI。
+                        "prepared" to prepared,
+                        "currentUrl" to currentUrl
                     )
                 )
                 else -> result.notImplemented()

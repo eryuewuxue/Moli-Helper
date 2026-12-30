@@ -852,7 +852,11 @@ JSON.stringify({
       );
       final fns = (decoded['fns'] as Map).cast<String, dynamic>();
       final required = switch (config.type) {
-        'book' || 'comic' || 'audio' || 'video' => ['search', 'getChapters', 'getContent'],
+        'book' ||
+        'comic' ||
+        'audio' ||
+        'video' ||
+        'aggregate' => ['search', 'getChapters', 'getContent'],
         _ => ['search', 'getEpisodes', 'getPlayUrl'],
       };
       if (config.categories.isNotEmpty) required.add('explore');

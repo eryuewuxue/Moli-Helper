@@ -47,6 +47,73 @@ class TtsVoiceInfo {
   }
 }
 
+/// 内置微软 Edge 神经语音（在线合成，失败回退系统默认声音）。
+/// [id] 存入 tts_voice_v1 并原样传给原生服务；空字符串为系统默认。
+@immutable
+class EdgeTtsVoice {
+  const EdgeTtsVoice({
+    required this.shortName,
+    required this.name,
+    required this.description,
+  });
+
+  final String shortName;
+  final String name;
+  final String description;
+
+  String get id => 'edge:$shortName';
+  String get label => '微软 · $name';
+  String get previewText => '你好，我是$name，这是茉莉助手的朗读试听。';
+}
+
+/// 主流中文神经语音，男女都有；均已实测接口可合成。
+const List<EdgeTtsVoice> kEdgeTtsVoices = [
+  EdgeTtsVoice(
+    shortName: 'zh-CN-XiaoxiaoNeural',
+    name: '晓晓',
+    description: '女声 · 温暖自然',
+  ),
+  EdgeTtsVoice(
+    shortName: 'zh-CN-XiaoyiNeural',
+    name: '晓伊',
+    description: '女声 · 活泼明快',
+  ),
+  EdgeTtsVoice(
+    shortName: 'zh-CN-YunxiNeural',
+    name: '云希',
+    description: '男声 · 阳光清爽',
+  ),
+  EdgeTtsVoice(
+    shortName: 'zh-CN-YunyangNeural',
+    name: '云扬',
+    description: '男声 · 专业播报',
+  ),
+  EdgeTtsVoice(
+    shortName: 'zh-CN-YunjianNeural',
+    name: '云健',
+    description: '男声 · 浑厚有力',
+  ),
+  EdgeTtsVoice(
+    shortName: 'zh-CN-YunxiaNeural',
+    name: '云夏',
+    description: '男声 · 少年感',
+  ),
+];
+
+EdgeTtsVoice? edgeTtsVoiceById(String id) {
+  for (final voice in kEdgeTtsVoices) {
+    if (voice.id == id) return voice;
+  }
+  return null;
+}
+
+/// 保存的声音值归一化：只认系统默认与内置微软音色，
+/// 旧版本存下的系统音色名一律回到系统默认。
+String normalizeTtsVoiceId(String? saved) {
+  if (saved == null || saved.isEmpty) return '';
+  return edgeTtsVoiceById(saved) != null ? saved : '';
+}
+
 @immutable
 class SystemTtsStatus {
   const SystemTtsStatus({
@@ -54,6 +121,7 @@ class SystemTtsStatus {
     this.chunkIndex = 0,
     this.chunkCount = 0,
     this.error = '',
+    this.notice = '',
     this.voices = const [],
   });
 
@@ -61,6 +129,9 @@ class SystemTtsStatus {
   final int chunkIndex;
   final int chunkCount;
   final String error;
+
+  /// 非致命提示（如微软语音失败已回退系统声音），朗读继续。
+  final String notice;
   final List<TtsVoiceInfo> voices;
 
   factory SystemTtsStatus.fromMap(Object? value) {
@@ -77,6 +148,7 @@ class SystemTtsStatus {
       chunkIndex: (map['chunkIndex'] as num?)?.toInt() ?? 0,
       chunkCount: (map['chunkCount'] as num?)?.toInt() ?? 0,
       error: '${map['error'] ?? ''}',
+      notice: '${map['notice'] ?? ''}',
       voices: voices,
     );
   }
@@ -251,6 +323,16 @@ class TtsReadingController extends ChangeNotifier {
   String state = 'idle';
   String chapterTitle = '';
   String error = '';
+
+  /// 微软语音失败回退等非致命提示，朗读页横幅展示，可关闭。
+  String notice = '';
+
+  /// 正在试听的声音 id（'' 为系统默认）；null 表示未在试听。
+  String? previewingVoiceId;
+
+  /// 原生服务里装的是不是本书段落；试听后为 false，
+  /// 恢复播放须重新下发本书段落而不是 resume 试听句。
+  bool _serviceHasBookChunks = false;
   double speed = 1.0;
   String voiceName = '';
   bool autoNext = true;
@@ -271,7 +353,11 @@ class TtsReadingController extends ChangeNotifier {
     String state = 'speaking',
     bool hasNextChapter = false,
     bool miniPlayerSuppressed = false,
+    String voiceName = '',
+    String notice = '',
   }) {
+    this.voiceName = voiceName;
+    this.notice = notice;
     _miniPlayerSuppressed = miniPlayerSuppressed;
     _book = book;
     _chapterPosition = 0;
@@ -373,9 +459,11 @@ class TtsReadingController extends ChangeNotifier {
       final savedAuto = await repository.getSetting('tts_auto_next_v1');
       if (!_isCurrent(epoch)) return;
       if (savedAuto != null) autoNext = savedAuto == '1' || savedAuto == 'true';
-      // The voice picker intentionally exposes only the system default.
-      voiceName = '';
-      unawaited(repository.setSetting('tts_voice_v1', ''));
+      voiceName = normalizeTtsVoiceId(
+        await repository.getSetting('tts_voice_v1'),
+      );
+      if (!_isCurrent(epoch)) return;
+      notice = '';
       final source = _chapterSource;
       final metas =
           source?.chapters ?? await repository.getChapterMetas(book.id);
@@ -487,6 +575,9 @@ class TtsReadingController extends ChangeNotifier {
     if (repository == null || book == null || _chunks.isEmpty) return;
     state = 'preparing';
     error = '';
+    notice = '';
+    previewingVoiceId = null;
+    _serviceHasBookChunks = true;
     notifyListeners();
     try {
       await _bridge.prepare();
@@ -551,14 +642,27 @@ class TtsReadingController extends ChangeNotifier {
       final changed =
           status.voices.length != voices.length ||
           status.error != error ||
+          status.notice != notice ||
           status.chunkIndex != _chunkIndex ||
           status.state != state;
       if (status.voices.isNotEmpty) voices = status.voices;
+      if (status.notice.isNotEmpty) notice = status.notice;
       final native = status.state;
-      if (native == 'speaking' || native == 'paused') {
+      if (previewingVoiceId != null &&
+          (native == 'completed' || native == 'error')) {
+        // 试听结束：不推进章节、不动本书进度，回到暂停态；
+        // 失败原因（含回退提示）明确展示。
+        previewingVoiceId = null;
+        _stopPolling();
+        if (native == 'error') {
+          notice = status.error.isEmpty ? '试听失败，朗读暂时不可用' : status.error;
+        }
+        state = _chunks.isEmpty ? 'idle' : 'paused';
+      } else if (native == 'speaking' || native == 'paused') {
         if (native == 'speaking') _miniPlayerSuppressed = false;
         state = native;
-        _chunkIndex = status.chunkIndex;
+        // 试听时原生段落是试听句，不能覆盖本书进度。
+        if (previewingVoiceId == null) _chunkIndex = status.chunkIndex;
         error = '';
       } else if (native == 'preparing') {
         state = 'preparing';
@@ -617,8 +721,8 @@ class TtsReadingController extends ChangeNotifier {
     chapterTitle = title;
     loading = false;
     error = '';
+    notice = '';
     state = 'preparing';
-    voiceName = '';
     notifyListeners();
     try {
       final savedSpeed = double.tryParse(
@@ -628,8 +732,12 @@ class TtsReadingController extends ChangeNotifier {
       if (savedSpeed != null && savedSpeed >= 0.5 && savedSpeed <= 2.5) {
         speed = savedSpeed;
       }
+      voiceName = normalizeTtsVoiceId(
+        await repository.getSetting('tts_voice_v1'),
+      );
+      if (!_isCurrent(epoch)) return;
     } catch (_) {
-      // Saved speed is best-effort; default speed still speaks.
+      // Saved settings are best-effort; defaults still speak.
     }
     await _playCurrent(epoch);
   }
@@ -658,7 +766,15 @@ class TtsReadingController extends ChangeNotifier {
 
   Future<void> resume() async {
     if (_disposed) return;
-    if (state == 'paused') {
+    if (state == 'paused' && !_serviceHasBookChunks && _chunks.isNotEmpty) {
+      // 试听占用过原生服务：重新下发本书段落从当前段继续。
+      _stopPolling();
+      _pollingEpoch = null;
+      _miniPlayerSuppressed = false;
+      _epoch++;
+      _advancing = false;
+      await _playCurrent(_epoch);
+    } else if (state == 'paused') {
       final epoch = _epoch;
       _miniPlayerSuppressed = false;
       state = 'speaking';
@@ -692,6 +808,9 @@ class TtsReadingController extends ChangeNotifier {
     _pollingEpoch = null;
     _miniPlayerSuppressed = false;
     _selectionSpeech = false;
+    previewingVoiceId = null;
+    _serviceHasBookChunks = false;
+    notice = '';
     state = 'idle';
     _chunkIndex = 0;
     loading = false;
@@ -755,7 +874,9 @@ class TtsReadingController extends ChangeNotifier {
   Future<void> setVoice(String name) async {
     if (_disposed) return;
     final epoch = _epoch;
+    name = normalizeTtsVoiceId(name);
     voiceName = name;
+    notice = '';
     notifyListeners();
     final repository = _repository;
     if (repository != null)
@@ -766,6 +887,67 @@ class TtsReadingController extends ChangeNotifier {
       if (!_isCurrent(epoch)) return;
       error = ttsErrorText(exception);
       notifyListeners();
+    }
+  }
+
+  void clearNotice() {
+    if (notice.isEmpty) return;
+    notice = '';
+    notifyListeners();
+  }
+
+  /// 试听某个声音（不改变已选声音）。会打断当前段落；
+  /// 试听结束后点播放从当前段重新朗读本书。
+  Future<void> previewVoice(String voiceId) async {
+    if (_disposed) return;
+    final id = normalizeTtsVoiceId(voiceId);
+    final epoch = ++_epoch;
+    _stopPolling();
+    _pollingEpoch = null;
+    previewingVoiceId = id;
+    _serviceHasBookChunks = false;
+    notice = '';
+    error = '';
+    state = 'speaking';
+    notifyListeners();
+    try {
+      await _bridge.prepare();
+      if (!_isCurrent(epoch)) return;
+      await _bridge.play(
+        title: '试听',
+        bookTitle: book?.title ?? '茉莉',
+        chunks: [
+          edgeTtsVoiceById(id)?.previewText ?? '你好，这是系统默认声音的朗读试听。',
+        ],
+        index: 0,
+        speed: speed,
+        voice: id,
+      );
+      if (!_isCurrent(epoch)) return;
+      _startPolling(epoch);
+      await _refreshStatus(epoch);
+    } catch (exception) {
+      if (!_isCurrent(epoch)) return;
+      previewingVoiceId = null;
+      notice = '试听失败：${ttsErrorText(exception)}';
+      state = _chunks.isEmpty ? 'idle' : 'paused';
+      notifyListeners();
+    }
+  }
+
+  /// 停止试听，回到暂停态（本书进度不变）。
+  Future<void> cancelPreview() async {
+    if (_disposed || previewingVoiceId == null) return;
+    _epoch++;
+    _stopPolling();
+    _pollingEpoch = null;
+    previewingVoiceId = null;
+    state = _chunks.isEmpty ? 'idle' : 'paused';
+    notifyListeners();
+    try {
+      await _bridge.stop();
+    } catch (_) {
+      // No active service means preview is already stopped.
     }
   }
 

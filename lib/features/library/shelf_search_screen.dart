@@ -124,7 +124,8 @@ class _ShelfSearchScreenState extends State<ShelfSearchScreen> {
                 (e.config.type == 'book' ||
                     e.config.type == 'comic' ||
                     e.config.type == 'audio' ||
-                    e.config.type == 'video'),
+                    e.config.type == 'video' ||
+                    e.config.type == 'aggregate'),
           )
           .toList();
       if (mounted) setState(() => _knownExtensions = list);
@@ -216,7 +217,8 @@ class _ShelfSearchScreenState extends State<ShelfSearchScreen> {
                 (e.config.type == 'book' ||
                     e.config.type == 'comic' ||
                     e.config.type == 'audio' ||
-                    e.config.type == 'video'),
+                    e.config.type == 'video' ||
+                    e.config.type == 'aggregate'),
           )
           .toList();
     } catch (e) {

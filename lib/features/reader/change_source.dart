@@ -39,6 +39,30 @@ class ChangeSourceCandidate {
   );
 }
 
+/// 候选第三行「最新 …」文案（batch95）：取扩展返回的最新章节
+/// （item.latest 已归一化 latestChapter/lastChapter 等别名），
+/// 不从目录最后一章推导（倒序目录/卷名会取错）。
+/// 扩展自带「最新/更新至」前缀时不重复拼；latest 被扩展挪作
+/// 评分/下载量/全N集等非章节文案时原样显示、不冒充最新章节。
+String? changeSourceLatestLabel(ExtensionItem item) {
+  var latest = item.latest?.trim() ?? '';
+  if (latest.isEmpty) return null;
+  final prefix = RegExp(r'^(最新更新至|最新章节|最新更新|最新|已更新至|更新至|更新到)\s*[：:]?\s*');
+  while (prefix.hasMatch(latest)) {
+    latest = latest.replaceFirst(prefix, '').trim();
+  }
+  if (latest.isEmpty) return null;
+  final nonChapter =
+      RegExp(r'^\d+(\.\d+)?\s*分$').hasMatch(latest) || // 评分，如 8.5分
+      RegExp(r'^[全共]\s*\d+\s*[集章话回](完|结)?$').hasMatch(latest) ||
+      RegExp(r'^\d+$').hasMatch(latest) ||
+      latest.contains('下载量') ||
+      latest.contains('评分') ||
+      latest.contains('阅读量') ||
+      latest.contains('播放量');
+  return nonChapter ? latest : '最新 $latest';
+}
+
 bool _sameAuthor(String? a, String? b) {
   final na = normalizeAggregateText(a ?? '');
   final nb = normalizeAggregateText(b ?? '');
@@ -63,7 +87,8 @@ Future<List<ChangeSourceCandidate>> searchChangeSources(
 }) async {
   final bookExtIds = {
     for (final e in await store.list())
-      if (e.enabled && e.config.type == type) e.config.id,
+      if (e.enabled && (e.config.type == type || e.config.type == 'aggregate'))
+        e.config.id,
   };
   final wantedTitle = normalizeAggregateText(title);
   List<ChangeSourceCandidate> flatten(List<AggregateEntry> entries) {
@@ -75,6 +100,11 @@ Future<List<ChangeSourceCandidate>> searchChangeSources(
           continue;
         }
         if (!_sameAuthor(author, source.item.author)) continue;
+        // 聚合扩展候选按条目有效类型过滤，避免同名视频换进书籍。
+        if (ExtensionStore.effectiveBookType(source.extension, source.item) !=
+            type) {
+          continue;
+        }
         final candidate = ChangeSourceCandidate(
           extension: source.extension,
           item: source.item,
@@ -423,7 +453,7 @@ class _ChangeSourceSheetState extends State<_ChangeSourceSheet> {
                   final candidate = _candidates[index];
                   final switching = _switchingId == candidate.bookId;
                   final author = candidate.item.author?.trim() ?? '';
-                  final latest = candidate.item.latest?.trim() ?? '';
+                  final latest = changeSourceLatestLabel(candidate.item);
                   final enabled = !candidate.isCurrent && _switchingId == null;
                   return InkWell(
                     key: ValueKey('change-source-${candidate.bookId}'),
@@ -468,11 +498,11 @@ class _ChangeSourceSheetState extends State<_ChangeSourceSheet> {
                                     color: theme.colorScheme.onSurfaceVariant,
                                   ),
                                 ),
-                                if (latest.isNotEmpty) ...[
+                                if (latest != null) ...[
                                   const SizedBox(height: 3),
-                                  // 最后一章名：长了左右滑，不省略。
+                                  // 最新章节名：长了左右滑，不省略。
                                   _HScrollText(
-                                    '最新 $latest',
+                                    latest,
                                     style: theme.textTheme.bodySmall?.copyWith(
                                       color: theme.colorScheme.onSurfaceVariant,
                                     ),

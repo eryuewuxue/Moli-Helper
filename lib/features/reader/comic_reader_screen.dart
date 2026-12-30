@@ -129,7 +129,8 @@ Future<Widget> buildReaderForBook({
 }) async {
   // 本地媒体 format 即容器类型；扩展书查扩展声明类型。
   final bookType = book.format == 'extension'
-      ? await ExtensionStore(repository).bookType(book.id)
+      ? await ExtensionStore(repository)
+            .resolveBookType(book.id, chapterIndex: initialChapter)
       : (book.format == 'audio' ||
             book.format == 'video' ||
             book.format == 'comic')
