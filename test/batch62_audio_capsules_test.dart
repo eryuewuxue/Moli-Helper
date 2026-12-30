@@ -1,0 +1,154 @@
+// Batch62: 音频字幕普通文字居中、功能行按钮胶囊化。
+import 'dart:io';
+import 'dart:ui' as ui;
+
+import 'package:drift/drift.dart' show Value;
+import 'package:drift/native.dart';
+import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:moli_reader/core/app_theme.dart';
+import 'package:moli_reader/data/database.dart';
+import 'package:moli_reader/data/library_repository.dart';
+import 'package:moli_reader/features/extensions/extension_models.dart';
+import 'package:moli_reader/features/reader/audio_player_screen.dart';
+import 'package:moli_reader/widgets/floating_button.dart';
+
+void main() {
+  testWidgets('字幕普通文字居中、底部长胶囊功能行', (tester) async {
+    tester.view.physicalSize = const Size(412 * 2, 915 * 2);
+    tester.view.devicePixelRatio = 2;
+    addTearDown(tester.view.reset);
+    final db = AppDatabase(NativeDatabase.memory());
+    final repo = LibraryRepository(db);
+    addTearDown(db.close);
+    const book = Book(
+      id: 'audio1',
+      title: '星尘电台',
+      author: '主播甲',
+      format: 'audio',
+      fileName: 'audio1',
+      totalWords: 0,
+      addedAt: 0,
+      sourcePath: '',
+      sourceBytes: 0,
+    );
+    await tester.runAsync(() async {
+      await db
+          .into(db.books)
+          .insert(
+            BooksCompanion.insert(
+              id: 'audio1',
+              title: '星尘电台',
+              author: const Value('主播甲'),
+              format: 'audio',
+              fileName: 'audio1',
+              addedAt: 0,
+              sourcePath: const Value(''),
+              sourceBytes: const Value(0),
+            ),
+          );
+    });
+    final controller = AudioPlayerController.testing();
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: MoliTheme.light(),
+        home: RepaintBoundary(
+          key: const ValueKey('shot62'),
+          child: AudioPlayerScreen(
+            book: book,
+            repository: repo,
+            controller: controller,
+            initialOffsetMs: 3000,
+            debugContent: parseAudioContent({
+              'url': 'https://x.com/ep1.mp3',
+              'duration': 372,
+              'subtitle': '[00:00.50]上一句字幕\n[00:02.00]星尘亮起的地方\n[00:08.00]下一句字幕',
+            }),
+            debugMetas: const [
+              ChapterMeta(
+                index: 0,
+                title: '第1集 星尘之旅',
+                wordCount: 0,
+                locator: 'ep1',
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+    for (var i = 0; i < 8; i++) {
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 60)),
+      );
+      await tester.pump(const Duration(milliseconds: 60));
+    }
+    // 字幕普通文字：无胶囊、屏幕居中、在封面下方。
+    expect(find.byKey(const ValueKey('audio-subtitle-capsule')), findsNothing);
+    final subtitle = find.byKey(const ValueKey('audio-current-subtitle'));
+    expect(subtitle, findsOneWidget);
+    final subtitleRect = tester.getRect(subtitle);
+    expect(subtitleRect.center.dx, closeTo(206, 1));
+    expect(
+      find.ancestor(of: subtitle, matching: find.byType(MoliFloatingCapsule)),
+      findsNothing,
+    );
+    // 三行字幕：上一行/下一行灰色模糊、当前行黑色，均居中。
+    final previous = find.byKey(const ValueKey('audio-previous-subtitle'));
+    final next = find.byKey(const ValueKey('audio-next-subtitle'));
+    expect(previous, findsOneWidget);
+    expect(next, findsOneWidget);
+    expect(tester.getRect(previous).center.dx, closeTo(206, 1));
+    expect(tester.getRect(next).center.dx, closeTo(206, 1));
+    expect(tester.getRect(previous).center.dy, lessThan(subtitleRect.center.dy));
+    expect(tester.getRect(next).center.dy, greaterThan(subtitleRect.center.dy));
+    final currentStyle = tester.widget<Text>(subtitle).style!;
+    expect(currentStyle.color, Colors.black);
+    for (final finder in [previous, next]) {
+      expect(tester.widget<Text>(finder).style!.color, isNot(Colors.black));
+      expect(
+        find.ancestor(of: finder, matching: find.byType(ImageFiltered)),
+        findsOneWidget,
+      );
+    }
+    // 底部整行一个长胶囊，内含五项同行。
+    final functionCapsule = find.byKey(
+      const ValueKey('audio-function-capsule'),
+    );
+    expect(functionCapsule, findsOneWidget);
+    final functionRect = tester.getRect(functionCapsule);
+    expect(functionRect.width, closeTo(380, 1));
+    expect(functionRect.height, closeTo(56, 1));
+    // 封面缩小：412 宽下左右各留 76，封面宽 260 并居中。
+    final coverRect = tester.getRect(find.byKey(const ValueKey('audio-cover')));
+    expect(coverRect.width, closeTo(260, 1));
+    expect(coverRect.center.dx, closeTo(206, 1));
+    expect(functionRect.center.dx, closeTo(206, 1));
+    for (final label in ['字幕开', '1.0x 倍速', '定时', '目录', '书签']) {
+      expect(find.text(label), findsOneWidget, reason: label);
+    }
+    final rowY = tester.getRect(find.text('字幕开')).center.dy;
+    for (final label in ['1.0x 倍速', '定时', '目录', '书签']) {
+      expect(
+        tester.getRect(find.text(label)).center.dy,
+        closeTo(rowY, 1),
+        reason: label,
+      );
+    }
+    final boundary = tester.renderObject<RenderRepaintBoundary>(
+      find.byKey(const ValueKey('shot62')),
+    );
+    await tester.runAsync(() async {
+      final image = await boundary.toImage(pixelRatio: 2);
+      final bytes = await image.toByteData(format: ui.ImageByteFormat.png);
+      await File(
+        '/home/hatch/workspace/your_files/screenshots/batch65-audio-subtitle-three-lines.png',
+      ).writeAsBytes(bytes!.buffer.asUint8List());
+    });
+    // 胶囊按钮可点：关字幕后字幕文字消失。
+    await tester.tap(find.text('字幕开'));
+    await tester.pump();
+    expect(find.byKey(const ValueKey('audio-current-subtitle')), findsNothing);
+    expect(find.text('字幕关'), findsOneWidget);
+  });
+}

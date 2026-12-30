@@ -7,6 +7,7 @@ import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.content.pm.ServiceInfo
 import android.media.AudioAttributes
 import android.media.AudioFocusRequest
 import android.media.AudioManager
@@ -95,7 +96,8 @@ class AudioPlaybackService : Service() {
         super.onCreate()
         instance = this
         running = true
-        createChannel()
+        try { createChannel() } catch (_: Exception) {}
+        try {
         session = MediaSession(this, "MoliAudio").also { ms ->
             ms.setCallback(object : MediaSession.Callback() {
                 override fun onPlay() = resumeInternal()
@@ -111,12 +113,38 @@ class AudioPlaybackService : Service() {
             })
             ms.isActive = true
         }
-        startForeground(NOTIFICATION_ID, buildNotification())
+        } catch (_: Exception) {
+            session = null
+        }
+        // startForegroundService 后必须尽快前台化；通知构建/类型异常
+        // 不能让进程闪退，降级为最小通知再试。
+        try {
+            val notification = try { buildNotification() } catch (_: Exception) {
+                val b = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O)
+                    Notification.Builder(this, CHANNEL_ID)
+                else Notification.Builder(this)
+                b.setContentTitle("茉莉音频")
+                    .setSmallIcon(android.R.drawable.ic_media_play).build()
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                startForeground(
+                    NOTIFICATION_ID, notification,
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
+                )
+            } else {
+                startForeground(NOTIFICATION_ID, notification)
+            }
+        } catch (_: Exception) {
+            // 前台化失败时不崩进程；播放仍尝试，状态经 snapshot 回报。
+            state = "error"
+            error = "后台播放服务启动失败，请检查通知权限后重试"
+        }
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        try {
         when (intent?.action) {
             ACTION_PLAY -> playInternal(intent)
             ACTION_PAUSE -> pauseInternal()
@@ -136,11 +164,20 @@ class AudioPlaybackService : Service() {
             ACTION_NEXT -> pendingChapterDelta += 1
             ACTION_PREV -> pendingChapterDelta -= 1
         }
+        } catch (e: Exception) {
+            state = "error"
+            error = "播放失败：${e.message}"
+            try { notifyUpdate() } catch (_: Exception) {}
+        }
         return START_STICKY
     }
 
     private fun requestFocus(): Boolean {
-        val am = getSystemService(AUDIO_SERVICE) as AudioManager
+        return try { requestFocusInternal() } catch (_: Exception) { false }
+    }
+
+    private fun requestFocusInternal(): Boolean {
+        val am = getSystemService(AUDIO_SERVICE) as? AudioManager ?: return false
         return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             val req = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
                 .setAudioAttributes(
@@ -183,7 +220,7 @@ class AudioPlaybackService : Service() {
         prepared = false
         val mp = MediaPlayer()
         player = mp
-        mp.setWakeMode(applicationContext, PowerManager.PARTIAL_WAKE_LOCK)
+        try { mp.setWakeMode(applicationContext, PowerManager.PARTIAL_WAKE_LOCK) } catch (_: Exception) {}
         mp.setAudioAttributes(
             AudioAttributes.Builder()
                 .setUsage(AudioAttributes.USAGE_MEDIA)
@@ -191,22 +228,26 @@ class AudioPlaybackService : Service() {
                 .build()
         )
         mp.setOnPreparedListener {
-            prepared = true
-            if (pendingSeekMs > 0) it.seekTo(pendingSeekMs)
-            applySpeed()
-            it.setVolume(volume, volume)
-            it.start()
-            state = "playing"
-            updateSession(); notifyUpdate()
+            try {
+                prepared = true
+                if (pendingSeekMs > 0) it.seekTo(pendingSeekMs)
+                applySpeed()
+                it.setVolume(volume, volume)
+                it.start()
+                state = "playing"
+            } catch (e: Exception) {
+                state = "error"; error = "播放失败：${e.message}"
+            }
+            try { updateSession(); notifyUpdate() } catch (_: Exception) {}
         }
         mp.setOnCompletionListener {
             state = "completed"
-            updateSession(); notifyUpdate()
+            try { updateSession(); notifyUpdate() } catch (_: Exception) {}
         }
         mp.setOnErrorListener { _, what, extra ->
             state = "error"
             error = "播放失败（$what/$extra），地址可能已过期或格式不支持"
-            updateSession(); notifyUpdate()
+            try { updateSession(); notifyUpdate() } catch (_: Exception) {}
             true
         }
         try {
@@ -221,7 +262,7 @@ class AudioPlaybackService : Service() {
             state = "error"
             error = "播放失败：${e.message}"
         }
-        updateSession(); notifyUpdate()
+        try { updateSession(); notifyUpdate() } catch (_: Exception) {}
     }
 
     private fun applySpeed() {
@@ -242,7 +283,7 @@ class AudioPlaybackService : Service() {
         } catch (_: Exception) {
         }
         if (state == "playing") state = "paused"
-        updateSession(); notifyUpdate()
+        try { updateSession(); notifyUpdate() } catch (_: Exception) {}
     }
 
     private fun resumeInternal() {
@@ -252,7 +293,7 @@ class AudioPlaybackService : Service() {
             if (prepared) state = "playing"
         } catch (_: Exception) {
         }
-        updateSession(); notifyUpdate()
+        try { updateSession(); notifyUpdate() } catch (_: Exception) {}
     }
 
     private fun seekInternal(positionMs: Int) {
@@ -268,9 +309,9 @@ class AudioPlaybackService : Service() {
     private fun stopInternal() {
         releasePlayer()
         state = "idle"
-        updateSession()
-        stopForeground(STOP_FOREGROUND_REMOVE)
-        stopSelf()
+        try { updateSession() } catch (_: Exception) {}
+        try { stopForeground(STOP_FOREGROUND_REMOVE) } catch (_: Exception) {}
+        try { stopSelf() } catch (_: Exception) {}
     }
 
     private fun releasePlayer() {
@@ -303,6 +344,10 @@ class AudioPlaybackService : Service() {
 
     private fun updateSession() {
         val ms = session ?: return
+        try { updateSessionInternal(ms) } catch (_: Exception) {}
+    }
+
+    private fun updateSessionInternal(ms: MediaSession) {
         ms.setMetadata(
             MediaMetadata.Builder()
                 .putString(MediaMetadata.METADATA_KEY_TITLE, title)
@@ -336,7 +381,7 @@ class AudioPlaybackService : Service() {
 
     private fun createChannel() {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
-        val manager = getSystemService(NotificationManager::class.java)
+        val manager = getSystemService(NotificationManager::class.java) ?: return
         manager.createNotificationChannel(
             NotificationChannel(
                 CHANNEL_ID, "音频播放", NotificationManager.IMPORTANCE_LOW
@@ -402,7 +447,9 @@ class AudioPlaybackService : Service() {
     }
 
     private fun notifyUpdate() {
-        val manager = getSystemService(NotificationManager::class.java)
-        manager.notify(NOTIFICATION_ID, buildNotification())
+        try {
+            val manager = getSystemService(NotificationManager::class.java)
+            manager?.notify(NOTIFICATION_ID, buildNotification())
+        } catch (_: Exception) {}
     }
 }

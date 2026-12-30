@@ -1,6 +1,8 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
+import 'dart:ui' as ui;
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -58,13 +60,30 @@ class AudioPlayerController extends ChangeNotifier {
   String? subtitleStatus;
   List<AudioLyricLine> get effectiveSubtitles =>
       content?.lyrics.isNotEmpty == true ? content!.lyrics : subtitleLines;
+  int get currentSubtitleIndex {
+    var index = -1;
+    for (var i = 0; i < effectiveSubtitles.length; i++) {
+      if (effectiveSubtitles[i].time <= position) index = i;
+    }
+    return index;
+  }
+
   String? get currentSubtitle {
     if (!autoSubtitles) return null;
-    String? line;
-    for (final l in effectiveSubtitles) {
-      if (l.time <= position) line = l.text;
-    }
-    return line;
+    final i = currentSubtitleIndex;
+    return i >= 0 ? effectiveSubtitles[i].text : null;
+  }
+
+  String? get previousSubtitle {
+    final i = currentSubtitleIndex;
+    return i > 0 ? effectiveSubtitles[i - 1].text : null;
+  }
+
+  String? get nextSubtitle {
+    final i = currentSubtitleIndex;
+    return i + 1 < effectiveSubtitles.length
+        ? effectiveSubtitles[i + 1].text
+        : null;
   }
 
   /// 睡眠定时：截止时间 / 本章结束。
@@ -497,12 +516,17 @@ class _AudioPlayerScreenState extends State<AudioPlayerScreen> {
   bool _showLyrics = false;
   double? _dragValue;
 
+  /// 书籍封面字节（coverAssetId 落库图）；没有则走章节封面地址，
+  /// 再没有用 BookCover 生成式默认图。
+  Uint8List? _coverBytes;
+
   AudioPlayerController get _c =>
       widget.controller ?? AudioPlayerController.instance;
 
   @override
   void initState() {
     super.initState();
+    _loadCover();
     WidgetsBinding.instance.addPostFrameCallback((_) {
       _c.open(
         book: widget.book,
@@ -513,6 +537,69 @@ class _AudioPlayerScreenState extends State<AudioPlayerScreen> {
         debugMetas: widget.debugMetas,
       );
     });
+  }
+
+  @override
+  void didUpdateWidget(AudioPlayerScreen oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.book.id != widget.book.id ||
+        oldWidget.book.coverAssetId != widget.book.coverAssetId) {
+      _coverBytes = null;
+      _loadCover();
+    }
+  }
+
+  void _loadCover() {
+    final assetId = widget.book.coverAssetId;
+    if (assetId == null) return;
+    final bookId = widget.book.id;
+    unawaited(
+      widget.repository
+          .getAssetBytesForIds([assetId])
+          .then((map) {
+            if (!mounted || widget.book.id != bookId) return;
+            final bytes = map[assetId];
+            if (bytes != null && bytes.isNotEmpty) {
+              setState(() => _coverBytes = bytes);
+            }
+          })
+          .catchError((_) {}),
+    );
+  }
+
+  /// 封面：书籍封面优先，章节封面地址次之，都没有用默认生成图。
+  Widget _coverView() {
+    final fallback = BookCover(
+      title: widget.book.title,
+      author: widget.book.author,
+      seed: widget.book.id,
+    );
+    if (_coverBytes != null) {
+      return BookCover(
+        title: widget.book.title,
+        author: widget.book.author,
+        seed: widget.book.id,
+        imageBytes: _coverBytes,
+      );
+    }
+    final coverUrl = _c.content?.cover?.trim() ?? '';
+    if (coverUrl.startsWith('http://') || coverUrl.startsWith('https://')) {
+      return ClipRRect(
+        borderRadius: BorderRadius.circular(14),
+        child: Image.network(
+          coverUrl,
+          fit: BoxFit.cover,
+          width: double.infinity,
+          height: double.infinity,
+          headers: _c.content?.headers,
+          gaplessPlayback: true,
+          loadingBuilder: (_, child, progress) =>
+              progress == null ? child : fallback,
+          errorBuilder: (_, _, _) => fallback,
+        ),
+      );
+    }
+    return fallback;
   }
 
   @override
@@ -638,6 +725,35 @@ class _AudioPlayerScreenState extends State<AudioPlayerScreen> {
           ],
         ),
       ),
+    );
+  }
+
+  Widget _subtitleLine(String? text, Key key, {required bool blurred}) {
+    final line = SizedBox(
+      height: 24,
+      child: Center(
+        child: text == null
+            ? const SizedBox.shrink()
+            : Text(
+                text,
+                key: key,
+                textAlign: TextAlign.center,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                  fontSize: blurred ? 14 : 16,
+                  fontWeight: blurred ? FontWeight.w400 : FontWeight.w700,
+                  color: blurred
+                      ? Colors.grey.withValues(alpha: 0.75)
+                      : Colors.black,
+                ),
+              ),
+      ),
+    );
+    if (!blurred) return line;
+    return ImageFiltered(
+      imageFilter: ui.ImageFilter.blur(sigmaX: 1.4, sigmaY: 1.4),
+      child: line,
     );
   }
 
@@ -788,15 +904,12 @@ class _AudioPlayerScreenState extends State<AudioPlayerScreen> {
                               ? _lyricsView(scheme)
                               : Padding(
                                   padding: const EdgeInsets.symmetric(
-                                    horizontal: 56,
+                                    horizontal: 76,
                                   ),
                                   child: AspectRatio(
+                                    key: const ValueKey('audio-cover'),
                                     aspectRatio: 0.78,
-                                    child: BookCover(
-                                      title: widget.book.title,
-                                      author: widget.book.author,
-                                      seed: widget.book.id,
-                                    ),
+                                    child: _coverView(),
                                   ),
                                 ),
                         ),
@@ -829,16 +942,24 @@ class _AudioPlayerScreenState extends State<AudioPlayerScreen> {
                             _c.subtitleStatus != null))
                       Padding(
                         padding: const EdgeInsets.symmetric(horizontal: 24),
-                        child: Text(
-                          _c.currentSubtitle ?? _c.subtitleStatus!,
-                          key: const ValueKey('audio-current-subtitle'),
-                          textAlign: TextAlign.center,
-                          maxLines: 2,
-                          overflow: TextOverflow.ellipsis,
-                          style: const TextStyle(
-                            fontSize: 16,
-                            fontWeight: FontWeight.w600,
-                          ),
+                        child: Column(
+                          children: [
+                            _subtitleLine(
+                              _c.previousSubtitle,
+                              const ValueKey('audio-previous-subtitle'),
+                              blurred: true,
+                            ),
+                            _subtitleLine(
+                              _c.currentSubtitle ?? _c.subtitleStatus,
+                              const ValueKey('audio-current-subtitle'),
+                              blurred: false,
+                            ),
+                            _subtitleLine(
+                              _c.nextSubtitle,
+                              const ValueKey('audio-next-subtitle'),
+                              blurred: true,
+                            ),
+                          ],
                         ),
                       ),
                     Padding(
@@ -931,37 +1052,43 @@ class _AudioPlayerScreenState extends State<AudioPlayerScreen> {
                         16,
                         insets.bottom + 14,
                       ),
-                      child: Row(
-                        mainAxisAlignment: MainAxisAlignment.spaceEvenly,
-                        children: [
-                          TextButton(
-                            onPressed: () =>
-                                _c.setAutoSubtitles(!_c.autoSubtitles),
-                            child: Text(_c.autoSubtitles ? '字幕开' : '字幕关'),
-                          ),
-                          TextButton(
-                            onPressed: _pickSpeed,
-                            child: Text('${_c.speed}x 倍速'),
-                          ),
-                          TextButton(
-                            onPressed: _pickSleep,
-                            child: Text(
-                              _c.sleepAtChapterEnd
+                      child: MoliFloatingCapsule(
+                        key: const ValueKey('audio-function-capsule'),
+                        height: 56,
+                        padding: const EdgeInsets.symmetric(horizontal: 6),
+                        child: Row(
+                          children: [
+                            _AudioCapsuleButton(
+                              label: '${_c.speed}x 倍速',
+                              onPressed: _pickSpeed,
+                            ),
+                            _AudioCapsuleButton(
+                              label: _c.sleepAtChapterEnd
                                   ? '本章结束停'
                                   : _c.sleepDeadline != null
                                   ? '定时中'
                                   : '定时',
+                              selected:
+                                  _c.sleepAtChapterEnd ||
+                                  _c.sleepDeadline != null,
+                              onPressed: _pickSleep,
                             ),
-                          ),
-                          TextButton(
-                            onPressed: _openContents,
-                            child: const Text('目录'),
-                          ),
-                          TextButton(
-                            onPressed: _addBookmark,
-                            child: const Text('书签'),
-                          ),
-                        ],
+                            _AudioCapsuleButton(
+                              label: '目录',
+                              onPressed: _openContents,
+                            ),
+                            _AudioCapsuleButton(
+                              label: '书签',
+                              onPressed: _addBookmark,
+                            ),
+                            _AudioCapsuleButton(
+                              label: _c.autoSubtitles ? '字幕开' : '字幕关',
+                              selected: _c.autoSubtitles,
+                              onPressed: () =>
+                                  _c.setAutoSubtitles(!_c.autoSubtitles),
+                            ),
+                          ],
+                        ),
                       ),
                     ),
                   ],
@@ -1000,6 +1127,52 @@ class _AudioPlayerScreenState extends State<AudioPlayerScreen> {
               fontSize: i == current ? 19 : 16,
               fontWeight: i == current ? FontWeight.w700 : FontWeight.w400,
               color: i == current ? scheme.primary : scheme.onSurfaceVariant,
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// 底部长胶囊内的功能项（倍速/定时/目录/书签/字幕），
+/// 选中项以主色小胶囊高亮。
+class _AudioCapsuleButton extends StatelessWidget {
+  const _AudioCapsuleButton({
+    required this.label,
+    required this.onPressed,
+    this.selected = false,
+  });
+
+  final String label;
+  final VoidCallback onPressed;
+  final bool selected;
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    return Expanded(
+      child: Material(
+        color: selected ? scheme.primaryContainer : Colors.transparent,
+        shape: const StadiumBorder(),
+        clipBehavior: Clip.antiAlias,
+        child: InkWell(
+          onTap: onPressed,
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(minHeight: 44),
+            child: Center(
+              child: Text(
+                label,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                  fontSize: 13.5,
+                  fontWeight: FontWeight.w600,
+                  color: selected
+                      ? scheme.onPrimaryContainer
+                      : scheme.onSurface,
+                ),
+              ),
             ),
           ),
         ),

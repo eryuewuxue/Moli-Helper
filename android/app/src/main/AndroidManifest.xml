@@ -13,6 +13,8 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <!-- MediaPlayer.setWakeMode 需要；缺失会在播放时抛 SecurityException 闪退。 -->
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
     <!-- Predictive back opt-in (Android 14+): without this the
          system sends no back-gesture events and the edge swipe
          cannot preview the previous page. Consumed by the
