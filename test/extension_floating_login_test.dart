@@ -127,6 +127,10 @@ void main() {
     // 步进 pump：emit 完成 + 抽屉关闭动画；不用 pumpAndSettle，
     // 它会把 toast 的显示时长一并耗完。
     for (var i = 0; i < 20; i++) {
+      // batch116: JS 在后台 isolate，步进须给真实时间投递消息。
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 50)),
+      );
       await tester.pump(const Duration(milliseconds: 100));
       if (find.text('欢迎 alice').evaluate().isNotEmpty) break;
     }

@@ -45,6 +45,34 @@ String formatAudioTime(Duration d) {
   return h > 0 ? '$h:${two(m)}:${two(sec)}' : '${two(m)}:${two(sec)}';
 }
 
+/// 进度局部快照（batch114）：500ms 轮询只推进它，
+/// 进度条/时间叶节点监听它局部刷新，不再整页重建。
+/// 值相等时 ValueNotifier 不通知（暂停轮询零刷新）。
+@visibleForTesting
+class AudioProgressSnapshot {
+  const AudioProgressSnapshot({
+    required this.position,
+    required this.duration,
+    required this.buffered,
+  });
+
+  final Duration position;
+  final Duration duration;
+
+  /// 已缓冲比例 0..1。
+  final double buffered;
+
+  @override
+  bool operator ==(Object other) =>
+      other is AudioProgressSnapshot &&
+      other.position == position &&
+      other.duration == duration &&
+      other.buffered == buffered;
+
+  @override
+  int get hashCode => Object.hash(position, duration, buffered);
+}
+
 /// 音频播放控制器（全局单例，迷你条与播放页共用）。
 /// 原生前台服务 MediaPlayer 播放，Dart 轮询 snapshot；
 /// 章节无缝：剩余 <60 秒预解析下一章地址，播完自动接。
@@ -93,16 +121,81 @@ class AudioPlayerController extends ChangeNotifier with WidgetsBindingObserver {
   /// 已缓冲比例 0..1（batch98）：进度条缓存段可视化。
   double buffered = 0;
 
+  /// 局部刷新 notifier（batch114）：进度/时间、字幕行、
+  /// 播放按钮各自监听，轮询位置变化只刷对应叶节点；
+  /// 结构性变化（章节/内容/错误/倍速/定时/状态迁移）
+  /// 仍走 [notifyListeners] 整页/迷你条刷新。
+  final ValueNotifier<AudioProgressSnapshot> progressNotifier =
+      ValueNotifier<AudioProgressSnapshot>(
+        const AudioProgressSnapshot(
+          position: Duration.zero,
+          duration: Duration.zero,
+          buffered: 0,
+        ),
+      );
+  final ValueNotifier<int> subtitleNotifier = ValueNotifier<int>(-1);
+  final ValueNotifier<({String state, bool loading})> playbackNotifier =
+      ValueNotifier<({String state, bool loading})>((
+        state: 'idle',
+        loading: false,
+      ));
+
+  /// 把当前字段同步到局部 notifier；值未变不通知。
+  void _syncLocalNotifiers() {
+    final snap = AudioProgressSnapshot(
+      position: position,
+      duration: duration,
+      buffered: buffered,
+    );
+    if (progressNotifier.value != snap) progressNotifier.value = snap;
+    final subtitleIndex = currentSubtitleIndex;
+    if (subtitleNotifier.value != subtitleIndex) {
+      subtitleNotifier.value = subtitleIndex;
+    }
+    final playback = (state: state, loading: loading);
+    if (playbackNotifier.value != playback) {
+      playbackNotifier.value = playback;
+    }
+  }
+
+  /// 测试注入：模拟一轮轮询的位置同步（只刷局部叶节点，
+  /// 不触发结构性监听）。
+  @visibleForTesting
+  void debugSyncLocalNotifiers() => _syncLocalNotifiers();
+
+  @override
+  void notifyListeners() {
+    _syncLocalNotifiers();
+    super.notifyListeners();
+  }
+
+  @override
+  void dispose() {
+    progressNotifier.dispose();
+    subtitleNotifier.dispose();
+    playbackNotifier.dispose();
+    super.dispose();
+  }
+
   /// 字幕：扩展有就显示，无开关。
   List<AudioLyricLine> subtitleLines = const [];
   List<AudioLyricLine> get effectiveSubtitles =>
       content?.lyrics.isNotEmpty == true ? content!.lyrics : subtitleLines;
   int get currentSubtitleIndex {
-    var index = -1;
-    for (var i = 0; i < effectiveSubtitles.length; i++) {
-      if (effectiveSubtitles[i].time <= position) index = i;
+    // 字幕行按时间升序（解析层保证）：二分找最后一行
+    // time <= position，轮询同步不再全表扫描。
+    final lines = effectiveSubtitles;
+    var lo = 0;
+    var hi = lines.length;
+    while (lo < hi) {
+      final mid = (lo + hi) ~/ 2;
+      if (lines[mid].time <= position) {
+        lo = mid + 1;
+      } else {
+        hi = mid;
+      }
     }
-    return index;
+    return lo - 1;
   }
 
   String? get currentSubtitle {
@@ -398,6 +491,9 @@ class AudioPlayerController extends ChangeNotifier with WidgetsBindingObserver {
         return;
       }
       final newState = '${snap['state'] ?? state}';
+      final prevState = state;
+      final prevError = error;
+      final prevMiniHidden = miniPlayerHidden;
       final snapPosMs = (snap['positionMs'] as num?)?.toInt() ?? 0;
       // 服务被杀/重置回 idle+0：不冲掉已播位置、不落盘 0，
       // 标记丢失，恢复播放按记录位置重载本章。
@@ -455,7 +551,16 @@ class AudioPlayerController extends ChangeNotifier with WidgetsBindingObserver {
         _saveTick = 0;
         unawaited(saveProgress());
       }
-      notifyListeners();
+      // batch114：状态/错误/迷你条显隐未变时，轮询只同步
+      // 局部 notifier（进度/时间/字幕叶节点），不整页
+      // notify；位置未变（暂停）时局部快照相等、零刷新。
+      if (state != prevState ||
+          error != prevError ||
+          miniPlayerHidden != prevMiniHidden) {
+        notifyListeners();
+      } else {
+        _syncLocalNotifiers();
+      }
     } on MissingPluginException {
       _poller?.cancel();
     } catch (_) {}
@@ -567,7 +672,8 @@ class AudioPlayerController extends ChangeNotifier with WidgetsBindingObserver {
         'positionMs': position.inMilliseconds,
       });
     } on MissingPluginException {}
-    notifyListeners();
+    // 只刷进度/时间/字幕叶节点，不整页重建（batch114）。
+    _syncLocalNotifiers();
   }
 
   Future<void> setSpeed(double value) async {
@@ -699,8 +805,6 @@ class AudioPlayerScreen extends StatefulWidget {
 }
 
 class _AudioPlayerScreenState extends State<AudioPlayerScreen> {
-  double? _dragValue;
-
   /// 书籍封面字节（coverAssetId 落库图）；没有则走章节封面地址，
   /// 再没有用 BookCover 生成式默认图。
   Uint8List? _coverBytes;
@@ -1146,35 +1250,6 @@ class _AudioPlayerScreenState extends State<AudioPlayerScreen> {
     );
   }
 
-  Widget _subtitleLine(String? text, Key key, {required bool blurred}) {
-    final line = SizedBox(
-      height: 24,
-      child: Center(
-        child: text == null
-            ? const SizedBox.shrink()
-            : Text(
-                text,
-                key: key,
-                textAlign: TextAlign.center,
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: TextStyle(
-                  fontSize: blurred ? 14 : 16,
-                  fontWeight: blurred ? FontWeight.w400 : FontWeight.w700,
-                  color: blurred
-                      ? Colors.grey.withValues(alpha: 0.75)
-                      : Colors.black,
-                ),
-              ),
-      ),
-    );
-    if (!blurred) return line;
-    return ImageFiltered(
-      imageFilter: ui.ImageFilter.blur(sigmaX: 1.4, sigmaY: 1.4),
-      child: line,
-    );
-  }
-
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
@@ -1192,12 +1267,6 @@ class _AudioPlayerScreenState extends State<AudioPlayerScreen> {
                   rawUrl.startsWith('file://'))
               ? '本地文件'
               : rawUrl;
-          final duration = _c.duration;
-          final position = _dragValue != null
-              ? Duration(
-                  milliseconds: (_dragValue! * duration.inMilliseconds).round(),
-                )
-              : _c.position;
           return Stack(
             children: [
               AudioWebViewSniffHost(controller: _c),
@@ -1352,70 +1421,8 @@ class _AudioPlayerScreenState extends State<AudioPlayerScreen> {
                           ],
                         ),
                       ),
-                    if (_c.currentSubtitle != null)
-                      Padding(
-                        padding: const EdgeInsets.symmetric(horizontal: 24),
-                        child: Column(
-                          children: [
-                            _subtitleLine(
-                              _c.previousSubtitle,
-                              const ValueKey('audio-previous-subtitle'),
-                              blurred: true,
-                            ),
-                            _subtitleLine(
-                              _c.currentSubtitle,
-                              const ValueKey('audio-current-subtitle'),
-                              blurred: false,
-                            ),
-                            _subtitleLine(
-                              _c.nextSubtitle,
-                              const ValueKey('audio-next-subtitle'),
-                              blurred: true,
-                            ),
-                          ],
-                        ),
-                      ),
-                    Padding(
-                      padding: const EdgeInsets.symmetric(horizontal: 24),
-                      child: Column(
-                        children: [
-                          Slider(
-                            // 缓存可视化（batch98）：已缓冲段
-                            // secondary 轨道，与视频同口径。
-                            secondaryTrackValue: _c.buffered.clamp(0.0, 1.0),
-                            secondaryActiveColor: Theme.of(context)
-                                .colorScheme
-                                .primary
-                                .withValues(alpha: 0.35),
-                            value: duration > Duration.zero
-                                ? (_dragValue ??
-                                          position.inMilliseconds /
-                                              duration.inMilliseconds)
-                                      .clamp(0.0, 1.0)
-                                : 0,
-                            onChanged: duration > Duration.zero
-                                ? (v) => setState(() => _dragValue = v)
-                                : null,
-                            onChangeEnd: (v) {
-                              setState(() => _dragValue = null);
-                              _c.seek(
-                                Duration(
-                                  milliseconds: (v * duration.inMilliseconds)
-                                      .round(),
-                                ),
-                              );
-                            },
-                          ),
-                          Row(
-                            mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                            children: [
-                              Text(formatAudioTime(position)),
-                              Text(formatAudioTime(duration)),
-                            ],
-                          ),
-                        ],
-                      ),
-                    ),
+                    _AudioSubtitleLeaf(controller: _c),
+                    _AudioProgressLeaf(controller: _c),
                     Padding(
                       padding: const EdgeInsets.symmetric(vertical: 8),
                       child: Row(
@@ -1434,29 +1441,41 @@ class _AudioPlayerScreenState extends State<AudioPlayerScreen> {
                             ),
                           ),
                           const SizedBox(width: 8),
-                          FilledButton(
-                            style: FilledButton.styleFrom(
-                              shape: const CircleBorder(),
-                              padding: const EdgeInsets.all(20),
-                            ),
-                            // 加载转动在播放按钮处，加载完变
-                            // 暂停图标（batch98，同视频）。
-                            onPressed: _c.state == 'preparing' || _c.loading
-                                ? null
-                                : () => _c.toggle(fromPlayerPage: true),
-                            child: _c.state == 'preparing' || _c.loading
-                                ? const SizedBox(
-                                    key: ValueKey('audio-spinner'),
-                                    width: 34,
-                                    height: 34,
-                                    child: MoliPageSpinner(color: Colors.white),
-                                  )
-                                : Icon(
-                                    _c.isPlaying
-                                        ? Icons.pause
-                                        : Icons.play_arrow,
-                                    size: 34,
-                                  ),
+                          ValueListenableBuilder<
+                            ({String state, bool loading})
+                          >(
+                            valueListenable: _c.playbackNotifier,
+                            builder: (context, playback, _) {
+                              final preparing =
+                                  playback.state == 'preparing' ||
+                                  playback.loading;
+                              return FilledButton(
+                                style: FilledButton.styleFrom(
+                                  shape: const CircleBorder(),
+                                  padding: const EdgeInsets.all(20),
+                                ),
+                                // 加载转动在播放按钮处，加载完变
+                                // 暂停图标（batch98，同视频）。
+                                onPressed: preparing
+                                    ? null
+                                    : () => _c.toggle(fromPlayerPage: true),
+                                child: preparing
+                                    ? const SizedBox(
+                                        key: ValueKey('audio-spinner'),
+                                        width: 34,
+                                        height: 34,
+                                        child: MoliPageSpinner(
+                                          color: Colors.white,
+                                        ),
+                                      )
+                                    : Icon(
+                                        playback.state == 'playing'
+                                            ? Icons.pause
+                                            : Icons.play_arrow,
+                                        size: 34,
+                                      ),
+                              );
+                            },
                           ),
                           const SizedBox(width: 8),
                           IconButton(
@@ -1555,6 +1574,146 @@ class _AudioPlayerScreenState extends State<AudioPlayerScreen> {
           );
         },
       ),
+    );
+  }
+}
+
+/// 字幕叶节点（batch114）：只监听字幕行号变化，
+/// 轮询跨行时局部刷新三行字幕，不整页重建。
+/// 扩展不给字幕时不占位（同旧行为）。
+class _AudioSubtitleLeaf extends StatelessWidget {
+  const _AudioSubtitleLeaf({required this.controller});
+
+  final AudioPlayerController controller;
+
+  Widget _line(String? text, Key key, {required bool blurred}) {
+    final line = SizedBox(
+      height: 24,
+      child: Center(
+        child: text == null
+            ? const SizedBox.shrink()
+            : Text(
+                text,
+                key: key,
+                textAlign: TextAlign.center,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                  fontSize: blurred ? 14 : 16,
+                  fontWeight: blurred ? FontWeight.w400 : FontWeight.w700,
+                  color: blurred
+                      ? Colors.grey.withValues(alpha: 0.75)
+                      : Colors.black,
+                ),
+              ),
+      ),
+    );
+    if (!blurred) return line;
+    return ImageFiltered(
+      imageFilter: ui.ImageFilter.blur(sigmaX: 1.4, sigmaY: 1.4),
+      child: line,
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return ValueListenableBuilder<int>(
+      valueListenable: controller.subtitleNotifier,
+      builder: (context, index, _) {
+        if (index < 0 || controller.currentSubtitle == null) {
+          return const SizedBox.shrink();
+        }
+        return Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 24),
+          child: Column(
+            children: [
+              _line(
+                controller.previousSubtitle,
+                const ValueKey('audio-previous-subtitle'),
+                blurred: true,
+              ),
+              _line(
+                controller.currentSubtitle,
+                const ValueKey('audio-current-subtitle'),
+                blurred: false,
+              ),
+              _line(
+                controller.nextSubtitle,
+                const ValueKey('audio-next-subtitle'),
+                blurred: true,
+              ),
+            ],
+          ),
+        );
+      },
+    );
+  }
+}
+
+/// 进度叶节点（batch114）：进度条+时间只监听进度快照，
+/// 拖动状态自持，轮询/拖动都不整页重建。
+class _AudioProgressLeaf extends StatefulWidget {
+  const _AudioProgressLeaf({required this.controller});
+
+  final AudioPlayerController controller;
+
+  @override
+  State<_AudioProgressLeaf> createState() => _AudioProgressLeafState();
+}
+
+class _AudioProgressLeafState extends State<_AudioProgressLeaf> {
+  double? _dragValue;
+
+  @override
+  Widget build(BuildContext context) {
+    final controller = widget.controller;
+    return ValueListenableBuilder<AudioProgressSnapshot>(
+      valueListenable: controller.progressNotifier,
+      builder: (context, snap, _) {
+        final duration = snap.duration;
+        final position = _dragValue != null
+            ? Duration(
+                milliseconds: (_dragValue! * duration.inMilliseconds).round(),
+              )
+            : snap.position;
+        return Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 24),
+          child: Column(
+            children: [
+              Slider(
+                // 缓存可视化（batch98）：已缓冲段
+                // secondary 轨道，与视频同口径。
+                secondaryTrackValue: snap.buffered.clamp(0.0, 1.0),
+                secondaryActiveColor: Theme.of(context).colorScheme.primary
+                    .withValues(alpha: 0.35),
+                value: duration > Duration.zero
+                    ? (_dragValue ??
+                              position.inMilliseconds / duration.inMilliseconds)
+                          .clamp(0.0, 1.0)
+                    : 0,
+                onChanged: duration > Duration.zero
+                    ? (v) => setState(() => _dragValue = v)
+                    : null,
+                onChangeEnd: (v) {
+                  setState(() => _dragValue = null);
+                  controller.seek(
+                    Duration(
+                      milliseconds: (v * duration.inMilliseconds).round(),
+                    ),
+                  );
+                },
+              ),
+              Row(
+                mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                children: [
+                  Text(formatAudioTime(position)),
+                  Text(formatAudioTime(duration)),
+                ],
+              ),
+            ],
+          ),
+        );
+      },
     );
   }
 }

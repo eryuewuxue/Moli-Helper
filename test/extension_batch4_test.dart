@@ -149,10 +149,22 @@ void main() {
     );
     await tester.pumpAndSettle();
     await tester.tap(find.byKey(const ValueKey('extension-terminal-run')));
-    for (var i = 0; i < 60; i++) {
+    for (var i = 0; i < 120; i++) {
+      // batch116: JS 在后台 isolate，步进须给真实时间投递消息。
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 50)),
+      );
       await tester.pump(const Duration(milliseconds: 100));
       if (find.textContaining('5/5 步通过').evaluate().isNotEmpty) break;
     }
+    await tester.scrollUntilVisible(
+      find.textContaining('5/5 步通过'),
+      200,
+      scrollable: find.descendant(
+        of: find.byKey(const ValueKey('extension-terminal-panel-text')),
+        matching: find.byType(Scrollable),
+      ),
+    );
     expect(find.textContaining('5/5 步通过'), findsOneWidget);
     final panelList = find.byKey(
       const ValueKey('extension-terminal-panel-text'),

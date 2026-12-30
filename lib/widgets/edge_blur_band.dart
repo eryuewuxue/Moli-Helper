@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:ui' as ui;
 
 import 'package:flutter/material.dart' show Easing;
@@ -42,6 +43,37 @@ import 'package:flutter/widgets.dart';
 /// the animation, and the resident tint compensates in the same frame,
 /// so the scrolling edge already looks like the resting edge. Shared
 /// by the shelf and the reader, so both edges resume the same way.
+
+/// Settled single layer (batch115, performance phase 2). A static
+/// snapshot of the blurred backdrop was probed and rejected: the band
+/// is an overlay sibling and does not own the content underneath, and
+/// capturing the band's own [RepaintBoundary] loses the backdrop
+/// entirely (pixel probe: band-only capture is translucent grey,
+/// alpha 195/68 at edge/mid-band, where the real scene is opaque
+/// blue-tinted -- [BackdropFilter] reads what was painted *before*
+/// it, outside the boundary). Capturing the whole page instead would
+/// need every caller restructured around a content boundary plus an
+/// invalidation signal for async cover loads / progress ticks under
+/// the band, which does not exist; a stale snapshot would show old
+/// content at the edge. Equivalent cost cut instead: after blur has
+/// been continuously restored for [settleDelay], the two layers morph
+/// over [morphDuration] into one full-height layer (sigma
+/// [settledSigma], tint = the two layers' combined alpha), so a local
+/// repaint under a resting band costs one backdrop pass per band (two
+/// app-wide, 1.0 band-area) instead of two per band (four app-wide,
+/// 1.5 band-area). The resident-tint solve generalises over the
+/// morph, so total edge tint is constant at every solved stop
+/// through resume *and* morph; band height, gradient stops and melt
+/// shape are unchanged, and because it is still a live backdrop,
+/// content changes underneath are reflected immediately -- there is
+/// no snapshot to go stale. Suspending, or a
+/// tint/brightness/direction/size change, drops back to the exact
+/// two-layer form and re-arms the settle timer. Resume and morph
+/// progress are quantised ([resumeSteps]/[morphSteps]) and every
+/// [ui.ImageFilter]/gradient is served from a pre-generated cache, so
+/// at 120Hz frames inside one step rebuild identical render objects
+/// and do not re-run the backdrop pass, and no frame allocates a
+/// fresh filter or gradient.
 class EdgeBlurBand extends StatefulWidget {
   const EdgeBlurBand({
     super.key,
@@ -78,6 +110,56 @@ class EdgeBlurBand extends StatefulWidget {
   static const restoreDuration = Duration(
     milliseconds: 250,
   ); // unified 250ms (1.0.19)
+
+  /// How long blur must stay continuously restored before the two
+  /// layers morph into the settled single layer (batch115). Long
+  /// enough that scroll-stop/start cycles and menu summon/dismiss
+  /// (reader/comic chrome) keep the exact two-layer look, short
+  /// enough that an idle shelf/reader drops to one pass per band.
+  static const settleDelay = Duration(milliseconds: 650);
+
+  /// Two-layer -> settled-single-layer morph (batch115). Sigma and
+  /// tint interpolate while the resident solve holds total tint
+  /// constant, so the merge has no brightness step; only the blur
+  /// profile itself eases from progressive to single-sigma.
+  static const morphDuration = Duration(milliseconds: 240);
+
+  /// Sigma of the settled single layer: between the wide layer's 16
+  /// and the edge-effective ~43 of the stacked pair, weighted to the
+  /// mid-band where the melt is visible (at the edge itself total
+  /// tint is 0.79-0.86 opaque, so sigma there barely shows). Pinned
+  /// by the batch115 pixel probe against the two-layer form.
+  static const settledSigma = 28.0;
+
+  /// Quantisation steps for resume/morph progress (batch115): one
+  /// step per ~15.6ms / 20ms, so 60Hz sees the same cadence as
+  /// before and 120Hz frames inside a step are render-identical.
+  static const resumeSteps = 16;
+  static const morphSteps = 12;
+
+  @visibleForTesting
+  static double quantizeResume(double t) => t <= 0
+      ? 0
+      : t >= 1
+      ? 1
+      : (t * resumeSteps).ceil() / resumeSteps;
+
+  @visibleForTesting
+  static double quantizeMorph(double m) =>
+      (m.clamp(0.0, 1.0) * morphSteps).round() / morphSteps;
+
+  /// Combined tint alpha of the two layers (source-over), dark-boost
+  /// included: the settled layer carries exactly this, so the
+  /// resident alpha at the edge is unchanged by the morph.
+  @visibleForTesting
+  static double settledTintAlpha({required bool isDark}) {
+    final boost = isDark ? _darkTintBoost : 1.0;
+    var unTinted = 1.0;
+    for (final (_, _, tintAlpha) in _layers) {
+      unTinted *= 1 - tintAlpha * boost;
+    }
+    return 1 - unTinted;
+  }
 
   /// (sigma, heightFactor, tintAlpha) per blur layer, widest/weakest
   /// first. See the layer-count history on [_EdgeBlurBandState].
@@ -142,23 +224,83 @@ class EdgeBlurBand extends StatefulWidget {
     required double progress,
     required bool isDark,
     double bandFraction = 0,
+    double morph = 0,
   }) {
     final t = progress.clamp(0.0, 1.0);
     final y = bandFraction.clamp(0.0, 1.0);
-    final boost = isDark ? _darkTintBoost : 1.0;
     final base =
         (isDark ? _residentAlphaDark : _residentAlphaLight) * _tintShape(y);
-    var unTintedAtRest = 1 - base;
-    var unTintedLayersNow = 1.0;
-    for (final (_, heightFactor, tintAlpha) in _layers) {
-      final layerY = y / heightFactor;
-      final effective = layerY >= 1
-          ? 0.0
-          : tintAlpha * boost * _tintShape(layerY) * _maskShape(layerY);
-      unTintedAtRest *= 1 - effective;
-      unTintedLayersNow *= 1 - effective * t;
-    }
+    // Resting total tint is defined by the original two-layer form;
+    // the morph only redistributes it between layers and resident.
+    final (restWide, restStrong) = _effectiveLayerAlphas(
+      morph: 0,
+      isDark: isDark,
+      bandFraction: y,
+    );
+    final unTintedAtRest = (1 - base) * (1 - restWide) * (1 - restStrong);
+    final (wide, strong) = _effectiveLayerAlphas(
+      morph: morph,
+      isDark: isDark,
+      bandFraction: y,
+    );
+    final unTintedLayersNow = (1 - wide * t) * (1 - strong * t);
     return 1 - unTintedAtRest / unTintedLayersNow;
+  }
+
+  /// Effective tint alpha of each layer at band fraction [bandFraction]
+  /// and morph [morph] (0 = original pair, 1 = settled single layer,
+  /// where the strong layer's mask has faded to nothing). Model of a
+  /// layer's composite alpha: tint x tint-gradient shape x mask shape,
+  /// as in the 1.0.16 solve. The wide layer's tint interpolates to
+  /// [settledTintAlpha]; the strong layer fades via its mask scale.
+  static (double, double) _effectiveLayerAlphas({
+    required double morph,
+    required bool isDark,
+    required double bandFraction,
+  }) {
+    final m = morph.clamp(0.0, 1.0);
+    final y = bandFraction.clamp(0.0, 1.0);
+    final boost = isDark ? _darkTintBoost : 1.0;
+    final wideTint = ui.lerpDouble(
+      _layers[0].$3 * boost,
+      settledTintAlpha(isDark: isDark),
+      m,
+    )!;
+    final wide = wideTint * _tintShape(y) * _maskShape(y);
+    final strongY = y / _layers[1].$2;
+    final strong = strongY >= 1
+        ? 0.0
+        : _layers[1].$3 *
+              boost *
+              (1 - m) *
+              _tintShape(strongY) *
+              _maskShape(strongY);
+    return (wide, strong);
+  }
+
+  /// Total stacked tint alpha (resident + layers) at a band fraction:
+  /// constant across resume progress and morph by construction of
+  /// [residentTintAlpha]; pinned by batch115 tests.
+  @visibleForTesting
+  static double totalTintAlpha({
+    required double progress,
+    required bool isDark,
+    double bandFraction = 0,
+    double morph = 0,
+  }) {
+    final t = progress.clamp(0.0, 1.0);
+    final resident = residentTintAlpha(
+      progress: t,
+      isDark: isDark,
+      bandFraction: bandFraction,
+      morph: morph,
+    );
+    final (wide, strong) = _effectiveLayerAlphas(
+      morph: morph,
+      isDark: isDark,
+      bandFraction: bandFraction,
+    );
+    return 1 - (1 - resident) * (1 - wide * t) * (1 - strong * t);
   }
 
   /// Band fractions (from the edge) at which the resident tint
@@ -177,12 +319,127 @@ class EdgeBlurBand extends StatefulWidget {
   static double _maskShape(double y) =>
       y <= 0.45 ? 1 : (1 - (y - 0.45) / 0.55).clamp(0.0, 1.0);
 
+  // --- Pre-generated filter / gradient caches (batch115) ---
+  // Every sigma the quantised resume/morph can produce is generated
+  // once up front; gradients are keyed by their quantised inputs.
+  // Caches are bounded: tint colours vary by page/palette, so the
+  // gradient caches clear wholesale past a small cap rather than
+  // growing for the life of the process.
+  static final _filterCache = <double, ui.ImageFilter>{
+    for (var k = 1; k <= resumeSteps; k++)
+      _layers[0].$1 * k / resumeSteps: ui.ImageFilter.blur(
+        sigmaX: _layers[0].$1 * k / resumeSteps,
+        sigmaY: _layers[0].$1 * k / resumeSteps,
+      ),
+    for (var k = 1; k <= resumeSteps; k++)
+      _layers[1].$1 * k / resumeSteps: ui.ImageFilter.blur(
+        sigmaX: _layers[1].$1 * k / resumeSteps,
+        sigmaY: _layers[1].$1 * k / resumeSteps,
+      ),
+    for (var sigma = _layers[0].$1 + 1; sigma <= settledSigma; sigma += 1)
+      sigma: ui.ImageFilter.blur(sigmaX: sigma, sigmaY: sigma),
+  };
+
+  @visibleForTesting
+  static ui.ImageFilter debugFilterForSigma(double sigma) {
+    final key = (sigma * 4).round() / 4;
+    return _filterCache.putIfAbsent(
+      key,
+      () => ui.ImageFilter.blur(sigmaX: key, sigmaY: key),
+    );
+  }
+
+  @visibleForTesting
+  static int get debugFilterCacheSize => _filterCache.length;
+
+  static final _maskGradients = <(bool, int), LinearGradient>{};
+  static final _tintGradients = <(Color, int, bool), LinearGradient>{};
+  static final _residentGradients =
+      <(Color, bool, bool, int, int), LinearGradient>{};
+
+  @visibleForTesting
+  static int get debugGradientCacheSize =>
+      _maskGradients.length + _tintGradients.length + _residentGradients.length;
+
+  /// Mask gradient at alpha scale [alphaStep]/[morphSteps] (the
+  /// strong layer's mask fades out over the morph; the wide layer
+  /// always uses the full step).
+  static LinearGradient _maskGradient(bool fromTop, int alphaStep) {
+    return _maskGradients.putIfAbsent((fromTop, alphaStep), () {
+      final full = Color.fromRGBO(255, 255, 255, alphaStep / morphSteps);
+      const clear = Color(0x00000000);
+      return LinearGradient(
+        begin: Alignment.topCenter,
+        end: Alignment.bottomCenter,
+        colors: fromTop ? [full, full, clear] : [clear, full, full],
+        stops: const [0, 0.45, 1],
+      );
+    });
+  }
+
+  /// Layer tint gradient; [edgeAlpha] is quantised to 1/4096 for the
+  /// cache key and the colours alike (sub-perceptual, exact reuse).
+  static LinearGradient _tintGradient(
+    Color tint,
+    double edgeAlpha,
+    bool fromTop,
+  ) {
+    final alphaStep = (edgeAlpha.clamp(0.0, 1.0) * 4096).round();
+    if (_tintGradients.length > 96) _tintGradients.clear();
+    return _tintGradients.putIfAbsent((tint, alphaStep, fromTop), () {
+      final alpha = alphaStep / 4096;
+      final edge = tint.withValues(alpha: alpha);
+      final mid = tint.withValues(alpha: alpha * 0.38);
+      final clear = tint.withValues(alpha: 0);
+      return LinearGradient(
+        begin: Alignment.topCenter,
+        end: Alignment.bottomCenter,
+        colors: fromTop ? [edge, mid, clear] : [clear, mid, edge],
+        stops: const [0, 0.5, 1],
+      );
+    });
+  }
+
+  /// Resident tint gradient at quantised resume/morph steps:
+  /// profile-solved alphas at [_residentStops], flipped for the
+  /// bottom band.
+  static LinearGradient _residentGradient(
+    Color tint,
+    bool isDark,
+    bool fromTop,
+    int resumeStep,
+    int morphStep,
+  ) {
+    if (_residentGradients.length > 96) _residentGradients.clear();
+    return _residentGradients.putIfAbsent(
+      (tint, isDark, fromTop, resumeStep, morphStep),
+      () {
+        final alphas = [
+          for (final y in _residentStops)
+            residentTintAlpha(
+              progress: resumeStep / resumeSteps,
+              isDark: isDark,
+              bandFraction: y,
+              morph: morphStep / morphSteps,
+            ),
+        ];
+        final ordered = fromTop ? alphas : alphas.reversed.toList();
+        return LinearGradient(
+          begin: Alignment.topCenter,
+          end: Alignment.bottomCenter,
+          colors: [for (final alpha in ordered) tint.withValues(alpha: alpha)],
+          stops: _residentStops,
+        );
+      },
+    );
+  }
+
   @override
   State<EdgeBlurBand> createState() => _EdgeBlurBandState();
 }
 
 class _EdgeBlurBandState extends State<EdgeBlurBand>
-    with SingleTickerProviderStateMixin {
+    with TickerProviderStateMixin {
   // Layer count history for EdgeBlurBand._layers:
   // 1.0.4: three stronger layers instead of four weaker ones.
   // 1.0.5 audit rejected cutting to two without device frame data.
@@ -200,18 +457,14 @@ class _EdgeBlurBandState extends State<EdgeBlurBand>
   // a backdrop key (only one would apply in the overlap), and these
   // layers overlap by design.
 
-  // Note: no saturation lift — Flutter's ImageFilter has no colour
+  // Note: no saturation lift -- Flutter's ImageFilter has no colour
   // matrix (matrix() is a spatial transform), and wrapping the filter in
   // a ColorFiltered disables the backdrop blur entirely (verified by a
   // pixel probe). The tint gradient below compensates for the washed-out
   // look instead; a true saturation pass would need an Impeller-only
   // fragment shader, which cannot be verified in this environment.
-  // Full-strength filters are created once (1.0.14); only the
-  // 400ms resume fade allocates intermediate sigmas.
-  static final _filters = <double, ui.ImageFilter>{
-    for (final (sigma, _, _) in EdgeBlurBand._layers)
-      sigma: ui.ImageFilter.blur(sigmaX: sigma, sigmaY: sigma),
-  };
+  // Filters/gradients come from the pre-generated caches on
+  // EdgeBlurBand (batch115); no frame allocates either.
 
   late final AnimationController _restore = AnimationController(
     vsync: this,
@@ -219,71 +472,136 @@ class _EdgeBlurBandState extends State<EdgeBlurBand>
     value: widget.blurEnabled ? 1 : 0,
   );
 
+  /// Two-layer -> settled-single-layer morph (batch115).
+  late final AnimationController _morph = AnimationController(
+    vsync: this,
+    duration: EdgeBlurBand.morphDuration,
+  );
+
+  Timer? _settleTimer;
+  Size? _lastSize;
+  bool _invalidateQueued = false;
+
+  /// Stable ShaderMask callbacks per (direction, mask alpha step):
+  /// a fresh closure every build would mark the mask render object
+  /// dirty and re-run the backdrop pass even when the quantised
+  /// step did not change (batch115).
+  final _maskCallbacks = <(bool, int), ShaderCallback>{};
+
+  ShaderCallback _maskCallback(int alphaStep) {
+    final fromTop = widget.fromTop;
+    return _maskCallbacks.putIfAbsent(
+      (fromTop, alphaStep),
+      () =>
+          (rect) =>
+              EdgeBlurBand._maskGradient(fromTop, alphaStep).createShader(rect),
+    );
+  }
+
+  @override
+  void initState() {
+    super.initState();
+    _restore.addStatusListener(_onRestoreStatus);
+    if (widget.blurEnabled) _armSettleTimer();
+  }
+
+  void _onRestoreStatus(AnimationStatus status) {
+    if (status == AnimationStatus.completed && widget.blurEnabled) {
+      _armSettleTimer();
+    }
+  }
+
+  void _armSettleTimer() {
+    _settleTimer?.cancel();
+    if (!widget.blurEnabled || _morph.value != 0) return;
+    _settleTimer = Timer(EdgeBlurBand.settleDelay, () {
+      if (!mounted || !widget.blurEnabled || !_restore.isCompleted) return;
+      _morph.forward(from: 0);
+    });
+  }
+
+  /// Back to the exact two-layer form and re-arm the settle timer:
+  /// tint/brightness/direction/size changed, so the settled profile
+  /// must be re-earned against the new look (batch115 invalidation).
+  void _invalidateSettled() {
+    _settleTimer?.cancel();
+    if (_morph.value != 0) {
+      _morph.stop();
+      _morph.value = 0;
+    }
+    if (widget.blurEnabled && _restore.isCompleted) _armSettleTimer();
+  }
+
   @override
   void didUpdateWidget(EdgeBlurBand oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (widget.blurEnabled == oldWidget.blurEnabled) return;
-    if (widget.blurEnabled) {
-      // Resume: fade sigma in from nothing, then stop.
-      _restore.forward(from: 0);
-    } else {
-      // Suspend: drop instantly so scrolling pays zero backdrop
-      // cost from the first frame (1.0.13 heat/frame fix). The
-      // resident tint compensation keys off the same progress
-      // value, so it is fully in effect on this very frame —
-      // no brightness step at suspend either (1.0.16).
-      _restore.stop();
-      _restore.value = 0;
+    if (widget.blurEnabled != oldWidget.blurEnabled) {
+      if (widget.blurEnabled) {
+        // Resume: fade sigma in from nothing, then stop. The morph
+        // re-earns its settle delay after every suspend.
+        _morph.stop();
+        _morph.value = 0;
+        _restore.forward(from: 0);
+      } else {
+        // Suspend: drop instantly so scrolling pays zero backdrop
+        // cost from the first frame (1.0.13 heat/frame fix). The
+        // resident tint compensation keys off the same progress
+        // value, so it is fully in effect on this very frame --
+        // no brightness step at suspend either (1.0.16).
+        _settleTimer?.cancel();
+        _morph.stop();
+        _morph.value = 0;
+        _restore.stop();
+        _restore.value = 0;
+      }
+      return;
+    }
+    if (widget.tint != oldWidget.tint ||
+        widget.isDark != oldWidget.isDark ||
+        widget.fromTop != oldWidget.fromTop) {
+      _invalidateSettled();
     }
   }
 
   @override
   void dispose() {
+    _settleTimer?.cancel();
+    _restore.removeStatusListener(_onRestoreStatus);
     _restore.dispose();
+    _morph.dispose();
     super.dispose();
   }
 
-  LinearGradient _maskGradient() => LinearGradient(
-    begin: Alignment.topCenter,
-    end: Alignment.bottomCenter,
-    colors: widget.fromTop
-        ? const [Color(0xFFFFFFFF), Color(0xFFFFFFFF), Color(0x00000000)]
-        : const [Color(0x00000000), Color(0xFFFFFFFF), Color(0xFFFFFFFF)],
-    stops: const [0, 0.45, 1],
-  );
-
-  LinearGradient _tintGradient(double edgeAlpha) {
-    final edge = widget.tint.withValues(alpha: edgeAlpha);
-    final mid = widget.tint.withValues(alpha: edgeAlpha * 0.38);
-    final clear = widget.tint.withValues(alpha: 0);
-    return LinearGradient(
-      begin: Alignment.topCenter,
-      end: Alignment.bottomCenter,
-      colors: widget.fromTop ? [edge, mid, clear] : [clear, mid, edge],
-      stops: const [0, 0.5, 1],
-    );
-  }
-
-  /// Resident tint gradient at resume progress [t]: profile-solved
-  /// alphas at [EdgeBlurBand._residentStops] (see
-  /// [EdgeBlurBand.residentTintAlpha]), flipped for the bottom band.
-  LinearGradient _residentGradient(double t) {
-    final alphas = [
-      for (final y in EdgeBlurBand._residentStops)
-        EdgeBlurBand.residentTintAlpha(
-          progress: t,
-          isDark: widget.isDark,
-          bandFraction: y,
+  Widget _layer({
+    required Alignment align,
+    required double sigma,
+    required double heightFactor,
+    required double tintAlpha,
+    required int maskAlphaStep,
+  }) {
+    return Align(
+      alignment: align,
+      child: FractionallySizedBox(
+        heightFactor: heightFactor,
+        widthFactor: 1,
+        child: ShaderMask(
+          blendMode: BlendMode.dstIn,
+          shaderCallback: _maskCallback(maskAlphaStep),
+          child: BackdropFilter(
+            filter: EdgeBlurBand.debugFilterForSigma(sigma),
+            child: DecoratedBox(
+              decoration: BoxDecoration(
+                gradient: EdgeBlurBand._tintGradient(
+                  widget.tint,
+                  tintAlpha,
+                  widget.fromTop,
+                ),
+              ),
+              child: const SizedBox.expand(),
+            ),
+          ),
         ),
-    ];
-    final ordered = widget.fromTop ? alphas : alphas.reversed.toList();
-    return LinearGradient(
-      begin: Alignment.topCenter,
-      end: Alignment.bottomCenter,
-      colors: [
-        for (final alpha in ordered) widget.tint.withValues(alpha: alpha),
-      ],
-      stops: EdgeBlurBand._residentStops,
+      ),
     );
   }
 
@@ -294,62 +612,104 @@ class _EdgeBlurBandState extends State<EdgeBlurBand>
       child: IgnorePointer(
         child: RepaintBoundary(
           child: ClipRect(
-            child: AnimatedBuilder(
-              animation: _restore,
-              builder: (context, _) {
-                // Framework M3 standard easing (1.0.16, replacing
-                // easeOutCubic): zero initial slope, so sigma and
-                // layer tint start from rest instead of jumping.
-                final t = Easing.standard.transform(_restore.value);
-                return Stack(
-                  fit: StackFit.expand,
-                  children: [
-                    if (widget.blurEnabled && t > 0)
-                      for (final (sigma, heightFactor, tintAlpha)
-                          in EdgeBlurBand._layers)
-                        Align(
-                          alignment: align,
-                          child: FractionallySizedBox(
-                            heightFactor: heightFactor,
-                            widthFactor: 1,
-                            child: ShaderMask(
-                              blendMode: BlendMode.dstIn,
-                              shaderCallback: (rect) =>
-                                  _maskGradient().createShader(rect),
-                              child: BackdropFilter(
-                                filter: t >= 1
-                                    ? _filters[sigma]!
-                                    : ui.ImageFilter.blur(
-                                        sigmaX: sigma * t,
-                                        sigmaY: sigma * t,
-                                      ),
-                                child: DecoratedBox(
-                                  decoration: BoxDecoration(
-                                    gradient: _tintGradient(
-                                      tintAlpha *
-                                          (widget.isDark
-                                              ? EdgeBlurBand._darkTintBoost
-                                              : 1.0) *
-                                          t,
-                                    ),
+            child: LayoutBuilder(
+              builder: (context, constraints) {
+                // Size change (rotation, inset, reader chrome height)
+                // invalidates the settled profile like a tint change.
+                final size = constraints.biggest;
+                if (_lastSize == null) {
+                  _lastSize = size;
+                } else if (_lastSize != size) {
+                  _lastSize = size;
+                  if (!_invalidateQueued) {
+                    _invalidateQueued = true;
+                    WidgetsBinding.instance.addPostFrameCallback((_) {
+                      _invalidateQueued = false;
+                      if (mounted) _invalidateSettled();
+                    });
+                  }
+                }
+                return AnimatedBuilder(
+                  animation: Listenable.merge([_restore, _morph]),
+                  builder: (context, _) {
+                    // Framework M3 standard easing (1.0.16, replacing
+                    // easeOutCubic): zero initial slope, so sigma and
+                    // layer tint start from rest instead of jumping.
+                    // Quantised (batch115) so 120Hz frames inside a
+                    // step rebuild render-identical objects.
+                    final t = EdgeBlurBand.quantizeResume(
+                      Easing.standard.transform(_restore.value),
+                    );
+                    final m = EdgeBlurBand.quantizeMorph(
+                      Easing.standard.transform(_morph.value),
+                    );
+                    final boost = widget.isDark
+                        ? EdgeBlurBand._darkTintBoost
+                        : 1.0;
+                    final wide = EdgeBlurBand._layers[0];
+                    final strong = EdgeBlurBand._layers[1];
+                    return Stack(
+                      fit: StackFit.expand,
+                      children: [
+                        if (widget.blurEnabled && t > 0) ...[
+                          _layer(
+                            align: align,
+                            sigma:
+                                ui.lerpDouble(
+                                  wide.$1,
+                                  EdgeBlurBand.settledSigma,
+                                  m,
+                                )! *
+                                t,
+                            heightFactor: wide.$2,
+                            tintAlpha:
+                                ui.lerpDouble(
+                                  wide.$3 * boost,
+                                  EdgeBlurBand.settledTintAlpha(
+                                    isDark: widget.isDark,
                                   ),
-                                  child: const SizedBox.expand(),
-                                ),
-                              ),
+                                  m,
+                                )! *
+                                t,
+                            maskAlphaStep: EdgeBlurBand.morphSteps,
+                          ),
+                          // Strong layer: mask (hence blur contribution
+                          // and tint) fades out over the morph; at
+                          // m == 1 it leaves the tree entirely, which
+                          // is the settled single-pass state.
+                          if (m < 1)
+                            _layer(
+                              align: align,
+                              sigma: strong.$1 * t,
+                              heightFactor: strong.$2,
+                              tintAlpha: strong.$3 * boost * t,
+                              maskAlphaStep: ((1 - m) * EdgeBlurBand.morphSteps)
+                                  .round(),
+                            ),
+                        ],
+                        // Final background-colour fade over the whole
+                        // band, so the edge itself melts into the page
+                        // colour. Its alpha cross-fades against the
+                        // layers' tint (1.0.16) and across the morph
+                        // (batch115): compensated up while
+                        // suspended/resuming, back to the resting
+                        // 0.52/0.62 at full blur -- see
+                        // EdgeBlurBand.residentTintAlpha.
+                        DecoratedBox(
+                          decoration: BoxDecoration(
+                            gradient: EdgeBlurBand._residentGradient(
+                              widget.tint,
+                              widget.isDark,
+                              widget.fromTop,
+                              (t * EdgeBlurBand.resumeSteps).round(),
+                              (m * EdgeBlurBand.morphSteps).round(),
                             ),
                           ),
+                          child: const SizedBox.expand(),
                         ),
-                    // Final background-colour fade over the whole band, so the
-                    // edge itself melts into the page colour. Its alpha
-                    // cross-fades against the layers' tint (1.0.16):
-                    // compensated up while suspended/resuming, back to
-                    // the resting 0.52/0.62 at full blur — see
-                    // EdgeBlurBand.residentTintAlpha.
-                    DecoratedBox(
-                      decoration: BoxDecoration(gradient: _residentGradient(t)),
-                      child: const SizedBox.expand(),
-                    ),
-                  ],
+                      ],
+                    );
+                  },
                 );
               },
             ),

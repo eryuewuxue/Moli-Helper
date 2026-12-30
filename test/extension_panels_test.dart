@@ -167,6 +167,10 @@ void main() {
       ),
     );
     for (var i = 0; i < 20; i++) {
+      // batch116: JS 在后台 isolate，步进须给真实时间投递消息。
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 50)),
+      );
       await tester.pump(const Duration(milliseconds: 100));
       if (find.textContaining('筛选:').evaluate().isNotEmpty) {
         break;
@@ -177,10 +181,22 @@ void main() {
     expect(find.byKey(const ValueKey('extension-home-login')), findsOneWidget);
     expect(find.textContaining('切换分类'), findsNothing);
     await tester.tap(find.byKey(const ValueKey('extension-home-category')));
-    await tester.pumpAndSettle();
+    for (var i = 0; i < 40; i++) {
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 50)),
+      );
+      await tester.pump(const Duration(milliseconds: 100));
+      if (find
+          .byKey(const ValueKey('extension-filter-genre-dushi'))
+          .evaluate()
+          .isNotEmpty) {
+        break;
+      }
+    }
+    // 单分类无可切换对象，分类行不占位（定版）。
     expect(
       find.byKey(const ValueKey('extension-filter-category-all')),
-      findsOneWidget,
+      findsNothing,
     );
     expect(
       find.byKey(const ValueKey('extension-filter-genre-dushi')),
@@ -212,6 +228,10 @@ void main() {
       find.byKey(const ValueKey('extension-filter-genre-dushi')),
     );
     for (var i = 0; i < 20; i++) {
+      // batch116: JS 在后台 isolate，步进须给真实时间投递消息。
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 50)),
+      );
       await tester.pump(const Duration(milliseconds: 100));
       if (find
           .byKey(const ValueKey('extension-filter-sub-shangzhan'))
@@ -226,20 +246,56 @@ void main() {
       findsOneWidget,
     );
     await tester.tap(find.byKey(const ValueKey('extension-filter-tags-hot')));
-    await tester.pump(const Duration(milliseconds: 300));
+    for (var i = 0; i < 40; i++) {
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 50)),
+      );
+      await tester.pump(const Duration(milliseconds: 100));
+      final apply = tester.widget<FilledButton>(
+        find.byKey(const ValueKey('extension-filter-apply')),
+      );
+      if (apply.onPressed != null) break;
+    }
     await _shot(tester, 'batch13-extension-filter.png');
     await tester.tap(find.byKey(const ValueKey('extension-filter-apply')));
-    await tester.pumpAndSettle();
+    for (var i = 0; i < 40; i++) {
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 50)),
+      );
+      await tester.pump(const Duration(milliseconds: 100));
+      if (find.textContaining('"genre":"dushi"').evaluate().isNotEmpty) {
+        break;
+      }
+    }
+    // ignore: avoid_print
+    print(
+      'TEXTS=' +
+          find
+              .byType(Text)
+              .evaluate()
+              .map((e) => (e.widget as Text).data ?? '')
+              .join('|'),
+    );
     expect(find.textContaining('"genre":"dushi"'), findsOneWidget);
 
     await tester.tap(find.byKey(const ValueKey('extension-home-login')));
-    await tester.pumpAndSettle();
+    for (var i = 0; i < 40; i++) {
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 50)),
+      );
+      await tester.pump(const Duration(milliseconds: 100));
+      if (find.text('账号登录').evaluate().isNotEmpty) break;
+    }
     expect(find.text('账号登录'), findsOneWidget);
     expect(
       find.byKey(const ValueKey('extension-login-captcha-captcha')),
       findsOneWidget,
     );
     for (var i = 0; i < 20; i++) {
+      // batch116: JS 在后台 isolate，步进须给真实时间投递消息。
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 50)),
+      );
       await tester.pump(const Duration(milliseconds: 100));
       if (find.byType(SvgPicture).evaluate().isNotEmpty) break;
     }

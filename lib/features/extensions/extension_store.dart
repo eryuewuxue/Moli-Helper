@@ -156,7 +156,7 @@ class ExtensionStore {
       throw const FormatException('扩展脚本超过 2MB 上限');
     }
     _rejectLegadoAggregateJson(script);
-    var config = ExtensionRuntime.extractConfig(script);
+    var config = await ExtensionRuntime.extractConfig(script);
     if (!const {
       'book',
       'comic',
@@ -369,7 +369,7 @@ class ExtensionStore {
     if (script.length > 2 * 1024 * 1024) {
       throw const FormatException('扩展脚本超过 2MB 上限，未保存');
     }
-    var config = ExtensionRuntime.extractConfig(script);
+    var config = await ExtensionRuntime.extractConfig(script);
     if (config.idGenerated) {
       // 脚本未写 id：沿用已装 id，改名也不漂移。
       config = config.withId(id);

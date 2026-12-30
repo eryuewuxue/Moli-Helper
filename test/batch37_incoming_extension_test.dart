@@ -56,13 +56,24 @@ void main() {
         ),
       ),
     );
+    // batch116: 导入提取在后台 isolate，步进须给真实时间。
+    Future<void> waitConfirm() async {
+      for (var i = 0; i < 40; i++) {
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 50)),
+        );
+        await tester.pump(const Duration(milliseconds: 100));
+        if (find.text('导入 JS 扩展？').evaluate().isNotEmpty) return;
+      }
+    }
+
     // 取消：不导入
     final cancelled = showIncomingExtensionConfirm(
       ctx,
       fileName: 'example-comic.js',
       script: _script,
     );
-    await tester.pumpAndSettle();
+    await waitConfirm();
     expect(find.text('导入 JS 扩展？'), findsOneWidget);
     expect(find.textContaining('示例漫画'), findsOneWidget);
     expect(find.textContaining('类型：漫画'), findsOneWidget);
@@ -79,7 +90,7 @@ void main() {
     });
     await tester.tap(find.text('取消'));
     await tester.pumpAndSettle();
-    expect(await cancelled, isFalse);
+    expect(await tester.runAsync(() => cancelled), isFalse);
     expect(await store.list(), isEmpty);
     // 确认：导入
     final confirmed = showIncomingExtensionConfirm(
@@ -87,10 +98,18 @@ void main() {
       fileName: 'example-comic.js',
       script: _script,
     );
-    await tester.pumpAndSettle();
+    await waitConfirm();
     await tester.tap(find.text('确认导入'));
-    await tester.pumpAndSettle();
-    expect(await confirmed, isTrue);
+    // 导入提取在后台 isolate：给真实时间完成再断言。
+    bool? confirmedResult;
+    confirmed.then((v) => confirmedResult = v);
+    for (var i = 0; i < 40 && confirmedResult == null; i++) {
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 50)),
+      );
+      await tester.pump(const Duration(milliseconds: 100));
+    }
+    expect(confirmedResult, isTrue);
     expect((await store.list()).single.config.name, '示例漫画');
   });
 }

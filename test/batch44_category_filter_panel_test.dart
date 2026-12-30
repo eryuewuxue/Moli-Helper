@@ -139,8 +139,23 @@ void main() {
     ),
   );
 
+  Future<void> waitKey(WidgetTester tester, String key) async {
+    for (var i = 0; i < 40; i++) {
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 50)),
+      );
+      await tester.pump(const Duration(milliseconds: 100));
+      if (find.byKey(ValueKey(key)).evaluate().isNotEmpty) return;
+    }
+    fail('未等到 key $key');
+  }
+
   Future<void> waitText(WidgetTester tester, String text) async {
     for (var i = 0; i < 40; i++) {
+      // batch116: JS 在后台 isolate，步进须给真实时间投递消息。
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 50)),
+      );
       await tester.pump(const Duration(milliseconds: 100));
       if (find.textContaining(text).evaluate().isNotEmpty) return;
     }
@@ -189,7 +204,7 @@ void main() {
     await _shot(tester, 'batch44-extension-home-category-login.png');
 
     await tester.tap(find.byKey(const ValueKey('extension-home-category')));
-    await tester.pumpAndSettle();
+    await waitKey(tester, 'extension-filter-category-hot');
     // 同面板：分类选择 + 筛选字段。
     expect(
       find.byKey(const ValueKey('extension-filter-category-hot')),
@@ -241,7 +256,7 @@ void main() {
     await tester.tap(
       find.byKey(const ValueKey('extension-filter-category-rank')),
     );
-    await tester.pumpAndSettle();
+    await waitKey(tester, 'extension-filter-period-day');
     expect(
       find.byKey(const ValueKey('extension-filter-period-day')),
       findsOneWidget,
@@ -260,8 +275,8 @@ void main() {
     await _shot(tester, 'batch44-category-filter-panel-rank.png');
 
     await tester.tap(find.byKey(const ValueKey('extension-filter-apply')));
-    await tester.pumpAndSettle();
     await waitText(tester, '分类:rank');
+    await tester.pump(const Duration(milliseconds: 600));
     expect(find.text('榜单'), findsOneWidget);
   });
 
@@ -378,6 +393,10 @@ void main() {
     await _shot(tester, 'batch44-import-multi-progress.png');
     // 等逐个完成（光圈动画在，步进 pump 不用 pumpAndSettle）。
     for (var i = 0; i < 60; i++) {
+      // batch116: JS 在后台 isolate，步进须给真实时间投递消息。
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 50)),
+      );
       await tester.pump(const Duration(milliseconds: 200));
       if (find.text('导入完成：成功 2 / 3').evaluate().isNotEmpty) break;
     }
@@ -410,6 +429,10 @@ void main() {
       find.byKey(const ValueKey('extension-import-confirm-paste')),
     );
     for (var i = 0; i < 60; i++) {
+      // batch116: JS 在后台 isolate，步进须给真实时间投递消息。
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 50)),
+      );
       await tester.pump(const Duration(milliseconds: 200));
       if (find.textContaining('导入成功「粘贴扩展」').evaluate().isNotEmpty) {
         break;
@@ -433,13 +456,13 @@ void main() {
     await tester.pumpWidget(wrap(ExtensionHomePage(extension: ext)));
     await waitText(tester, '分类:hot');
     await tester.tap(find.byKey(const ValueKey('extension-home-category')));
-    await tester.pumpAndSettle();
+    await waitKey(tester, 'extension-category-rank');
     expect(find.text('分类'), findsOneWidget);
     expect(find.textContaining('切换分类'), findsNothing);
     await _shot(tester, 'batch44-category-only-sheet.png');
     await tester.tap(find.text('榜单'));
-    await tester.pumpAndSettle();
     await waitText(tester, '分类:rank');
+    await tester.pump(const Duration(milliseconds: 600));
     expect(find.text('榜单'), findsOneWidget);
   });
 }

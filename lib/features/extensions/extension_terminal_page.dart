@@ -288,13 +288,33 @@ class _ExtensionDebugPageState extends State<ExtensionDebugPage> {
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!_panelScroll.hasClients) return;
       _programmaticScroll = true;
-      _panelScroll
-          .animateTo(
-            _panelScroll.position.maxScrollExtent,
-            duration: const Duration(milliseconds: 120),
-            curve: Curves.easeOut,
-          )
-          .whenComplete(() => _programmaticScroll = false);
+      var targetExtent = _panelScroll.position.maxScrollExtent;
+      void scrollToBottom() {
+        if (!_panelScroll.hasClients) {
+          _programmaticScroll = false;
+          return;
+        }
+        _panelScroll
+            .animateTo(
+              _panelScroll.position.maxScrollExtent,
+              duration: const Duration(milliseconds: 120),
+              curve: Curves.easeOut,
+            )
+            .whenComplete(() {
+              // 突发追加多行时动画目标是旧底部，完成后若还没到
+              // 新底部再滚一次，保证最后一行可见。
+              if (_autoScroll &&
+                  _panelScroll.hasClients &&
+                  _panelScroll.position.maxScrollExtent > targetExtent + 1) {
+                targetExtent = _panelScroll.position.maxScrollExtent;
+                scrollToBottom();
+              } else {
+                _programmaticScroll = false;
+              }
+            });
+      }
+
+      scrollToBottom();
     });
   }
 

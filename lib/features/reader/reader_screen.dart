@@ -1098,14 +1098,21 @@ class _ReaderScreenState extends State<ReaderScreen>
   Duration? _lastPointerUpStamp;
   Duration? _lastTurnTapFrameStamp;
 
-  /// Last frame's timestamp (monotonic frame clock), readable
-  /// outside frame callbacks. One process-wide persistent callback
-  /// feeds it: registering one per reader State leaked a closure
-  /// (and a per-frame call) for every book ever opened, since
-  /// persistent frame callbacks cannot be unregistered.
-  static Duration _sharedFrameClock = Duration.zero;
-  static bool _frameClockArmed = false;
-  Duration get _frameClock => _sharedFrameClock;
+  /// Monotonic gesture clock (batch114). Replaces the old
+  /// process-wide persistent frame callback + shared static
+  /// frame clock: that callback could never be unregistered
+  /// and fired on every frame for the life of the process.
+  /// SchedulerBinding.currentFrameTimeStamp is only valid
+  /// inside frame production (null outside, assert in debug),
+  /// while every reader here runs in gesture/timer callbacks,
+  /// so the equivalent is this State's Stopwatch ([_tapClock],
+  /// already the epoch of the corner-drag samples). Same-press
+  /// dedup semantics are preserved: a link claim recorded
+  /// after pointer-down still compares >= the down stamp, and
+  /// rapid-tap windows now measure real elapsed time instead
+  /// of a frame clock that froze while idle (which made the
+  /// first tap after idle look like a rapid-sequence tap).
+  Duration get _gestureClock => _tapClock.elapsed;
 
   /// Direction of the most recent page-turn tap (+1 forward, -1 back).
   /// A centre tap inside a rapid sequence continues this direction
@@ -1203,7 +1210,7 @@ class _ReaderScreenState extends State<ReaderScreen>
   AnimationController? _turnAnimController;
 
   /// Pending tap-turn credits, FIFO with their request stamps
-  /// (frame clock). Credits expire: see [_pruneTurnQueue].
+  /// (gesture clock). Credits expire: see [_pruneTurnQueue].
   final List<
     ({int direction, Duration stamp, int target, int epoch, int chapter})
   >
@@ -1684,12 +1691,6 @@ class _ReaderScreenState extends State<ReaderScreen>
       vsync: this,
       duration: _chapterTurnDuration,
     );
-    if (!_frameClockArmed) {
-      _frameClockArmed = true;
-      WidgetsBinding.instance.addPersistentFrameCallback((timeStamp) {
-        _sharedFrameClock = timeStamp;
-      });
-    }
     MoliAppearance.mode.addListener(_onAppearanceChanged);
     TtsReadingController.instance.addListener(_onSelectionSpeechChanged);
     _pageController.addListener(_notePageMotion);
@@ -5093,7 +5094,7 @@ class _ReaderScreenState extends State<ReaderScreen>
     if (_turnGesturesBlocked || (_boundaryDragging && !_boundaryFinishing)) {
       return;
     }
-    final nowWall = _frameClock;
+    final nowWall = _gestureClock;
     _rapidTurnBurst =
         _lastTurnRequestWall != null &&
         nowWall - _lastTurnRequestWall! < const Duration(milliseconds: 300);
@@ -5781,7 +5782,7 @@ class _ReaderScreenState extends State<ReaderScreen>
   }
 
   void _onLinkTap(InlineStyle style, int start, int end) {
-    _lastLinkTapFrame = _frameClock;
+    _lastLinkTapFrame = _gestureClock;
     unawaited(_handleLink(style));
   }
 
@@ -6255,11 +6256,11 @@ class _ReaderScreenState extends State<ReaderScreen>
     }
     final x = local.dx;
     // Monotonic stamps only: pointer-event time when it advances,
-    // otherwise the frame clock. (The old wall-clock fallback kept
+    // otherwise the gesture clock. (The old wall-clock fallback kept
     // suppressing the menu whenever real time between taps was
     // short even though the animation had long settled.)
     final now = _lastPointerUpStamp;
-    final frameNow = _frameClock;
+    final frameNow = _gestureClock;
     final stampDiff = (now != null && _lastTurnTapStamp != null)
         ? now - _lastTurnTapStamp!
         : null;
@@ -6769,7 +6770,7 @@ class _ReaderScreenState extends State<ReaderScreen>
     _tapPointerId = event.pointer;
     _tapPointerDownPos = event.position;
     _tapPointerDownTime = DateTime.now();
-    _tapPointerDownFrame = _frameClock;
+    _tapPointerDownFrame = _gestureClock;
     _tapPointerDownStamp = event.timeStamp;
     _tapDownPage = _controllerPage;
     _tapMaxDisplacement = 0;
@@ -6825,7 +6826,7 @@ class _ReaderScreenState extends State<ReaderScreen>
 
   /// Schedules the raw-pointer tap fallback for this pointer-up.
   /// Runs next frame: if the page GestureDetector already handled
-  /// the tap (same position, same frame clock) or a link claimed
+  /// the tap (same position, same gesture clock) or a link claimed
   /// it, this does nothing; otherwise the tap was swallowed by the
   /// scrollable and is handled here exactly once.
   void _maybeRawTap(PointerUpEvent event, ReaderTapIdentity? identity) {
@@ -6848,7 +6849,7 @@ class _ReaderScreenState extends State<ReaderScreen>
     if ((event.position - downPos).distance > 18 || _tapMaxDisplacement > 18) {
       return;
     }
-    // Duration by event timestamps (1.0.27): the frame clock
+    // Duration by event timestamps (1.0.27): a frame clock
     // freezes while idle, so the first tap after idle measured
     // seconds held and the fallback was wrongly killed.
     final held = _tapPointerDownStamp == null
@@ -7856,7 +7857,7 @@ class _ReaderScreenState extends State<ReaderScreen>
       // fast then held still must not release as a fling, so
       // the window is anchored at release time, not at the
       // last move (1.0.25).
-      final cutoff = _frameClock - const Duration(milliseconds: 100);
+      final cutoff = _gestureClock - const Duration(milliseconds: 100);
       if (last.stamp < cutoff) {
         _cornerDragSamples.clear();
       }

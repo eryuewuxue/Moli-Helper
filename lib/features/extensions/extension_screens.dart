@@ -116,7 +116,7 @@ Future<bool> showIncomingExtensionConfirm(
   final store = extensionStoreOf(context);
   ExtensionConfig config;
   try {
-    config = ExtensionRuntime.extractConfig(script);
+    config = await ExtensionRuntime.extractConfig(script);
   } catch (e) {
     if (context.mounted) {
       showMoliSnackBar(context, '扩展文件「$fileName」校验失败：$e');
@@ -2487,7 +2487,13 @@ class _ExtensionHomePageState extends State<ExtensionHomePage> {
                     leaf,
               ];
               if (leaves.isEmpty) continue;
-              if (group.children.isNotEmpty) {
+              // 「发现」只是外层分组时不显分组标题（与 leaves
+              // 路径 unwrap 一致，定版：分类不显发现外层）。
+              final unwrapGroup =
+                  group.title.trim() == '发现' ||
+                  group.id == 'discover' ||
+                  group.id == 'explore';
+              if (group.children.isNotEmpty && !unwrapGroup) {
                 rows.add((title: group.title, chips: const [], count: 0));
               }
               var i = 0;

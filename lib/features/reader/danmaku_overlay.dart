@@ -1,3 +1,6 @@
+import 'dart:collection';
+
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/scheduler.dart';
 
@@ -11,6 +14,12 @@ import '../extensions/extension_models.dart';
 /// 能进，全轨忙时短暂延迟入场、延迟超限直接丢弃（同主流
 /// 播放器防挡），绝不叠在同一轨道同一位置。黑描边保证亮
 /// 画面可读，默认白字，扩展给的颜色尊重原色。
+///
+/// batch114 性能：Ticker 每帧只推进一个帧计数 notifier，
+/// CustomPainter 以它为 repaint 直驱重绘，不再每帧
+/// setState 整层重建；轨道分配按时间窗缓存（见
+/// [DanmakuPlacementCache]），TextPainter 走有界 LRU
+/// （见 [DanmakuTextCache]）；暂停即停 Ticker。
 class DanmakuOverlay extends StatefulWidget {
   const DanmakuOverlay({
     super.key,
@@ -42,9 +51,16 @@ class DanmakuOverlay extends StatefulWidget {
 class _DanmakuOverlayState extends State<DanmakuOverlay>
     with SingleTickerProviderStateMixin {
   late final Ticker _ticker;
+
+  /// 帧计数：Ticker 每帧 +1，painter 以它为 repaint 监听，
+  /// 只重绘不重建 widget 层。
+  final ValueNotifier<int> _frame = ValueNotifier<int>(0);
+  final DanmakuPlacementCache _laneCache = DanmakuPlacementCache();
   Duration _anchorPos = Duration.zero;
   Duration _anchorTick = Duration.zero;
   Duration _tick = Duration.zero;
+
+  bool get _shouldTick => widget.playing && widget.items.isNotEmpty;
 
   @override
   void initState() {
@@ -52,23 +68,41 @@ class _DanmakuOverlayState extends State<DanmakuOverlay>
     _anchorPos = widget.position;
     _ticker = createTicker((elapsed) {
       _tick = elapsed;
-      if (widget.playing && mounted) setState(() {});
-    })..start();
+      _frame.value++;
+    });
+    _syncTicker();
+  }
+
+  /// 播放且有弹幕才跑 Ticker；暂停/无弹幕立即停，
+  /// 不再每帧唤醒。重启时 Ticker 的 elapsed 从零计，
+  /// 锚点一并归零，避免推算位置跳回。
+  void _syncTicker() {
+    if (_shouldTick && !_ticker.isActive) {
+      _tick = Duration.zero;
+      _anchorTick = Duration.zero;
+      _anchorPos = widget.position;
+      _ticker.start();
+    } else if (!_shouldTick && _ticker.isActive) {
+      _ticker.stop();
+    }
   }
 
   @override
   void didUpdateWidget(DanmakuOverlay old) {
     super.didUpdateWidget(old);
     // 轮询位置与推算位置差太多（快进/缓冲/切集）就重新锚定；
-    // 小误差不锚，避免弹幕跟着轮询一顿一顿。
+    // 小误差不锚，避免弹幕跟着轮询一顿一顿。暂停时位置
+    // 直接以轮询值为准（暂停拖进度立即反映到画面）。
     final estimated = _displayPos;
     final diff = (widget.position - estimated).abs();
     if (diff > const Duration(milliseconds: 1200) ||
         old.playing != widget.playing ||
-        old.speed != widget.speed) {
+        old.speed != widget.speed ||
+        !widget.playing) {
       _anchorPos = widget.position;
       _anchorTick = _tick;
     }
+    _syncTicker();
   }
 
   Duration get _displayPos {
@@ -81,6 +115,7 @@ class _DanmakuOverlayState extends State<DanmakuOverlay>
   @override
   void dispose() {
     _ticker.dispose();
+    _frame.dispose();
     super.dispose();
   }
 
@@ -91,9 +126,12 @@ class _DanmakuOverlayState extends State<DanmakuOverlay>
       child: RepaintBoundary(
         child: CustomPaint(
           size: Size.infinite,
-          painter: _DanmakuPainter(
+          painter: DanmakuPainter(
             items: widget.items,
             position: _displayPos,
+            positionOf: () => _displayPos,
+            frameListenable: _frame,
+            laneCache: _laneCache,
             opacity: widget.opacity,
             fontSize: widget.fontSize,
           ),
@@ -129,6 +167,11 @@ const danmakuMaxDelayMs = 1200;
 @visibleForTesting
 const danmakuLaneGapPx = 28.0;
 
+/// 轨道缓存一次预分配覆盖的未来时长：窗口内每帧直接复用
+/// 分配结果，越过窗口（或 seek/参数变化）才重算。
+@visibleForTesting
+const danmakuLaneCacheHorizonMs = 1000;
+
 /// 按出现顺序给时间窗内弹幕分轨。[items] 须按时间升序，
 /// 只处理 startMs <= [posMs] 的条目；[widthOf] 给文本像素宽。
 /// 返回的分配只依赖条目自身与数秒内的前任，时间窗滑动时
@@ -142,14 +185,39 @@ List<DanmakuPlacement> allocateDanmakuLanes({
   required int maxLanes,
   required double Function(DanmakuItem item) widthOf,
 }) {
+  return _allocateRange(
+    items: items,
+    startIndex: 0,
+    untilMs: posMs,
+    screenWidth: screenWidth,
+    maxLanes: maxLanes,
+    widthOf: widthOf,
+    includeExpiredFixed: false,
+  );
+}
+
+/// 索引区间版分配：只遍历 [startIndex] 起、出现时刻
+/// <= [untilMs] 的条目，不复制子列表。[includeExpiredFixed]
+/// 为真时固定弹幕即使在 [untilMs] 前已过期也返回（缓存
+/// 预分配用，绘制时再按当前时刻过滤显隐）。
+List<DanmakuPlacement> _allocateRange({
+  required List<DanmakuItem> items,
+  required int startIndex,
+  required int untilMs,
+  required double screenWidth,
+  required int maxLanes,
+  required double Function(DanmakuItem item) widthOf,
+  required bool includeExpiredFixed,
+}) {
   final speed = screenWidth / danmakuScrollMs; // px/ms，全体一致
   final laneFreeAt = List<int>.filled(maxLanes, 0);
   final topFreeAt = List<int>.filled(maxLanes, 0);
   final bottomFreeAt = List<int>.filled(maxLanes, 0);
   final result = <DanmakuPlacement>[];
-  for (final item in items) {
+  for (var i = startIndex; i < items.length; i++) {
+    final item = items[i];
     final startMs = item.time.inMilliseconds;
-    if (startMs > posMs) break;
+    if (startMs > untilMs) break;
     if (item.mode == 'top' || item.mode == 'bottom') {
       final slots = item.mode == 'top' ? topFreeAt : bottomFreeAt;
       var slot = -1;
@@ -161,7 +229,7 @@ List<DanmakuPlacement> allocateDanmakuLanes({
       }
       if (slot < 0) continue; // 槽位全占：丢弃，不叠字
       slots[slot] = startMs + danmakuFixedMs;
-      if (posMs - startMs <= danmakuFixedMs) {
+      if (includeExpiredFixed || untilMs - startMs <= danmakuFixedMs) {
         result.add(DanmakuPlacement(item, slot, startMs));
       }
       continue;
@@ -194,28 +262,118 @@ List<DanmakuPlacement> allocateDanmakuLanes({
   return result;
 }
 
-class _DanmakuPainter extends CustomPainter {
-  _DanmakuPainter({
-    required this.items,
-    required this.position,
-    required this.opacity,
-    required this.fontSize,
-  });
+/// 轨道分配缓存（batch114）：一次分配覆盖
+/// [posMs, posMs + danmakuLaneCacheHorizonMs) 的播放区间，
+/// 区间内每帧复用同一分配列表，不再每帧 O(窗内条数)
+/// 重算与 sublist 复制。缓存键 = items 身份 + 时间窗 +
+/// 区域（屏宽/轨道数）+ 字号 + 不透明度，任一变化或
+/// seek 出窗口即重算。预分配包含窗口内将出现的条目与
+/// 尚未过期的固定弹幕，绘制侧按当前时刻过滤显隐，
+/// 分配语义与逐帧 [allocateDanmakuLanes] 一致（分配只
+/// 依赖前任，未来条目不影响已入场条目的轨道）。
+@visibleForTesting
+class DanmakuPlacementCache {
+  List<DanmakuPlacement>? _placements;
+  List<DanmakuItem>? _items;
+  int _windowStartMs = 0;
+  double _screenWidth = 0;
+  int _maxLanes = 0;
+  double _fontSize = 0;
+  double _opacity = 0;
 
-  final List<DanmakuItem> items;
-  final Duration position;
-  final double opacity;
-  final double fontSize;
+  /// 实际重算次数（测试断言缓存命中）。
+  int computeCount = 0;
 
-  /// TextPainter 缓存：同文同字号同色复用，避免每帧重新排版。
-  static final _cache = <String, TextPainter>{};
+  List<DanmakuPlacement> placementsFor({
+    required List<DanmakuItem> items,
+    required int posMs,
+    required double screenWidth,
+    required int maxLanes,
+    required double fontSize,
+    required double opacity,
+    required double Function(DanmakuItem item) widthOf,
+  }) {
+    final cached = _placements;
+    if (cached != null &&
+        identical(_items, items) &&
+        _screenWidth == screenWidth &&
+        _maxLanes == maxLanes &&
+        _fontSize == fontSize &&
+        _opacity == opacity &&
+        posMs >= _windowStartMs &&
+        posMs < _windowStartMs + danmakuLaneCacheHorizonMs) {
+      return cached;
+    }
+    computeCount++;
+    // 二分找时间窗起点。窗口取 24s：长弹幕同速下在场可达
+    // 8s*(1+文宽/屏宽)，且已离场弹幕参与选轨计算，
+    // 否则它们一出窗，后面弹幕的轨道会整体跳一格。
+    var lo = 0;
+    var hi = items.length;
+    final windowStart = posMs - danmakuScrollMs * 3;
+    while (lo < hi) {
+      final mid = (lo + hi) ~/ 2;
+      if (items[mid].time.inMilliseconds < windowStart) {
+        lo = mid + 1;
+      } else {
+        hi = mid;
+      }
+    }
+    final placements = _allocateRange(
+      items: items,
+      startIndex: lo,
+      untilMs: posMs + danmakuLaneCacheHorizonMs,
+      screenWidth: screenWidth,
+      maxLanes: maxLanes,
+      widthOf: widthOf,
+      includeExpiredFixed: true,
+    );
+    _placements = placements;
+    _items = items;
+    _windowStartMs = posMs;
+    _screenWidth = screenWidth;
+    _maxLanes = maxLanes;
+    _fontSize = fontSize;
+    _opacity = opacity;
+    return placements;
+  }
+}
 
-  TextPainter _painterFor(DanmakuItem item) {
-    final key =
-        '${item.text}|$fontSize|${item.color}|${(opacity * 20).round()}';
-    final cached = _cache[key];
-    if (cached != null) return cached;
-    if (_cache.length > 600) _cache.clear();
+/// TextPainter 有界 LRU 缓存（batch114）：同文同字号同色
+/// 同不透明度档复用排版结果；满 [capacity] 时只淘汰
+/// 最久未用的一条，禁止旧实现超 600 条整表 clear 导致
+/// 下一帧全部重新排版。淘汰不 dispose：已分配轨道的
+/// 绘制可能仍引用该 painter，交给 GC 回收。
+@visibleForTesting
+class DanmakuTextCache {
+  DanmakuTextCache({this.capacity = 256});
+
+  final int capacity;
+
+  /// 全局共享一份：重开视频页不重新排版。
+  static final DanmakuTextCache shared = DanmakuTextCache();
+
+  final LinkedHashMap<(String, double, int, int), TextPainter> _entries =
+      LinkedHashMap();
+
+  int get length => _entries.length;
+
+  (String, double, int, int) _keyFor(
+    DanmakuItem item,
+    double fontSize,
+    double opacity,
+  ) => (item.text, fontSize, item.color, (opacity * 20).round());
+
+  bool contains(DanmakuItem item, double fontSize, double opacity) =>
+      _entries.containsKey(_keyFor(item, fontSize, opacity));
+
+  TextPainter painterFor(DanmakuItem item, double fontSize, double opacity) {
+    final key = _keyFor(item, fontSize, opacity);
+    final cached = _entries.remove(key);
+    if (cached != null) {
+      _entries[key] = cached; // 命中刷新为最近使用
+      return cached;
+    }
     final tp = TextPainter(
       text: TextSpan(
         text: item.text,
@@ -240,46 +398,70 @@ class _DanmakuPainter extends CustomPainter {
       textDirection: TextDirection.ltr,
       maxLines: 1,
     )..layout();
-    _cache[key] = tp;
+    _entries[key] = tp;
+    while (_entries.length > capacity) {
+      _entries.remove(_entries.keys.first);
+    }
     return tp;
   }
+}
+
+@visibleForTesting
+class DanmakuPainter extends CustomPainter {
+  DanmakuPainter({
+    required this.items,
+    required this.position,
+    required this.positionOf,
+    required this.frameListenable,
+    required this.laneCache,
+    required this.opacity,
+    required this.fontSize,
+  }) : super(repaint: frameListenable);
+
+  final List<DanmakuItem> items;
+
+  /// build 时刻的位置快照：暂停 seek 等位置变化靠它
+  /// 触发 shouldRepaint；播放中每帧位置由 [positionOf]
+  /// 现取、[frameListenable] 直驱重绘，不重建 widget。
+  final Duration position;
+  final Duration Function() positionOf;
+  final ValueListenable<int> frameListenable;
+  final DanmakuPlacementCache laneCache;
+  final double opacity;
+  final double fontSize;
 
   @override
   void paint(Canvas canvas, Size size) {
     if (size.isEmpty) return;
-    final posMs = position.inMilliseconds;
+    final posMs = positionOf().inMilliseconds;
     final laneHeight = fontSize * 1.4;
     // 区域高度已由用户所选比例（1/4、1/3、1/2、全屏）决定，
     // 轨道用满整个区域，不再二次压缩——旧实现再乘 0.6，
     // 四分之一区域只剩一两条轨，弹幕全叠在一起。
     final maxLanes = ((size.height - 12) / laneHeight).floor().clamp(1, 24);
-
-    // 二分找时间窗起点。窗口取 24s：长弹幕同速下在场可达
-    // 8s*(1+文宽/屏宽)，且已离场弹幕参与选轨计算，
-    // 否则它们一出窗，后面弹幕的轨道会整体跳一格。
-    var lo = 0;
-    var hi = items.length;
-    final windowStart = posMs - danmakuScrollMs * 3;
-    while (lo < hi) {
-      final mid = (lo + hi) ~/ 2;
-      if (items[mid].time.inMilliseconds < windowStart) {
-        lo = mid + 1;
-      } else {
-        hi = mid;
-      }
-    }
-
-    final placements = allocateDanmakuLanes(
-      items: items.sublist(lo),
+    final placements = laneCache.placementsFor(
+      items: items,
       posMs: posMs,
       screenWidth: size.width,
       maxLanes: maxLanes,
-      widthOf: (item) => _painterFor(item).width,
+      fontSize: fontSize,
+      opacity: opacity,
+      widthOf: (item) =>
+          DanmakuTextCache.shared.painterFor(item, fontSize, opacity).width,
     );
     final speed = size.width / danmakuScrollMs;
+    final windowStart = posMs - danmakuScrollMs * 3;
     for (final p in placements) {
-      final tp = _painterFor(p.item);
       if (p.item.mode == 'top' || p.item.mode == 'bottom') {
+        // 缓存预分配含未到点/已过期的固定弹幕，绘制时过滤。
+        if (p.startMs > posMs || posMs - p.startMs > danmakuFixedMs) {
+          continue;
+        }
+        final tp = DanmakuTextCache.shared.painterFor(
+          p.item,
+          fontSize,
+          opacity,
+        );
         final x = (size.width - tp.width) / 2;
         final y = p.item.mode == 'top'
             ? 6 + p.lane * laneHeight
@@ -287,8 +469,10 @@ class _DanmakuPainter extends CustomPainter {
         tp.paint(canvas, Offset(x, y));
         continue;
       }
+      if (p.item.time.inMilliseconds < windowStart) continue;
       final elapsed = posMs - p.startMs;
-      if (elapsed < 0) continue; // 被延迟入场，还没到点
+      if (elapsed < 0) continue; // 被延迟入场/未到点，还没入场
+      final tp = DanmakuTextCache.shared.painterFor(p.item, fontSize, opacity);
       final x = size.width - speed * elapsed;
       if (x + tp.width < 0) continue; // 已完全离场
       tp.paint(canvas, Offset(x, 6 + p.lane * laneHeight));
@@ -296,7 +480,7 @@ class _DanmakuPainter extends CustomPainter {
   }
 
   @override
-  bool shouldRepaint(_DanmakuPainter old) =>
+  bool shouldRepaint(DanmakuPainter old) =>
       old.position != position ||
       old.items != items ||
       old.opacity != opacity ||

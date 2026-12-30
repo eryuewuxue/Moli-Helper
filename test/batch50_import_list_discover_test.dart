@@ -66,6 +66,10 @@ void main() {
 
   Future<void> waitText(WidgetTester tester, String text) async {
     for (var i = 0; i < 40; i++) {
+      // batch116: JS 在后台 isolate，步进须给真实时间投递消息。
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 50)),
+      );
       await tester.pump(const Duration(milliseconds: 100));
       if (find.textContaining(text).evaluate().isNotEmpty) return;
     }
@@ -152,7 +156,7 @@ void main() {
     expect(find.text('热门'), findsOneWidget);
     expect(find.textContaining('发现'), findsNothing);
     await tester.tap(find.byKey(const ValueKey('extension-home-category')));
-    await tester.pumpAndSettle();
+    await waitText(tester, '榜单');
     expect(find.text('热门'), findsWidgets);
     expect(find.text('榜单'), findsOneWidget);
     expect(find.textContaining('发现'), findsNothing);

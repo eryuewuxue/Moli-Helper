@@ -283,6 +283,54 @@ class _ComicScrollPhysics extends BouncingScrollPhysics {
 /// 条漫上下滚动 / 翻页左右翻两种模式菜单切换并持久化；
 /// 双击/捏合缩放，进度（章/页）、上下章、目录、书签沿用
 /// 书籍同一套数据（progress.blockIndex = 页码）。
+/// 漫画容器图片缓存提升（batch114）：条漫单张解码位图常
+/// 10MB+，全局 128MiB 上限（main.dart）只装得下十来张，
+/// 预取与可见页互相驱逐、滚回去重解码掉帧。进入漫画页
+/// 提升到 192MiB（仍是上限、非预分配），退出恢复进入前
+/// 的值，不再像旧实现只升不降、全局缓存永久膨胀。
+/// 引用计数：嵌套/叠栈进入（换源 pushReplacement 时新页
+/// init 先于旧页 dispose）只在最外层退出时恢复；
+/// 重复 release 安全无操作。
+@visibleForTesting
+class ComicImageCacheBoost {
+  ComicImageCacheBoost._();
+
+  static const int boostedBytes = 192 << 20;
+
+  static int _depth = 0;
+  static ImageCache? _cache;
+  static int? _previousBytes;
+
+  @visibleForTesting
+  static int get depth => _depth;
+
+  static void acquire([ImageCache? cache]) {
+    if (_depth == 0) {
+      final target = cache ?? PaintingBinding.instance.imageCache;
+      _cache = target;
+      _previousBytes = target.maximumSizeBytes;
+      if (target.maximumSizeBytes < boostedBytes) {
+        target.maximumSizeBytes = boostedBytes;
+      }
+    }
+    _depth++;
+  }
+
+  static void release() {
+    if (_depth == 0) return;
+    _depth--;
+    if (_depth == 0) {
+      final target = _cache;
+      final previous = _previousBytes;
+      if (target != null && previous != null) {
+        target.maximumSizeBytes = previous;
+      }
+      _cache = null;
+      _previousBytes = null;
+    }
+  }
+}
+
 class ComicReaderScreen extends StatefulWidget {
   const ComicReaderScreen({
     super.key,
@@ -319,6 +367,9 @@ class ComicReaderScreen extends StatefulWidget {
 
 class _ComicReaderScreenState extends State<ComicReaderScreen>
     with WidgetsBindingObserver {
+  /// 本页是否持有图片缓存提升（dispose 时配对释放，
+  /// 防重复 dispose 多减引用计数）。
+  bool _imageCacheBoostHeld = false;
   List<ChapterMeta> _metas = const [];
 
   /// 当前章 notifier：条漫拼接滚动跨章时章节胶囊/控件随之
@@ -564,13 +615,10 @@ class _ComicReaderScreenState extends State<ComicReaderScreen>
   @override
   void initState() {
     super.initState();
-    // 条漫单张解码位图常 10MB+，全局 64MB 上限只装得下
-    // 五六张，预取与可见页互相驱逐、滚回去重解码掉帧。
-    // 漫画容器内放宽到 192MB（仍是上限、非预分配）。
-    final cache = PaintingBinding.instance.imageCache;
-    if (cache.maximumSizeBytes < 192 << 20) {
-      cache.maximumSizeBytes = 192 << 20;
-    }
+    // 漫画容器内图片缓存放宽到 192MiB，退出恢复进入前值
+    // （引用计数见 ComicImageCacheBoost，batch114）。
+    ComicImageCacheBoost.acquire();
+    _imageCacheBoostHeld = true;
     _scrollController.addListener(_onScroll);
     _motionNotifier.addListener(() {
       if (!_motionNotifier.value) _pumpFetchQueue();
@@ -598,6 +646,10 @@ class _ComicReaderScreenState extends State<ComicReaderScreen>
 
   @override
   void dispose() {
+    if (_imageCacheBoostHeld) {
+      _imageCacheBoostHeld = false;
+      ComicImageCacheBoost.release();
+    }
     WidgetsBinding.instance.removeObserver(this);
     _saveTimer?.cancel();
     _prefetchTimer?.cancel();

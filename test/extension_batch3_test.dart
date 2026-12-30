@@ -355,6 +355,10 @@ void main() {
     expect(keyword.controller!.text, '我的');
     await tester.tap(find.byKey(const ValueKey('extension-terminal-run')));
     for (var i = 0; i < 40; i++) {
+      // batch116: JS 在后台 isolate，步进须给真实时间投递消息。
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 50)),
+      );
       await tester.pump(const Duration(milliseconds: 100));
       if (find.textContaining('5/5 步通过').evaluate().isNotEmpty) break;
     }
@@ -377,12 +381,29 @@ void main() {
     );
     await tester.pump();
     await tester.tap(find.byKey(const ValueKey('extension-terminal-save')));
-    await tester.pumpAndSettle();
+    for (var i = 0; i < 40; i++) {
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 50)),
+      );
+      await tester.pump(const Duration(milliseconds: 100));
+      if (find.text('源码已保存，立即生效').evaluate().isNotEmpty) break;
+    }
     expect(find.text('源码已保存，立即生效'), findsOneWidget);
     tester.widget<TextField>(sourceField).controller!.text = 'var config = {';
     await tester.pump();
     await tester.tap(find.byKey(const ValueKey('extension-terminal-save')));
-    await tester.pumpAndSettle();
+    for (var i = 0; i < 40; i++) {
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 50)),
+      );
+      await tester.pump(const Duration(milliseconds: 100));
+      if (find
+          .byKey(const ValueKey('extension-terminal-save-error'))
+          .evaluate()
+          .isNotEmpty) {
+        break;
+      }
+    }
     expect(
       find.byKey(const ValueKey('extension-terminal-save-error')),
       findsOneWidget,

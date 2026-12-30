@@ -87,22 +87,20 @@ void main() {
     final ext = await store.importScript(_script(base));
     expect(ext.config.name, '测试扩展');
     expect(ext.config.categories.single.title, '热门');
-    expect(
-      () => ExtensionRuntime.extractConfig('var x = 1;'),
+    await expectLater(
+      ExtensionRuntime.extractConfig('var x = 1;'),
       throwsA(isA<FormatException>()),
     );
-    expect(
-      () => ExtensionRuntime.extractConfig('''
+    await expectLater(
+      ExtensionRuntime.extractConfig('''
 var config = {id:"a.b",name:"x",version:"1",type:"book"};
 function search(k,p){return [];}
 '''),
-      throwsA(
-        predicate((e) => '$e'.contains('getChapters')),
-      ),
+      throwsA(predicate((e) => '$e'.contains('getChapters'))),
     );
     // 导入阶段禁网络
-    expect(
-      () => ExtensionRuntime.extractConfig('''
+    await expectLater(
+      ExtensionRuntime.extractConfig('''
 var config = {id:"a.b",name:"x",version:"1",type:"book"};
 moli.http.get("https://example.com");
 function search(k,p){return [];}
@@ -192,7 +190,7 @@ async function getContent(c,i){ return ""; }
       '/home/hatch/workspace/your_files/extensions/qimao.js',
     ]) {
       final script = await File(path).readAsString();
-      final config = ExtensionRuntime.extractConfig(script);
+      final config = await ExtensionRuntime.extractConfig(script);
       expect(config.type, 'book', reason: path);
       expect(config.categories, isNotEmpty, reason: path);
     }

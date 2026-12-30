@@ -99,7 +99,11 @@ void main() {
     final db = AppDatabase(NativeDatabase.memory());
     addTearDown(db.close);
     final store = ExtensionStore(LibraryRepository(db));
-    final ext = await store.importScript('''
+    // batch116：导入提取在后台 isolate，须 runAsync（fake-async
+    // 区无法投递 isolate 消息）。
+    late final InstalledExtension ext;
+    await tester.runAsync(() async {
+      ext = await store.importScript('''
 var config = { id: "com.demo.big", name: "大分类", version: "1", type: "book",
   categories: [{ id: "all", title: "全部" }],
   filters: [{ id: "sort", title: "排序", type: "select",
@@ -109,6 +113,7 @@ async function explore(c, f, p) { return []; }
 async function getChapters(i) { return []; }
 async function getContent(c, i) { return ""; }
 ''');
+    });
     final categories = [
       for (var g = 0; g < 64; g++)
         for (var i = 0; i < 13; i++)

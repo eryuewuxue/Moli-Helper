@@ -1,16 +1,11 @@
 import 'dart:async';
 import 'dart:convert';
-import 'dart:math';
+import 'dart:isolate';
+import 'dart:typed_data';
 
-import 'package:archive/archive.dart' as archive_pkg;
-import 'package:crypto/crypto.dart' as crypto;
-import 'package:fast_gbk/fast_gbk.dart';
-
-import '../../third_party/quickjs/quickjs_runtime2.dart';
-import 'extension_crypto.dart';
 import 'extension_http.dart';
 import 'extension_models.dart';
-import 'extension_prelude.dart';
+import 'extension_worker.dart';
 import 'system_proxy.dart';
 
 /// 扩展宿主回调：存储与 UI 由上层注入，运行时本身不碰数据库/界面。
@@ -30,8 +25,17 @@ class ExtensionLogEntry {
   String toString() => '[${time.toIso8601String()}] $extensionId · $message';
 }
 
-/// 一个扩展一个 QuickJS 作用域：Cookie/storage 按扩展隔离，
-/// 诊断日志不静默（函数名、耗时、返回条数、异常原文、HTTP 状态）。
+/// 一个扩展一个 QuickJS 作用域（batch116 起跑在后台 isolate，
+/// 见 extension_worker.dart）：脚本解析/执行、同步宿主纯计算与
+/// 响应体解码不占主线程；主 isolate 只代理平台能力（原生
+/// OkHttp 通道/系统代理、storage/Cookie jar 落盘、UI 动作）。
+/// Cookie/storage 按扩展隔离，诊断日志不静默（函数名、耗时、
+/// 返回条数、异常原文、HTTP 状态）。
+///
+/// 活跃 worker 全局上限 [maxActiveWorkers]（每 worker QuickJS
+/// 堆上限仍 256MiB，不下调以免大扩展 OOM）：超限先 LRU 回收
+/// 空闲 worker，全忙时排队等槽位；闲置 [idleRecycle] 后回收，
+/// 下次调用重新加载脚本（storage/Cookie 已落盘，JS 内存态重置）。
 class ExtensionRuntime {
   ExtensionRuntime(
     this.extension, {
@@ -40,7 +44,31 @@ class ExtensionRuntime {
     this.uiHandler,
     this.allowNetwork = true,
     this.onLog,
+    this.executionTimeoutMs = 300000,
+    this.callTimeout = const Duration(minutes: 10),
+    this.emitTimeout = const Duration(minutes: 2),
   });
+
+  /// 同时活跃的后台 worker 上限（内存护栏：3 × 256MiB 堆上限）。
+  static const maxActiveWorkers = 3;
+
+  /// worker 闲置回收时长（有 JS 定时器时不回收，见 _scheduleIdle）。
+  static Duration idleRecycle = const Duration(minutes: 3);
+
+  /// 当前活跃 worker 数（测试/诊断）。
+  static int get debugActiveWorkers => _liveWorkers.length;
+
+  static final Set<ExtensionRuntime> _liveWorkers = {};
+  static final List<Completer<void>> _slotWaiters = [];
+
+  /// 单段 JS 执行 CPU 上限（QuickJS interrupt）：宽松防挂死，
+  /// 与网络等待分离——fetch 等待不计入，正常长请求不误杀。
+  final int executionTimeoutMs;
+
+  /// call/emit 整体等待上限（既有定版值，不收紧）：超时熔断
+  /// 销毁 worker isolate 并明确报错，下次调用重新加载。
+  final Duration callTimeout;
+  final Duration emitTimeout;
 
   final InstalledExtension extension;
   final ExtensionStorageLoad loadStorage;
@@ -56,20 +84,33 @@ class ExtensionRuntime {
       'Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 '
       '(KHTML, like Gecko) Chrome/126.0 Mobile Safari/537.36';
 
-  QuickJsRuntime2? _js;
+  Isolate? _isolate;
+  SendPort? _workerPort;
+  ReceivePort? _mainPort;
+  ReceivePort? _exitPort;
+  ReceivePort? _errorPort;
   bool _loaded = false;
+  bool _loading = false;
+  Future<void>? _loadFuture;
+  bool _disposed = false;
+  DateTime _lastUsed = DateTime.now();
+  int _jsTimerCount = 0;
+  int _hostInFlight = 0;
+  Timer? _idleTimer;
 
-  /// 运行时按钮缓存：详情 build 每帧读 buttons，旧实现每 build
-  /// 都 JS 求值+解码，且首次 build 同步加载整份扩展脚本（转场
-  /// 掉帧）。JS 执行（call/emit/加载）后置脏，下次读重取一次。
+  /// 运行时按钮缓存：worker 在加载/call/emit 完成时回传快照，
+  /// build 只读缓存，绝不在主线程 JS 求值。
   List<ExtensionButton>? _buttonsCache;
   int _callSeq = 0;
   final _pendingCalls = <int, Completer<dynamic>>{};
+  final _pendingQueries = <int, Completer<dynamic>>{};
   Map<String, dynamic>? _storageCache;
   final List<ExtensionLogEntry> logs = [];
 
-  /// JS setTimeout/setInterval 的宿主 Timer（id → Timer）。
-  final Map<int, Timer> _timers = {};
+  bool get _busy => _loading || _pendingCalls.isNotEmpty || _hostInFlight > 0;
+
+  /// worker 是否已加载（测试/诊断）。
+  bool get debugWorkerLoaded => _loaded;
 
   /// localStorage 增量落盘串行队列，避免并发 sync 互相覆盖。
   Future<void> _localStorageQueue = Future.value();
@@ -103,11 +144,30 @@ class ExtensionRuntime {
 
   String get id => extension.config.id;
 
+  final List<ExtensionLogEntry> _pendingLogNotify = [];
+  Timer? _logFlushTimer;
+
   void _log(String message) {
     final entry = ExtensionLogEntry(DateTime.now(), id, message);
     logs.add(entry);
     if (logs.length > 500) logs.removeRange(0, logs.length - 500);
-    onLog?.call(entry);
+    // onLog 通知 50ms 合并：扩展 console.log 刷屏时逐行
+    // setState（终端面板）会拖慢主线程；logs 列表本身即时。
+    _pendingLogNotify.add(entry);
+    _logFlushTimer ??= Zone.root.run(
+      () => Timer(const Duration(milliseconds: 50), _flushLogNotify),
+    );
+  }
+
+  void _flushLogNotify() {
+    _logFlushTimer?.cancel();
+    _logFlushTimer = null;
+    if (_pendingLogNotify.isEmpty) return;
+    final pending = List.of(_pendingLogNotify);
+    _pendingLogNotify.clear();
+    for (final entry in pending) {
+      onLog?.call(entry);
+    }
   }
 
   Future<Map<String, dynamic>> _storage() async =>
@@ -172,163 +232,325 @@ class ExtensionRuntime {
     return [for (final name in order) byName[name]!].join('; ');
   }
 
-  void _ensureLoaded() {
-    if (_loaded) return;
-    final js = QuickJsRuntime2(timeout: 300000, memoryLimit: 256 * 1024 * 1024);
-    _js = js;
-    final setGlobal = js
-        .evaluate('(key, val) => { this[key] = val; }')
-        .rawResult;
-    void bind(String name, Function fn) {
-      (setGlobal as dynamic).invoke([name, fn]);
-    }
+  // ---- 后台 worker 生命周期（池/LRU/闲置回收/熔断） ----
 
-    bind('__hostCall', (String name, String payloadJson, num callId) {
-      unawaited(_handleHostCall(name, payloadJson, callId.toInt()));
-    });
-    bind('__hostDone', (num callId, String resultJson) {
-      final completer = _pendingCalls.remove(callId.toInt());
-      if (completer == null || completer.isCompleted) return;
-      final decoded = jsonDecode(resultJson) as Map<String, dynamic>;
-      if (decoded['ok'] == true) {
-        completer.complete(decoded['value']);
-      } else {
-        completer.completeError(
-          ExtensionException('${decoded['error']}', extensionId: id),
-        );
+  Future<void> _acquireSlot() async {
+    while (!_liveWorkers.contains(this)) {
+      if (_liveWorkers.length < maxActiveWorkers) {
+        _liveWorkers.add(this);
+        return;
       }
-    });
-    bind('__hostSync', (String name, String arg) => _handleSync(name, arg));
-
-    final prelude = js.evaluate(extensionPrelude, name: '<moli-prelude>');
-    if (prelude.isError) {
-      throw ExtensionException('宿主 API 初始化失败：${prelude.stringResult}');
+      // LRU 回收空闲 worker（无在途 call/host）：JS 内存态重置，
+      // storage/Cookie 已落盘，下次调用重新加载。
+      ExtensionRuntime? victim;
+      for (final other in _liveWorkers) {
+        if (other._busy) continue;
+        if (victim == null || other._lastUsed.isBefore(victim._lastUsed)) {
+          victim = other;
+        }
+      }
+      if (victim != null) {
+        victim._log('后台 worker 被 LRU 回收（活跃上限 $maxActiveWorkers）');
+        victim._teardownWorker();
+        _liveWorkers.add(this);
+        return;
+      }
+      // 全忙：排队等槽位（聚合搜索扇出时最多 3 个扩展并行跑 JS）。
+      final waiter = Completer<void>();
+      _slotWaiters.add(waiter);
+      await waiter.future;
     }
-    // localStorage 种子必须在扩展脚本执行前预载：脚本顶层同步
-    // getItem 要能读到上次的值。call/emit 会先 await 存储加载；
-    // 同步入口（buttons）未预载时种子为空，增量落盘不会覆盖旧键。
-    final seed = _storageCache?['__localStorage'];
-    js.evaluate(
-      'moli.env.extensionVersion = ${jsonEncode(extension.config.version)};'
-      '${allowNetwork ? '' : '__moliNoNetwork = true;'}'
-      '__moliLocalStorageSeed(${jsonEncode(seed is Map ? seed : const {})});',
+  }
+
+  static void _wakeSlotWaiters() {
+    if (_slotWaiters.isEmpty) return;
+    final waiters = List.of(_slotWaiters);
+    _slotWaiters.clear();
+    for (final waiter in waiters) {
+      if (!waiter.isCompleted) waiter.complete();
+    }
+  }
+
+  void _scheduleIdleRecycle() {
+    _idleTimer?.cancel();
+    if (_disposed || _isolate == null) return;
+    // 墙钟 housekeeping：root zone 定时器，不被调用方 zone
+    // （如 widget test fake-async）挂起/计入待处理断言。
+    _idleTimer = Zone.root.run(
+      () => Timer(idleRecycle, () {
+        if (_disposed || _isolate == null) return;
+        if (_busy) {
+          _scheduleIdleRecycle();
+          return;
+        }
+        // JS 定时器（轮询/心跳）还活着时不回收，下一周期再看；
+        // 槽位压力下的 LRU 回收不受此限（见 _acquireSlot）。
+        if (_jsTimerCount > 0) {
+          _scheduleIdleRecycle();
+          return;
+        }
+        _log('后台 worker 闲置回收（${idleRecycle.inMinutes} 分钟无调用）');
+        _teardownWorker();
+      }),
     );
-    final result = js.evaluate(extension.script, name: '<$id>');
-    if (result.isError) {
-      throw ExtensionException(
-        '扩展脚本加载失败：${result.stringResult}',
-        extensionId: id,
-      );
-    }
-    _loaded = true;
-    _buttonsCache = null;
-    _log('扩展已加载 v${extension.config.version}');
   }
 
-  String _handleSync(String name, String arg) {
-    switch (name) {
+  void _touch() {
+    _lastUsed = DateTime.now();
+    _scheduleIdleRecycle();
+  }
+
+  /// 销毁 worker（回收/熔断/dispose 共用）：在途 call 明确报错，
+  /// 不静默挂死；按钮缓存保留，UI 不闪烁。
+  void _teardownWorker({String? failPendingReason}) {
+    _idleTimer?.cancel();
+    _idleTimer = null;
+    final isolate = _isolate;
+    _isolate = null;
+    _workerPort = null;
+    _loaded = false;
+    _loading = false;
+    _loadFuture = null;
+    _jsTimerCount = 0;
+    _hostInFlight = 0;
+    _mainPort?.close();
+    _exitPort?.close();
+    _errorPort?.close();
+    _mainPort = null;
+    _exitPort = null;
+    _errorPort = null;
+    isolate?.kill(priority: Isolate.immediate);
+    if (_liveWorkers.remove(this)) _wakeSlotWaiters();
+    if (failPendingReason != null) {
+      final pending = Map.of(_pendingCalls);
+      _pendingCalls.clear();
+      for (final completer in pending.values) {
+        if (!completer.isCompleted) {
+          completer.completeError(
+            ExtensionException(failPendingReason, extensionId: id),
+          );
+        }
+      }
+      final queries = Map.of(_pendingQueries);
+      _pendingQueries.clear();
+      for (final completer in queries.values) {
+        if (!completer.isCompleted) {
+          completer.completeError(
+            ExtensionException(failPendingReason, extensionId: id),
+          );
+        }
+      }
+    }
+  }
+
+  void _onWorkerMessage(dynamic message) {
+    if (message is! List || message.isEmpty) return;
+    switch (message[0]) {
       case 'log':
-        _log(arg);
-        return '';
-      case 'crypto.md5':
-        return crypto.md5.convert(utf8.encode(arg)).toString();
-      case 'crypto.sha1':
-        return crypto.sha1.convert(utf8.encode(arg)).toString();
-      case 'crypto.sha256':
-        return crypto.sha256.convert(utf8.encode(arg)).toString();
-      case 'crypto.base64Encode':
-        return base64Encode(utf8.encode(arg));
-      case 'crypto.base64Decode':
-        return utf8.decode(base64Decode(arg));
-      case 'crypto.hexEncode':
-        return utf8
-            .encode(arg)
-            .map((b) => b.toRadixString(16).padLeft(2, '0'))
-            .join();
-      case 'crypto.hexDecode':
-        final bytes = <int>[];
-        for (var i = 0; i + 1 < arg.length; i += 2) {
-          bytes.add(int.parse(arg.substring(i, i + 2), radix: 16));
+        _log('${message[1]}');
+      case 'timers':
+        _jsTimerCount = (message[1] as num).toInt();
+      case 'result':
+        final completer = _pendingCalls.remove(message[1] as int);
+        _updateButtons(message[4]);
+        _touch();
+        if (completer == null || completer.isCompleted) return;
+        if (message[2] == true) {
+          completer.complete(message[3]);
+        } else {
+          completer.completeError(
+            ExtensionException('${message[3]}', extensionId: id),
+          );
         }
-        return utf8.decode(bytes);
-      case 'bytes.base64DecodeLatin1':
-        return latin1.decode(base64Decode(arg));
-      case 'bytes.base64EncodeLatin1':
-        return base64Encode(latin1.encode(arg));
-      case 'timer.set':
-        final spec = (jsonDecode(arg) as Map).cast<String, dynamic>();
-        final timerId = (spec['id'] as num).toInt();
-        final ms = (spec['ms'] as num).toInt();
-        _timers.remove(timerId)?.cancel();
-        void fire() {
-          final js = _js;
-          if (js == null) return;
-          js.setExecutionTimeout(300000);
-          final r = js.evaluate('__moliTimerFire($timerId)');
-          if (r.isError) _log('定时器回调失败：${r.stringResult}');
-          js.executePendingJob();
+      case 'queryResult':
+        final completer = _pendingQueries.remove(message[1] as int);
+        if (completer == null || completer.isCompleted) return;
+        if (message[2] == true) {
+          completer.complete(message[3]);
+        } else {
+          completer.completeError(
+            ExtensionException('${message[3]}', extensionId: id),
+          );
         }
-
-        _timers[timerId] = spec['interval'] == true
-            ? Timer.periodic(Duration(milliseconds: ms), (_) => fire())
-            : Timer(Duration(milliseconds: ms), () {
-                _timers.remove(timerId);
-                fire();
-              });
-        return '';
-      case 'timer.clear':
-        _timers.remove(int.tryParse(arg))?.cancel();
-        return '';
-      case 'crypto.randomBytes':
-        final count = int.tryParse(arg) ?? 0;
-        if (count < 0 || count > 65536) {
-          throw const ExtensionException('getRandomValues 单次最多 65536 字节');
-        }
-        final random = Random.secure();
-        return base64Encode([
-          for (var i = 0; i < count; i++) random.nextInt(256),
-        ]);
-      case 'crypto.digest':
-        final spec = (jsonDecode(arg) as Map).cast<String, dynamic>();
-        final data = base64Decode('${spec['dataBase64'] ?? ''}');
-        final digest = switch ('${spec['algo']}'.toUpperCase()) {
-          'SHA-1' => crypto.sha1.convert(data),
-          'SHA-256' => crypto.sha256.convert(data),
-          'SHA-384' => crypto.sha384.convert(data),
-          'SHA-512' => crypto.sha512.convert(data),
-          'MD5' => crypto.md5.convert(data),
-          final other => throw ExtensionException(
-            'crypto.subtle.digest 不支持算法 $other（支持 SHA-1/256/384/512）',
+      case 'host':
+        unawaited(
+          _handleHostCall(
+            message[2] as String,
+            message[3] as String,
+            message[1] as int,
           ),
-        };
-        return base64Encode(digest.bytes);
-      default:
-        throw ExtensionException('未知同步宿主调用 $name');
+        );
+      case 'fatal':
+        _log('后台 worker 异常：${message[1]}');
     }
   }
 
+  void _updateButtons(Object? raw) {
+    if (raw is! List) return;
+    _buttonsCache = [
+      for (final b in raw)
+        if (b is Map) ExtensionButton.fromJson(b.cast<String, dynamic>()),
+    ];
+  }
+
+  /// 异步确保脚本已在后台 worker 加载（先预载 storage 种子）。
+  /// 并发调用共享同一次加载；加载失败明确报错并释放槽位。
+  Future<void> ensureLoaded() {
+    if (_loaded) return Future.value();
+    return _loadFuture ??= _loadWorker().whenComplete(() {
+      _loadFuture = null;
+    });
+  }
+
+  Future<void> _loadWorker() async {
+    if (_disposed) {
+      throw ExtensionException('扩展运行时已释放', extensionId: id);
+    }
+    _loading = true;
+    try {
+      await _storage();
+      await _acquireSlot();
+      if (_disposed) {
+        throw ExtensionException('扩展运行时已释放', extensionId: id);
+      }
+      final mainPort = ReceivePort();
+      final exitPort = ReceivePort();
+      final errorPort = ReceivePort();
+      _mainPort = mainPort;
+      _exitPort = exitPort;
+      _errorPort = errorPort;
+      final ready = Completer<SendPort>();
+      final loaded = Completer<void>();
+      mainPort.listen((message) {
+        if (message is List && message.isNotEmpty) {
+          if (message[0] == 'ready') {
+            if (!ready.isCompleted) ready.complete(message[1] as SendPort);
+            return;
+          }
+          if (message[0] == 'loaded') {
+            _updateButtons(message[3]);
+            if (message[1] == true) {
+              if (!loaded.isCompleted) loaded.complete();
+            } else if (!loaded.isCompleted) {
+              loaded.completeError(
+                ExtensionException('${message[2]}', extensionId: id),
+              );
+            }
+            return;
+          }
+        }
+        _onWorkerMessage(message);
+      });
+      exitPort.listen((_) {
+        // 正常 teardown 已先关端口；走到这里是 worker 自行退出。
+        if (_isolate != null) {
+          _log('后台 worker 意外退出，已熔断，下次调用重新加载');
+          _teardownWorker(failPendingReason: '扩展后台 worker 意外退出');
+        }
+      });
+      errorPort.listen((error) {
+        _log('后台 worker 未捕获异常：$error');
+      });
+      _isolate = await Isolate.spawn(
+        extensionWorkerMain,
+        mainPort.sendPort,
+        onExit: exitPort.sendPort,
+        onError: errorPort.sendPort,
+        debugName: 'moli-ext-$id',
+      );
+      final readyFuse = Zone.root.run(
+        () => Timer(const Duration(seconds: 30), () {
+          if (!ready.isCompleted) {
+            ready.completeError(
+              ExtensionException('扩展后台 worker 启动超时', extensionId: id),
+            );
+          }
+        }),
+      );
+      try {
+        _workerPort = await ready.future;
+      } finally {
+        readyFuse.cancel();
+      }
+      final seed = _storageCache?['__localStorage'];
+      _workerPort!.send([
+        'load',
+        extension.script,
+        extension.config.version,
+        allowNetwork,
+        seed is Map ? seed.cast<String, dynamic>() : <String, dynamic>{},
+        executionTimeoutMs,
+        id,
+      ]);
+      // 加载看门狗：顶层死循环先被 QuickJS interrupt（CPU 上限）
+      // 打断报错；看门狗只兜 interrupt 失效，宽松不误杀大脚本解析。
+      final loadFuse = Zone.root.run(
+        () => Timer(
+          Duration(milliseconds: executionTimeoutMs) +
+              const Duration(seconds: 60),
+          () {
+            if (!loaded.isCompleted) {
+              loaded.completeError(
+                ExtensionException('扩展脚本加载超时（已熔断后台 worker）', extensionId: id),
+              );
+            }
+          },
+        ),
+      );
+      try {
+        await loaded.future;
+      } finally {
+        loadFuse.cancel();
+      }
+      if (_disposed) {
+        throw ExtensionException('扩展运行时已释放', extensionId: id);
+      }
+      _loaded = true;
+      _touch();
+      _log('扩展已加载 v${extension.config.version}（后台 isolate）');
+    } catch (e) {
+      _teardownWorker();
+      rethrow;
+    } finally {
+      _loading = false;
+    }
+  }
+
+  /// 主 isolate 代理宿主调用：fetch（原生 OkHttp/系统代理/
+  /// Cookie jar）、storage/localStorage 落盘、UI 动作。纯计算
+  /// 类（crypto/archive）已在 worker 内完成，不到这里。
   Future<void> _handleHostCall(
     String name,
     String payloadJson,
     int callId,
   ) async {
-    Map<String, dynamic> result;
+    _hostInFlight++;
+    Object? value;
+    var ok = true;
     try {
       final payload = (jsonDecode(payloadJson) as Map).cast<String, dynamic>();
-      final value = await _dispatchHost(name, payload);
-      result = {'ok': true, 'value': value};
+      value = await _dispatchHost(name, payload);
     } catch (e) {
-      result = {'ok': false, 'error': '$e'};
+      ok = false;
+      value = '$e';
       _log('宿主调用 $name 失败：$e');
+    } finally {
+      _hostInFlight--;
     }
-    final js = _js;
-    if (js == null) return;
-    js.setExecutionTimeout(300000);
-    final r = js.evaluate(
-      '__moliResolve($callId, ${jsonEncode(jsonEncode(result))})',
-    );
-    if (r.isError) _log('回传宿主结果失败：${r.stringResult}');
-    js.executePendingJob();
+    final port = _workerPort;
+    if (port == null) return;
+    _touch();
+    try {
+      port.send(['hostResult', callId, ok, value]);
+    } on ArgumentError {
+      // 值不可跨 isolate 发送（如 UI handler 返回了非 JSON 对象）：
+      // 退回 JSON 字符串，worker 侧按普通值解析。
+      try {
+        port.send(['hostResult', callId, ok, jsonDecode(jsonEncode(value))]);
+      } catch (e) {
+        port.send(['hostResult', callId, false, '宿主结果不可序列化：$e']);
+      }
+    }
   }
 
   Future<dynamic> _dispatchHost(
@@ -402,66 +624,6 @@ class ExtensionRuntime {
         store.remove('${payload['key']}');
         await _persistStorage();
         return true;
-      case 'crypto.hmacMd5':
-      case 'crypto.hmacSha1':
-      case 'crypto.hmacSha256':
-        final hmac = crypto.Hmac(
-          name == 'crypto.hmacMd5'
-              ? crypto.md5
-              : name == 'crypto.hmacSha1'
-              ? crypto.sha1
-              : crypto.sha256,
-          utf8.encode('${payload['key']}'),
-        );
-        return hmac.convert(utf8.encode('${payload['message']}')).toString();
-      case 'crypto.aesEncrypt':
-      case 'crypto.aesDecrypt':
-      case 'crypto.desEncrypt':
-      case 'crypto.desDecrypt':
-        // data/iv 为 base64，key 为 UTF-8 字符串，返回 base64。
-        var dataB64 = '${payload['data'] ?? ''}';
-        var ivB64 = '${payload['iv'] ?? ''}';
-        if (payload['ivPrefix'] == true) {
-          // 密文前一分组为 IV（AES 16 字节/DES 8 字节），宿主侧切分
-          final block = name.startsWith('crypto.des') ? 8 : 16;
-          final raw = base64Decode(dataB64);
-          if (raw.length <= block) {
-            throw const ExtensionException('密文过短，无法切分 IV');
-          }
-          ivB64 = base64Encode(raw.sublist(0, block));
-          dataB64 = base64Encode(raw.sublist(block));
-        }
-        final mode = '${payload['mode'] ?? 'CBC'}';
-        final inputHex = base64Decode(dataB64)
-            .map((b) => b.toRadixString(16).padLeft(2, '0'))
-            .join();
-        final ivHex = ivB64.isEmpty
-            ? ''
-            : base64Decode(ivB64)
-                  .map((b) => b.toRadixString(16).padLeft(2, '0'))
-                  .join();
-        return MoliCrypto.symmetric(
-          '${name.startsWith('crypto.des') ? 'DES' : 'AES'}/$mode/PKCS5Padding',
-          '${payload['key'] ?? ''}',
-          name.endsWith('Encrypt'),
-          'base64',
-          inputHex,
-          ivHex: ivHex,
-        );
-      case 'archive.unzipText':
-        final bytes = base64Decode('${payload['data'] ?? ''}');
-        final zip = archive_pkg.ZipDecoder().decodeBytes(bytes);
-        final parts = <String>[];
-        for (final file in zip.files) {
-          if (!file.isFile) continue;
-          final lower = file.name.toLowerCase();
-          if (lower.endsWith('.html') ||
-              lower.endsWith('.xhtml') ||
-              lower.endsWith('.txt')) {
-            parts.add(utf8.decode(file.content, allowMalformed: true));
-          }
-        }
-        return parts.join('\n');
       default:
         if (name.startsWith('ui.')) {
           final handler = uiHandler;
@@ -507,37 +669,30 @@ class ExtensionRuntime {
     return r.response.bodyBytes;
   }
 
+  /// JS fetch 的主侧代理：只做网络与 Cookie jar，响应体字节经
+  /// TransferableTypedData 零拷贝给 worker 解码（charset/base64
+  /// 不压主线程）。返回形态由 worker 还原为既有契约。
   Future<Map<String, dynamic>> _http(Map<String, dynamic> payload) async {
     final r = await _performHttp(payload);
     final response = r.response;
-    final bytes = response.bodyBytes;
     final options =
         (payload['options'] as Map?)?.cast<String, dynamic>() ??
         const <String, dynamic>{};
-    final contentType = response.header('content-type') ?? '';
-    final charsetMatch = RegExp(
-      r'charset=([\w-]+)',
-      caseSensitive: false,
-    ).firstMatch(contentType);
-    final charset = (charsetMatch?.group(1) ?? 'utf-8').toLowerCase();
-    final text = (charset.contains('gbk') || charset.contains('gb2312'))
-        ? gbk.decode(bytes)
-        : utf8.decode(bytes, allowMalformed: true);
-    if (response.status >= 400) {
-      final excerpt = text.length > 8000
-          ? '${text.substring(0, 8000)}…（共 ${text.length} 字符，已截断）'
-          : text;
-      _log('HTTP ${response.status} 响应体：$excerpt');
-    }
     return {
+      '__moliHttpRaw': true,
       'status': response.status,
       'statusText': response.statusText,
       'headers': {
         for (final entry in response.headers.entries)
           entry.key: entry.value.join(', '),
       },
-      'body': text,
-      if (options['wantBytes'] == true) 'bodyBase64': base64Encode(bytes),
+      'contentType': response.header('content-type') ?? '',
+      'bodyBytes': TransferableTypedData.fromList([
+        response.bodyBytes is Uint8List
+            ? response.bodyBytes as Uint8List
+            : Uint8List.fromList(response.bodyBytes),
+      ]),
+      'wantBytes': options['wantBytes'] == true,
       'url': r.finalUrl.toString(),
       'redirected': response.redirected,
     };
@@ -708,108 +863,113 @@ class ExtensionRuntime {
     }
   }
 
-  /// 调用扩展函数，返回 JSON 归一化后的值。
+  /// 调用扩展函数，返回 JSON 归一化后的值。JS 在后台 worker
+  /// 执行，主线程只发消息收结果；超时熔断销毁 worker。
+  /// 超时用 root zone 墙钟 Timer 手动熔断，不用 Future.timeout
+  /// （跨 zone 错误传播会被 fake-async 测试区误报未处理）。
   Future<dynamic> call(String functionName, List<dynamic> args) async {
-    // 先预载存储（localStorage 种子），再加载扩展脚本。
-    if (!_loaded) await _storage();
-    _ensureLoaded();
+    await ensureLoaded();
     final callId = ++_callSeq;
     final completer = Completer<dynamic>();
     _pendingCalls[callId] = completer;
     final sw = Stopwatch()..start();
-    _js!.setExecutionTimeout(300000);
-    final r = _js!.evaluate(
-      '__moliCall($callId, ${jsonEncode(functionName)}, '
-      '${jsonEncode(jsonEncode(args))})',
+    _touch();
+    _sendCall(callId, 'call', functionName, args);
+    var timedOut = false;
+    final fuse = Zone.root.run(
+      () => Timer(callTimeout, () {
+        timedOut = true;
+        _pendingCalls.remove(callId);
+        _log(
+          '$functionName 超时（已等 ${callTimeout.inMinutes} 分钟），'
+          '已熔断销毁后台 worker，下次调用重新加载',
+        );
+        _teardownWorker();
+        if (!completer.isCompleted) {
+          completer.completeError(
+            ExtensionException(
+              '$functionName 超时（已等 ${callTimeout.inMinutes} 分钟，'
+              '已熔断后台 worker）',
+              extensionId: id,
+              functionName: functionName,
+            ),
+          );
+        }
+      }),
     );
-    if (r.isError) {
-      _pendingCalls.remove(callId);
-      throw ExtensionException(
-        '$functionName 调用失败：${r.stringResult}',
-        extensionId: id,
-        functionName: functionName,
-      );
-    }
-    _js!.executePendingJob();
-    _buttonsCache = null;
     try {
-      final value = await completer.future.timeout(const Duration(minutes: 10));
+      final value = await completer.future;
       final count = value is List
           ? '${value.length} 条'
           : value is String
           ? '${value.length} 字符'
           : '完成';
       _log('$functionName → $count（${sw.elapsedMilliseconds}ms）');
-      _buttonsCache = null;
       return value;
-    } on TimeoutException {
-      _pendingCalls.remove(callId);
-      _log('$functionName 超时（已等 10 分钟）');
-      throw ExtensionException(
-        '$functionName 超时（已等 10 分钟）',
-        extensionId: id,
-        functionName: functionName,
-      );
     } catch (e) {
-      _log('$functionName 失败：$e');
+      if (!timedOut) _log('$functionName 失败：$e');
       rethrow;
+    } finally {
+      fuse.cancel();
+    }
+  }
+
+  void _sendCall(int callId, String kind, String name, List<dynamic> args) {
+    final port = _workerPort;
+    if (port == null) {
+      final completer = _pendingCalls.remove(callId);
+      completer?.completeError(
+        ExtensionException('扩展后台 worker 不可用', extensionId: id),
+      );
+      return;
+    }
+    // args JSON 编码在 worker 做；不可发送的参数退回主侧编码。
+    try {
+      port.send(['call', callId, kind, name, args, false]);
+    } on ArgumentError {
+      port.send(['call', callId, kind, name, jsonEncode(args), true]);
     }
   }
 
   /// 广播事件给扩展 handler，返回 handler 指令（可为 null）。
   Future<dynamic> emit(String event, Map<String, dynamic> ctx) async {
-    if (!_loaded) await _storage();
-    _ensureLoaded();
+    await ensureLoaded();
     final callId = ++_callSeq;
     final completer = Completer<dynamic>();
     _pendingCalls[callId] = completer;
-    _js!.setExecutionTimeout(300000);
-    final r = _js!.evaluate(
-      '__moliEmit($callId, ${jsonEncode(event)}, '
-      '${jsonEncode(jsonEncode(ctx))})',
+    _touch();
+    _sendCall(callId, 'emit', event, [ctx]);
+    var timedOut = false;
+    final fuse = Zone.root.run(
+      () => Timer(emitTimeout, () {
+        timedOut = true;
+        _pendingCalls.remove(callId);
+        _log(
+          '事件 $event 超时（已等 ${emitTimeout.inMinutes} 分钟），'
+          '已熔断销毁后台 worker',
+        );
+        _teardownWorker();
+        if (!completer.isCompleted) {
+          completer.completeError(
+            ExtensionException('事件 $event 超时', extensionId: id),
+          );
+        }
+      }),
     );
-    if (r.isError) {
-      _pendingCalls.remove(callId);
-      _log('事件 $event 失败：${r.stringResult}');
-      return null;
-    }
-    _js!.executePendingJob();
-    _buttonsCache = null;
     try {
-      final result = await completer.future.timeout(const Duration(minutes: 2));
-      _buttonsCache = null;
-      return result;
+      return await completer.future;
     } catch (e) {
       _pendingCalls.remove(callId);
-      _log('事件 $event 处理失败：$e');
+      if (!timedOut) _log('事件 $event 处理失败：$e');
       return null;
+    } finally {
+      fuse.cancel();
     }
   }
 
-  /// 异步确保脚本已加载（预载 storage 后同步求值）。详情页在
-  /// 加载路径调用，build 只读 [buttons] 缓存。
-  Future<void> ensureLoaded() async {
-    if (!_loaded) await _storage();
-    _ensureLoaded();
-  }
-
-  /// 运行时注册的按钮（moli.ui.addButton）。未加载时返回空，
-  /// 绝不在 build 里同步加载脚本；加载由 call/emit 在加载路径
-  /// 完成，按钮随下一次 setState 出现。
-  List<ExtensionButton> runtimeButtons() {
-    if (!_loaded) return const [];
-    final cached = _buttonsCache;
-    if (cached != null) return cached;
-    final r = _js!.evaluate('JSON.stringify(__moliButtons)');
-    if (r.isError) return const [];
-    final decoded = jsonDecode(r.stringResult) as List;
-    final buttons = [
-      for (final b in decoded)
-        if (b is Map) ExtensionButton.fromJson(b.cast<String, dynamic>()),
-    ];
-    _buttonsCache = buttons;
-    return buttons;
-  }
+  /// 运行时注册的按钮（moli.ui.addButton）：只读 worker 回传
+  /// 的缓存快照，未加载时为空，绝不在 build 里求值 JS。
+  List<ExtensionButton> runtimeButtons() => _buttonsCache ?? const [];
 
   List<ExtensionButton> get buttons => [
     ...extension.config.buttons,
@@ -817,19 +977,21 @@ class ExtensionRuntime {
   ];
 
   void dispose() {
-    for (final timer in _timers.values) {
-      timer.cancel();
-    }
-    _timers.clear();
-    _js?.dispose();
-    _js = null;
-    _loaded = false;
+    _disposed = true;
+    _flushLogNotify();
+    _teardownWorker(failPendingReason: '扩展运行时已释放');
     _buttonsCache = null;
   }
 
-  /// 导入校验：沙盒执行脚本顶层，提取 config 与函数表。
-  /// 网络禁用；失败抛带 JS 异常原文的 FormatException。
-  static ExtensionConfig extractConfig(String script) {
+  /// 导入校验：后台 worker 沙盒执行脚本顶层，提取 config 与
+  /// 函数表，不冻 UI。网络禁用；失败抛带 JS 异常原文的
+  /// FormatException。占一个 worker 槽位，用完即销毁。
+  static Future<ExtensionConfig> extractConfig(
+    String script, {
+    int executionTimeoutMs = 300000,
+  }) async {
+    // 注：widget test 里须在 runAsync 内调用（fake-async 区
+    // 无法投递 isolate 消息，直接 await 会挂死）。
     final probe = InstalledExtension(
       config: const ExtensionConfig(
         id: '__probe__',
@@ -844,52 +1006,49 @@ class ExtensionRuntime {
       loadStorage: () async => {},
       saveStorage: (_) async {},
       allowNetwork: false,
+      executionTimeoutMs: executionTimeoutMs,
     );
     try {
-      runtime._ensureLoaded();
-      final r = runtime._js!.evaluate('''
-JSON.stringify({
-  config: (typeof config !== 'undefined' ? config : null),
-  fns: {
-    search: typeof search, explore: typeof explore,
-    getDetail: typeof getDetail, getChapters: typeof getChapters,
-    getContent: typeof getContent, getEpisodes: typeof getEpisodes,
-    getPlayUrl: typeof getPlayUrl
-  }
-})''');
-      if (r.isError) {
-        throw FormatException('扩展校验失败：${r.stringResult}');
-      }
-      final decoded = jsonDecode(r.stringResult) as Map<String, dynamic>;
-      final rawConfig = decoded['config'];
-      if (rawConfig is! Map) {
-        throw const FormatException('扩展缺少顶层 var config = {...} 声明');
-      }
-      final config = ExtensionConfig.fromJson(
-        rawConfig.cast<String, dynamic>(),
-      );
-      final fns = (decoded['fns'] as Map).cast<String, dynamic>();
-      final required = switch (config.type) {
-        'book' ||
-        'comic' ||
-        'audio' ||
-        'video' ||
-        'aggregate' => ['search', 'getChapters', 'getContent'],
-        _ => ['search', 'getEpisodes', 'getPlayUrl'],
-      };
-      if (config.categories.isNotEmpty) required.add('explore');
-      final missing = [
-        for (final f in required)
-          if (fns[f] != 'function') f,
-      ];
-      if (missing.isNotEmpty) {
-        throw FormatException('扩展 ${config.name} 缺少必填函数：${missing.join('、')}');
-      }
-      return config;
+      await runtime.ensureLoaded();
+      final reqId = ++runtime._callSeq;
+      final completer = Completer<dynamic>();
+      runtime._pendingQueries[reqId] = completer;
+      runtime._workerPort!.send(['query', reqId, 'config']);
+      final decoded = (await completer.future.timeout(
+        Duration(milliseconds: executionTimeoutMs) +
+            const Duration(seconds: 60),
+      ) as Map).cast<String, dynamic>();
+      return _configFromDecoded(decoded);
     } on ExtensionException catch (e) {
       throw FormatException(e.message);
     } finally {
       runtime.dispose();
     }
+  }
+
+  static ExtensionConfig _configFromDecoded(Map<String, dynamic> decoded) {
+    final rawConfig = decoded['config'];
+    if (rawConfig is! Map) {
+      throw const FormatException('扩展缺少顶层 var config = {...} 声明');
+    }
+    final config = ExtensionConfig.fromJson(rawConfig.cast<String, dynamic>());
+    final fns = (decoded['fns'] as Map).cast<String, dynamic>();
+    final required = switch (config.type) {
+      'book' ||
+      'comic' ||
+      'audio' ||
+      'video' ||
+      'aggregate' => ['search', 'getChapters', 'getContent'],
+      _ => ['search', 'getEpisodes', 'getPlayUrl'],
+    };
+    if (config.categories.isNotEmpty) required.add('explore');
+    final missing = [
+      for (final f in required)
+        if (fns[f] != 'function') f,
+    ];
+    if (missing.isNotEmpty) {
+      throw FormatException('扩展 ${config.name} 缺少必填函数：${missing.join('、')}');
+    }
+    return config;
   }
 }
