@@ -1011,6 +1011,10 @@ class ReaderStyles {
       hasVisibleBorder(block) ||
       block.backgroundAssetId != null ||
       block.darkBackgroundAssetId != null ||
+      // 远程背景图下载失败只剩 URL 时同样是盒（batch113）：
+      // 几何与下载成功一致，绘制走网络兜底，不整张消失。
+      block.backgroundImageUrl != null ||
+      block.darkBackgroundImageUrl != null ||
       (block.boxShadows?.isNotEmpty ?? false) ||
       block.preformatted;
 

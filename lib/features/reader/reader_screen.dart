@@ -12458,7 +12458,12 @@ class _ReaderPageView extends StatelessWidget {
           ? header.darkBackgroundAssetId
           : header.assetId;
       final headerBytes = headerAssetId == null ? null : assets[headerAssetId];
-      if (headerBytes != null) {
+      // 下载落资产失败时按 URL 网络兜底（batch113）：此前只有
+      // 资产字节才画，下载一失败页眉图整张消失且无任何提示。
+      final headerUrl = palette.isDark
+          ? (header.darkBackgroundImageUrl ?? header.imageUrl)
+          : header.imageUrl;
+      if (headerBytes != null || (headerUrl?.isNotEmpty ?? false)) {
         final aspect = header.aspectRatio ?? 390 / 190;
         pageHeaderWidget = Positioned(
           top: 0,
@@ -12466,19 +12471,28 @@ class _ReaderPageView extends StatelessWidget {
           width: layout.width,
           height: layout.width / aspect,
           child: IgnorePointer(
-            child: Image(
-              image: decodedPageImageProvider(
-                headerBytes,
-                layout.width,
-                layout.width / aspect,
-                MediaQuery.devicePixelRatioOf(context),
-              ),
-              fit: BoxFit.cover,
-              alignment: Alignment.topRight,
-              gaplessPlayback: true,
-              filterQuality: FilterQuality.medium,
-              errorBuilder: (_, _, _) => const SizedBox.shrink(),
-            ),
+            child: headerBytes != null
+                ? Image(
+                    image: decodedPageImageProvider(
+                      headerBytes,
+                      layout.width,
+                      layout.width / aspect,
+                      MediaQuery.devicePixelRatioOf(context),
+                    ),
+                    fit: BoxFit.cover,
+                    alignment: Alignment.topRight,
+                    gaplessPlayback: true,
+                    filterQuality: FilterQuality.medium,
+                    errorBuilder: (_, _, _) => const SizedBox.shrink(),
+                  )
+                : Image.network(
+                    headerUrl!,
+                    fit: BoxFit.cover,
+                    alignment: Alignment.topRight,
+                    gaplessPlayback: true,
+                    filterQuality: FilterQuality.medium,
+                    errorBuilder: (_, _, _) => const SizedBox.shrink(),
+                  ),
           ),
         );
       }
@@ -14561,8 +14575,15 @@ class _BoxWrap extends StatelessWidget {
         backgroundAssetId == null || suppressBackgroundArtwork
         ? null
         : assets[backgroundAssetId];
+    // 下载落资产失败时按 URL 网络兜底（batch113 标题竖线图）。
+    final backgroundUrl = suppressBackgroundArtwork
+        ? null
+        : (palette.isDark
+              ? (block.darkBackgroundImageUrl ?? block.backgroundImageUrl)
+              : block.backgroundImageUrl);
     Widget content = Padding(padding: padding, child: child);
-    if (backgroundBytes != null) {
+    if (backgroundBytes != null ||
+        (backgroundUrl != null && backgroundUrl.isNotEmpty)) {
       content = Stack(
         fit: StackFit.expand,
         children: [
@@ -14571,7 +14592,21 @@ class _BoxWrap extends StatelessWidget {
           Positioned.fill(
             child: ClipRRect(
               borderRadius: borderRadius,
-              child: looksLikeSvgBytes(backgroundBytes)
+              child: backgroundBytes == null
+                  ? Image.network(
+                      backgroundUrl!,
+                      fit: block.backgroundSize == 'cover'
+                          ? BoxFit.cover
+                          : BoxFit.contain,
+                      repeat: block.backgroundRepeat == true
+                          ? ImageRepeat.repeat
+                          : ImageRepeat.noRepeat,
+                      alignment: _backgroundAlignment(block.backgroundPosition),
+                      gaplessPlayback: true,
+                      errorBuilder: (_, _, _) =>
+                          ColoredBox(color: palette.surface),
+                    )
+                  : looksLikeSvgBytes(backgroundBytes)
                   ? ReaderCachedSvgPicture(
                       bytes: backgroundBytes,
                       // 1.0.22: undeclared size contains whole;

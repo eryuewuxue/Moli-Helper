@@ -196,6 +196,11 @@ class ExtensionStore {
           ];
     await _saveList(next);
     _runtimes.remove(config.id)?.dispose();
+    if (old != null && old.script != script) {
+      // 覆盖更新：旧章节缓存是旧版扩展的正文形态，清掉重拉
+      // （进度/书签/划线保留），新版图片/样式立即生效。
+      await repository.clearExtensionChapterCacheForExtension(config.id);
+    }
     return installed;
   }
 
@@ -398,6 +403,9 @@ class ExtensionStore {
       for (var i = 0; i < items.length; i++) i == index ? updated : items[i],
     ]);
     _runtimes.remove(id)?.dispose();
+    if (old.script != script) {
+      await repository.clearExtensionChapterCacheForExtension(id);
+    }
     return updated;
   }
 
@@ -2199,7 +2207,13 @@ class ExtensionStore {
   ) async {
     final ctx = await _resolveChapter(bookId, chapterId);
     if (ctx.chapter.isVolume) {
-      return _fetchVolumeCoverBlocks(bookId, ctx.ext, ctx.chapter, ctx.item);
+      return _fetchVolumeCoverBlocks(
+        bookId,
+        ctx.ext,
+        ctx.chapter,
+        ctx.item,
+        ctx.chapters,
+      );
     }
     final data = await getContentData(ctx.ext, ctx.chapter, ctx.item);
     // 卷首章带回卷首图：回填上一卷行缓存，翻回卷扉页全屏显示；
@@ -2252,13 +2266,17 @@ class ExtensionStore {
 
   /// 卷行取卷首图（batch108）：目录直接声明 volumeCover，或
   /// extra.firstChapterId 声明可现取时调扩展 getContent(卷行)
-  /// 返回 {volumeCover}。未声明/失败一律回空出卷名扉页，
+  /// 返回 {volumeCover}。batch113：旧目录缓存的卷行没带
+  /// firstChapterId 时，按目录顺序自动找下一章作卷首章现取
+  /// （先带声明调卷行、再直接取卷首章的 volumeCover），
+  /// 不再因目录是旧版就整卷没图。失败一律回空出卷名扉页，
   /// 绝不让卷行打开报错（batch107 教训）。
   Future<List<ContentBlock>> _fetchVolumeCoverBlocks(
     String bookId,
     InstalledExtension ext,
     ExtensionChapter chapter,
     ExtensionItem item,
+    List<ExtensionChapter> chapters,
   ) async {
     var url = chapter.volumeCover?.trim() ?? '';
     if (url.isEmpty) {
@@ -2268,21 +2286,58 @@ class ExtensionStore {
           extra['firstChapter'] != null ||
           extra['volumeCover'] != null ||
           extra['volumeCoverUrl'] != null;
-      if (!declared) return const [];
+      // 卷首章：目录里卷行之后的第一个非卷行章节。
+      final volumeIndex = chapters.indexWhere((c) => c.id == chapter.id);
+      final firstChapter = volumeIndex < 0
+          ? null
+          : chapters
+                .skip(volumeIndex + 1)
+                .where((c) => !c.isVolume)
+                .firstOrNull;
+      if (!declared && firstChapter == null) return const [];
+      final probeChapter = declared
+          ? chapter
+          : ExtensionChapter(
+              id: chapter.id,
+              title: chapter.title,
+              isVolume: true,
+              volumeName: chapter.volumeName,
+              extra: {
+                ...extra,
+                'firstChapterId': firstChapter!.id,
+                'firstChapterTitle': firstChapter.title,
+              },
+            );
+      Future<String> coverFrom(ExtensionChapter target) async {
+        final data = await getContentData(ext, target, item);
+        final direct = data.volumeCover?.trim() ?? '';
+        if (direct.isNotEmpty) return direct;
+        // 兼容扩展直接把卷首图写进 text 的 Markdown 图片段。
+        final blocks = extensionTextToContentBlocks(data.text);
+        final cover = blocks
+            .where((b) => b.imageRole == 'volumeCover')
+            .firstOrNull;
+        return cover?.imageUrl?.trim() ?? '';
+      }
+
       try {
-        final data = await getContentData(ext, chapter, item);
-        url = data.volumeCover?.trim() ?? '';
-        if (url.isEmpty) {
-          // 兼容扩展直接把卷首图写进 text 的 Markdown 图片段。
-          final blocks = extensionTextToContentBlocks(data.text);
-          final cover = blocks
-              .where((b) => b.imageRole == 'volumeCover')
-              .firstOrNull;
-          url = cover?.imageUrl?.trim() ?? '';
+        // 未声明时不拿卷 id 调扩展（旧扩展会抛「卷 id 不是
+        // 章节 id」），直接取卷首章带回的 volumeCover。
+        url = declared ? await coverFrom(probeChapter) : '';
+        if (url.isEmpty && firstChapter != null) {
+          url = await coverFrom(firstChapter);
         }
       } catch (e) {
         _log(ext.config.id, '卷首图取图失败（回退卷名扉页）：${chapter.title} $e');
-        return const [];
+        if (firstChapter != null) {
+          try {
+            url = await coverFrom(firstChapter);
+          } catch (_) {
+            return const [];
+          }
+        } else {
+          return const [];
+        }
       }
     }
     if (url.isEmpty) return const [];

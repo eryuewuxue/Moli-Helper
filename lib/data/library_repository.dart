@@ -584,12 +584,36 @@ class LibraryRepository {
     // so chapter switches never block a UI frame. The stored length
     // underestimates the decompressed size, hence the lower bar for
     // the compressed form.
-    final blocks = blocksJson.isEmpty
+    var blocks = blocksJson.isEmpty
         ? const <ContentBlock>[]
         : blocksJson.length >
               (isCompressedStoredChapter(blocksJson) ? 64 * 1024 : 256 * 1024)
         ? await Isolate.run(() => decodeStoredChapterBlocks(blocksJson))
         : decodeStoredChapterBlocks(blocksJson);
+    // 旧缓存迁移（batch113）：卷首图曾混在卷首章正文里以
+    // volumeCover 块缓存，新分页把该块归卷扉页跳过，旧缓存
+    // 章节打开就「图都没了」（且没有页眉/标题背景图）。
+    // 检出这种旧形态自动向扩展重拉本章并覆盖缓存；重拉
+    // 失败保留旧缓存照常打开，不挡阅读。
+    if (book.format == 'extension' &&
+        chapter.kind != 'volume' &&
+        chapter.locator != null &&
+        blocks.any(
+          (b) => b.type == BlockType.image && b.imageRole == 'volumeCover',
+        )) {
+      final blocksFetcher = extensionChapterBlocksFetcher;
+      if (blocksFetcher != null) {
+        try {
+          final fresh = await blocksFetcher(book.id, chapter.locator!);
+          if (fresh.isNotEmpty) {
+            await _storeExtensionChapterText(book.id, chapter.idx, fresh);
+            blocks = fresh;
+          }
+        } catch (_) {
+          // 保留旧缓存。
+        }
+      }
+    }
     final fonts = await _storedFontsOf(book.id);
     final ids = <int>{
       // Inline images (small avatars/emotes) are referenced from styled spans,
@@ -751,6 +775,22 @@ class LibraryRepository {
     )..where((t) => t.bookId.isIn(extIds) & t.blocksJson.isNotValue(''))).write(
       const ChaptersCompanion(blocksJson: Value(''), wordCount: Value(0)),
     );
+  }
+
+  /// 扩展覆盖更新后清掉该扩展全部书籍的章节缓存（batch113）：
+  /// 新版扩展的正文形态（html 样式/卷首图/段评等）必须重新
+  /// 拉取才生效，旧缓存不清会一直顶着旧形态（图没了/样式
+  /// 没了）。书架成员、目录、进度、书签、划线全部保留。
+  Future<int> clearExtensionChapterCacheForExtension(String extensionId) async {
+    final prefix = 'ext:$extensionId:';
+    final books = await (db.select(
+      db.books,
+    )..where((t) => t.format.equals('extension'))).get();
+    final ids = [
+      for (final book in books)
+        if (book.id.startsWith(prefix)) book.id,
+    ];
+    return clearExtensionChapterCache(ids);
   }
 
   /// Deletes a book and everything attached to it. Serialised per

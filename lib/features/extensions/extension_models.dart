@@ -1190,8 +1190,12 @@ List<ExtensionChapter> withVolumeRows(List<ExtensionChapter> chapters) {
           volumeName: volume,
           volumeCover: chapter.volumeCover,
           extra: {
-            if (chapter.extra['firstChapterId'] != null)
-              'firstChapterId': chapter.extra['firstChapterId'],
+            // 卷首章就是触发插卷行的这一章：默认声明可现取
+            // 卷首图，扩展不必在每章 extra 里重复写 firstChapterId
+            // （batch113：没写时卷扉页取不到图、只剩卷名）。
+            'firstChapterId': chapter.extra['firstChapterId'] ?? chapter.id,
+            'firstChapterTitle':
+                chapter.extra['firstChapterTitle'] ?? chapter.title,
           },
         ),
       );
