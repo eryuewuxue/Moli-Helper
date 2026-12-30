@@ -37,8 +37,9 @@ class _FakeStore extends ExtensionStore {
   Future<List<ExtensionItem>> search(
     InstalledExtension ext,
     String key,
-    int page,
-  ) async {
+    int page, {
+    String? sourceId,
+  }) async {
     calls.add('${ext.config.id}:$key:$page');
     return [
       ExtensionItem(
