@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 
@@ -75,4 +77,28 @@ mixin MoliImmediatePredictiveBack<T> on PageRoute<T> {
 class MoliPageRoute<T> extends MaterialPageRoute<T>
     with MoliImmediatePredictiveBack<T> {
   MoliPageRoute({required super.builder, super.settings});
+}
+
+/// 等本页入场转场播完再做重活（解析大扩展 JS、建平台
+/// 视图、取播放地址）：这些同步/半同步工作压在转场期会
+/// 冻住动画（点进详情没动画、进播放器卡顿的根因）。
+/// 页面先以已有数据/骨架/黑底入场，转场完成（或超时
+/// 兜底）后才启动加载，动画全程不抢帧。
+Future<void> waitForRouteTransition(BuildContext context) async {
+  final animation = ModalRoute.of(context)?.animation;
+  if (animation == null || animation.isCompleted) return;
+  final done = Completer<void>();
+  void listener(AnimationStatus status) {
+    if (status == AnimationStatus.completed && !done.isCompleted) {
+      done.complete();
+    }
+  }
+  animation.addStatusListener(listener);
+  try {
+    await done.future.timeout(const Duration(milliseconds: 600));
+  } on TimeoutException {
+    // 转场异常未完成也不无限等加载。
+  } finally {
+    animation.removeStatusListener(listener);
+  }
 }

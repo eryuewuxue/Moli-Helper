@@ -3356,7 +3356,13 @@ class _ExtensionDetailPageState extends State<ExtensionDetailPage> {
   void initState() {
     super.initState();
     _item = widget.item;
-    WidgetsBinding.instance.addPostFrameCallback((_) => _load());
+    // 重活等入场转场播完：红果等大扩展 ensureLoaded 同步
+    // 解析上百 KB JS 压在转场期会冻住动画（点进详情掉帧
+    // 没动画）。先以列表已有数据+骨架入场，转场后再加载。
+    WidgetsBinding.instance.addPostFrameCallback((_) async {
+      await waitForRouteTransition(context);
+      if (mounted) unawaited(_load());
+    });
   }
 
   /// 详情 / 目录 / 成员进度三路并行、独立落位：详情失败

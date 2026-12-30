@@ -10,6 +10,7 @@ import 'package:path_provider/path_provider.dart';
 import 'package:webview_flutter/webview_flutter.dart';
 
 import '../../data/library_repository.dart';
+import '../../widgets/moli_page_route.dart';
 import '../../widgets/moli_sheet.dart';
 import '../../widgets/moli_spinner.dart';
 import '../extensions/extension_models.dart';
@@ -153,6 +154,8 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
   String? _seekHint;
   Timer? _seekHintTimer;
   bool _boosting = false;
+  double _verticalDragDy = 0;
+  bool _verticalSwitchFired = false;
   bool _landscape = false;
 
   /// 进度/字幕局部更新：轮询只 bump notifier，不整屏 setState
@@ -267,10 +270,12 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
     _syncBars(true, force: true);
     _landscape = widget.initialLandscape ?? false;
     _applyOrientation(_landscape);
-    // 重活（查库/取地址/建平台视图）等转场首帧后再做，
-    // 进页不抢转场帧掉帧。
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (mounted) _init();
+    // 重活（查库/扩展取地址/建平台视图/CENC 代理）等入场
+    // 转场播完再做：压在转场期会冻住动画、进播放器卡顿。
+    // 先黑底+光圈入场，转场后才初始化。
+    WidgetsBinding.instance.addPostFrameCallback((_) async {
+      await waitForRouteTransition(context);
+      if (mounted) unawaited(_init());
     });
   }
 
@@ -874,11 +879,27 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
     });
   }
 
-  /// 长按画面临时 2 倍速，松手恢复原倍速。
+  /// 返回：横屏时先回竖屏（不退出），竖屏才退出播放器。
+  /// 系统返回手势/按键走 PopScope，顶栏返回钮走这里。
+  void _handleBack() {
+    if (_landscape) {
+      setState(() => _landscape = false);
+      _applyOrientation(false);
+      _armHide();
+      return;
+    }
+    Navigator.maybePop(context);
+  }
+
+  /// 长按画面临时 2 倍速，松手立即恢复原倍速、提示消失。
+  /// 松手由 Listener 原始指针事件兜底（手势竞技场里
+  /// onLongPressEnd 可能被横滑/双击抢走不回调，曾出现
+  /// 长按一次提示常驻、再长按才消失）。
   Future<void> _setBoost(bool on) async {
     if (_boosting == on || _fallbackVisible) return;
     _boosting = on;
-    setState(() => _seekHint = on ? '2.0× 快进中' : null);
+    _seekHintTimer?.cancel();
+    if (mounted) setState(() => _seekHint = on ? '2.0× 快进中' : null);
     try {
       await _channel.invokeMethod('setSpeed', {
         'viewId': _viewId,
@@ -887,7 +908,7 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
     } catch (_) {}
   }
 
-  /// 右上角更多功能抽屉：书签/复制地址/重新取地址/选集。
+  /// 右上角更多功能抽屉：书签/复制地址/重新取地址/弹幕设置。
   Future<void> _openMore(String chapterTitle, String urlText) async {
     final action = await showMoliSheet<String>(
       context: context,
@@ -930,11 +951,6 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
                 onTap: () => Navigator.pop(context, 'refresh'),
               ),
               ListTile(
-                leading: const Icon(Icons.playlist_play),
-                title: const Text('选集'),
-                onTap: () => Navigator.pop(context, 'contents'),
-              ),
-              ListTile(
                 leading: const Icon(Icons.forum_outlined),
                 title: const Text('弹幕设置'),
                 onTap: () => Navigator.pop(context, 'danmaku'),
@@ -959,8 +975,6 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
         await Clipboard.setData(ClipboardData(text: urlText));
       case 'refresh':
         await _loadChapter(_chapter, position: _position, forceRefresh: true);
-      case 'contents':
-        await _openContents();
       case 'danmaku':
         await _openDanmakuSettings();
     }
@@ -1462,7 +1476,13 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
         (_content?.webviewHtml != null ? '自定义播放器页' : '');
     final controlsVisible = _showControls || !_playing;
     _syncBars(controlsVisible || _loading || _error != null);
-    return Scaffold(
+    return PopScope(
+      // 横屏系统返回先回竖屏不退出；竖屏正常退出。
+      canPop: !_landscape,
+      onPopInvokedWithResult: (didPop, _) {
+        if (!didPop && _landscape) _handleBack();
+      },
+      child: Scaffold(
       backgroundColor: Colors.black,
       body: Stack(
         fit: StackFit.expand,
@@ -1496,7 +1516,7 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
                   _plainIconButton(
                     icon: Icons.arrow_back,
                     tooltip: '返回',
-                    onPressed: () => Navigator.maybePop(context),
+                    onPressed: _handleBack,
                   ),
                   const SizedBox(width: 8),
                   Expanded(child: _titleBlock(chapterTitle)),
@@ -1684,7 +1704,7 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
                           ),
                           const SizedBox(width: 12),
                           OutlinedButton(
-                            onPressed: () => Navigator.maybePop(context),
+                            onPressed: _handleBack,
                             style: OutlinedButton.styleFrom(
                               foregroundColor: Colors.white,
                               side: const BorderSide(color: Colors.white54),
@@ -1745,7 +1765,13 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
             // 包在它外面的 GestureDetector 收不到点按；
             // 控件层在其上，按钮/滑条优先命中不被吞。
             Positioned.fill(
-              child: GestureDetector(
+              child: Listener(
+                behavior: HitTestBehavior.opaque,
+                // 原始指针松开/取消必停长按倍速，不依赖手势
+                // 竞技场回调（被横滑抢走时 onLongPressEnd 不来）。
+                onPointerUp: (_) => _setBoost(false),
+                onPointerCancel: (_) => _setBoost(false),
+                child: GestureDetector(
                 key: const ValueKey('video-gesture-layer'),
                 behavior: HitTestBehavior.translucent,
                 onTap: () {
@@ -1760,10 +1786,43 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
                 },
                 onLongPressStart: (_) => _setBoost(true),
                 onLongPressEnd: (_) => _setBoost(false),
+                onLongPressCancel: () => _setBoost(false),
                 onHorizontalDragEnd: (details) {
                   final v = details.primaryVelocity ?? 0;
                   if (v.abs() > 200) _seekBy(v > 0 ? 15 : -15);
                 },
+                // 上下滑切集（竖横屏都可）：上滑下一集、
+                // 下滑上一集；拖动中过阈值立即切，不等
+                // 松手，衔接丝滑；一次拖动只切一集。
+                onVerticalDragStart: (_) {
+                  _verticalDragDy = 0;
+                  _verticalSwitchFired = false;
+                },
+                onVerticalDragUpdate: (details) {
+                  if (_verticalSwitchFired) return;
+                  _verticalDragDy += details.delta.dy;
+                  if (_verticalDragDy < -72) {
+                    _verticalSwitchFired = true;
+                    if (_chapter + 1 < _metas.length) {
+                      unawaited(_loadChapter(_chapter + 1));
+                    }
+                  } else if (_verticalDragDy > 72) {
+                    _verticalSwitchFired = true;
+                    if (_chapter > 0) {
+                      unawaited(_loadChapter(_chapter - 1));
+                    }
+                  }
+                },
+                onVerticalDragEnd: (details) {
+                  if (_verticalSwitchFired) return;
+                  final v = details.primaryVelocity ?? 0;
+                  if (v < -300 && _chapter + 1 < _metas.length) {
+                    unawaited(_loadChapter(_chapter + 1));
+                  } else if (v > 300 && _chapter > 0) {
+                    unawaited(_loadChapter(_chapter - 1));
+                  }
+                },
+                ),
               ),
             ),
             IgnorePointer(
@@ -1784,7 +1843,7 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
                           _plainIconButton(
                             icon: Icons.arrow_back,
                             tooltip: '返回',
-                            onPressed: () => Navigator.maybePop(context),
+                            onPressed: _handleBack,
                           ),
                           const SizedBox(width: 8),
                           Expanded(child: _titleBlock(chapterTitle)),
@@ -1952,13 +2011,6 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
                                     onPressed: _pickQuality,
                                   ),
                                 _CapsuleButton(
-                                  icon: _danmakuOn
-                                      ? Icons.forum
-                                      : Icons.forum_outlined,
-                                  label: '弹幕',
-                                  onPressed: _openDanmakuSettings,
-                                ),
-                                _CapsuleButton(
                                   icon: Icons.screen_rotation_alt_outlined,
                                   label: _orientationLabel,
                                   onPressed: _cycleOrientation,
@@ -1975,6 +2027,7 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
             ),
           ],
         ],
+      ),
       ),
     );
   }

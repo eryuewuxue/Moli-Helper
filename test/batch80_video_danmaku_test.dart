@@ -153,10 +153,15 @@ void main() {
       ),
     );
     await _settle(tester);
-    expect(find.text('弹幕'), findsOneWidget);
+    // 底部无弹幕键，弹幕设置在右上角更多功能里。
+    expect(find.text('弹幕'), findsNothing);
     await _shot(tester, 'batch80-video-danmaku.png');
 
-    await tester.tap(find.text('弹幕'));
+    await tester.tap(find.byTooltip('更多功能'));
+    await _settle(tester);
+    // 更多里无选集，只剩底部一个。
+    expect(find.text('选集'), findsOneWidget);
+    await tester.tap(find.text('弹幕设置'));
     await _settle(tester);
     expect(find.text('弹幕设置'), findsOneWidget);
     expect(find.text('透明度'), findsOneWidget);
