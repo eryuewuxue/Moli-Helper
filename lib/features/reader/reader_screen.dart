@@ -35,7 +35,10 @@ import '../../widgets/moli_dialog.dart';
 import '../../widgets/floating_button.dart';
 import '../../widgets/moli_sheet.dart';
 import '../../widgets/moli_snackbar.dart';
+import '../extensions/extension_buttons.dart';
+import '../extensions/extension_open_url.dart';
 import '../extensions/extension_store.dart';
+import '../extensions/paragraph_comments.dart';
 import '../library/book_detail_opener.dart';
 import 'change_source.dart';
 import '../library/highlights_screen.dart';
@@ -5810,6 +5813,11 @@ class _ReaderScreenState extends State<ReaderScreen>
   Future<void> _handleLink(InlineStyle style) async {
     final href = style.linkHref;
     if (href == null || href.isEmpty) return;
+    if (style.linkKind == paragraphCommentLinkKind) {
+      final ref = paragraphCommentRefFromHref(href);
+      if (ref != null) await _showParagraphComments(ref);
+      return;
+    }
     final lower = href.toLowerCase();
     final external =
         style.linkKind == 'external' ||
@@ -5868,6 +5876,133 @@ class _ReaderScreenState extends State<ReaderScreen>
       targetChapter,
       landing: _ChapterLanding.anchor(blockIndex, 0),
       directJump: true,
+    );
+  }
+
+  /// 段评气泡点击：扩展给评论列表走原生抽屉，给段评页网址
+  /// 走内置浏览器（光遇 get_para_review 页）。
+  Future<void> _showParagraphComments(ParagraphCommentRef ref) async {
+    final locator = _chapterIndex >= 0 && _chapterIndex < _metas.length
+        ? _metas[_chapterIndex].locator
+        : null;
+    if (locator == null || locator.isEmpty) {
+      _toast('本章没有段评来源');
+      return;
+    }
+    final future = ExtensionStore(widget.repository)
+        .fetchParagraphComments(widget.book.id, locator, ref);
+    await showMoliSheet<void>(
+      context: _readerContext,
+      builder: (sheetContext) {
+        return SafeArea(
+          top: false,
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(0, 4, 0, 24),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                SheetHeading(
+                  overline: 'PARAGRAPH COMMENTS',
+                  title: '段评 ${formatParagraphCommentCount(ref.count)}',
+                ),
+                Flexible(
+                  child: FutureBuilder<ParagraphCommentResult>(
+                    future: future,
+                    builder: (context, snapshot) {
+                      if (snapshot.connectionState != ConnectionState.done) {
+                        return const Padding(
+                          padding: EdgeInsets.symmetric(vertical: 36),
+                          child: Center(child: MoliPageSpinner()),
+                        );
+                      }
+                      if (snapshot.hasError) {
+                        return Padding(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: MoliSpace.sheetInset,
+                            vertical: 24,
+                          ),
+                          child: Text('${snapshot.error}'),
+                        );
+                      }
+                      final result = snapshot.data!;
+                      if (result.comments.isEmpty && result.url != null) {
+                        WidgetsBinding.instance.addPostFrameCallback((_) {
+                          if (!sheetContext.mounted) return;
+                          Navigator.of(sheetContext).pop();
+                          unawaited(
+                            openExtensionUrl(
+                              _readerContext,
+                              ExtensionOpenUrlRequest(url: result.url!),
+                            ),
+                          );
+                        });
+                        return const Padding(
+                          padding: EdgeInsets.symmetric(vertical: 36),
+                          child: Center(child: MoliPageSpinner()),
+                        );
+                      }
+                      if (result.comments.isEmpty) {
+                        return const Padding(
+                          padding: EdgeInsets.symmetric(vertical: 36),
+                          child: Center(child: Text('暂无段评')),
+                        );
+                      }
+                      return ListView.separated(
+                        shrinkWrap: true,
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: MoliSpace.sheetInset,
+                        ),
+                        itemCount: result.comments.length,
+                        separatorBuilder: (_, _) => const Divider(height: 1),
+                        itemBuilder: (_, i) {
+                          final c = result.comments[i];
+                          return Padding(
+                            padding: const EdgeInsets.symmetric(vertical: 10),
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Row(
+                                  children: [
+                                    Expanded(
+                                      child: Text(
+                                        c.author,
+                                        style: const TextStyle(
+                                          fontWeight: FontWeight.w600,
+                                        ),
+                                      ),
+                                    ),
+                                    if (c.likes != null) Text('♥ ${c.likes}'),
+                                  ],
+                                ),
+                                const SizedBox(height: 4),
+                                Text(c.text),
+                                if (c.time != null && c.time!.isNotEmpty)
+                                  Padding(
+                                    padding: const EdgeInsets.only(top: 4),
+                                    child: Text(
+                                      c.time!,
+                                      style: TextStyle(
+                                        color: Theme.of(context)
+                                            .colorScheme
+                                            .onSurfaceVariant,
+                                        fontSize: 12,
+                                      ),
+                                    ),
+                                  ),
+                              ],
+                            ),
+                          );
+                        },
+                      );
+                    },
+                  ),
+                ),
+              ],
+            ),
+          ),
+        );
+      },
     );
   }
 
@@ -8831,6 +8966,14 @@ class _ReaderScreenState extends State<ReaderScreen>
                     ),
                   ),
                 ),
+                ExtensionButtonTiles(
+                  repository: widget.repository,
+                  place: 'reader.menu',
+                  bookId: widget.book.id,
+                  chapterId: _chapterIndex >= 0 && _chapterIndex < _metas.length
+                      ? _metas[_chapterIndex].locator
+                      : null,
+                ),
                 action(
                   key: const ValueKey('reader-open-detail'),
                   icon: Icons.info_outline_rounded,
@@ -9207,7 +9350,9 @@ class _ReaderScreenState extends State<ReaderScreen>
     // after the route future resolves crashed while the dialog was still
     // playing its exit transition ("TextEditingController was used after
     // being disposed"), which also aborted the save/reload frame.
-    final currentText = source.map((block) => block.text).join('\n');
+    final currentText = source
+        .map((block) => stripParagraphCommentBubble(block.text))
+        .join('\n');
     // 真原文：首次编辑保存前快照落库，之后恢复恒为该快照，
     // 不是每次打开编辑时的文本。无快照时原文即当前文本。
     final storedOriginal = await widget.repository.getSetting(_originalTextKey);

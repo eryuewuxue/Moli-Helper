@@ -93,6 +93,14 @@ class ExtensionRuntime {
     return count;
   }
 
+  /// 本扩展在某 URL 站点的 Cookie 头串（openUrl 打开网页时
+  /// 预置进内置浏览器，带扩展登录态）。无则 null。
+  Future<String?> cookieHeaderForUrl(String url) async {
+    final store = await _storage();
+    final jar = (store['__cookies'] as Map?) ?? const {};
+    return cookieForHost(jar, cookieHostKey(url));
+  }
+
   String get id => extension.config.id;
 
   void _log(String message) {
@@ -459,6 +467,16 @@ class ExtensionRuntime {
           final handler = uiHandler;
           if (handler == null) {
             throw ExtensionException('当前环境不支持 $name');
+          }
+          if (name == 'ui.openUrl') {
+            // 未显式给 cookies 时带上本扩展在目标站点的
+            // Cookie jar，内置浏览器打开即扩展登录态。
+            final explicit = '${payload['cookies'] ?? payload['cookie'] ?? ''}'
+                .trim();
+            final jar = await cookieHeaderForUrl('${payload['url'] ?? ''}');
+            if (jar != null && jar.isNotEmpty) {
+              payload = {...payload, 'cookies': mergeCookies(jar, explicit)};
+            }
           }
           return handler(name, payload);
         }

@@ -194,16 +194,32 @@ class _ExtensionTerminalPageState extends State<ExtensionTerminalPage> {
                     const SizedBox(height: 10),
                     // 边框高度随文字多少自适应，最低五行文字高
                     // （14.5 字号 × 1.55 行高 × 5 行）。
+                    // 用普通 Text 不用 SelectableText：安卓上后者的
+                    // 横向拖选手势带 eagerVictory，手指落在注释上稍
+                    // 斜滑就抢走竞技场，整页滑不动（同编辑源码框）。
+                    // 复制改长按复制全文，长按不挡纵向拖动滚动。
                     ConstrainedBox(
                       constraints: const BoxConstraints(
                         minHeight: 14.5 * 1.55 * 5,
                       ),
-                      child: SelectableText(
-                        config.note!,
-                        style: TextStyle(
-                          fontSize: 14.5,
-                          height: 1.55,
-                          color: scheme.onSurfaceVariant,
+                      child: GestureDetector(
+                        key: const ValueKey('extension-terminal-note-text'),
+                        behavior: HitTestBehavior.opaque,
+                        onLongPress: () async {
+                          await Clipboard.setData(
+                            ClipboardData(text: config.note!),
+                          );
+                          if (context.mounted) {
+                            showMoliSnackBar(context, '已复制作者注释');
+                          }
+                        },
+                        child: Text(
+                          config.note!,
+                          style: TextStyle(
+                            fontSize: 14.5,
+                            height: 1.55,
+                            color: scheme.onSurfaceVariant,
+                          ),
                         ),
                       ),
                     ),

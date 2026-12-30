@@ -531,7 +531,10 @@ class TtsReadingController extends ChangeNotifier {
         }
         final text = loaded.blocks
             .where((block) => block.type != BlockType.divider)
-            .map((block) => block.text.trim())
+            .map(
+              (block) =>
+                  block.text.trim().replaceFirst(RegExp(r'\s*💬[\d.]+万?$'), ''),
+            )
             .where((value) => value.isNotEmpty)
             .join('\n');
         spoken = splitForSpeech(text);
@@ -916,9 +919,7 @@ class TtsReadingController extends ChangeNotifier {
       await _bridge.play(
         title: '试听',
         bookTitle: book?.title ?? '茉莉',
-        chunks: [
-          edgeTtsVoiceById(id)?.previewText ?? '你好，这是系统默认声音的朗读试听。',
-        ],
+        chunks: [edgeTtsVoiceById(id)?.previewText ?? '你好，这是系统默认声音的朗读试听。'],
         index: 0,
         speed: speed,
         voice: id,

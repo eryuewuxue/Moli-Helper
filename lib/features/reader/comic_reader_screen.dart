@@ -25,6 +25,7 @@ import '../../widgets/moli_dialog.dart';
 import '../../widgets/moli_loading.dart';
 import '../../widgets/moli_sheet.dart';
 import '../../widgets/moli_snackbar.dart';
+import '../extensions/extension_buttons.dart';
 import '../extensions/extension_models.dart';
 import '../library/book_detail_opener.dart';
 import '../extensions/extension_store.dart';
@@ -1795,6 +1796,13 @@ class _ComicReaderScreenState extends State<ComicReaderScreen>
       (b) => b.chapterIndex == _chapter && b.blockIndex == _page,
     );
     final bookmarked = existing.isNotEmpty;
+    final extCtx = await ExtensionStore(widget.repository)
+        .extensionContextForBook(widget.book.id, chapterId: _meta?.locator);
+    final extButtons = extCtx == null
+        ? const <ExtensionButton>[]
+        : await ExtensionStore(widget.repository)
+              .buttonsFor(extCtx.ext, 'comic.menu');
+    if (!mounted) return;
     await _withOverlay(
       () => showMoliSheet<void>(
         context: context,
@@ -1820,6 +1828,31 @@ class _ComicReaderScreenState extends State<ComicReaderScreen>
                 });
               },
             ),
+            for (final b in extButtons)
+              MoliMenuItem(
+                key: ValueKey('ext-button-comic.menu-${b.id}'),
+                icon: Icons.extension_outlined,
+                label: b.icon == null || b.icon!.isEmpty
+                    ? b.label
+                    : '${b.icon} ${b.label}',
+                onTap: () {
+                  Navigator.pop(ctx);
+                  WidgetsBinding.instance.addPostFrameCallback((_) {
+                    if (mounted && extCtx != null) {
+                      unawaited(
+                        tapExtensionButton(
+                          context,
+                          store: ExtensionStore(widget.repository),
+                          extension: extCtx.ext,
+                          button: b,
+                          item: extCtx.item,
+                          chapter: extCtx.chapter,
+                        ),
+                      );
+                    }
+                  });
+                },
+              ),
             MoliMenuItem(
               key: const ValueKey('comic-add-bookmark'),
               icon: bookmarked

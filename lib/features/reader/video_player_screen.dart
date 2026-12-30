@@ -15,6 +15,7 @@ import '../../widgets/moli_page_route.dart';
 import '../../widgets/moli_sheet.dart';
 import '../../widgets/moli_snackbar.dart';
 import '../../widgets/moli_spinner.dart';
+import '../extensions/extension_buttons.dart';
 import '../extensions/extension_http.dart';
 import '../extensions/extension_models.dart';
 import '../extensions/extension_store.dart';
@@ -1527,6 +1528,11 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
                     style: const TextStyle(color: Colors.black54, fontSize: 12),
                   ),
                 ),
+              ExtensionButtonTiles(
+                repository: widget.repository,
+                place: 'player.controls',
+                bookId: widget.book.id,
+              ),
               ListTile(
                 dense: true,
                 minTileHeight: 40,

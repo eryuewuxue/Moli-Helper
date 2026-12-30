@@ -54,6 +54,8 @@ Future<void> main() async {
   }
   final extensionStore = ExtensionStore(repository);
   LibraryRepository.extensionChapterFetcher = extensionStore.fetchChapterText;
+  LibraryRepository.extensionChapterBlocksFetcher =
+      extensionStore.fetchChapterBlocks;
   // 旧版入架的扩展书没保存封面：启动后后台补下载（失败记日志不阻断）。
   unawaited(extensionStore.backfillShelfCovers());
   final controller = LibraryController(

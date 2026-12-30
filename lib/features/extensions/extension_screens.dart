@@ -32,7 +32,9 @@ import '../reader/contents_sheet.dart';
 import '../reader/comic_reader_screen.dart';
 import '../reader/reader_screen.dart';
 import 'extension_aggregate.dart';
+import 'extension_buttons.dart';
 import 'extension_models.dart';
+import 'extension_open_url.dart';
 import 'extension_panels.dart';
 import 'extension_runtime.dart';
 import 'extension_store.dart';
@@ -298,6 +300,21 @@ class _ExtensionDiscoverPageState extends State<ExtensionDiscoverPage> {
       switch (action) {
         case 'ui.toast':
           showMoliSnackBar(context, '${payload['message'] ?? ''}');
+          return true;
+        case 'ui.openUrl':
+          // 内置浏览器打开网页（用户后台等）；地址无效明确抛错回 JS。
+          final opened = await openExtensionUrl(
+            context,
+            ExtensionOpenUrlRequest(
+              url: '${payload['url'] ?? ''}',
+              cookies: '${payload['cookies'] ?? ''}'.trim().isEmpty
+                  ? null
+                  : '${payload['cookies']}',
+            ),
+          );
+          if (!opened) {
+            throw ExtensionException('网址无效：${payload['url'] ?? ''}');
+          }
           return true;
         case 'ui.confirm':
           return await showMoliDialog<bool>(
@@ -1695,9 +1712,15 @@ class _ErrorState extends StatelessWidget {
 }
 
 class ExtensionItemTile extends StatelessWidget {
-  const ExtensionItemTile({super.key, required this.item, required this.onTap});
+  const ExtensionItemTile({
+    super.key,
+    required this.item,
+    required this.onTap,
+    this.onLongPress,
+  });
   final ExtensionItem item;
   final VoidCallback onTap;
+  final VoidCallback? onLongPress;
 
   @override
   Widget build(BuildContext context) {
@@ -1741,6 +1764,7 @@ class ExtensionItemTile extends StatelessWidget {
           overflow: TextOverflow.ellipsis,
         ),
         onTap: onTap,
+        onLongPress: onLongPress,
       ),
     );
   }
@@ -1814,9 +1838,42 @@ class _ExtensionHomePageState extends State<ExtensionHomePage> {
   ExtensionStore get _store => _storeOf(context);
   InstalledExtension get ext => widget.extension;
 
-  List<({ExtensionCategory category, String path})> get _leaves => [
+  /// 叶子分类只算一次：旧 getter 每次 build 都递归展开全部
+  /// 分类并拼路径（光遇 781 个），抽屉打开/页面滚动都重复付费。
+  late final List<({ExtensionCategory category, String path})> _leaves = [
     for (final c in ext.config.categories) ...c.leaves,
   ];
+
+  /// 当前子源下可见的分类：切听书/漫画/短剧只显该子源分类，
+  /// 不再顶着小说分类名去 explore 出空列表。
+  List<({ExtensionCategory category, String path})> get _visibleLeaves => [
+    for (final leaf in _leaves)
+      if (ext.config.categoryVisibleForSource(
+        leaf.category,
+        leaf.path,
+        _sourceId,
+      ))
+        leaf,
+  ];
+
+  /// 选中分类对齐当前子源：当前分类不属于该子源时换成该子源
+  /// 第一个分类；该子源无分类时清空（走 search 空词列表）。
+  void _alignSelectedToSource() {
+    final visible = _visibleLeaves;
+    final selected = _selected;
+    if (selected != null &&
+        visible.any(
+          (leaf) =>
+              leaf.category.id == selected.category.id &&
+              leaf.path == selected.path,
+        )) {
+      return;
+    }
+    _selected = visible.firstOrNull;
+    _filtersForCategory = null;
+    _filterFields = const [];
+    _filterValues = const {};
+  }
 
   @override
   void initState() {
@@ -1833,6 +1890,14 @@ class _ExtensionHomePageState extends State<ExtensionHomePage> {
       if (!mounted) return;
       _sourceId = await _store.selectedSource(ext);
       if (!mounted) return;
+      // 持久化子源可能是听书/漫画/短剧：默认分类先对齐该子源，
+      // 否则首屏仍是小说分类名 + 空列表。
+      setState(_alignSelectedToSource);
+      _store.emitEventLater(ext, 'extension.open', {});
+      _store.emitEventLater(ext, 'discover.open', {
+        'categoryId': _selected?.category.id,
+        'sourceId': _sourceId,
+      });
       unawaited(_load(reset: true));
       unawaited(_refreshLoginStatus());
     });
@@ -1953,7 +2018,7 @@ class _ExtensionHomePageState extends State<ExtensionHomePage> {
   /// 任一分类或全局声明了筛选字段（动态 getFilters 另行解析判定）。
   bool get _hasDeclaredFilters =>
       ext.config.filters.isNotEmpty ||
-      _leaves.any((leaf) => leaf.category.filters.isNotEmpty);
+      _visibleLeaves.any((leaf) => leaf.category.filters.isNotEmpty);
 
   /// 点分类胶囊：有筛选时分类+筛选字段同面板，确定后一起生效；
   /// 无筛选声明（且 getFilters 无字段）时照常只切换分类。
@@ -1982,14 +2047,18 @@ class _ExtensionHomePageState extends State<ExtensionHomePage> {
             fields: _filterFields,
             values: _filterValues,
             categories: [
-              for (final leaf in _leaves)
-                (id: leaf.category.id, label: leaf.path),
+              for (final leaf in _visibleLeaves)
+                (
+                  id: leaf.category.id,
+                  label: leaf.path,
+                  weight: leaf.category.weight,
+                ),
             ],
             onCategoryChanged: _resolveFiltersFor,
           ),
         );
     if (result == null || !mounted) return;
-    final leaf = _leaves
+    final leaf = _visibleLeaves
         .where((l) => l.category.id == result.categoryId)
         .firstOrNull;
     if (leaf == null) return;
@@ -2218,7 +2287,10 @@ class _ExtensionHomePageState extends State<ExtensionHomePage> {
             borderRadius: MoliRadius.pillBorder,
             onTap: () async {
               if (_sourceId == id) return;
-              setState(() => _sourceId = id);
+              setState(() {
+                _sourceId = id;
+                _alignSelectedToSource();
+              });
               await _store.setSelectedSource(ext, id);
               await _load(reset: true);
             },
@@ -2262,7 +2334,7 @@ class _ExtensionHomePageState extends State<ExtensionHomePage> {
   /// 无分类但有登录时右对齐只放登录块。
   Widget _categoryRow() {
     final scheme = Theme.of(context).colorScheme;
-    final hasCategories = _leaves.isNotEmpty;
+    final hasCategories = _visibleLeaves.isNotEmpty;
     final hasLogin = _hasLogin;
     return Padding(
       padding: const EdgeInsets.only(bottom: 16),
@@ -2388,9 +2460,31 @@ class _ExtensionHomePageState extends State<ExtensionHomePage> {
               );
             }
 
-            List<Widget> groupRows(ExtensionCategory group) {
-              final leaves = group.leaves;
-              final rows = <Widget>[];
+            // 行模型先算好（分组标题行 + 子分类行），列表懒构建：
+            // 旧实现 SingleChildScrollView+Column 在转场首帧把
+            // 全部子分类（光遇 781 个 chip）一次构建完，打开掉帧。
+            final rows =
+                <
+                  ({
+                    String? title,
+                    List<({ExtensionCategory category, String path})> chips,
+                    int count,
+                  })
+                >[];
+            for (final group in ext.config.categories) {
+              final leaves = [
+                for (final leaf in group.leaves)
+                  if (ext.config.categoryVisibleForSource(
+                    leaf.category,
+                    leaf.path,
+                    _sourceId,
+                  ))
+                    leaf,
+              ];
+              if (leaves.isEmpty) continue;
+              if (group.children.isNotEmpty) {
+                rows.add((title: group.title, chips: const [], count: 0));
+              }
               var i = 0;
               while (i < leaves.length) {
                 final first = leaves[i].category;
@@ -2409,78 +2503,97 @@ class _ExtensionHomePageState extends State<ExtensionHomePage> {
                   final len = first.title.length;
                   count = len <= 6 ? 4 : (len <= 10 ? 3 : 2);
                 }
-                final slice = leaves.skip(i).take(count).toList();
-                rows.add(
-                  Padding(
-                    padding: const EdgeInsets.only(bottom: 8),
-                    child: Row(
-                      children: [
-                        for (var j = 0; j < slice.length; j++) ...[
-                          if (j > 0) const SizedBox(width: 8),
-                          Expanded(
-                            flex:
-                                (((slice[j].category.weight ?? 0.25) * 100)
-                                        .round())
-                                    .clamp(1, 100000),
-                            child: chip(slice[j]),
+                final end = i + count > leaves.length
+                    ? leaves.length
+                    : i + count;
+                // 组末落单行按权重容量补齐列数（count 是实际取
+                // 到的个数，只剩 1 个时拿它当列数会撑满整行）。
+                var columns = count;
+                if (end >= leaves.length && w != null && w > 0 && w <= 1) {
+                  final capacity = (1.001 / w).floor();
+                  if (capacity > columns) columns = capacity;
+                }
+                rows.add((
+                  title: null,
+                  chips: leaves.sublist(i, end),
+                  count: columns,
+                ));
+                i = end;
+              }
+            }
+            final maxBody = MediaQuery.sizeOf(ctx).height * 0.85 - 72;
+            final estimated = rows.fold<double>(
+              20,
+              (sum, r) => sum + (r.title != null ? 38 : 48),
+            );
+            return SafeArea(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  const SheetHeading(title: '分类'),
+                  SizedBox(
+                    height: estimated < maxBody ? estimated : maxBody,
+                    child: ListView.builder(
+                      padding: const EdgeInsets.fromLTRB(24, 0, 24, 20),
+                      scrollCacheExtent: const ScrollCacheExtent.pixels(240),
+                      itemCount: rows.length,
+                      itemBuilder: (context, index) {
+                        final row = rows[index];
+                        if (row.title != null) {
+                          return Padding(
+                            padding: const EdgeInsets.fromLTRB(0, 10, 0, 8),
+                            child: Text(
+                              row.title!,
+                              textAlign: TextAlign.center,
+                              style: const TextStyle(
+                                fontSize: 14,
+                                fontWeight: FontWeight.w700,
+                              ),
+                            ),
+                          );
+                        }
+                        final slice = row.chips;
+                        return Padding(
+                          padding: const EdgeInsets.only(bottom: 8),
+                          child: Row(
+                            children: [
+                              for (var j = 0; j < slice.length; j++) ...[
+                                if (j > 0) const SizedBox(width: 8),
+                                Expanded(
+                                  flex:
+                                      (((slice[j].category.weight ?? 0.25) *
+                                                  100)
+                                              .round())
+                                          .clamp(1, 100000),
+                                  child: chip(slice[j]),
+                                ),
+                              ],
+                              // 落单不占满整行，保持列宽与上一行对齐
+                              // （占位须与分类同 flex，只给 1 份仍
+                              // 会被撑到接近整行宽）。
+                              for (
+                                var j = slice.length;
+                                j < row.count;
+                                j++
+                              ) ...[
+                                const SizedBox(width: 8),
+                                Expanded(
+                                  flex:
+                                      (((slice.first.category.weight ?? 0.25) *
+                                                  100)
+                                              .round())
+                                          .clamp(1, 100000),
+                                  child: const SizedBox.shrink(),
+                                ),
+                              ],
+                            ],
                           ),
-                        ],
-                        // 落单不占满整行，保持列宽与上一行对齐。
-                        for (var j = slice.length; j < count; j++) ...[
-                          const SizedBox(width: 8),
-                          const Expanded(child: SizedBox.shrink()),
-                        ],
-                      ],
+                        );
+                      },
                     ),
                   ),
-                );
-                i += slice.length;
-              }
-              return rows;
-            }
-
-            return SafeArea(
-              child: ConstrainedBox(
-                constraints: BoxConstraints(
-                  maxHeight: MediaQuery.sizeOf(ctx).height * 0.85,
-                ),
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: [
-                    const SheetHeading(title: '分类'),
-                    Flexible(
-                      child: SingleChildScrollView(
-                        padding: const EdgeInsets.fromLTRB(24, 0, 24, 20),
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.stretch,
-                          children: [
-                            for (final group in ext.config.categories) ...[
-                              if (group.children.isNotEmpty)
-                                Padding(
-                                  padding: const EdgeInsets.fromLTRB(
-                                    0,
-                                    10,
-                                    0,
-                                    8,
-                                  ),
-                                  child: Text(
-                                    group.title,
-                                    textAlign: TextAlign.center,
-                                    style: const TextStyle(
-                                      fontSize: 14,
-                                      fontWeight: FontWeight.w700,
-                                    ),
-                                  ),
-                                ),
-                              ...groupRows(group),
-                            ],
-                          ],
-                        ),
-                      ),
-                    ),
-                  ],
-                ),
+                ],
               ),
             );
           },
@@ -2498,7 +2611,7 @@ class _ExtensionHomePageState extends State<ExtensionHomePage> {
 
   Widget _buildList(double topOffset) {
     final hasHeader =
-        _leaves.isNotEmpty || _hasLogin || ext.config.sources.length > 1;
+        _visibleLeaves.isNotEmpty || _hasLogin || ext.config.sources.length > 1;
     final bottomPad = MediaQuery.paddingOf(context).bottom + 40;
     // 非列表态：分类行仍为列表首项随滚，状态块在其下。
     Widget stateList(Widget child) => ListView(
@@ -2510,7 +2623,7 @@ class _ExtensionHomePageState extends State<ExtensionHomePage> {
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
               if (ext.config.sources.length > 1) _sourceRow(),
-              if (_leaves.isNotEmpty || _hasLogin) _categoryRow(),
+              if (_visibleLeaves.isNotEmpty || _hasLogin) _categoryRow(),
             ],
           ),
         SizedBox(height: 320, child: Center(child: child)),
@@ -2526,7 +2639,13 @@ class _ExtensionHomePageState extends State<ExtensionHomePage> {
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
                 if (ext.config.sources.length > 1) _sourceRow(),
-                if (_leaves.isNotEmpty || _hasLogin) _categoryRow(),
+                if (_visibleLeaves.isNotEmpty || _hasLogin) _categoryRow(),
+                ExtensionButtonChips(
+                  store: _store,
+                  extension: ext,
+                  place: 'home.toolbar',
+                  onRefresh: () => _load(reset: true),
+                ),
               ],
             ),
           const SizedBox(
@@ -2560,7 +2679,13 @@ class _ExtensionHomePageState extends State<ExtensionHomePage> {
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
                 if (ext.config.sources.length > 1) _sourceRow(),
-                if (_leaves.isNotEmpty || _hasLogin) _categoryRow(),
+                if (_visibleLeaves.isNotEmpty || _hasLogin) _categoryRow(),
+                ExtensionButtonChips(
+                  store: _store,
+                  extension: ext,
+                  place: 'home.toolbar',
+                  onRefresh: () => _load(reset: true),
+                ),
               ],
             );
           }
@@ -2575,6 +2700,13 @@ class _ExtensionHomePageState extends State<ExtensionHomePage> {
               MoliPageRoute<void>(
                 builder: (_) => ExtensionDetailPage(extension: ext, item: item),
               ),
+            ),
+            onLongPress: () => showExtensionItemLongPressMenu(
+              context,
+              store: _store,
+              extension: ext,
+              item: item,
+              onRefresh: () => _load(reset: true),
             ),
           );
         },
@@ -2792,6 +2924,26 @@ class _ExtensionLoginSheetState extends State<_ExtensionLoginSheet> {
       );
       if (!mounted) return;
       if (result is Map) {
+        // 网页按钮（用户后台/注册/打赏/发布页）：handler 返回
+        // {openUrl} 用内置浏览器打开，不把网址当提示文字显示；
+        // 带扩展 Cookie jar + 显式 cookies，打开即登录态。
+        final openUrl = extensionOpenUrlRequestOf(result);
+        if (openUrl != null) {
+          await openExtensionUrl(
+            context,
+            openUrl,
+            baseUrl: extensionBaseUrlOf(widget.extension.config),
+            cookieProvider: (uri) => widget.store
+                .runtimeFor(widget.extension)
+                .cookieHeaderForUrl(uri.toString()),
+          );
+          if (!mounted) return;
+          setState(() {
+            _busy = false;
+            _busyButtonId = null;
+          });
+          return;
+        }
         if ('${result['message'] ?? ''}'.trim().isNotEmpty) {
           showMoliSnackBar(context, '${result['message']}');
         }
@@ -2893,7 +3045,11 @@ class _ExtensionLoginSheetState extends State<_ExtensionLoginSheet> {
     }
   }
 
-  Widget _fieldWidget(Map<String, dynamic> f, int i) {
+  Widget _fieldWidget(
+    Map<String, dynamic> f,
+    int i,
+    Map<String, dynamic> values,
+  ) {
     final key = _keyOf(f, i);
     final label = _labelOf(f);
     final type = _typeOf(f);
@@ -2907,7 +3063,7 @@ class _ExtensionLoginSheetState extends State<_ExtensionLoginSheet> {
           padding: const EdgeInsets.fromLTRB(0, 6, 0, 6),
           child: ExtensionPanelGrid(
             fields: [parsed],
-            values: _values(),
+            values: values,
             keyPrefix: 'extension-login',
             onValueChanged: (field, v) {
               setState(() => _selects[field.id] = v?.toString());
@@ -3107,9 +3263,31 @@ class _ExtensionLoginSheetState extends State<_ExtensionLoginSheet> {
     return out;
   }
 
+  double _bodyHeight(BuildContext context, List<Map<String, dynamic>> fields) {
+    final maxBody = MediaQuery.sizeOf(context).height * 0.85 - 72 - 80;
+    if (fields.isEmpty) return 32;
+    var estimated = 0.0;
+    for (final row in _fieldRows(fields)) {
+      var rowHeight = 68.0;
+      for (final f in row) {
+        final type = _typeOf(f);
+        final h = type == 'textarea'
+            ? 132.0
+            : const {'button', 'label', 'divider', 'dropdown'}.contains(type)
+            ? 68.0
+            : 76.0;
+        if (h > rowHeight) rowHeight = h;
+      }
+      estimated += rowHeight;
+    }
+    return estimated < maxBody ? estimated : maxBody;
+  }
+
   @override
   Widget build(BuildContext context) {
     final fields = _fields;
+    final rows = _fieldRows(fields);
+    final values = _values();
     return SafeArea(
       child: ConstrainedBox(
         constraints: BoxConstraints(
@@ -3138,46 +3316,50 @@ class _ExtensionLoginSheetState extends State<_ExtensionLoginSheet> {
                   ],
                 ),
               ),
-            Flexible(
-              child: SingleChildScrollView(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: [
-                    if (fields.isEmpty)
-                      const Padding(
-                        padding: EdgeInsets.fromLTRB(24, 0, 24, 8),
-                        child: Text('该扩展未声明登录字段'),
-                      ),
-                    // 行权重：没写 row/weight 默认两个一行等宽、
-                    // 落单占满；写了 row 同 row 一行按 weight 分宽。
-                    for (final row in _fieldRows(fields))
-                      Padding(
-                        padding: const EdgeInsets.symmetric(horizontal: 24),
-                        child: Row(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            for (var i = 0; i < row.length; i++) ...[
-                              if (i > 0) const SizedBox(width: 12),
-                              Expanded(
-                                flex:
-                                    (((extensionNumOrNull(row[i]['weight'])
-                                                    ?.toDouble() ??
-                                                1) *
-                                            100))
-                                        .round()
-                                        .clamp(1, 100000),
-                                child: _fieldWidget(
-                                  row[i],
-                                  fields.indexOf(row[i]),
+            // 懒构建：字段多时（光遇登录面板 34 项）旧实现
+            // SingleChildScrollView+Column 转场首帧全构建掉帧；
+            // ListView.builder 只建可见行，高度估算封顶。
+            SizedBox(
+              height: _bodyHeight(context, fields),
+              child: fields.isEmpty
+                  ? const Padding(
+                      padding: EdgeInsets.fromLTRB(24, 0, 24, 8),
+                      child: Text('该扩展未声明登录字段'),
+                    )
+                  : ListView.builder(
+                      scrollCacheExtent: const ScrollCacheExtent.pixels(240),
+                      itemCount: rows.length,
+                      itemBuilder: (context, rowIndex) {
+                        final row = rows[rowIndex];
+                        // 行权重：没写 row/weight 默认两个一行等宽、
+                        // 落单占满；写了 row 同 row 一行按 weight 分宽。
+                        return Padding(
+                          padding: const EdgeInsets.symmetric(horizontal: 24),
+                          child: Row(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              for (var i = 0; i < row.length; i++) ...[
+                                if (i > 0) const SizedBox(width: 12),
+                                Expanded(
+                                  flex:
+                                      (((extensionNumOrNull(row[i]['weight'])
+                                                      ?.toDouble() ??
+                                                  1) *
+                                              100))
+                                          .round()
+                                          .clamp(1, 100000),
+                                  child: _fieldWidget(
+                                    row[i],
+                                    fields.indexOf(row[i]),
+                                    values,
+                                  ),
                                 ),
-                              ),
+                              ],
                             ],
-                          ],
-                        ),
-                      ),
-                  ],
-                ),
-              ),
+                          ),
+                        );
+                      },
+                    ),
             ),
             if (_login['submitText'] != null ||
                 !fields.any((f) => _typeOf(f) == 'button'))
@@ -3587,18 +3769,33 @@ class _ExtensionSearchPageState extends State<ExtensionSearchPage> {
         16,
         MoliFloatingScaffold.bottomPadding(context),
       ),
-      itemCount: _items.length + 1,
+      itemCount: _items.length + 2,
       itemBuilder: (context, i) {
-        if (i == _items.length) {
+        if (i == 0) {
+          return ExtensionButtonChips(
+            store: _storeOf(context),
+            extension: ext,
+            place: 'search.toolbar',
+            onRefresh: () => _search(reset: true),
+          );
+        }
+        if (i == _items.length + 1) {
           return AutoLoadFooter(loading: _loading, hasMore: _hasMore);
         }
-        final item = _items[i];
+        final item = _items[i - 1];
         return ExtensionItemTile(
           item: item,
           onTap: () => Navigator.of(context).push(
             MoliPageRoute<void>(
               builder: (_) => ExtensionDetailPage(extension: ext, item: item),
             ),
+          ),
+          onLongPress: () => showExtensionItemLongPressMenu(
+            context,
+            store: _storeOf(context),
+            extension: ext,
+            item: item,
+            onRefresh: () => _search(reset: true),
           ),
         );
       },
@@ -4011,6 +4208,8 @@ class _ExtensionDetailPageState extends State<ExtensionDetailPage> {
     final shelfItem = controller.allItems
         .where((e) => e.book.id == shelfId)
         .firstOrNull;
+    final moreButtons = await _store.buttonsFor(ext, 'detail.more');
+    if (!mounted) return;
     final action = await showUnifiedBookMoreMenu(
       context,
       title: _item.title,
@@ -4020,6 +4219,17 @@ class _ExtensionDetailPageState extends State<ExtensionDetailPage> {
       readIsContinue: shelfItem != null && !shelfItem.isUnread,
       showEdit: _onShelf,
       showPin: _onShelf,
+      extraItems: [
+        for (final b in moreButtons)
+          MoliMenuItem(
+            key: ValueKey('ext-button-detail.more-${b.id}'),
+            icon: Icons.extension_outlined,
+            label: b.icon == null || b.icon!.isEmpty
+                ? b.label
+                : '${b.icon} ${b.label}',
+            onTap: () => Navigator.pop(context, 'ext:${b.id}'),
+          ),
+      ],
     );
     if (!mounted || action == null) return;
     switch (action) {
@@ -4064,6 +4274,22 @@ class _ExtensionDetailPageState extends State<ExtensionDetailPage> {
         }
       case 'shelf':
         await _toggleShelf();
+      default:
+        if (action.startsWith('ext:')) {
+          final b = moreButtons
+              .where((x) => x.id == action.substring(4))
+              .firstOrNull;
+          if (b != null) {
+            await tapExtensionButton(
+              context,
+              store: _store,
+              extension: ext,
+              button: b,
+              item: _item,
+              onRefresh: _load,
+            );
+          }
+        }
     }
   }
 
@@ -4160,7 +4386,17 @@ class _ExtensionDetailPageState extends State<ExtensionDetailPage> {
     });
     if (!mounted) return;
     if (result is Map) {
-      if (result['toast'] != null) {
+      final openUrl = extensionOpenUrlRequestOf(result);
+      if (openUrl != null) {
+        await openExtensionUrl(
+          context,
+          openUrl,
+          baseUrl: extensionBaseUrlOf(ext.config),
+          cookieProvider: (uri) =>
+              _store.runtimeFor(ext).cookieHeaderForUrl(uri.toString()),
+        );
+        if (!mounted) return;
+      } else if (result['toast'] != null) {
         showMoliSnackBar(context, '${result['toast']}');
       }
       if (result['refresh'] == true) await _loadChapters();

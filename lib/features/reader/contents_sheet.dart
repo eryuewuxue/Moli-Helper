@@ -12,6 +12,8 @@ import '../../data/library_repository.dart';
 import '../../widgets/export_text.dart';
 import '../../widgets/moli_selection_bar.dart';
 import '../../widgets/moli_sheet.dart';
+import '../extensions/extension_buttons.dart';
+import '../extensions/extension_store.dart';
 import '../library/bookmarks_list.dart';
 import '../library/user_error.dart';
 
@@ -143,6 +145,20 @@ class _ContentsSheetState extends State<ContentsSheet> {
             ),
           ),
           Divider(height: 1, color: scheme.outlineVariant),
+          if (_tab == 0 && widget.book.format == 'extension')
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 10, 16, 0),
+              child: ExtensionButtonChips(
+                store: ExtensionStore(widget.repository),
+                place: 'chapters.toolbar',
+                bookId: widget.book.id,
+                chapterId:
+                    widget.currentIndex >= 0 &&
+                        widget.currentIndex < widget.metas.length
+                    ? widget.metas[widget.currentIndex].locator
+                    : null,
+              ),
+            ),
           Expanded(
             child: PageView(
               controller: _pageController,

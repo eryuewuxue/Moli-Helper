@@ -169,6 +169,11 @@ class LibraryRepository {
   static Future<String> Function(String bookId, String chapterId)?
   extensionChapterFetcher;
 
+  /// 带段评气泡的 blocks 版回调（main 注入 fetchChapterBlocks），
+  /// 存在时优先于纯文本回调。
+  static Future<List<ContentBlock>> Function(String bookId, String chapterId)?
+  extensionChapterBlocksFetcher;
+
   LibraryRepository(this.db, {EpubSourceAccess? sourceAccess})
     : sourceAccess = sourceAccess ?? const MethodChannelEpubSourceAccess();
 
@@ -418,9 +423,12 @@ class LibraryRepository {
     if (fetcher == null || chapter.locator == null) {
       throw StateError('扩展引擎未就绪，无法刷新正文');
     }
-    final text = await fetcher(book.id, chapter.locator!);
-    final blocks = _extensionTextBlocks(text);
-    if (blocks.isEmpty) {
+    final blocksFetcher = extensionChapterBlocksFetcher;
+    final blocks = blocksFetcher != null
+        ? await blocksFetcher(book.id, chapter.locator!)
+        : _extensionTextBlocks(await fetcher(book.id, chapter.locator!));
+    if (blocks.isEmpty ||
+        (blocks.length == 1 && blocks.single.text.contains('暂无正文'))) {
       throw StateError('扩展返回空正文，已保留原正文');
     }
     await _storeExtensionChapterText(book.id, chapter.idx, blocks);
@@ -441,8 +449,10 @@ class LibraryRepository {
       if (fetcher == null || chapter.locator == null) {
         throw StateError('扩展引擎未就绪，无法打开正文');
       }
-      final text = await fetcher(book.id, chapter.locator!);
-      final blocks = _extensionTextBlocks(text);
+      final blocksFetcher = extensionChapterBlocksFetcher;
+      final blocks = blocksFetcher != null
+          ? await blocksFetcher(book.id, chapter.locator!)
+          : _extensionTextBlocks(await fetcher(book.id, chapter.locator!));
       final effective = blocks.isEmpty
           ? const [ContentBlock.paragraph('（本章暂无正文）')]
           : blocks;

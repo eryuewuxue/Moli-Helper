@@ -4,6 +4,7 @@ import '../../widgets/moli_sheet.dart';
 import '../../widgets/moli_spinner.dart';
 import '../../widgets/moli_snackbar.dart';
 import 'extension_models.dart';
+import 'extension_open_url.dart';
 import 'extension_store.dart';
 
 /// 声明式筛选抽屉：select 单选 / multi 多选（chips）、switch、text。
@@ -30,8 +31,8 @@ class ExtensionFilterSheet extends StatefulWidget {
   final List<ExtensionPanelField> fields;
   final Map<String, dynamic> values;
 
-  /// 同面板可选分类（id + 显示路径）；为空时只显筛选字段。
-  final List<({String id, String label})> categories;
+  /// 同面板可选分类（id + 显示路径 + 权重）；为空时只显筛选字段。
+  final List<({String id, String label, double? weight})> categories;
 
   /// 面板内换分类：返回该分类筛选字段与已选值。
   final Future<
@@ -82,32 +83,168 @@ class _ExtensionFilterSheetState extends State<ExtensionFilterSheet> {
     }
   }
 
-  Widget _categorySelector() {
+  /// 分类行模型只算一次：分组标题行 + 子分类多列行（与分类
+  /// 抽屉同一原版布局）。旧实现 Wrap 一次构建全部子分类
+  /// （光遇 781 个 ChoiceChip），抽屉转场首帧掉帧；现 sliver
+  /// 懒构建只建可见行。
+  late final List<
+    ({
+      String? title,
+      List<({String id, String label, double? weight})> chips,
+      int count,
+    })
+  >
+  _categoryRows = _buildCategoryRows();
+
+  List<
+    ({
+      String? title,
+      List<({String id, String label, double? weight})> chips,
+      int count,
+    })
+  >
+  _buildCategoryRows() {
+    final rows =
+        <
+          ({
+            String? title,
+            List<({String id, String label, double? weight})> chips,
+            int count,
+          })
+        >[];
+    String? groupOf(String label) {
+      final parts = label.split(' · ');
+      return parts.length < 2
+          ? null
+          : parts.sublist(0, parts.length - 1).join(' · ');
+    }
+
+    var i = 0;
+    final cats = widget.categories;
+    while (i < cats.length) {
+      final group = groupOf(cats[i].label);
+      if (group != null) {
+        rows.add((title: group, chips: const [], count: 0));
+      }
+      // 同组内按 weight 分行（0.25 四个一行），没写权重按
+      // 标题长短自动 4/3/2 列，与分类抽屉一致。
+      while (i < cats.length && groupOf(cats[i].label) == group) {
+        final first = cats[i];
+        final title = first.label.split(' · ').last;
+        int count;
+        final w = first.weight;
+        if (w != null && w > 0 && w <= 1) {
+          count = 0;
+          var sum = 0.0;
+          while (i + count < cats.length &&
+              groupOf(cats[i + count].label) == group &&
+              sum + (cats[i + count].weight ?? w) <= 1.001) {
+            sum += cats[i + count].weight ?? w;
+            count++;
+          }
+          if (count == 0) count = 1;
+        } else {
+          count = title.length <= 6 ? 4 : (title.length <= 10 ? 3 : 2);
+        }
+        var end = i;
+        while (end < cats.length &&
+            end - i < count &&
+            groupOf(cats[end].label) == group) {
+          end++;
+        }
+        // 组末落单行：count 是本行实际取到的个数（组末可能只剩
+        // 1 个），直接拿它当列数会让落单分类撑满整行。按权重
+        // 容量（0.25→4 列）补齐列数，渲染时占位保持列宽对齐。
+        var columns = count;
+        final groupEnded =
+            end >= cats.length || groupOf(cats[end].label) != group;
+        if (groupEnded && w != null && w > 0 && w <= 1) {
+          final capacity = (1.001 / w).floor();
+          if (capacity > columns) columns = capacity;
+        }
+        rows.add((title: null, chips: cats.sublist(i, end), count: columns));
+        i = end;
+      }
+    }
+    return rows;
+  }
+
+  Widget _categoryChip(({String id, String label, double? weight}) c) {
     final scheme = Theme.of(context).colorScheme;
+    final selected = c.id == _categoryId;
+    return Material(
+      color: selected
+          ? scheme.primaryContainer
+          : scheme.surfaceContainerHighest.withValues(alpha: 0.55),
+      borderRadius: BorderRadius.circular(10),
+      child: InkWell(
+        key: ValueKey('extension-filter-category-${c.id}'),
+        borderRadius: BorderRadius.circular(10),
+        onTap: _busy ? null : () => _selectCategory(c.id),
+        child: Container(
+          height: 40,
+          alignment: Alignment.center,
+          padding: const EdgeInsets.symmetric(horizontal: 6),
+          child: Text(
+            c.label.split(' · ').last,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            textAlign: TextAlign.center,
+            style: TextStyle(
+              fontSize: 13.5,
+              fontWeight: selected ? FontWeight.w700 : FontWeight.w500,
+              color: selected ? scheme.primary : null,
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _categoryRow(
+    ({
+      String? title,
+      List<({String id, String label, double? weight})> chips,
+      int count,
+    })
+    row,
+  ) {
+    if (row.title != null) {
+      return Padding(
+        padding: const EdgeInsets.fromLTRB(24, 10, 24, 8),
+        child: Text(
+          row.title!,
+          textAlign: TextAlign.center,
+          style: const TextStyle(fontSize: 14, fontWeight: FontWeight.w700),
+        ),
+      );
+    }
     return Padding(
-      padding: const EdgeInsets.fromLTRB(24, 0, 24, 4),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
+      padding: const EdgeInsets.fromLTRB(24, 0, 24, 8),
+      child: Row(
         children: [
-          const Text(
-            '分类',
-            style: TextStyle(fontSize: 14, fontWeight: FontWeight.w700),
-          ),
-          const SizedBox(height: 8),
-          Wrap(
-            spacing: 8,
-            runSpacing: 8,
-            children: [
-              for (final c in widget.categories)
-                ChoiceChip(
-                  key: ValueKey('extension-filter-category-${c.id}'),
-                  label: Text(c.label),
-                  selected: c.id == _categoryId,
-                  selectedColor: scheme.primaryContainer,
-                  onSelected: _busy ? null : (_) => _selectCategory(c.id),
-                ),
-            ],
-          ),
+          for (var j = 0; j < row.chips.length; j++) ...[
+            if (j > 0) const SizedBox(width: 8),
+            Expanded(
+              flex: (((row.chips[j].weight ?? 0.25) * 100).round()).clamp(
+                1,
+                100000,
+              ),
+              child: _categoryChip(row.chips[j]),
+            ),
+          ],
+          // 落单占位与分类同 flex，否则占位只有 1 份、落单
+          // 分类仍会被撑到接近整行宽。
+          for (var j = row.chips.length; j < row.count; j++) ...[
+            const SizedBox(width: 8),
+            Expanded(
+              flex: (((row.chips.first.weight ?? 0.25) * 100).round()).clamp(
+                1,
+                100000,
+              ),
+              child: const SizedBox.shrink(),
+            ),
+          ],
         ],
       ),
     );
@@ -151,7 +288,18 @@ class _ExtensionFilterSheetState extends State<ExtensionFilterSheet> {
       );
       if (!mounted) return;
       if (result is Map) {
-        if (result['message'] != null) {
+        final openUrl = extensionOpenUrlRequestOf(result);
+        if (openUrl != null) {
+          await openExtensionUrl(
+            context,
+            openUrl,
+            baseUrl: extensionBaseUrlOf(widget.extension.config),
+            cookieProvider: (uri) => widget.store
+                .runtimeFor(widget.extension)
+                .cookieHeaderForUrl(uri.toString()),
+          );
+          if (!mounted) return;
+        } else if (result['message'] != null) {
           showMoliSnackBar(context, '${result['message']}');
         }
         final fields = ExtensionPanelField.parseList(result);
@@ -187,6 +335,20 @@ class _ExtensionFilterSheetState extends State<ExtensionFilterSheet> {
     );
   }
 
+  double _bodyHeight(BuildContext context) {
+    final maxBody = MediaQuery.sizeOf(context).height * 0.85 - 72 - 80;
+    final categoryHeight = _categoryRows.fold<double>(
+      0,
+      (sum, r) => sum + (r.title != null ? 38 : 48),
+    );
+    final fieldsHeight = _fields.isEmpty
+        ? 32.0
+        : ExtensionPanelField.rows(_fields).length * 76.0 + 24;
+    final estimated =
+        categoryHeight + (widget.categories.isEmpty ? 0 : 12) + fieldsHeight;
+    return estimated < maxBody ? estimated : maxBody;
+  }
+
   @override
   Widget build(BuildContext context) {
     return SafeArea(
@@ -199,35 +361,47 @@ class _ExtensionFilterSheetState extends State<ExtensionFilterSheet> {
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
             SheetHeading(title: widget.categories.isEmpty ? '筛选' : '分类'),
-            Flexible(
-              child: SingleChildScrollView(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: [
-                    if (widget.categories.isNotEmpty) ...[
-                      _categorySelector(),
-                      const SizedBox(height: 12),
-                    ],
-                    if (_switchingCategory)
-                      const Padding(
-                        padding: EdgeInsets.fromLTRB(24, 8, 24, 8),
-                        child: Center(
-                          child: SizedBox(
-                            width: 22,
-                            height: 22,
-                            child: MoliSpinner(size: 20, strokeWidth: 2),
-                          ),
-                        ),
-                      )
-                    else if (_fields.isEmpty)
-                      const Padding(
-                        padding: EdgeInsets.fromLTRB(24, 0, 24, 8),
-                        child: Text('该分类未声明筛选'),
-                      )
-                    else
-                      _rowsLayout(),
-                  ],
-                ),
+            // 懒构建滚动区：分类行 sliver 只建可见行，内容多
+            // 打开不掉帧；高度按行数估算封顶（小内容贴合）。
+            SizedBox(
+              height: _bodyHeight(context),
+              child: CustomScrollView(
+                scrollCacheExtent: const ScrollCacheExtent.pixels(240),
+                slivers: [
+                  if (widget.categories.isNotEmpty)
+                    SliverList.builder(
+                      itemCount: _categoryRows.length,
+                      itemBuilder: (context, i) =>
+                          _categoryRow(_categoryRows[i]),
+                    ),
+                  SliverToBoxAdapter(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        if (widget.categories.isNotEmpty)
+                          const SizedBox(height: 12),
+                        if (_switchingCategory)
+                          const Padding(
+                            padding: EdgeInsets.fromLTRB(24, 8, 24, 8),
+                            child: Center(
+                              child: SizedBox(
+                                width: 22,
+                                height: 22,
+                                child: MoliSpinner(size: 20, strokeWidth: 2),
+                              ),
+                            ),
+                          )
+                        else if (_fields.isEmpty)
+                          const Padding(
+                            padding: EdgeInsets.fromLTRB(24, 0, 24, 8),
+                            child: Text('该分类未声明筛选'),
+                          )
+                        else
+                          _rowsLayout(),
+                      ],
+                    ),
+                  ),
+                ],
               ),
             ),
             Padding(

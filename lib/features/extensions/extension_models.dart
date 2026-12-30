@@ -58,6 +58,56 @@ class ExtensionConfig {
     return null;
   }
 
+  /// 分类归属的子源 id。优先分类（或其分组）显式声明的
+  /// sourceId/type；旧聚合扩展没声明时，再从分类 id 分段与
+  /// 路径前缀推断（如光遇 `d|听书|...`、路径「听书 ...」），
+  /// 这样已导入的旧扩展切子源也能过滤分类，不必重新导入。
+  /// 推断不出返回 null，表示共享分类（各子源都显示）。
+  String? categorySourceId(ExtensionCategory category, [String path = '']) {
+    final declared = category.sourceId?.trim() ?? '';
+    if (declared.isNotEmpty) return declared;
+    final type = category.type;
+    if (type != null) {
+      final typed = sources.where((s) => s.type == type).toList();
+      if (typed.length == 1) return typed.single.id;
+    }
+    if (sources.length < 2) return null;
+    final idSegments = category.id
+        .split(RegExp(r'[|/:_\-\s·]+'))
+        .where((s) => s.isNotEmpty)
+        .toSet();
+    for (final source in sources) {
+      for (final needle in {source.id, source.name}) {
+        if (needle.isEmpty) continue;
+        if (idSegments.contains(needle) ||
+            path == needle ||
+            path.startsWith('$needle ') ||
+            path.startsWith('$needle ·') ||
+            category.title == needle) {
+          return source.id;
+        }
+      }
+    }
+    return null;
+  }
+
+  /// 选中某子源时该分类是否显示：全部聚合（sourceId 空）全显；
+  /// 明确归属其它子源、或声明 type 与子源 type 不符的不显；
+  /// 无归属的共享分类各子源都显。
+  bool categoryVisibleForSource(
+    ExtensionCategory category,
+    String path,
+    String sourceId,
+  ) {
+    if (sourceId.isEmpty || sources.length < 2) return true;
+    final owner = categorySourceId(category, path);
+    if (owner != null) return owner == sourceId;
+    final type = category.type;
+    final sourceType = sourceById(sourceId)?.type;
+    if (type != null && sourceType != null) return type == sourceType;
+    return true;
+  }
+
   final String? author;
 
   final String? description;
@@ -435,11 +485,21 @@ class ExtensionCategory {
     this.filters = const [],
     this.weight,
     this.row,
+    this.sourceId,
+    this.type,
   });
   final String id;
   final String title;
   final double? weight;
   final String? row;
+
+  /// 聚合扩展中该分类归属的子源 id（别名 source/source_id），
+  /// 分组声明时子分类继承；切到其它子源时不显示本分类。
+  final String? sourceId;
+
+  /// 该分类的内容类型（book/comic/audio/video），分组声明时
+  /// 子分类继承；与子源 type 不符时切子源不显示。
+  final String? type;
   final List<ExtensionCategory> children;
 
   /// 筛选组原始声明，面板渲染见 ExtensionPanelField。
@@ -463,7 +523,25 @@ class ExtensionCategory {
         weight: extensionNumOrNull(json['weight'] ?? json['flexBasisPercent'])
             ?.toDouble(),
         row: json['row']?.toString(),
+        sourceId: (json['sourceId'] ?? json['source_id'] ?? json['source'])
+            ?.toString(),
+        type: normalizeExtensionContentType(json['type']?.toString()),
       );
+
+  ExtensionCategory _inherit({String? sourceId, String? type}) =>
+      (this.sourceId != null || sourceId == null) &&
+          (this.type != null || type == null)
+      ? this
+      : ExtensionCategory(
+          id: id,
+          title: title,
+          children: children,
+          filters: filters,
+          weight: weight,
+          row: row,
+          sourceId: this.sourceId ?? sourceId,
+          type: this.type ?? type,
+        );
 
   /// 叶子分类（可直接 explore 的节点），层级路径标题拼好。
   /// 「发现」只是外层分组名时不拼进路径（只显扩展声明的子分类）；
@@ -475,7 +553,7 @@ class ExtensionCategory {
       for (final c in children)
         for (final leaf in c.leaves)
           (
-            category: leaf.category,
+            category: leaf.category._inherit(sourceId: sourceId, type: type),
             path: unwrap ? leaf.path : '$title · ${leaf.path}',
           ),
     ];

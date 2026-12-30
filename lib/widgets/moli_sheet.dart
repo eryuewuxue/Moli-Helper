@@ -556,6 +556,41 @@ class MoliMenuSheet extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    // 内容多时懒构建：旧实现 SingleChildScrollView+Column 在
+    // 抽屉转场首帧把全部行（几百项）一次构建完，打开掉帧。
+    // 项少时保持原样整表构建（高度贴合内容）；项多时
+    // ListView.builder 只建可见行，高度按行高估算封顶。
+    if (items.length > 8) {
+      final maxBody = MediaQuery.sizeOf(context).height * 0.85 - 72;
+      final estimated = items.length * 66.0 + MoliSpace.xl;
+      return SafeArea(
+        top: false,
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            SheetHeading(title: title, trailing: trailing),
+            SizedBox(
+              height: math.min(estimated, maxBody),
+              child: ListView.builder(
+                padding: const EdgeInsets.fromLTRB(
+                  MoliSpace.sheetInset,
+                  0,
+                  MoliSpace.sheetInset,
+                  MoliSpace.xl,
+                ),
+                scrollCacheExtent: const ScrollCacheExtent.pixels(240),
+                itemCount: items.length,
+                itemBuilder: (context, i) => Padding(
+                  padding: EdgeInsets.only(top: i == 0 ? 0 : 8),
+                  child: _MoliMenuRow(item: items[i]),
+                ),
+              ),
+            ),
+          ],
+        ),
+      );
+    }
     return SafeArea(
       top: false,
       child: SingleChildScrollView(

@@ -11,6 +11,8 @@ import '../../core/app_theme.dart';
 import '../../core/reader_settings.dart';
 import '../../data/library_repository.dart';
 import '../extensions/extension_models.dart';
+import '../extensions/extension_buttons.dart';
+import '../extensions/extension_open_url.dart';
 import '../extensions/extension_store.dart';
 import '../reader/contents_sheet.dart';
 import '../reader/comic_reader_screen.dart';
@@ -84,6 +86,7 @@ Future<String?> showUnifiedBookMoreMenu(
   bool readIsContinue = false,
   bool showEdit = true,
   bool showPin = true,
+  List<MoliMenuItem> extraItems = const [],
 }) {
   return showMoliSheet<String>(
     context: context,
@@ -124,6 +127,7 @@ Future<String?> showUnifiedBookMoreMenu(
             label: pinned ? '取消置顶' : '置顶',
             onTap: () => Navigator.pop(ctx, 'pin'),
           ),
+        ...extraItems,
         MoliMenuItem(
           key: const ValueKey('book-more-shelf'),
           icon: onShelf
@@ -450,7 +454,17 @@ class _BookDetailScreenState extends State<BookDetailScreen> {
       });
       if (!mounted) return;
       if (result is Map) {
-        if (result['toast'] != null) {
+        final openUrl = extensionOpenUrlRequestOf(result);
+        if (openUrl != null) {
+          await openExtensionUrl(
+            context,
+            openUrl,
+            baseUrl: extensionBaseUrlOf(ext.config),
+            cookieProvider: (uri) =>
+                store.runtimeFor(ext).cookieHeaderForUrl(uri.toString()),
+          );
+          if (!mounted) return;
+        } else if (result['toast'] != null) {
           showMoliSnackBar(context, '${result['toast']}');
         }
         if (result['refresh'] == true) await _refreshExtensionBook(item);
@@ -506,6 +520,10 @@ class _BookDetailScreenState extends State<BookDetailScreen> {
   Future<void> _showActions(BookShelfItem item) async {
     if (_busy) return;
     final controller = context.read<LibraryController>();
+    final moreButtons = (_extStore != null && _extInstalled != null)
+        ? await _extStore!.buttonsFor(_extInstalled!, 'detail.more')
+        : const <ExtensionButton>[];
+    if (!mounted) return;
     final action = await showUnifiedBookMoreMenu(
       context,
       title: item.book.title,
@@ -513,6 +531,17 @@ class _BookDetailScreenState extends State<BookDetailScreen> {
       onShelf: true,
       pinned: controller.isPinned(item.book.id),
       readIsContinue: !item.isUnread,
+      extraItems: [
+        for (final b in moreButtons)
+          MoliMenuItem(
+            key: ValueKey('ext-button-detail.more-${b.id}'),
+            icon: Icons.extension_outlined,
+            label: b.icon == null || b.icon!.isEmpty
+                ? b.label
+                : '${b.icon} ${b.label}',
+            onTap: () => Navigator.pop(context, 'ext:${b.id}'),
+          ),
+      ],
     );
     if (!mounted || action == null) return;
     switch (action) {
@@ -536,6 +565,24 @@ class _BookDetailScreenState extends State<BookDetailScreen> {
         }
       case 'shelf':
         await _delete(item);
+      default:
+        if (action.startsWith('ext:') &&
+            _extStore != null &&
+            _extInstalled != null) {
+          final b = moreButtons
+              .where((x) => x.id == action.substring(4))
+              .firstOrNull;
+          if (b != null) {
+            await tapExtensionButton(
+              context,
+              store: _extStore!,
+              extension: _extInstalled!,
+              button: b,
+              item: _extItem,
+              onRefresh: () => _refreshExtensionBook(item),
+            );
+          }
+        }
     }
   }
 

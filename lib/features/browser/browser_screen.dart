@@ -20,11 +20,16 @@ import 'browser_url.dart';
 /// 屏幕底边（无底部留白与底模糊带，末行内容不被遮）。系统返回先退网页历史，
 /// 退无可退才离开本页；块内左上返回键始终直接离开本页。
 class BrowserScreen extends StatefulWidget {
-  const BrowserScreen({super.key, this.initialUrl});
+  const BrowserScreen({super.key, this.initialUrl, this.initialCookies});
 
   /// 初始地址；为空时打开必应首页。经 [MoliBrowserUrl.resolveInput]
   /// 归一化，与地址栏输入同一判据。
   final String? initialUrl;
+
+  /// 打开前预置到初始站点域名的 Cookie 头串（`a=1; b=2`）：
+  /// 扩展 openUrl 打开用户后台等网页时带上扩展登录态，
+  /// 页面打开即已登录，不必在网页里再登一次。
+  final String? initialCookies;
 
   @override
   State<BrowserScreen> createState() => _BrowserScreenState();
@@ -112,8 +117,36 @@ class _BrowserScreenState extends State<BrowserScreen> {
             return NavigationDecision.prevent;
           },
         ),
-      )
-      ..loadRequest(initial);
+      );
+    unawaited(_loadInitial(initial));
+  }
+
+  /// 先把预置 Cookie 写进 WebView 的 Cookie 存储再加载，
+  /// 否则首个请求不带登录态、后台页会先跳登录页。
+  Future<void> _loadInitial(Uri initial) async {
+    final raw = widget.initialCookies?.trim() ?? '';
+    if (raw.isNotEmpty && initial.host.isNotEmpty) {
+      try {
+        final manager = WebViewCookieManager();
+        for (final part in raw.split(';')) {
+          final pair = part.trim();
+          final eq = pair.indexOf('=');
+          if (eq <= 0) continue;
+          await manager.setCookie(
+            WebViewCookie(
+              name: pair.substring(0, eq).trim(),
+              value: pair.substring(eq + 1).trim(),
+              domain: initial.host,
+              path: '/',
+            ),
+          );
+        }
+      } catch (e) {
+        // Cookie 预置失败不挡打开网页，页面内可重新登录。
+        debugPrint('内置浏览器预置 Cookie 失败：$e');
+      }
+    }
+    if (mounted) await _controller.loadRequest(initial);
   }
 
   @override

@@ -15,6 +15,7 @@ import 'extension_aggregate.dart';
 import 'extension_http.dart';
 import 'extension_models.dart';
 import 'extension_runtime.dart';
+import 'paragraph_comments.dart';
 import 'system_proxy.dart';
 
 /// 扩展存储与服务：扩展列表/脚本/storage/Cookie 持久化在 app_settings，
@@ -399,6 +400,67 @@ class ExtensionStore {
     return updated;
   }
 
+  /// 自定义事件统一出口：handler 异常只记日志不阻断主流程；
+  /// 返回 handler 结果（{preventDefault:true} 等由调用方判读）。
+  Future<dynamic> emitEvent(
+    InstalledExtension ext,
+    String event,
+    Map<String, dynamic> ctx,
+  ) async {
+    try {
+      return await runtimeFor(ext).emit(event, ctx);
+    } catch (e) {
+      _log(ext.config.id, '事件 $event 失败：$e');
+      return null;
+    }
+  }
+
+  void emitEventLater(
+    InstalledExtension ext,
+    String event,
+    Map<String, dynamic> ctx,
+  ) => unawaited(emitEvent(ext, event, ctx));
+
+  /// 某位置的自定义按钮（config.buttons + moli.ui.addButton）。
+  Future<List<ExtensionButton>> buttonsFor(
+    InstalledExtension ext,
+    String place,
+  ) async {
+    try {
+      final runtime = runtimeFor(ext);
+      await runtime.ensureLoaded();
+      return runtime.buttons.where((b) => b.place == place).toList();
+    } catch (_) {
+      return const [];
+    }
+  }
+
+  /// 按 bookId 解析扩展上下文（容器/目录按钮用）：扩展/item，
+  /// 给 chapterId 时带 chapter。本地书/扩展已删返回 null。
+  Future<
+    ({InstalledExtension ext, ExtensionItem item, ExtensionChapter? chapter})?
+  >
+  extensionContextForBook(String bookId, {String? chapterId}) async {
+    try {
+      if (chapterId != null && chapterId.isNotEmpty) {
+        final ctx = await _resolveChapter(bookId, chapterId);
+        return (ext: ctx.ext, item: ctx.item, chapter: ctx.chapter);
+      }
+      final book = await repository.getBook(bookId);
+      if (book == null || book.format != 'extension') return null;
+      final metas = await repository.getChapterMetas(bookId);
+      final locator = metas
+          .where((m) => m.locator != null && m.locator!.isNotEmpty)
+          .firstOrNull
+          ?.locator;
+      if (locator == null) return null;
+      final ctx = await _resolveChapter(bookId, locator);
+      return (ext: ctx.ext, item: ctx.item, chapter: null);
+    } catch (_) {
+      return null;
+    }
+  }
+
   ExtensionRuntime runtimeFor(InstalledExtension extension) {
     return _runtimes.putIfAbsent(
       extension.config.id,
@@ -599,7 +661,27 @@ class ExtensionStore {
     String key,
     int page, {
     String? sourceId,
-  }) => _dispatchItems(ext, 'search', [key, page], sourceId: sourceId);
+  }) async {
+    final before = await emitEvent(ext, 'search.before', {
+      'keyword': key,
+      'key': key,
+      'page': page,
+      'sourceId': sourceId,
+    });
+    if (before is Map && before['preventDefault'] == true) return const [];
+    final items = await _dispatchItems(ext, 'search', [
+      key,
+      page,
+    ], sourceId: sourceId);
+    emitEventLater(ext, 'search.after', {
+      'keyword': key,
+      'key': key,
+      'page': page,
+      'sourceId': sourceId,
+      'count': items.length,
+    });
+    return items;
+  }
 
   // ---- 扩展页偏好（布局/分类，持久化） ----
 
@@ -677,11 +759,28 @@ class ExtensionStore {
     Map<String, dynamic> filters,
     int page, {
     String? sourceId,
-  }) => _dispatchItems(ext, 'explore', [
-    categoryId,
-    filters,
-    page,
-  ], sourceId: sourceId);
+  }) async {
+    final before = await emitEvent(ext, 'discover.before', {
+      'categoryId': categoryId,
+      'filters': filters,
+      'page': page,
+      'sourceId': sourceId,
+    });
+    if (before is Map && before['preventDefault'] == true) return const [];
+    final items = await _dispatchItems(ext, 'explore', [
+      categoryId,
+      filters,
+      page,
+    ], sourceId: sourceId);
+    emitEventLater(ext, 'discover.after', {
+      'categoryId': categoryId,
+      'filters': filters,
+      'page': page,
+      'sourceId': sourceId,
+      'count': items.length,
+    });
+    return items;
+  }
 
   // ---- 声明式面板：筛选 / 登录 ----
 
@@ -908,7 +1007,9 @@ class ExtensionStore {
       final value = await runtime.call('getDetail', [jsItemJson(item)]);
       final detail = ExtensionItem.tryFromJson(value);
       if (detail == null) return item;
-      return item.merge(detail);
+      final merged = item.merge(detail);
+      emitEventLater(ext, 'detail.loaded', {'item': merged.toJson()});
+      return merged;
     } on ExtensionException catch (e) {
       if (e.message.contains('未实现函数 getDetail')) return item;
       rethrow;
@@ -928,10 +1029,16 @@ class ExtensionStore {
         functionName: 'getChapters',
       );
     }
-    return [
+    final chapters = [
       for (final raw in value)
         if (ExtensionChapter.tryFromJson(raw) case final chapter?) chapter,
     ];
+    emitEventLater(ext, 'chapters.loaded', {
+      'item': item.toJson(),
+      'count': chapters.length,
+      'complete': true,
+    });
+    return chapters;
   }
 
   /// 目录懒加载：扩展可分批返回
@@ -990,6 +1097,15 @@ class ExtensionStore {
     InstalledExtension ext,
     ExtensionChapter chapter,
     ExtensionItem item,
+  ) async => (await getContentData(ext, chapter, item)).text;
+
+  /// 书籍正文 + 段评引用：字符串 / {text|content, paragraphComments} /
+  /// {paragraphs:[{text,count?,id?,url?,comments?}]} 三种形态。
+  Future<({String text, List<ParagraphCommentRef> paragraphComments})>
+  getContentData(
+    InstalledExtension ext,
+    ExtensionChapter chapter,
+    ExtensionItem item,
   ) async {
     final runtime = runtimeFor(ext);
     final value = await runtime.call('getContent', [
@@ -997,8 +1113,46 @@ class ExtensionStore {
       jsItemJson(item),
       null,
     ]);
-    if (value is String) return value;
-    if (value is Map && value['text'] is String) return value['text'] as String;
+    if (value is String)
+      return (text: value, paragraphComments: const <ParagraphCommentRef>[]);
+    if (value is Map) {
+      final map = value.cast<dynamic, dynamic>();
+      final paragraphs = map['paragraphs'];
+      if (paragraphs is List) {
+        final texts = <String>[];
+        final refs = <ParagraphCommentRef>[];
+        for (final raw in paragraphs) {
+          if (raw is String) {
+            if (raw.trim().isNotEmpty) texts.add(raw.trim());
+            continue;
+          }
+          if (raw is! Map) continue;
+          final t = '${raw['text'] ?? raw['content'] ?? ''}'.trim();
+          if (t.isEmpty) continue;
+          final index = texts.length;
+          texts.add(t);
+          refs.addAll(
+            parseParagraphCommentRefs([
+              {...raw.cast<dynamic, dynamic>(), 'index': index},
+            ]),
+          );
+        }
+        if (texts.isNotEmpty) {
+          return (text: texts.join('\n'), paragraphComments: refs);
+        }
+      }
+      final text = map['text'] ?? map['content'];
+      if (text is String) {
+        return (
+          text: text,
+          paragraphComments: parseParagraphCommentRefs(
+            map['paragraphComments'] ??
+                map['paraComments'] ??
+                map['paragraphComment'],
+          ),
+        );
+      }
+    }
     throw ExtensionException(
       'getContent 应返回正文字符串，实际返回 ${value.runtimeType}',
       extensionId: ext.config.id,
@@ -1787,6 +1941,12 @@ class ExtensionStore {
   /// 未入架态、阅读从头开始。仅处理 format='extension' 的书，
   /// 本地书删除语义不受影响（id 带 ext: 前缀也不会撞本地书）。
   Future<void> removeFromShelf(String extensionId, String itemId) async {
+    final ext = (await list())
+        .where((e) => e.config.id == extensionId)
+        .firstOrNull;
+    if (ext != null) {
+      emitEventLater(ext, 'shelf.remove', {'itemId': itemId});
+    }
     final bookId = shelfBookId(extensionId, itemId);
     final book = await repository.getBook(bookId);
     if (book != null && book.format != 'extension') return;
@@ -1888,8 +2048,91 @@ class ExtensionStore {
     await runtimeFor(ctx.ext).emit('chapter.open', {
       'item': ctx.item.toJson(),
       'chapter': ctx.chapter.toJson(),
+      'container': effectiveBookType(ctx.ext, ctx.item),
+    });
+    emitEventLater(ctx.ext, 'container.open', {
+      'item': ctx.item.toJson(),
+      'chapter': ctx.chapter.toJson(),
+      'container': effectiveBookType(ctx.ext, ctx.item),
     });
     return text;
+  }
+
+  /// 同上但带段评气泡 blocks（repository 优先回调）。
+  Future<List<ContentBlock>> fetchChapterBlocks(
+    String bookId,
+    String chapterId,
+  ) async {
+    final ctx = await _resolveChapter(bookId, chapterId);
+    final data = await getContentData(ctx.ext, ctx.chapter, ctx.item);
+    await runtimeFor(ctx.ext).emit('chapter.open', {
+      'item': ctx.item.toJson(),
+      'chapter': ctx.chapter.toJson(),
+      'container': effectiveBookType(ctx.ext, ctx.item),
+    });
+    emitEventLater(ctx.ext, 'container.open', {
+      'item': ctx.item.toJson(),
+      'chapter': ctx.chapter.toJson(),
+      'container': effectiveBookType(ctx.ext, ctx.item),
+    });
+    return extensionBlocksWithParagraphComments(
+      data.text,
+      data.paragraphComments,
+    );
+  }
+
+  /// 点段评气泡取评论：扩展可选 getParagraphComments(chapter,item,paragraph)
+  /// 返回评论数组/{comments} 走原生抽屉，返回 {openUrl}/网址或气泡自带
+  /// url 走内置浏览器。扩展没实现且气泡无 url 时明确报错，不静默。
+  Future<ParagraphCommentResult> fetchParagraphComments(
+    String bookId,
+    String chapterId,
+    ParagraphCommentRef ref,
+  ) async {
+    if (ref.comments.isNotEmpty) {
+      return ParagraphCommentResult(comments: ref.comments, url: ref.url);
+    }
+    final ctx = await _resolveChapter(bookId, chapterId);
+    Object? lastError;
+    for (final name in [
+      'getParagraphComments',
+      'getParaComments',
+      'getParagraphComment',
+    ]) {
+      dynamic value;
+      try {
+        value = await runtimeFor(ctx.ext).call(name, [
+          ctx.chapter.toJson(),
+          jsItemJson(ctx.item),
+          ref.toJson(),
+        ]);
+      } catch (e) {
+        lastError = e;
+        continue;
+      }
+      final comments = parseParagraphComments(value);
+      if (comments.isNotEmpty) {
+        return ParagraphCommentResult(comments: comments);
+      }
+      final url = value is Map
+          ? (value['openUrl'] ?? value['url'])?.toString()
+          : value is String && value.startsWith('http')
+          ? value
+          : null;
+      if (url != null && url.isNotEmpty) {
+        return ParagraphCommentResult(url: url);
+      }
+      if (value != null) break;
+    }
+    if (ref.url != null && ref.url!.isNotEmpty) {
+      return ParagraphCommentResult(url: ref.url);
+    }
+    throw ExtensionException(
+      '扩展未提供段评内容（getParagraphComments 未实现或返回为空）'
+      '${lastError == null ? '' : '：$lastError'}',
+      extensionId: ctx.ext.config.id,
+      functionName: 'getParagraphComments',
+    );
   }
 
   /// 漫画容器打开章节时现取图片列表。
@@ -1902,6 +2145,12 @@ class ExtensionStore {
     await runtimeFor(ctx.ext).emit('chapter.open', {
       'item': ctx.item.toJson(),
       'chapter': ctx.chapter.toJson(),
+      'container': effectiveBookType(ctx.ext, ctx.item),
+    });
+    emitEventLater(ctx.ext, 'container.open', {
+      'item': ctx.item.toJson(),
+      'chapter': ctx.chapter.toJson(),
+      'container': effectiveBookType(ctx.ext, ctx.item),
     });
     return images;
   }
@@ -1967,6 +2216,12 @@ class ExtensionStore {
     await runtimeFor(ctx.ext).emit('chapter.open', {
       'item': ctx.item.toJson(),
       'chapter': ctx.chapter.toJson(),
+      'container': effectiveBookType(ctx.ext, ctx.item),
+    });
+    emitEventLater(ctx.ext, 'container.open', {
+      'item': ctx.item.toJson(),
+      'chapter': ctx.chapter.toJson(),
+      'container': effectiveBookType(ctx.ext, ctx.item),
     });
     return audio;
   }
@@ -2038,6 +2293,12 @@ class ExtensionStore {
     await runtimeFor(ctx.ext).emit('chapter.open', {
       'item': ctx.item.toJson(),
       'chapter': ctx.chapter.toJson(),
+      'container': effectiveBookType(ctx.ext, ctx.item),
+    });
+    emitEventLater(ctx.ext, 'container.open', {
+      'item': ctx.item.toJson(),
+      'chapter': ctx.chapter.toJson(),
+      'container': effectiveBookType(ctx.ext, ctx.item),
     });
     return video;
   }

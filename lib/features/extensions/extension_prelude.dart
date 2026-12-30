@@ -869,6 +869,16 @@ var moli = {
     confirm: function (o) { return __moliHost('ui.confirm', o || {}); },
     prompt: function (o) { return __moliHost('ui.prompt', o || {}); },
     select: function (o) { return __moliHost('ui.select', o || {}); },
+    // 用内置浏览器打开网页（用户后台/注册/发布页等）：
+    // openUrl(url, {cookies?}) 或 openUrl({url, cookies?})；
+    // 未给 cookies 时软件自动带本扩展在该站点的 Cookie。
+    openUrl: function (url, options) {
+      var o = (url && typeof url === 'object') ? url : (options || {});
+      return __moliHost('ui.openUrl', {
+        url: String((url && typeof url === 'object') ? (url.url || '') : url),
+        cookies: o.cookies || o.cookie || ''
+      });
+    },
     addButton: function (b) { __moliButtons.push(b); return Promise.resolve(true); }
   },
   crypto: {

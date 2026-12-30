@@ -20,6 +20,7 @@ import '../../widgets/moli_page_route.dart';
 import '../../widgets/moli_sheet.dart';
 import '../../widgets/moli_spinner.dart';
 import '../../widgets/moli_snackbar.dart';
+import '../extensions/extension_buttons.dart';
 import '../extensions/extension_models.dart';
 import '../extensions/extension_store.dart';
 import '../library/book_detail_opener.dart';
@@ -977,6 +978,11 @@ class _AudioPlayerScreenState extends State<AudioPlayerScreen> {
               style: TextStyle(fontSize: 20, fontWeight: FontWeight.w700),
             ),
             const SizedBox(height: 8),
+            ExtensionButtonTiles(
+              repository: widget.repository,
+              place: 'player.controls',
+              bookId: widget.book.id,
+            ),
             ListTile(
               key: const ValueKey('audio-open-detail'),
               leading: const Icon(Icons.info_outline_rounded),

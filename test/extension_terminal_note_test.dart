@@ -112,12 +112,14 @@ void main() {
         .dy;
     expect(noteTop, greaterThanOrEqualTo(editBottom));
     expect(noteTop, greaterThan(debugBottom));
+    // 普通 Text（SelectableText 横向拖选会抢整页滚动），长按复制全文。
     expect(
       find.byWidgetPredicate(
-        (w) => w is SelectableText && (w.data ?? '').contains('付费章节不绕过'),
+        (w) => w is Text && (w.data ?? '').contains('付费章节不绕过'),
       ),
       findsOneWidget,
     );
+    expect(find.byType(SelectableText), findsNothing);
     final longHeight = tester
         .getSize(find.byKey(const ValueKey('extension-terminal-note')))
         .height;
