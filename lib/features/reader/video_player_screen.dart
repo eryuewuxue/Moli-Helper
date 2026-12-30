@@ -7,15 +7,18 @@ import 'dart:ui' as ui;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:path_provider/path_provider.dart';
+import 'package:provider/provider.dart';
 import 'package:webview_flutter/webview_flutter.dart';
 
 import '../../data/library_repository.dart';
 import '../../widgets/moli_page_route.dart';
 import '../../widgets/moli_sheet.dart';
+import '../../widgets/moli_snackbar.dart';
 import '../../widgets/moli_spinner.dart';
 import '../extensions/extension_models.dart';
 import '../extensions/extension_store.dart';
 import 'audio_player_screen.dart' show formatAudioSpeed, formatAudioTime;
+import 'change_source.dart';
 import 'contents_sheet.dart';
 import 'cover_artwork.dart';
 import 'danmaku_overlay.dart';
@@ -154,8 +157,10 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
   String? _seekHint;
   Timer? _seekHintTimer;
   bool _boosting = false;
-  double _verticalDragDy = 0;
-  bool _verticalSwitchFired = false;
+
+  /// 上下滑画面跟手：竖向 PageView，当前集真画面、邻集
+  /// 预加载封面页，拖动跟指、落位切集（短剧式衔接）。
+  late final PageController _pageController;
   bool _landscape = false;
 
   /// 进度/字幕局部更新：轮询只 bump notifier，不整屏 setState
@@ -196,6 +201,9 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
 
   static const _audioChannel = MethodChannel('com.moli.reader/audio');
   bool _backgroundActive = false;
+
+  /// 换源后旧书已删，dispose 不再回写旧进度。
+  bool _switchedAway = false;
   Uint8List? _coverBytes;
 
   @override
@@ -268,6 +276,7 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
     _myGen = ++_immersiveGen;
     WidgetsBinding.instance.addObserver(this);
     _syncBars(true, force: true);
+    _pageController = PageController(initialPage: widget.initialChapter ?? 0);
     _landscape = widget.initialLandscape ?? false;
     _applyOrientation(_landscape);
     // 重活（查库/扩展取地址/建平台视图/CENC 代理）等入场
@@ -284,6 +293,7 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
     WidgetsBinding.instance.removeObserver(this);
     _poller?.cancel();
     _prefetchTimer?.cancel();
+    _pageController.dispose();
     _progressTick.dispose();
     _subtitleTick.dispose();
     _hideTimer?.cancel();
@@ -341,6 +351,10 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
   String get _orientationLabel => _landscape ? '横屏' : '竖屏';
 
   Future<void> _init() async {
+    // 播放更新最近阅读（batch89）：同阅读器/漫画/音频，
+    // 书架按 lastOpenedAt 排最近阅读，视频此前从不更新，
+    // 入架后播放也沉底。
+    unawaited(widget.repository.touchBook(widget.book.id));
     // 封面预载：后台交接上岛时直接带图，不等切后台再查库。
     unawaited(
       loadBookCoverBytes(widget.repository, widget.book).then((bytes) {
@@ -405,12 +419,19 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
       return;
     }
     _chapter = index.clamp(0, _metas.length - 1);
+    // 非滑动入口（选集/上下集/自动下一集）同步页码；
+    // 滑动落位时页码已是目标集，不重复跳。
+    if (_pageController.hasClients &&
+        (_pageController.page?.round() ?? _chapter) != _chapter) {
+      _pageController.jumpToPage(_chapter);
+    }
     _fallbackTried = false;
     _prefetchedNext = false;
     _prefetchTimer?.cancel();
     _buffering = false;
     _bufferingPolls = 0;
     setState(() {
+      _content = null;
       _loading = true;
       _error = null;
       _fallbackVisible = false;
@@ -544,6 +565,7 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
       }
     } finally {
       if (mounted) setState(() => _loading = false);
+      _scheduleNeighborPrefetch();
     }
   }
 
@@ -809,22 +831,33 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
   /// 不与当前集初始缓冲抢带宽），切集直接命中不转圈。
   void _maybePrefetchNext() {
     if (_prefetchedNext || _fallbackVisible || _loading) return;
-    if (_chapter + 1 >= _metas.length) return;
     if (_buffered < 0.5 && _position.inSeconds < 30) return;
+    _scheduleNeighborPrefetch();
+  }
+
+  /// 预加载上下邻集地址进章节缓存：上下滑落位直接命中，
+  /// 不现取转圈。延后 2 秒不抢当前集初始缓冲。
+  void _scheduleNeighborPrefetch() {
+    if (_prefetchedNext) return;
     _prefetchedNext = true;
-    final next = _chapter + 1;
-    _prefetchTimer = Timer(const Duration(seconds: 3), () {
-      final locator = _metas[next].locator;
-      if (locator == null || !mounted) return;
-      unawaited(
-        ExtensionStore(widget.repository)
-            .fetchChapterVideo(widget.book.id, locator)
-            .then((_) {}, onError: (_) {}),
-      );
+    final forChapter = _chapter;
+    _prefetchTimer = Timer(const Duration(seconds: 2), () {
+      if (!mounted || _fallbackVisible || _chapter != forChapter) return;
+      for (final i in [forChapter - 1, forChapter + 1]) {
+        if (i < 0 || i >= _metas.length) continue;
+        final locator = _metas[i].locator;
+        if (locator == null) continue;
+        unawaited(
+          ExtensionStore(widget.repository)
+              .fetchChapterVideo(widget.book.id, locator)
+              .then((_) {}, onError: (_) {}),
+        );
+      }
     });
   }
 
   void _saveProgress() {
+    if (_switchedAway) return;
     unawaited(
       widget.repository
           .saveProgress(
@@ -908,7 +941,7 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
     } catch (_) {}
   }
 
-  /// 右上角更多功能抽屉：书签/复制地址/重新取地址/弹幕设置。
+  /// 右上角更多功能抽屉：书签/复制地址/重新取地址/切换来源/弹幕设置。
   Future<void> _openMore(String chapterTitle, String urlText) async {
     final action = await showMoliSheet<String>(
       context: context,
@@ -951,6 +984,12 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
                 onTap: () => Navigator.pop(context, 'refresh'),
               ),
               ListTile(
+                key: const ValueKey('video-more-change-source'),
+                leading: const Icon(Icons.swap_horiz_rounded),
+                title: const Text('切换来源'),
+                onTap: () => Navigator.pop(context, 'change-source'),
+              ),
+              ListTile(
                 leading: const Icon(Icons.forum_outlined),
                 title: const Text('弹幕设置'),
                 onTap: () => Navigator.pop(context, 'danmaku'),
@@ -977,7 +1016,58 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
         await _loadChapter(_chapter, position: _position, forceRefresh: true);
       case 'danmaku':
         await _openDanmakuSettings();
+      case 'change-source':
+        await _openChangeSource();
     }
+  }
+
+  /// 换源：跨视频扩展搜同名同作者，抽屉选定后迁移进度/
+  /// 书签/划线，以新来源重开播放页（同集保留播放位置与
+  /// 横竖屏）。本地/在线视频明确提示。
+  Future<void> _openChangeSource() async {
+    if (widget.book.format != 'extension' ||
+        parseExtensionBookId(widget.book.id) == null) {
+      showMoliSnackBar(context, '本地视频不能换源');
+      return;
+    }
+    ExtensionStore store;
+    try {
+      store = Provider.of<ExtensionStore>(context, listen: false);
+    } catch (_) {
+      store = ExtensionStore(widget.repository);
+    }
+    final chapter = _chapter;
+    final positionMs = _position.inMilliseconds;
+    final result = await showChangeSourceSheet(
+      context,
+      store: store,
+      repository: widget.repository,
+      book: widget.book,
+      currentChapterIndex: chapter,
+      currentChapterTitle: chapter >= 0 && chapter < _metas.length
+          ? _metas[chapter].title
+          : '',
+      type: 'video',
+    );
+    if (result == null || !mounted) return;
+    final newBook = await widget.repository.getBook(result.bookId);
+    if (!mounted) return;
+    if (newBook == null) {
+      showMoliSnackBar(context, '换源后书籍记录不可用');
+      return;
+    }
+    _switchedAway = true;
+    await Navigator.of(context).pushReplacement(
+      MoliPageRoute<void>(
+        builder: (_) => VideoPlayerScreen(
+          book: newBook,
+          repository: widget.repository,
+          initialChapter: result.chapterIndex,
+          initialOffsetMs: result.chapterIndex == chapter ? positionMs : 0,
+          initialLandscape: _landscape,
+        ),
+      ),
+    );
   }
 
   Future<String?> _sniff(
@@ -1466,6 +1556,153 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
     );
   }
 
+  /// 每页手势：点按菜单/双击快进退/长按倍速/横滑进度；
+  /// 竖滑交给 PageView 跟手切集（手势在页内，滚动祖先
+  /// 同收指针，方向竞技场分工不冲突）。
+  Widget _pageGesture(Widget child) {
+    return Listener(
+      behavior: HitTestBehavior.opaque,
+      onPointerUp: (_) => _setBoost(false),
+      onPointerCancel: (_) => _setBoost(false),
+      child: GestureDetector(
+        key: const ValueKey('video-gesture-layer'),
+        behavior: HitTestBehavior.translucent,
+        onTap: () {
+          setState(() => _showControls = !_showControls);
+          _armHide();
+        },
+        onDoubleTapDown: (details) {
+          final width = MediaQuery.sizeOf(context).width;
+          _seekBy(details.globalPosition.dx < width / 2 ? -10 : 10);
+          setState(() => _showControls = true);
+          _armHide();
+        },
+        onLongPressStart: (_) => _setBoost(true),
+        onLongPressEnd: (_) => _setBoost(false),
+        onLongPressCancel: () => _setBoost(false),
+        onHorizontalDragEnd: (details) {
+          final v = details.primaryVelocity ?? 0;
+          if (v.abs() > 200) _seekBy(v > 0 ? 15 : -15);
+        },
+        child: child,
+      ),
+    );
+  }
+
+  /// 当前集真画面（contain 最大化居中）。
+  Widget _videoSurface() {
+    return ColoredBox(
+      color: Colors.black,
+      child: LayoutBuilder(
+        builder: (context, constraints) {
+          final surfaceSize = videoContainSize(
+            Size(constraints.maxWidth, constraints.maxHeight),
+            _videoWidth,
+            _videoHeight,
+          );
+          return Center(
+            child: SizedBox(
+              key: const ValueKey('video-surface'),
+              width: surfaceSize.width,
+              height: surfaceSize.height,
+              child: widget.debugContent == null && _content?.url == null
+                  ? const ColoredBox(color: Colors.black)
+                  : widget.debugContent != null
+                  ? Container(
+                      decoration: const BoxDecoration(
+                        gradient: LinearGradient(
+                          colors: [Color(0xFF334155), Color(0xFF0F766E)],
+                        ),
+                      ),
+                      alignment: Alignment.center,
+                      child: const Icon(
+                        Icons.movie,
+                        color: Colors.white24,
+                        size: 96,
+                      ),
+                    )
+                  : AndroidView(
+                      viewType: 'moli/video_view',
+                      onPlatformViewCreated: (id) {
+                        _viewId = id;
+                        final url = _content?.url;
+                        if (url != null) {
+                          _channel
+                              .invokeMethod('play', {
+                                'viewId': id,
+                                'url': url,
+                                'headers': _content!.headers,
+                                'positionMs': _position.inMilliseconds,
+                                'speed': _speed,
+                                'decryptScheme': _content!.decryptScheme ?? '',
+                                'decryptKey': _content!.decryptKey ?? '',
+                                'decryptKid': _content!.decryptKid ?? '',
+                              })
+                              .catchError((_) {});
+                        }
+                      },
+                    ),
+            ),
+          );
+        },
+      ),
+    );
+  }
+
+  /// 邻集预加载页：封面铺满+集名，上下滑时跟指滑入；
+  /// 地址已预取，落位切集直接播。只建封面不建第二个
+  /// 解码器，避免双解码抢资源掉帧。
+  Widget _neighborPoster(int index) {
+    final title = index < _metas.length ? _metas[index].title : '';
+    return Stack(
+      key: ValueKey('video-neighbor-$index'),
+      fit: StackFit.expand,
+      children: [
+        if (_coverBytes != null)
+          Image.memory(_coverBytes!, fit: BoxFit.cover)
+        else
+          Container(
+            decoration: const BoxDecoration(
+              gradient: LinearGradient(
+                begin: Alignment.topCenter,
+                end: Alignment.bottomCenter,
+                colors: [Color(0xFF1E293B), Color(0xFF0F766E)],
+              ),
+            ),
+          ),
+        Container(color: Colors.black.withValues(alpha: 0.45)),
+        Center(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              const Icon(
+                Icons.play_circle_outline,
+                color: Colors.white70,
+                size: 64,
+              ),
+              const SizedBox(height: 14),
+              Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 32),
+                child: Text(
+                  title,
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
+                  textAlign: TextAlign.center,
+                  style: const TextStyle(
+                    color: Colors.white,
+                    fontSize: 17,
+                    fontWeight: FontWeight.w700,
+                    shadows: [Shadow(color: Colors.black, blurRadius: 8)],
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ],
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final insets = MediaQuery.paddingOf(context);
@@ -1483,551 +1720,450 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
         if (!didPop && _landscape) _handleBack();
       },
       child: Scaffold(
-      backgroundColor: Colors.black,
-      body: Stack(
-        fit: StackFit.expand,
-        children: [
-          if (_fallbackVisible) ...[
-            // 可见 WebView 兜底：扩展自定义播放器全屏播放。
-            if (_fallbackWeb != null)
-              WebViewWidget(controller: _fallbackWeb!)
-            else
-              Container(
-                color: Colors.black,
-                alignment: Alignment.center,
-                child: const Column(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    Icon(Icons.web_asset, color: Colors.white24, size: 96),
-                    SizedBox(height: 12),
-                    Text(
-                      '自定义播放器',
-                      style: TextStyle(color: Colors.white70, fontSize: 16),
-                    ),
-                  ],
-                ),
-              ),
-            Positioned(
-              top: insets.top + 10,
-              left: 16,
-              right: 16,
-              child: Row(
-                children: [
-                  _plainIconButton(
-                    icon: Icons.arrow_back,
-                    tooltip: '返回',
-                    onPressed: _handleBack,
-                  ),
-                  const SizedBox(width: 8),
-                  Expanded(child: _titleBlock(chapterTitle)),
-                  const SizedBox(width: 8),
-                  _plainIconButton(
-                    icon: Icons.refresh,
-                    tooltip: '重新取地址',
-                    onPressed: () => _loadChapter(
-                      _chapter,
-                      position: _position,
-                      forceRefresh: true,
-                    ),
-                  ),
-                ],
-              ),
-            ),
-          ] else ...[
-            ColoredBox(
-              color: Colors.black,
-              child: LayoutBuilder(
-                builder: (context, constraints) {
-                  final surfaceSize = videoContainSize(
-                    Size(constraints.maxWidth, constraints.maxHeight),
-                    _videoWidth,
-                    _videoHeight,
-                  );
-                  return Center(
-                    child: SizedBox(
-                      key: const ValueKey('video-surface'),
-                      width: surfaceSize.width,
-                      height: surfaceSize.height,
-                      // 地址未就绪不建平台视图（进页转场期建
-                      // AndroidView 是掉帧大户），先黑底占位。
-                      child:
-                          widget.debugContent == null && _content?.url == null
-                          ? const ColoredBox(color: Colors.black)
-                          : widget.debugContent != null
-                          ? Container(
-                              decoration: const BoxDecoration(
-                                gradient: LinearGradient(
-                                  colors: [
-                                    Color(0xFF334155),
-                                    Color(0xFF0F766E),
-                                  ],
-                                ),
-                              ),
-                              alignment: Alignment.center,
-                              child: const Icon(
-                                Icons.movie,
-                                color: Colors.white24,
-                                size: 96,
-                              ),
-                            )
-                          : AndroidView(
-                              viewType: 'moli/video_view',
-                              onPlatformViewCreated: (id) {
-                                _viewId = id;
-                                final url = _content?.url;
-                                if (url != null) {
-                                  _channel
-                                      .invokeMethod('play', {
-                                        'viewId': id,
-                                        'url': url,
-                                        'headers': _content!.headers,
-                                        'positionMs': _position.inMilliseconds,
-                                        'speed': _speed,
-                                        'decryptScheme':
-                                            _content!.decryptScheme ?? '',
-                                        'decryptKey':
-                                            _content!.decryptKey ?? '',
-                                        'decryptKid':
-                                            _content!.decryptKid ?? '',
-                                      })
-                                      .catchError((_) {});
-                                }
-                              },
-                            ),
-                    ),
-                  );
-                },
-              ),
-            ),
-            // 上下渐变遮罩：控件浮在画面上也清晰。
-            IgnorePointer(
-              child: RepaintBoundary(
-                child: AnimatedOpacity(
-                  opacity: controlsVisible ? 1 : 0,
-                  duration: const Duration(milliseconds: 220),
-                  child: Column(
-                    children: [
-                      Container(
-                        height: insets.top + 130,
-                        decoration: const BoxDecoration(
-                          gradient: LinearGradient(
-                            begin: Alignment.topCenter,
-                            end: Alignment.bottomCenter,
-                            colors: [Color(0x99000000), Color(0x00000000)],
-                          ),
-                        ),
-                      ),
-                      const Spacer(),
-                      Container(
-                        height: insets.bottom + 220,
-                        decoration: const BoxDecoration(
-                          gradient: LinearGradient(
-                            begin: Alignment.bottomCenter,
-                            end: Alignment.topCenter,
-                            colors: [Color(0xB3000000), Color(0x00000000)],
-                          ),
-                        ),
-                      ),
-                    ],
-                  ),
-                ),
-              ),
-            ),
-            if (_sniffWeb != null)
-              Positioned(
-                left: 0,
-                top: 0,
-                width: 1,
-                height: 1,
-                child: IgnorePointer(
-                  child: Opacity(
-                    opacity: 0.01,
-                    child: WebViewWidget(controller: _sniffWeb!),
-                  ),
-                ),
-              ),
-            if (_loading)
-              Center(
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    const MoliPageSpinner(color: Colors.white),
-                    const SizedBox(height: 14),
-                    const Text(
-                      '加载中…',
-                      style: TextStyle(color: Colors.white, fontSize: 13),
-                    ),
-                  ],
-                ),
-              ),
-            if (_buffering && !_loading && _error == null)
-              const Center(child: MoliPageSpinner(color: Colors.white)),
-            if (_error != null && !_loading)
-              Center(
-                child: Padding(
-                  padding: const EdgeInsets.all(24),
-                  child: Column(
+        backgroundColor: Colors.black,
+        body: Stack(
+          fit: StackFit.expand,
+          children: [
+            if (_fallbackVisible) ...[
+              // 可见 WebView 兜底：扩展自定义播放器全屏播放。
+              if (_fallbackWeb != null)
+                WebViewWidget(controller: _fallbackWeb!)
+              else
+                Container(
+                  color: Colors.black,
+                  alignment: Alignment.center,
+                  child: const Column(
                     mainAxisSize: MainAxisSize.min,
                     children: [
-                      const Icon(
-                        Icons.error_outline,
-                        color: Colors.white70,
-                        size: 52,
-                      ),
-                      const SizedBox(height: 12),
+                      Icon(Icons.web_asset, color: Colors.white24, size: 96),
+                      SizedBox(height: 12),
                       Text(
-                        _error!,
-                        maxLines: 4,
-                        overflow: TextOverflow.ellipsis,
-                        textAlign: TextAlign.center,
-                        style: const TextStyle(
-                          color: Colors.white,
-                          fontSize: 15,
-                        ),
-                      ),
-                      const SizedBox(height: 18),
-                      Row(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          OutlinedButton.icon(
-                            style: OutlinedButton.styleFrom(
-                              foregroundColor: Colors.white,
-                              side: const BorderSide(color: Colors.white54),
-                            ),
-                            onPressed: () => _loadChapter(
-                              _chapter,
-                              position: _position,
-                              forceRefresh: true,
-                            ),
-                            icon: const Icon(Icons.refresh, size: 18),
-                            label: const Text('重试'),
-                          ),
-                          const SizedBox(width: 12),
-                          OutlinedButton(
-                            onPressed: _handleBack,
-                            style: OutlinedButton.styleFrom(
-                              foregroundColor: Colors.white,
-                              side: const BorderSide(color: Colors.white54),
-                            ),
-                            child: const Text('返回'),
-                          ),
-                        ],
+                        '自定义播放器',
+                        style: TextStyle(color: Colors.white70, fontSize: 16),
                       ),
                     ],
                   ),
                 ),
-              ),
-            if (_seekHint != null)
               Positioned(
-                top: insets.top + 120,
-                left: 0,
-                right: 0,
-                child: Center(
-                  child: Text(
-                    _seekHint!,
-                    style: const TextStyle(
-                      color: Colors.white,
-                      fontSize: 16,
-                      fontWeight: FontWeight.w700,
-                      shadows: [Shadow(color: Colors.black, blurRadius: 8)],
+                top: insets.top + 10,
+                left: 16,
+                right: 16,
+                child: Row(
+                  children: [
+                    _plainIconButton(
+                      icon: Icons.arrow_back,
+                      tooltip: '返回',
+                      onPressed: _handleBack,
+                    ),
+                    const SizedBox(width: 8),
+                    Expanded(child: _titleBlock(chapterTitle)),
+                    const SizedBox(width: 8),
+                    _plainIconButton(
+                      icon: Icons.refresh,
+                      tooltip: '重新取地址',
+                      onPressed: () => _loadChapter(
+                        _chapter,
+                        position: _position,
+                        forceRefresh: true,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ] else ...[
+              // 上下滑画面跟手：竖向 PageView 当前集真画面、
+              // 邻集预加载封面页，拖动跟指滑入，落位切集；
+              // 邻集地址已预取进缓存，落位直接播不转圈。
+              PageView.builder(
+                key: const ValueKey('video-page-view'),
+                controller: _pageController,
+                scrollDirection: Axis.vertical,
+                itemCount: _metas.isEmpty ? 1 : _metas.length,
+                onPageChanged: (index) {
+                  if (index != _chapter) unawaited(_loadChapter(index));
+                },
+                itemBuilder: (context, index) => _pageGesture(
+                  index == _chapter ? _videoSurface() : _neighborPoster(index),
+                ),
+              ),
+              // 上下渐变遮罩：控件浮在画面上也清晰。
+              IgnorePointer(
+                child: RepaintBoundary(
+                  child: AnimatedOpacity(
+                    opacity: controlsVisible ? 1 : 0,
+                    duration: const Duration(milliseconds: 220),
+                    child: Column(
+                      children: [
+                        Container(
+                          height: insets.top + 130,
+                          decoration: const BoxDecoration(
+                            gradient: LinearGradient(
+                              begin: Alignment.topCenter,
+                              end: Alignment.bottomCenter,
+                              colors: [Color(0x99000000), Color(0x00000000)],
+                            ),
+                          ),
+                        ),
+                        const Spacer(),
+                        Container(
+                          height: insets.bottom + 220,
+                          decoration: const BoxDecoration(
+                            gradient: LinearGradient(
+                              begin: Alignment.bottomCenter,
+                              end: Alignment.topCenter,
+                              colors: [Color(0xB3000000), Color(0x00000000)],
+                            ),
+                          ),
+                        ),
+                      ],
                     ),
                   ),
                 ),
               ),
-            if (_danmakuOn && _danmaku.isNotEmpty && !_fallbackVisible)
-              Positioned(
-                // 避开顶栏标题与底部进度/功能行，弹幕只在画面区滚动。
-                top: insets.top + 64,
-                left: 0,
-                right: 0,
-                bottom: insets.bottom + 118,
-                child: DanmakuOverlay(
-                  items: _danmaku,
-                  position: _position,
-                  playing: _playing,
-                  speed: _speed,
-                  opacity: _danmakuOpacity,
-                  fontSize: _danmakuFontSize,
-                ),
-              ),
-            Positioned(
-              left: 16,
-              right: 16,
-              bottom: insets.bottom + 205,
-              child: RepaintBoundary(
-                child: ValueListenableBuilder<int>(
-                  valueListenable: _subtitleTick,
-                  builder: (_, _, _) => _subtitleThreeLines(),
-                ),
-              ),
-            ),
-            // 手势层在平台视图之上：AndroidView 会吞触摸，
-            // 包在它外面的 GestureDetector 收不到点按；
-            // 控件层在其上，按钮/滑条优先命中不被吞。
-            Positioned.fill(
-              child: Listener(
-                behavior: HitTestBehavior.opaque,
-                // 原始指针松开/取消必停长按倍速，不依赖手势
-                // 竞技场回调（被横滑抢走时 onLongPressEnd 不来）。
-                onPointerUp: (_) => _setBoost(false),
-                onPointerCancel: (_) => _setBoost(false),
-                child: GestureDetector(
-                key: const ValueKey('video-gesture-layer'),
-                behavior: HitTestBehavior.translucent,
-                onTap: () {
-                  setState(() => _showControls = !_showControls);
-                  _armHide();
-                },
-                onDoubleTapDown: (details) {
-                  final width = MediaQuery.sizeOf(context).width;
-                  _seekBy(details.globalPosition.dx < width / 2 ? -10 : 10);
-                  setState(() => _showControls = true);
-                  _armHide();
-                },
-                onLongPressStart: (_) => _setBoost(true),
-                onLongPressEnd: (_) => _setBoost(false),
-                onLongPressCancel: () => _setBoost(false),
-                onHorizontalDragEnd: (details) {
-                  final v = details.primaryVelocity ?? 0;
-                  if (v.abs() > 200) _seekBy(v > 0 ? 15 : -15);
-                },
-                // 上下滑切集（竖横屏都可）：上滑下一集、
-                // 下滑上一集；拖动中过阈值立即切，不等
-                // 松手，衔接丝滑；一次拖动只切一集。
-                onVerticalDragStart: (_) {
-                  _verticalDragDy = 0;
-                  _verticalSwitchFired = false;
-                },
-                onVerticalDragUpdate: (details) {
-                  if (_verticalSwitchFired) return;
-                  _verticalDragDy += details.delta.dy;
-                  if (_verticalDragDy < -72) {
-                    _verticalSwitchFired = true;
-                    if (_chapter + 1 < _metas.length) {
-                      unawaited(_loadChapter(_chapter + 1));
-                    }
-                  } else if (_verticalDragDy > 72) {
-                    _verticalSwitchFired = true;
-                    if (_chapter > 0) {
-                      unawaited(_loadChapter(_chapter - 1));
-                    }
-                  }
-                },
-                onVerticalDragEnd: (details) {
-                  if (_verticalSwitchFired) return;
-                  final v = details.primaryVelocity ?? 0;
-                  if (v < -300 && _chapter + 1 < _metas.length) {
-                    unawaited(_loadChapter(_chapter + 1));
-                  } else if (v > 300 && _chapter > 0) {
-                    unawaited(_loadChapter(_chapter - 1));
-                  }
-                },
-                ),
-              ),
-            ),
-            IgnorePointer(
-              ignoring: !controlsVisible,
-              child: AnimatedOpacity(
-                key: const ValueKey('video-controls'),
-                opacity: controlsVisible ? 1 : 0,
-                duration: const Duration(milliseconds: 220),
-                child: Stack(
-                  fit: StackFit.expand,
-                  children: [
-                    Positioned(
-                      top: insets.top + 10,
-                      left: 16,
-                      right: 16,
-                      child: Row(
-                        children: [
-                          _plainIconButton(
-                            icon: Icons.arrow_back,
-                            tooltip: '返回',
-                            onPressed: _handleBack,
-                          ),
-                          const SizedBox(width: 8),
-                          Expanded(child: _titleBlock(chapterTitle)),
-                          const SizedBox(width: 8),
-                          _plainIconButton(
-                            icon: Icons.more_vert,
-                            tooltip: '更多功能',
-                            onPressed: () => _openMore(chapterTitle, urlText),
-                          ),
-                        ],
-                      ),
+              if (_sniffWeb != null)
+                Positioned(
+                  left: 0,
+                  top: 0,
+                  width: 1,
+                  height: 1,
+                  child: IgnorePointer(
+                    child: Opacity(
+                      opacity: 0.01,
+                      child: WebViewWidget(controller: _sniffWeb!),
                     ),
-                    if (!_loading && _error == null)
-                      Center(
-                        child: Row(
+                  ),
+                ),
+              if (_loading)
+                IgnorePointer(
+                  child: Center(
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        const MoliPageSpinner(color: Colors.white),
+                        const SizedBox(height: 14),
+                        const Text(
+                          '加载中…',
+                          style: TextStyle(color: Colors.white, fontSize: 13),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              if (_buffering && !_loading && _error == null)
+                const IgnorePointer(
+                  child: Center(child: MoliPageSpinner(color: Colors.white)),
+                ),
+              if (_error != null && !_loading)
+                Center(
+                  child: Padding(
+                    padding: const EdgeInsets.all(24),
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        const Icon(
+                          Icons.error_outline,
+                          color: Colors.white70,
+                          size: 52,
+                        ),
+                        const SizedBox(height: 12),
+                        Text(
+                          _error!,
+                          maxLines: 4,
+                          overflow: TextOverflow.ellipsis,
+                          textAlign: TextAlign.center,
+                          style: const TextStyle(
+                            color: Colors.white,
+                            fontSize: 15,
+                          ),
+                        ),
+                        const SizedBox(height: 18),
+                        Row(
                           mainAxisSize: MainAxisSize.min,
                           children: [
-                            _centerButton(
-                              icon: Icons.skip_previous,
-                              tooltip: '上一集',
-                              size: 48,
-                              onPressed: _chapter > 0
-                                  ? () => _loadChapter(_chapter - 1)
-                                  : null,
+                            OutlinedButton.icon(
+                              style: OutlinedButton.styleFrom(
+                                foregroundColor: Colors.white,
+                                side: const BorderSide(color: Colors.white54),
+                              ),
+                              onPressed: () => _loadChapter(
+                                _chapter,
+                                position: _position,
+                                forceRefresh: true,
+                              ),
+                              icon: const Icon(Icons.refresh, size: 18),
+                              label: const Text('重试'),
                             ),
-                            const SizedBox(width: 14),
-                            _centerButton(
-                              icon: Icons.replay_10,
-                              tooltip: '快退10秒',
-                              onPressed: () => _seekBy(-10),
+                            const SizedBox(width: 12),
+                            OutlinedButton(
+                              onPressed: _handleBack,
+                              style: OutlinedButton.styleFrom(
+                                foregroundColor: Colors.white,
+                                side: const BorderSide(color: Colors.white54),
+                              ),
+                              child: const Text('返回'),
                             ),
-                            const SizedBox(width: 18),
-                            _centerButton(
-                              icon: _playing ? Icons.pause : Icons.play_arrow,
-                              tooltip: _playing ? '暂停' : '播放',
-                              size: 72,
-                              primary: true,
-                              onPressed: _togglePlay,
+                          ],
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              if (_seekHint != null)
+                Positioned(
+                  top: insets.top + 120,
+                  left: 0,
+                  right: 0,
+                  child: Center(
+                    child: Text(
+                      _seekHint!,
+                      style: const TextStyle(
+                        color: Colors.white,
+                        fontSize: 16,
+                        fontWeight: FontWeight.w700,
+                        shadows: [Shadow(color: Colors.black, blurRadius: 8)],
+                      ),
+                    ),
+                  ),
+                ),
+              if (_danmakuOn && _danmaku.isNotEmpty && !_fallbackVisible)
+                Positioned(
+                  // 避开顶栏标题与底部进度/功能行，弹幕只在画面区滚动。
+                  top: insets.top + 64,
+                  left: 0,
+                  right: 0,
+                  bottom: insets.bottom + 118,
+                  child: IgnorePointer(
+                    child: DanmakuOverlay(
+                      items: _danmaku,
+                      position: _position,
+                      playing: _playing,
+                      speed: _speed,
+                      opacity: _danmakuOpacity,
+                      fontSize: _danmakuFontSize,
+                    ),
+                  ),
+                ),
+              Positioned(
+                left: 16,
+                right: 16,
+                bottom: insets.bottom + 205,
+                child: IgnorePointer(
+                  child: RepaintBoundary(
+                    child: ValueListenableBuilder<int>(
+                      valueListenable: _subtitleTick,
+                      builder: (_, _, _) => _subtitleThreeLines(),
+                    ),
+                  ),
+                ),
+              ),
+              IgnorePointer(
+                ignoring: !controlsVisible,
+                child: AnimatedOpacity(
+                  key: const ValueKey('video-controls'),
+                  opacity: controlsVisible ? 1 : 0,
+                  duration: const Duration(milliseconds: 220),
+                  child: Stack(
+                    fit: StackFit.expand,
+                    children: [
+                      Positioned(
+                        top: insets.top + 10,
+                        left: 16,
+                        right: 16,
+                        child: Row(
+                          children: [
+                            _plainIconButton(
+                              icon: Icons.arrow_back,
+                              tooltip: '返回',
+                              onPressed: _handleBack,
                             ),
-                            const SizedBox(width: 18),
-                            _centerButton(
-                              icon: Icons.forward_10,
-                              tooltip: '快进10秒',
-                              onPressed: () => _seekBy(10),
-                            ),
-                            const SizedBox(width: 14),
-                            _centerButton(
-                              icon: Icons.skip_next,
-                              tooltip: '下一集',
-                              size: 48,
-                              onPressed: _chapter + 1 < _metas.length
-                                  ? () => _loadChapter(_chapter + 1)
-                                  : null,
+                            const SizedBox(width: 8),
+                            Expanded(child: _titleBlock(chapterTitle)),
+                            const SizedBox(width: 8),
+                            _plainIconButton(
+                              icon: Icons.more_vert,
+                              tooltip: '更多功能',
+                              onPressed: () => _openMore(chapterTitle, urlText),
                             ),
                           ],
                         ),
                       ),
-                    Positioned(
-                      left: 16,
-                      right: 16,
-                      bottom: insets.bottom + 14,
-                      child: Column(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          ValueListenableBuilder<int>(
-                            valueListenable: _progressTick,
-                            builder: (_, _, _) => Row(
-                              children: [
-                                Text(
-                                  formatAudioTime(_position),
-                                  style: const TextStyle(
-                                    color: Colors.white,
-                                    fontSize: 13,
-                                    fontFeatures: [
-                                      FontFeature.tabularFigures(),
-                                    ],
-                                  ),
-                                ),
-                                Expanded(
-                                  child: SliderTheme(
-                                    data: SliderTheme.of(context).copyWith(
-                                      trackHeight: 3,
-                                      activeTrackColor: Colors.white,
-                                      secondaryActiveTrackColor: Colors.white38,
-                                      inactiveTrackColor: Colors.white24,
-                                      thumbColor: Colors.white,
-                                      thumbShape: const RoundSliderThumbShape(
-                                        enabledThumbRadius: 7,
-                                      ),
-                                      overlayShape:
-                                          const RoundSliderOverlayShape(
-                                            overlayRadius: 16,
-                                          ),
-                                    ),
-                                    child: Slider(
-                                      value: _duration.inMilliseconds == 0
-                                          ? 0
-                                          : (_position.inMilliseconds /
-                                                    _duration.inMilliseconds)
-                                                .clamp(0.0, 1.0),
-                                      secondaryTrackValue: _buffered.clamp(
-                                        0.0,
-                                        1.0,
-                                      ),
-                                      onChanged: (v) {
-                                        final target = Duration(
-                                          milliseconds:
-                                              (_duration.inMilliseconds * v)
-                                                  .round(),
-                                        );
-                                        _position = target;
-                                        _progressTick.value++;
-                                        _armHide();
-                                      },
-                                      onChangeEnd: (v) async {
-                                        final target = Duration(
-                                          milliseconds:
-                                              (_duration.inMilliseconds * v)
-                                                  .round(),
-                                        );
-                                        try {
-                                          await _channel.invokeMethod('seek', {
-                                            'viewId': _viewId,
-                                            'positionMs': target.inMilliseconds,
-                                          });
-                                        } catch (_) {}
-                                      },
-                                    ),
-                                  ),
-                                ),
-                                Text(
-                                  formatAudioTime(_duration),
-                                  style: const TextStyle(
-                                    color: Colors.white70,
-                                    fontSize: 13,
-                                    fontFeatures: [
-                                      FontFeature.tabularFigures(),
-                                    ],
-                                  ),
-                                ),
-                              ],
-                            ),
+                      if (!_loading && _error == null)
+                        Center(
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              _centerButton(
+                                icon: Icons.skip_previous,
+                                tooltip: '上一集',
+                                size: 48,
+                                onPressed: _chapter > 0
+                                    ? () => _loadChapter(_chapter - 1)
+                                    : null,
+                              ),
+                              const SizedBox(width: 14),
+                              _centerButton(
+                                icon: Icons.replay_10,
+                                tooltip: '快退10秒',
+                                onPressed: () => _seekBy(-10),
+                              ),
+                              const SizedBox(width: 18),
+                              _centerButton(
+                                icon: _playing ? Icons.pause : Icons.play_arrow,
+                                tooltip: _playing ? '暂停' : '播放',
+                                size: 72,
+                                primary: true,
+                                onPressed: _togglePlay,
+                              ),
+                              const SizedBox(width: 18),
+                              _centerButton(
+                                icon: Icons.forward_10,
+                                tooltip: '快进10秒',
+                                onPressed: () => _seekBy(10),
+                              ),
+                              const SizedBox(width: 14),
+                              _centerButton(
+                                icon: Icons.skip_next,
+                                tooltip: '下一集',
+                                size: 48,
+                                onPressed: _chapter + 1 < _metas.length
+                                    ? () => _loadChapter(_chapter + 1)
+                                    : null,
+                              ),
+                            ],
                           ),
-                          const SizedBox(height: 6),
-                          SizedBox(
-                            key: const ValueKey('video-function-row'),
-                            height: 56,
-                            child: Row(
-                              children: [
-                                _CapsuleButton(
-                                  icon: Icons.playlist_play,
-                                  label: '选集',
-                                  onPressed: _openContents,
-                                ),
-                                _CapsuleButton(
-                                  icon: Icons.speed,
-                                  label: formatAudioSpeed(_speed),
-                                  onPressed: _pickSpeed,
-                                ),
-                                if ((_content?.qualities ?? const [])
-                                    .isNotEmpty)
+                        ),
+                      Positioned(
+                        left: 16,
+                        right: 16,
+                        bottom: insets.bottom + 14,
+                        child: Column(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            ValueListenableBuilder<int>(
+                              valueListenable: _progressTick,
+                              builder: (_, _, _) => Row(
+                                children: [
+                                  Text(
+                                    formatAudioTime(_position),
+                                    style: const TextStyle(
+                                      color: Colors.white,
+                                      fontSize: 13,
+                                      fontFeatures: [
+                                        FontFeature.tabularFigures(),
+                                      ],
+                                    ),
+                                  ),
+                                  Expanded(
+                                    child: SliderTheme(
+                                      data: SliderTheme.of(context).copyWith(
+                                        trackHeight: 3,
+                                        activeTrackColor: Colors.white,
+                                        secondaryActiveTrackColor:
+                                            Colors.white38,
+                                        inactiveTrackColor: Colors.white24,
+                                        thumbColor: Colors.white,
+                                        thumbShape: const RoundSliderThumbShape(
+                                          enabledThumbRadius: 7,
+                                        ),
+                                        overlayShape:
+                                            const RoundSliderOverlayShape(
+                                              overlayRadius: 16,
+                                            ),
+                                      ),
+                                      child: Slider(
+                                        value: _duration.inMilliseconds == 0
+                                            ? 0
+                                            : (_position.inMilliseconds /
+                                                      _duration.inMilliseconds)
+                                                  .clamp(0.0, 1.0),
+                                        secondaryTrackValue: _buffered.clamp(
+                                          0.0,
+                                          1.0,
+                                        ),
+                                        onChanged: (v) {
+                                          final target = Duration(
+                                            milliseconds:
+                                                (_duration.inMilliseconds * v)
+                                                    .round(),
+                                          );
+                                          _position = target;
+                                          _progressTick.value++;
+                                          _armHide();
+                                        },
+                                        onChangeEnd: (v) async {
+                                          final target = Duration(
+                                            milliseconds:
+                                                (_duration.inMilliseconds * v)
+                                                    .round(),
+                                          );
+                                          try {
+                                            await _channel.invokeMethod(
+                                              'seek',
+                                              {
+                                                'viewId': _viewId,
+                                                'positionMs':
+                                                    target.inMilliseconds,
+                                              },
+                                            );
+                                          } catch (_) {}
+                                        },
+                                      ),
+                                    ),
+                                  ),
+                                  Text(
+                                    formatAudioTime(_duration),
+                                    style: const TextStyle(
+                                      color: Colors.white70,
+                                      fontSize: 13,
+                                      fontFeatures: [
+                                        FontFeature.tabularFigures(),
+                                      ],
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                            const SizedBox(height: 6),
+                            SizedBox(
+                              key: const ValueKey('video-function-row'),
+                              height: 56,
+                              child: Row(
+                                children: [
                                   _CapsuleButton(
-                                    icon: Icons.high_quality_outlined,
-                                    label: '画质',
-                                    onPressed: _pickQuality,
+                                    icon: Icons.playlist_play,
+                                    label: '选集',
+                                    onPressed: _openContents,
                                   ),
-                                _CapsuleButton(
-                                  icon: Icons.screen_rotation_alt_outlined,
-                                  label: _orientationLabel,
-                                  onPressed: _cycleOrientation,
-                                ),
-                              ],
+                                  _CapsuleButton(
+                                    icon: Icons.speed,
+                                    label: formatAudioSpeed(_speed),
+                                    onPressed: _pickSpeed,
+                                  ),
+                                  if ((_content?.qualities ?? const [])
+                                      .isNotEmpty)
+                                    _CapsuleButton(
+                                      icon: Icons.high_quality_outlined,
+                                      label: '画质',
+                                      onPressed: _pickQuality,
+                                    ),
+                                  _CapsuleButton(
+                                    icon: Icons.screen_rotation_alt_outlined,
+                                    label: _orientationLabel,
+                                    onPressed: _cycleOrientation,
+                                  ),
+                                ],
+                              ),
                             ),
-                          ),
-                        ],
+                          ],
+                        ),
                       ),
-                    ),
-                  ],
+                    ],
+                  ),
                 ),
               ),
-            ),
+            ],
           ],
-        ],
-      ),
+        ),
       ),
     );
   }

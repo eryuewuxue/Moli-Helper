@@ -15,6 +15,7 @@ import 'package:flutter/semantics.dart' show CustomSemanticsAction;
 import 'package:flutter/rendering.dart' show RenderRepaintBoundary;
 import 'package:flutter/services.dart';
 import 'package:flutter_svg/flutter_svg.dart';
+import 'package:provider/provider.dart';
 
 import '../../core/app_theme.dart';
 import '../../core/content_block.dart';
@@ -34,7 +35,9 @@ import '../../widgets/moli_dialog.dart';
 import '../../widgets/floating_button.dart';
 import '../../widgets/moli_sheet.dart';
 import '../../widgets/moli_snackbar.dart';
+import '../extensions/extension_store.dart';
 import '../library/book_detail_opener.dart';
+import 'change_source.dart';
 import '../library/highlights_screen.dart';
 import '../library/user_error.dart';
 import 'book_search_screen.dart';
@@ -8405,6 +8408,47 @@ class _ReaderScreenState extends State<ReaderScreen>
     );
   }
 
+  /// 换源（batch87）：跨书籍扩展搜同名同作者，选定后迁移
+  /// 进度/书签/划线并以新来源重开阅读器。本地书明确提示。
+  Future<void> _openChangeSource() async {
+    if (widget.book.format != 'extension' ||
+        parseExtensionBookId(widget.book.id) == null) {
+      showMoliSnackBar(context, '本地书籍不能换源');
+      return;
+    }
+    ExtensionStore store;
+    try {
+      store = Provider.of<ExtensionStore>(context, listen: false);
+    } catch (_) {
+      store = ExtensionStore(widget.repository);
+    }
+    final result = await showChangeSourceSheet(
+      _readerContext,
+      store: store,
+      repository: widget.repository,
+      book: widget.book,
+      currentChapterIndex: _chapterIndex,
+      currentChapterTitle: _metas.isEmpty ? '' : _titleAt(_chapterIndex),
+    );
+    if (result == null || !mounted) return;
+    final newBook = await widget.repository.getBook(result.bookId);
+    if (!mounted) return;
+    if (newBook == null) {
+      showMoliSnackBar(context, '换源后书籍记录不可用');
+      return;
+    }
+    ReaderScreen.clearBookCaches(widget.book.id);
+    await Navigator.of(context).pushReplacement(
+      MoliPageRoute<void>(
+        builder: (_) => ReaderScreen(
+          book: newBook,
+          repository: widget.repository,
+          initialChapter: result.chapterIndex,
+        ),
+      ),
+    );
+  }
+
   /// Sample of the current page for the typography live preview:
   /// real chapter text, so font/size/spacing changes read exactly as
   /// they will on the page.
@@ -10962,6 +11006,7 @@ class _ReaderScreenState extends State<ReaderScreen>
                                     isNight:
                                         globalBrightness == Brightness.dark,
                                     onToggleNight: _toggleNight,
+                                    onChangeSource: _openChangeSource,
                                     onInterface: _openInterfaceSheet,
                                     onSettings: _openReaderSettingsSheet,
                                     controls: _chromeSeekBar(
@@ -15380,6 +15425,7 @@ class _ReaderBottomBar extends StatelessWidget {
     required this.onContents,
     required this.isNight,
     required this.onToggleNight,
+    required this.onChangeSource,
     required this.onInterface,
     required this.onSettings,
     required this.controls,
@@ -15389,6 +15435,7 @@ class _ReaderBottomBar extends StatelessWidget {
   final VoidCallback onContents;
   final bool isNight;
   final VoidCallback onToggleNight;
+  final VoidCallback onChangeSource;
   final VoidCallback onInterface;
   final VoidCallback onSettings;
   final Widget controls;
@@ -15447,6 +15494,26 @@ class _ReaderBottomBar extends StatelessWidget {
                                 onTap: onContents,
                               ),
                             ),
+                            // 界面与日夜换位（batch87），换源图标
+                            // 夹在两者之间：目录|界面|换源|日夜|设置。
+                            Expanded(
+                              child: _ReaderAction(
+                                palette: palette,
+                                icon: Icons.text_fields_rounded,
+                                label: '界面',
+                                tooltip: '界面与排版',
+                                onTap: onInterface,
+                              ),
+                            ),
+                            Expanded(
+                              child: _ReaderAction(
+                                palette: palette,
+                                icon: Icons.swap_horiz_rounded,
+                                label: '换源',
+                                tooltip: '换源',
+                                onTap: onChangeSource,
+                              ),
+                            ),
                             Expanded(
                               child: SizedBox(
                                 key: const ValueKey('reader-day-night'),
@@ -15459,15 +15526,6 @@ class _ReaderBottomBar extends StatelessWidget {
                                   tooltip: isNight ? '切换到日间模式' : '切换到夜间模式',
                                   onTap: onToggleNight,
                                 ),
-                              ),
-                            ),
-                            Expanded(
-                              child: _ReaderAction(
-                                palette: palette,
-                                icon: Icons.text_fields_rounded,
-                                label: '界面',
-                                tooltip: '界面与排版',
-                                onTap: onInterface,
                               ),
                             ),
                             Expanded(

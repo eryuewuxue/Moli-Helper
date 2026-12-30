@@ -8,6 +8,7 @@ import 'dart:ui' as ui;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:path_provider/path_provider.dart';
+import 'package:provider/provider.dart';
 import 'package:webview_flutter/webview_flutter.dart';
 
 import '../../core/app_theme.dart';
@@ -22,6 +23,7 @@ import '../../widgets/moli_snackbar.dart';
 import '../extensions/extension_models.dart';
 import '../extensions/extension_store.dart';
 import '../library/book_detail_opener.dart';
+import 'change_source.dart';
 import 'contents_sheet.dart';
 import 'cover_artwork.dart';
 import 'tts_engine.dart';
@@ -589,10 +591,10 @@ class AudioPlayerController extends ChangeNotifier {
     notifyListeners();
   }
 
-  Future<void> stop() async {
+  Future<void> stop({bool saveProgressFirst = true}) async {
     _poller?.cancel();
     _sleepTimer?.cancel();
-    await saveProgress();
+    if (saveProgressFirst) await saveProgress();
     try {
       await _channel.invokeMethod<void>('stop');
     } on MissingPluginException {}
@@ -777,6 +779,57 @@ class _AudioPlayerScreenState extends State<AudioPlayerScreen> {
           .catchError((Object _) {
             if (mounted) showMoliSnackBar(context, '外观保存失败，重启后可能恢复');
           }),
+    );
+  }
+
+  /// 换源（batch89）：跨音频扩展搜同名同作者，抽屉选定后
+  /// 迁移进度/书签/划线，以新来源重开播放页（同章保留
+  /// 播放位置）。本地音频明确提示。
+  Future<void> _openChangeSource() async {
+    if (widget.book.format != 'extension' ||
+        parseExtensionBookId(widget.book.id) == null) {
+      showMoliSnackBar(context, '本地音频不能换源');
+      return;
+    }
+    ExtensionStore store;
+    try {
+      store = Provider.of<ExtensionStore>(context, listen: false);
+    } catch (_) {
+      store = ExtensionStore(widget.repository);
+    }
+    final chapter = _c.chapter;
+    final positionMs = _c.position.inMilliseconds;
+    final result = await showChangeSourceSheet(
+      context,
+      store: store,
+      repository: widget.repository,
+      book: widget.book,
+      currentChapterIndex: chapter,
+      currentChapterTitle: chapter >= 0 && chapter < _c.metas.length
+          ? _c.metas[chapter].title
+          : '',
+      type: 'audio',
+    );
+    if (result == null || !mounted) return;
+    final newBook = await widget.repository.getBook(result.bookId);
+    if (!mounted) return;
+    if (newBook == null) {
+      showMoliSnackBar(context, '换源后书籍记录不可用');
+      return;
+    }
+    // 旧书已删：停播不回写旧进度，dispose 的 saveProgress
+    // 也因 book 置空成空操作。
+    await _c.stop(saveProgressFirst: false);
+    if (!mounted) return;
+    await Navigator.of(context).pushReplacement(
+      MoliPageRoute<void>(
+        builder: (_) => AudioPlayerScreen(
+          book: newBook,
+          repository: widget.repository,
+          initialChapter: result.chapterIndex,
+          initialOffsetMs: result.chapterIndex == chapter ? positionMs : 0,
+        ),
+      ),
     );
   }
 
@@ -1370,28 +1423,18 @@ class _AudioPlayerScreenState extends State<AudioPlayerScreen> {
                         padding: const EdgeInsets.symmetric(horizontal: 6),
                         child: Row(
                           children: [
-                            // 除倍速外都图标显示，沿用旧图标：
-                            // 目录/日夜同阅读器底栏，定时同统计页。
+                            // 功能名字写在图标下（batch89）；
+                            // 定时与日夜换位，换源在中间：
+                            // 目录|定时|换源|日夜|倍速。
                             _AudioCapsuleButton(
                               icon: Icons.format_list_bulleted_rounded,
+                              name: '目录',
                               tooltip: '目录',
                               onPressed: _openContents,
                             ),
                             _AudioCapsuleButton(
-                              icon:
-                                  Theme.of(context).brightness ==
-                                      Brightness.dark
-                                  ? Icons.light_mode_outlined
-                                  : Icons.dark_mode_outlined,
-                              tooltip:
-                                  Theme.of(context).brightness ==
-                                      Brightness.dark
-                                  ? '切换到白天'
-                                  : '切换到黑夜',
-                              onPressed: _toggleDayNight,
-                            ),
-                            _AudioCapsuleButton(
                               icon: Icons.schedule_rounded,
+                              name: '定时',
                               tooltip: _c.sleepAtChapterEnd
                                   ? '定时：本章结束停'
                                   : _c.sleepDeadline != null
@@ -1403,7 +1446,32 @@ class _AudioPlayerScreenState extends State<AudioPlayerScreen> {
                               onPressed: _pickSleep,
                             ),
                             _AudioCapsuleButton(
+                              icon: Icons.swap_horiz_rounded,
+                              name: '换源',
+                              tooltip: '换源',
+                              onPressed: _openChangeSource,
+                            ),
+                            _AudioCapsuleButton(
+                              icon:
+                                  Theme.of(context).brightness ==
+                                      Brightness.dark
+                                  ? Icons.light_mode_outlined
+                                  : Icons.dark_mode_outlined,
+                              name:
+                                  Theme.of(context).brightness ==
+                                      Brightness.dark
+                                  ? '日间'
+                                  : '夜间',
+                              tooltip:
+                                  Theme.of(context).brightness ==
+                                      Brightness.dark
+                                  ? '切换到白天'
+                                  : '切换到黑夜',
+                              onPressed: _toggleDayNight,
+                            ),
+                            _AudioCapsuleButton(
                               label: formatAudioSpeed(_c.speed),
+                              name: '倍速',
                               tooltip: '倍速',
                               onPressed: _pickSpeed,
                             ),
@@ -1447,12 +1515,13 @@ class _CapsuleScrollText extends StatelessWidget {
   }
 }
 
-/// 底部长胶囊内的功能项（目录/日夜/定时图标 + 倍速文字），
+/// 底部长胶囊内的功能项：图标（倍速为文字）+ 功能名字，
 /// 选中项以主色小胶囊高亮。
 class _AudioCapsuleButton extends StatelessWidget {
   const _AudioCapsuleButton({
     this.label,
     this.icon,
+    required this.name,
     required this.tooltip,
     required this.onPressed,
     this.selected = false,
@@ -1460,6 +1529,9 @@ class _AudioCapsuleButton extends StatelessWidget {
 
   final String? label;
   final IconData? icon;
+
+  /// 图标下写的功能名字（目录/定时/换源/夜间/倍速）。
+  final String name;
   final String tooltip;
   final VoidCallback onPressed;
   final bool selected;
@@ -1479,15 +1551,20 @@ class _AudioCapsuleButton extends StatelessWidget {
             child: ConstrainedBox(
               constraints: const BoxConstraints(minHeight: 44),
               child: Center(
-                child: icon != null
-                    ? Icon(
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  mainAxisAlignment: MainAxisAlignment.center,
+                  children: [
+                    if (icon != null)
+                      Icon(
                         icon,
-                        size: 24,
+                        size: 20,
                         color: selected
                             ? scheme.onPrimaryContainer
                             : scheme.onSurface,
                       )
-                    : FittedBox(
+                    else
+                      FittedBox(
                         fit: BoxFit.scaleDown,
                         child: Text(
                           label!,
@@ -1495,6 +1572,7 @@ class _AudioCapsuleButton extends StatelessWidget {
                           softWrap: false,
                           style: TextStyle(
                             fontSize: 13.5,
+                            height: 1.2,
                             fontWeight: FontWeight.w600,
                             color: selected
                                 ? scheme.onPrimaryContainer
@@ -1502,6 +1580,23 @@ class _AudioCapsuleButton extends StatelessWidget {
                           ),
                         ),
                       ),
+                    const SizedBox(height: 2),
+                    Text(
+                      name,
+                      maxLines: 1,
+                      style: TextStyle(
+                        fontSize: 10.5,
+                        height: 1.2,
+                        fontWeight: FontWeight.w500,
+                        color:
+                            (selected
+                                    ? scheme.onPrimaryContainer
+                                    : scheme.onSurface)
+                                .withValues(alpha: 0.92),
+                      ),
+                    ),
+                  ],
+                ),
               ),
             ),
           ),

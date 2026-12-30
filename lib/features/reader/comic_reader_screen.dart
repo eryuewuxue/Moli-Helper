@@ -29,6 +29,7 @@ import '../extensions/extension_models.dart';
 import '../library/book_detail_opener.dart';
 import '../extensions/extension_store.dart';
 import 'audio_player_screen.dart';
+import 'change_source.dart';
 import 'contents_sheet.dart';
 import 'reader_screen.dart';
 import 'video_player_screen.dart';
@@ -1670,6 +1671,62 @@ class _ComicReaderScreenState extends State<ComicReaderScreen> {
     await _loadChapter(_chapter, page: _page, refresh: true);
   }
 
+  /// 黑夜/白天切换（batch88）：同阅读器日夜逻辑与图标，
+  /// 全局外观即时切换并持久化。
+  void _toggleDayNight() {
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    final next = isDark ? MoliAppearanceMode.light : MoliAppearanceMode.dark;
+    MoliAppearance.mode.value = next;
+    unawaited(
+      widget.repository
+          .setSetting(MoliAppearance.settingKey, next.id)
+          .catchError((Object _) {
+            if (mounted) showMoliSnackBar(context, '外观保存失败，重启后可能恢复');
+          }),
+    );
+  }
+
+  /// 换源（batch88）：跨漫画扩展搜同名同作者，迁移进度/
+  /// 书签/划线后以新来源重开。本地漫画明确提示。
+  Future<void> _openChangeSource() async {
+    if (widget.book.format != 'extension' ||
+        parseExtensionBookId(widget.book.id) == null) {
+      showMoliSnackBar(context, '本地漫画不能换源');
+      return;
+    }
+    ExtensionStore store;
+    try {
+      store = Provider.of<ExtensionStore>(context, listen: false);
+    } catch (_) {
+      store = ExtensionStore(widget.repository);
+    }
+    final result = await showChangeSourceSheet(
+      context,
+      store: store,
+      repository: widget.repository,
+      book: widget.book,
+      currentChapterIndex: _chapter,
+      currentChapterTitle: _meta?.title ?? '',
+      type: 'comic',
+    );
+    if (result == null || !mounted) return;
+    final newBook = await widget.repository.getBook(result.bookId);
+    if (!mounted) return;
+    if (newBook == null) {
+      showMoliSnackBar(context, '换源后书籍记录不可用');
+      return;
+    }
+    await Navigator.of(context).pushReplacement(
+      MaterialPageRoute<void>(
+        builder: (_) => ComicReaderScreen(
+          book: newBook,
+          repository: widget.repository,
+          initialChapter: result.chapterIndex,
+        ),
+      ),
+    );
+  }
+
   Future<void> _openContents() async {
     await _withOverlay(
       () => showMoliSheet<void>(
@@ -1875,7 +1932,7 @@ class _ComicReaderScreenState extends State<ComicReaderScreen> {
                               spacing: 8,
                               runSpacing: 8,
                               children: [
-                                pill('条漫', _mode == 'scroll', () {
+                                pill('滚动', _mode == 'scroll', () {
                                   unawaited(_setMode('scroll'));
                                   refresh(() {});
                                 }),
@@ -3137,10 +3194,33 @@ class _ComicReaderScreenState extends State<ComicReaderScreen> {
                               icon: _mode == 'scroll'
                                   ? Icons.view_day_outlined
                                   : Icons.menu_book_outlined,
-                              label: _mode == 'scroll' ? '条漫' : '翻页',
+                              label: _mode == 'scroll' ? '滚动' : '翻页',
                               onTap: () => _setMode(
                                 _mode == 'scroll' ? 'page' : 'scroll',
                               ),
+                            ),
+                            // 换源在翻页方式与日夜之间，日夜在
+                            // 设置左边（batch88，同阅读器图标）：
+                            // 目录|滚动/翻页|换源|日夜|设置。
+                            bottomAction(
+                              key: const ValueKey('comic-bottom-change-source'),
+                              icon: Icons.swap_horiz_rounded,
+                              label: '换源',
+                              onTap: _openChangeSource,
+                            ),
+                            bottomAction(
+                              key: const ValueKey('comic-bottom-day-night'),
+                              icon:
+                                  Theme.of(context).brightness ==
+                                      Brightness.dark
+                                  ? Icons.light_mode_outlined
+                                  : Icons.dark_mode_outlined,
+                              label:
+                                  Theme.of(context).brightness ==
+                                      Brightness.dark
+                                  ? '日间'
+                                  : '夜间',
+                              onTap: _toggleDayNight,
                             ),
                             bottomAction(
                               key: const ValueKey('comic-menu-button'),
