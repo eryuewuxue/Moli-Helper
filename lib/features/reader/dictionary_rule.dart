@@ -229,13 +229,7 @@ String extractDictionaryText(String html, String word) {
       .replaceAll(RegExp(r'<br\s*/?>'), '\n')
       .replaceAll(RegExp(r'</(div|p|li|tr|h1|h2|span)>'), '\n');
   var text = source.replaceAll(RegExp(r'<[^>]+>'), ' ');
-  text = text
-      .replaceAll('&nbsp;', ' ')
-      .replaceAll('&amp;', '&')
-      .replaceAll('&lt;', '<')
-      .replaceAll('&gt;', '>')
-      .replaceAll('&quot;', '"')
-      .replaceAll('&#39;', "'");
+  text = _decodeEntities(text);
   const skip = {
     'All',
     'AI Mode',
@@ -260,7 +254,7 @@ String extractDictionaryText(String html, String word) {
   final lines = <String>[];
   for (final raw in text.split('\n')) {
     final line = raw.replaceAll(RegExp(r'\s+'), ' ').trim();
-    if (line.isEmpty || skip.contains(line)) continue;
+    if (line.isEmpty || skip.contains(line) || _isGarbageLine(line)) continue;
     if (line == '$word - Search Dictionary') continue;
     if (line.startsWith('©')) continue;
     if (lines.isNotEmpty && lines.last == line) continue;
@@ -279,31 +273,47 @@ Future<void> showDictionarySheet(
 }) async {
   final rules = await loadDictionaryRules(repository);
   if (!context.mounted) return;
-  final rule = rules.isEmpty ? DictionaryRule.defaultRule : rules.first;
   await showMoliSheet<void>(
     context: context,
     builder: (sheetContext) => _DictionarySheet(
       word: word,
-      rule: rule,
+      rules: rules.isEmpty ? const [DictionaryRule.defaultRule] : rules,
       lookup: lookupOverride ?? lookupDictionary,
     ),
   );
 }
 
-class _DictionarySheet extends StatelessWidget {
+class _DictionarySheet extends StatefulWidget {
   const _DictionarySheet({
     required this.word,
-    required this.rule,
+    required this.rules,
     required this.lookup,
   });
 
   final String word;
-  final DictionaryRule rule;
+  final List<DictionaryRule> rules;
   final Future<String> Function(DictionaryRule rule, String word) lookup;
+
+  @override
+  State<_DictionarySheet> createState() => _DictionarySheetState();
+}
+
+class _DictionarySheetState extends State<_DictionarySheet> {
+  late DictionaryRule _rule = widget.rules.first;
+  late Future<String> _future = widget.lookup(_rule, widget.word);
+
+  void _switch(DictionaryRule rule) {
+    if (rule.id == _rule.id) return;
+    setState(() {
+      _rule = rule;
+      _future = widget.lookup(rule, widget.word);
+    });
+  }
 
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
+    final word = widget.word;
     return SafeArea(
       top: false,
       child: Padding(
@@ -326,7 +336,7 @@ class _DictionarySheet extends StatelessWidget {
                   ),
                 ),
                 Text(
-                  rule.name,
+                  _rule.name,
                   style: MoliType.sans(
                     fontSize: 12,
                     color: scheme.onSurfaceVariant,
@@ -334,13 +344,54 @@ class _DictionarySheet extends StatelessWidget {
                 ),
               ],
             ),
+            if (widget.rules.length > 1) ...[
+              const SizedBox(height: 10),
+              SingleChildScrollView(
+                scrollDirection: Axis.horizontal,
+                child: Row(
+                  children: [
+                    for (final rule in widget.rules)
+                      Padding(
+                        padding: const EdgeInsets.only(right: 8),
+                        child: GestureDetector(
+                          key: ValueKey('dictionary-switch-${rule.id}'),
+                          behavior: HitTestBehavior.opaque,
+                          onTap: () => _switch(rule),
+                          child: Container(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 14,
+                              vertical: 8,
+                            ),
+                            decoration: BoxDecoration(
+                              color: rule.id == _rule.id
+                                  ? scheme.primary
+                                  : scheme.surfaceContainerHighest,
+                              borderRadius: BorderRadius.circular(999),
+                            ),
+                            child: Text(
+                              rule.name,
+                              style: MoliType.sans(
+                                fontSize: 13,
+                                fontWeight: FontWeight.w700,
+                                color: rule.id == _rule.id
+                                    ? scheme.onPrimary
+                                    : scheme.onSurface,
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+                  ],
+                ),
+              ),
+            ],
             const SizedBox(height: 12),
             ConstrainedBox(
               constraints: BoxConstraints(
                 maxHeight: MediaQuery.sizeOf(context).height * 0.55,
               ),
               child: FutureBuilder<String>(
-                future: lookup(rule, word),
+                future: _future,
                 builder: (context, snapshot) {
                   if (snapshot.connectionState != ConnectionState.done) {
                     return const Padding(
@@ -773,67 +824,149 @@ class _DictionaryRulesPageState extends State<DictionaryRulesPage> {
   }
 }
 
-/// 必应原规则 showRule 等效解析：headword / 拼音音标 / 释义 /
-/// 例句分区拼文本（抽屉显示，不跳浏览器）。
+/// 必应原规则 showRule 等效解析：#headword / .hd_tf_lh 拼音 /
+/// .qdef ul 释义 / .df_div 详解 / #sentenceSeg 例句。
+/// 例句只取 sentenceSeg 的 sen_en/sen_cn，网页片段垃圾过滤掉；
+/// 释义缺失时明确说没查到，不拿垃圾例句充数（batch169）。
 String? _extractBingStructured(String html) {
-  String? grab(String pattern) {
-    final m = RegExp(pattern, dotAll: true).firstMatch(html);
+  String? grabIn(String source, String pattern) {
+    final m = RegExp(pattern, dotAll: true).firstMatch(source);
     if (m == null) return null;
     final text = _stripHtml(m.group(1)!);
     return text.isEmpty ? null : text;
   }
 
+  String classPat(String cls, String tag) =>
+      '<$tag[^>]*class="[^"]*\\b$cls\\b[^"]*"[^>]*>(.*?)</$tag>';
+
   final headword =
-      grab(r'<h1[^>]*>(.*?)</h1>') ??
-      grab(r'class="hd_div"[^>]*>.*?<strong[^>]*>(.*?)</strong>');
+      grabIn(html, r'id="headword"[^>]*>(.*?)</') ??
+      grabIn(html, r'<h1[^>]*>(.*?)</h1>');
   final phonetic = [
-    grab(r'class="hd_prUS"[^>]*>(.*?)</div>'),
-    grab(r'class="hd_pr"[^>]*>(.*?)</div>'),
-    grab(r'class="pinyin"[^>]*>(.*?)</span>'),
-  ].whereType<String>().join('  ');
-  final defs = <String>[];
-  for (final m in RegExp(
-    r'class="pos"[^>]*>(.*?)</span>.*?class="def"[^>]*>(.*?)</span>',
-    dotAll: true,
-  ).allMatches(html)) {
-    defs.add('${_stripHtml(m.group(1)!)} ${_stripHtml(m.group(2)!)}');
+    grabIn(html, classPat('hd_tf_lh', 'div')),
+    grabIn(html, classPat('hd_prUS', 'div')),
+    grabIn(html, classPat('hd_pr', 'div')),
+  ].whereType<String>().toSet().join('  ');
+
+  // 释义区：qdef 到 se_div / sentenceSeg 之间。
+  var qdef = html;
+  final qStart = RegExp(r'class="[^"]*\bqdef\b').firstMatch(html);
+  if (qStart != null) {
+    qdef = html.substring(qStart.start);
+    final end = RegExp(r'class="[^"]*\bse_div\b|id="sentenceSeg"')
+        .firstMatch(qdef);
+    if (end != null) qdef = qdef.substring(0, end.start);
   }
-  if (defs.isEmpty) {
-    for (final m in RegExp(
-      r'class="def"[^>]*>(.*?)</span>',
-      dotAll: true,
-    ).allMatches(html)) {
-      defs.add(_stripHtml(m.group(1)!));
+  final defs = <String>[];
+  for (final li in RegExp(
+    r'<li[^>]*>(.*?)</li>',
+    dotAll: true,
+  ).allMatches(qdef)) {
+    final inner = li.group(1)!;
+    final pos = grabIn(inner, classPat('pos', 'span'));
+    final def = grabIn(inner, classPat('def', 'span'));
+    if (def != null && def.isNotEmpty) {
+      defs.add(pos == null ? def : '$pos $def');
     }
   }
-  final examples = <String>[];
-  for (final m in RegExp(
-    r'class="sen_li"[^>]*>(.*?)</li>',
-    dotAll: true,
-  ).allMatches(html)) {
-    final text = _stripHtml(m.group(1)!);
-    if (text.isNotEmpty) examples.add(text);
-    if (examples.length >= 5) break;
+  if (defs.isEmpty) {
+    // 详解区 df_div：标题 + 内容行。
+    for (final m in RegExp(
+      r'class="[^"]*\bb_primtxt\b[^"]*"[^>]*>(.*?)</h2>(.*?)(?=class="[^"]*\bb_primtxt\b|id="sentenceSeg"|$)',
+      dotAll: true,
+    ).allMatches(html)) {
+      final title = _stripHtml(m.group(1)!);
+      final body = _stripHtml(m.group(2)!);
+      if (body.isNotEmpty && !_isGarbageLine(body)) {
+        defs.add(title.isEmpty ? body : '$title：$body');
+      }
+    }
   }
+  if (defs.isEmpty && qStart != null) {
+    for (final li in RegExp(
+      r'<li[^>]*>(.*?)</li>',
+      dotAll: true,
+    ).allMatches(qdef)) {
+      final text = _stripHtml(li.group(1)!);
+      if (text.isNotEmpty && !_isGarbageLine(text)) defs.add(text);
+    }
+  }
+
+  // 例句：只认 sentenceSeg 内的 sen_en/sen_cn 成对；没有就
+  // 退到 sen_li 但必须过垃圾过滤。
+  final examples = <String>[];
+  final segStart = html.indexOf('id="sentenceSeg"');
+  final seg = segStart >= 0 ? html.substring(segStart) : html;
+  final ens = RegExp(
+    classPat('sen_en', 'div'),
+    dotAll: true,
+  ).allMatches(seg).map((m) => _stripHtml(m.group(1)!)).toList();
+  final cns = RegExp(
+    classPat('sen_cn', 'div'),
+    dotAll: true,
+  ).allMatches(seg).map((m) => _stripHtml(m.group(1)!)).toList();
+  for (var i = 0; i < ens.length && examples.length < 5; i++) {
+    final en = ens[i];
+    final cn = i < cns.length ? cns[i] : '';
+    final line = cn.isEmpty ? en : '$en $cn';
+    if (en.isNotEmpty && !_isGarbageLine(line)) examples.add(line);
+  }
+  if (examples.isEmpty) {
+    for (final m in RegExp(
+      classPat('sen_li', 'li'),
+      dotAll: true,
+    ).allMatches(seg)) {
+      final text = _stripHtml(m.group(1)!);
+      if (text.isNotEmpty && !_isGarbageLine(text)) examples.add(text);
+      if (examples.length >= 5) break;
+    }
+  }
+
   if (headword == null && defs.isEmpty) return null;
   final lines = <String>[
     if (headword != null) headword,
     if (phonetic.isNotEmpty) phonetic,
-    ...defs,
+    if (defs.isEmpty) '没有查到释义' else ...defs,
     if (examples.isNotEmpty) ...['例句', ...examples],
   ];
   return lines.join('\n');
 }
 
+/// 网页片段垃圾：域名、基于N个网页、网址、过长无标点串。
+bool _isGarbageLine(String line) {
+  if (RegExp(r'基于\s*\d+\s*个网页').hasMatch(line)) return true;
+  if (RegExp(r'(www\.|https?://|\.com\b|\.cn\b|\.net\b)').hasMatch(line)) {
+    return true;
+  }
+  if (line.contains('&#')) return true;
+  return false;
+}
+
 String _stripHtml(String raw) {
   var text = raw
+      .replaceAll(RegExp(r'<script[\s\S]*?</script>'), ' ')
+      .replaceAll(RegExp(r'<style[\s\S]*?</style>'), ' ')
       .replaceAll(RegExp(r'<br\s*/?>'), ' ')
-      .replaceAll(RegExp(r'<[^>]+>'), ' ')
+      .replaceAll(RegExp(r'<[^>]+>'), ' ');
+  text = _decodeEntities(text);
+  return text.replaceAll(RegExp(r'\s+'), ' ').trim();
+}
+
+String _decodeEntities(String text) {
+  var out = text
       .replaceAll('&nbsp;', ' ')
-      .replaceAll('&amp;', '&')
       .replaceAll('&lt;', '<')
       .replaceAll('&gt;', '>')
       .replaceAll('&quot;', '"')
+      .replaceAll('&apos;', "'")
       .replaceAll('&#39;', "'");
-  return text.replaceAll(RegExp(r'\s+'), ' ').trim();
+  out = out.replaceAllMapped(RegExp(r'&#(\d+);'), (m) {
+    final code = int.tryParse(m.group(1)!);
+    return code == null ? m.group(0)! : String.fromCharCode(code);
+  });
+  out = out.replaceAllMapped(RegExp(r'&#[xX]([0-9a-fA-F]+);'), (m) {
+    final code = int.tryParse(m.group(1)!, radix: 16);
+    return code == null ? m.group(0)! : String.fromCharCode(code);
+  });
+  return out.replaceAll('&amp;', '&');
 }

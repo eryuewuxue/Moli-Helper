@@ -9,6 +9,7 @@ import 'package:provider/provider.dart';
 
 import '../../core/app_theme.dart';
 import '../../core/reader_settings.dart';
+import '../../data/browse_history.dart';
 import '../../data/library_repository.dart';
 import '../extensions/extension_models.dart';
 import '../extensions/extension_buttons.dart';
@@ -239,6 +240,13 @@ class _BookDetailScreenState extends State<BookDetailScreen> {
       // (and their rebuilds) wait for the entrance to settle.
       await waitForRouteTransition(context);
       if (!mounted) return;
+      final browsed = _itemOf(context.read<LibraryController>());
+      if (browsed != null) {
+        unawaited(
+          BrowseHistoryStore(context.read<LibraryController>().repository)
+              .recordBook(browsed.book),
+        );
+      }
       unawaited(_loadStats());
       unawaited(_loadExtensionMeta());
     });

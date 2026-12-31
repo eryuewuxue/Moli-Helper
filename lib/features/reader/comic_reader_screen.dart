@@ -14,6 +14,7 @@ import 'package:flutter/services.dart';
 import 'package:provider/provider.dart';
 
 import '../../data/database.dart' show Bookmark;
+import '../../data/browse_history.dart';
 import '../../data/library_repository.dart';
 import '../../core/app_theme.dart';
 import '../../core/reader_settings.dart';
@@ -276,6 +277,8 @@ class _ReaderContainerState extends State<ReaderContainer> {
   @override
   void initState() {
     super.initState();
+    // 浏览记录：直接进容器也记（batch170）。
+    unawaited(BrowseHistoryStore(widget.repository).recordBook(widget.book));
     // 直接进容器后台自动刷新目录（batch140）：缓存目录先行、
     // 打开不等网络；新章落库后各容器经广播原位扩目录。
     // 延后 3 秒触发（batch143）：先让用户直接享受已缓存

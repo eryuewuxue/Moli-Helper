@@ -10,6 +10,7 @@ import '../../widgets/moli_page_route.dart';
 import '../../widgets/moli_sheet.dart';
 import '../../widgets/moli_snackbar.dart';
 import '../../widgets/moli_group_row.dart';
+import 'browse_history_screen.dart';
 import 'library_controller.dart';
 
 /// Compact search button used at the shelf's top-right corner.
@@ -193,7 +194,7 @@ class _ShelfPill extends StatelessWidget {
   }
 }
 
-enum _ShelfTool { manage, layout, groups }
+enum _ShelfTool { manage, layout, groups, history }
 
 class _GroupMoveTarget {
   const _GroupMoveTarget(this.groupId) : create = false;
@@ -228,6 +229,11 @@ Future<void> showShelfToolsSheet({
           label: '我的布局',
           onTap: () => Navigator.pop(sheetContext, _ShelfTool.layout),
         ),
+        MoliMenuItem(
+          icon: Icons.history_rounded,
+          label: '浏览记录',
+          onTap: () => Navigator.pop(sheetContext, _ShelfTool.history),
+        ),
       ],
     ),
   );
@@ -245,6 +251,13 @@ Future<void> showShelfToolsSheet({
       await showMoliSheet<void>(
         context: context,
         builder: (_) => _ShelfLayoutSheet(controller: controller),
+      );
+      break;
+    case _ShelfTool.history:
+      await Navigator.of(context).push(
+        MoliPageRoute<void>(
+          builder: (_) => BrowseHistoryPage(controller: controller),
+        ),
       );
       break;
     case _ShelfTool.groups:

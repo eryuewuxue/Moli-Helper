@@ -10,6 +10,7 @@ import 'package:provider/provider.dart';
 import '../../core/app_theme.dart';
 import '../../core/picker_filters.dart';
 import '../../core/reader_settings.dart';
+import '../../data/browse_history.dart';
 import '../../data/library_repository.dart' show Book;
 import '../library/book_detail_screen.dart';
 import '../library/library_controller.dart';
@@ -2615,34 +2616,37 @@ class _ExtensionManagePageState extends State<ExtensionManagePage> {
                                   ),
                                 ),
                                 const SizedBox(height: 3),
-                                Text.rich(
-                                  TextSpan(
-                                    children: [
-                                      TextSpan(
-                                        text:
-                                            '${_extensionTypeLabel(config.type)} · '
-                                            '${ext.enabled ? '已启用' : '已停用'}'
-                                            '${groupName == null ? '' : ' · $groupName'}',
-                                      ),
-                                      if (_validatingIds.contains(config.id))
-                                        const TextSpan(text: ' · 校验中…')
-                                      else if (_validation[config.id]
-                                          case final result?)
+                                SingleChildScrollView(
+                                  scrollDirection: Axis.horizontal,
+                                  child: Text.rich(
+                                    TextSpan(
+                                      children: [
                                         TextSpan(
-                                          text: ' · ${result.message}',
-                                          style: TextStyle(
-                                            color: result.ok
-                                                ? const Color(0xFF1E9E50)
-                                                : const Color(0xFFD92D20),
-                                          ),
+                                          text:
+                                              '${_extensionTypeLabel(config.type)} · '
+                                              '${ext.enabled ? '已启用' : '已停用'}'
+                                              '${groupName == null ? '' : ' · $groupName'}',
                                         ),
-                                    ],
-                                  ),
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: MoliType.sans(
-                                    fontSize: 12,
-                                    color: scheme.onSurfaceVariant,
+                                        if (_validatingIds.contains(config.id))
+                                          const TextSpan(text: ' 校验中')
+                                        else if (_validation[config.id]
+                                            case final result?)
+                                          TextSpan(
+                                            text: ' ${result.message}',
+                                            style: TextStyle(
+                                              color: result.ok
+                                                  ? const Color(0xFF1E9E50)
+                                                  : const Color(0xFFD92D20),
+                                            ),
+                                          ),
+                                      ],
+                                    ),
+                                    maxLines: 1,
+                                    softWrap: false,
+                                    style: MoliType.sans(
+                                      fontSize: 12,
+                                      color: scheme.onSurfaceVariant,
+                                    ),
                                   ),
                                 ),
                               ],
@@ -2654,47 +2658,60 @@ class _ExtensionManagePageState extends State<ExtensionManagePage> {
                               child: MoliSpinner(size: 18, strokeWidth: 2.5),
                             )
                           else if (_validation[config.id] case final result?)
-                            Container(
-                              key: ValueKey(
-                                'extension-validation-${config.id}',
-                              ),
-                              margin: const EdgeInsets.only(left: 8),
-                              padding: const EdgeInsets.symmetric(
-                                horizontal: 8,
-                                vertical: 3,
-                              ),
-                              decoration: BoxDecoration(
-                                color: result.ok
-                                    ? const Color(0xFF1E9E50)
-                                          .withValues(alpha: 0.14)
-                                    : const Color(0xFFD92D20)
-                                          .withValues(alpha: 0.12),
-                                borderRadius: BorderRadius.circular(999),
-                              ),
-                              child: Row(
-                                mainAxisSize: MainAxisSize.min,
-                                children: [
-                                  Icon(
-                                    result.ok
-                                        ? Icons.check_circle_rounded
-                                        : Icons.error_rounded,
-                                    size: 14,
-                                    color: result.ok
-                                        ? const Color(0xFF1E9E50)
-                                        : const Color(0xFFD92D20),
+                            GestureDetector(
+                              onTap: () async {
+                                await Navigator.of(context).push(
+                                  MoliPageRoute<void>(
+                                    builder: (_) => ExtensionDebugPage(
+                                      extension: ext,
+                                      store: widget.store,
+                                    ),
                                   ),
-                                  const SizedBox(width: 3),
-                                  Text(
-                                    result.ok ? '正常' : '失效',
-                                    style: MoliType.sans(
-                                      fontSize: 12,
-                                      fontWeight: FontWeight.w700,
+                                );
+                                await _reload();
+                              },
+                              child: Container(
+                                key: ValueKey(
+                                  'extension-validation-${config.id}',
+                                ),
+                                margin: const EdgeInsets.only(left: 8),
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 8,
+                                  vertical: 3,
+                                ),
+                                decoration: BoxDecoration(
+                                  color: result.ok
+                                      ? const Color(0xFF1E9E50)
+                                            .withValues(alpha: 0.14)
+                                      : const Color(0xFFD92D20)
+                                            .withValues(alpha: 0.12),
+                                  borderRadius: BorderRadius.circular(999),
+                                ),
+                                child: Row(
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: [
+                                    Icon(
+                                      result.ok
+                                          ? Icons.check_circle_rounded
+                                          : Icons.error_rounded,
+                                      size: 14,
                                       color: result.ok
                                           ? const Color(0xFF1E9E50)
                                           : const Color(0xFFD92D20),
                                     ),
-                                  ),
-                                ],
+                                    const SizedBox(width: 3),
+                                    Text(
+                                      result.ok ? '正常' : '失效',
+                                      style: MoliType.sans(
+                                        fontSize: 12,
+                                        fontWeight: FontWeight.w700,
+                                        color: result.ok
+                                            ? const Color(0xFF1E9E50)
+                                            : const Color(0xFFD92D20),
+                                      ),
+                                    ),
+                                  ],
+                                ),
                               ),
                             ),
                           ReorderableDragStartListener(
@@ -5572,6 +5589,22 @@ class _ExtensionDetailPageState extends State<ExtensionDetailPage> {
   /// 详情 / 目录 / 成员进度三路并行、独立落位：详情失败
   /// 不挡目录，目录失败不挡详情，任一路慢都不拖住其它。
   Future<void> _load() async {
+    // 浏览记录：未加入宝藏的预览也记（batch170）。
+    unawaited(
+      BrowseHistoryStore(_store.repository).record(
+        BrowseHistoryEntry(
+          key: ExtensionStore.shelfBookId(ext.config.id, _item.id),
+          title: _item.title,
+          author: _item.author ?? '佚名',
+          lastAt: DateTime.now().millisecondsSinceEpoch,
+          coverUrl: _item.cover,
+          type: _item.type ?? ext.config.type,
+          sourceName: _item.sourceName ?? ext.config.name,
+          extensionId: ext.config.id,
+          itemJson: _item.toJson(),
+        ),
+      ),
+    );
     final runtime = _store.runtimeFor(ext);
     unawaited(runtime.emit('detail.open', {'item': _item.toJson()}));
     final shelfId = ExtensionStore.shelfBookId(ext.config.id, _item.id);

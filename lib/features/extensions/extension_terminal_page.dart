@@ -331,11 +331,25 @@ class _ExtensionDebugPageState extends State<ExtensionDebugPage> {
       _autoScroll = true;
     });
     try {
-      await widget.store.debugExtension(
+      final result = await widget.store.debugExtension(
         widget.extension,
         keyword,
         onLine: _appendLine,
       );
+      // 手动调试全过：校验标记转正常并落盘（batch169）。
+      if (result.total > 0 && result.passed == result.total) {
+        await widget.store.saveValidationResult(
+          widget.extension,
+          ExtensionValidationResult(
+            ok: true,
+            message: '手动调试通过 ${result.passed}/${result.total}',
+            checkedAt: DateTime.now().millisecondsSinceEpoch,
+            scriptFingerprint: ExtensionStore.scriptFingerprint(
+              widget.extension.script,
+            ),
+          ),
+        );
+      }
     } catch (e) {
       _appendLine('✗ 调试中断：$e');
     } finally {
