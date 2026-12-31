@@ -1,6 +1,6 @@
-// batch134：扩展页左上角扩展工具（图标同我的工具）；扩展管理新页面
-// 多选同旧多选（选择全部/删除/启用/停用）+ 移动分组；扩展分组
-// 同我的分组（新建/拖动排序/无开关/点按筛选），与类型分组交叉。
+// batch134：扩展工具（batch135 起右上角，位置高度同我的工具）；
+// 扩展管理新页面多选同旧多选（选择全部/删除/启用/停用）+
+// 移动分组；扩展分组同我的分组（固定+自建同一行，拖动+开关）。
 import 'dart:io';
 import 'dart:ui' as ui;
 
@@ -101,8 +101,8 @@ void main() {
     );
     await waitText(tester, '聚合扩展');
 
-    // 左上角扩展工具：图标同我的工具（widgets），在标题左侧；
-    // 旧多选入口已移除。
+    // 右上角扩展工具：图标同我的工具（widgets），在标题右侧、
+    // 与标题同高；旧多选入口已移除。
     final tools = find.byKey(const ValueKey('extension-tools'));
     expect(tools, findsOneWidget);
     expect(find.byTooltip('扩展工具'), findsOneWidget);
@@ -112,7 +112,12 @@ void main() {
     );
     expect(
       tester.getCenter(tools).dx,
-      lessThan(tester.getCenter(find.text('我的扩展')).dx),
+      greaterThan(tester.getCenter(find.text('我的扩展')).dx),
+    );
+    expect(
+      (tester.getCenter(tools).dy - tester.getCenter(find.text('我的扩展')).dy)
+          .abs(),
+      lessThan(12),
     );
     expect(find.byKey(const ValueKey('extension-multi-select')), findsNothing);
     await _shot(tester, 'batch134-extension-tools.png');
@@ -125,13 +130,15 @@ void main() {
       expect(find.text('扩展分组'), findsOneWidget);
     }
 
-    // 扩展分组：新建两个、无开关、拖动排序、点按筛选回扩展页。
+    // 扩展分组：固定五项带开关，新建两个排在后面、拖动排序、
+    // 点按筛选回扩展页。
     await openTools();
     await tester.tap(find.text('扩展分组'));
     await settle(tester);
     expect(find.text('扩展分组'), findsOneWidget);
-    expect(find.text('还没有分组'), findsOneWidget);
-    expect(find.byType(Switch), findsNothing);
+    expect(find.text('还没有分组'), findsNothing);
+    expect(find.byType(Switch), findsNWidgets(5));
+    expect(find.text('聚合'), findsOneWidget);
 
     Future<void> createGroup(String name) async {
       await tester.tap(find.byTooltip('新建分组'));
@@ -162,17 +169,28 @@ void main() {
     await settle(tester);
     groups = await ExtensionStore(repo).groups();
     expect(groups.map((e) => e.name), ['稍后看', '最爱']);
-    expect(find.byType(Switch), findsNothing);
+    expect(find.byType(Switch), findsNWidgets(7));
     await _shot(tester, 'batch134-extension-groups.png');
 
-    // 点「最爱」回扩展页并按该组筛选（暂无成员）。
+    // 点「最爱」回扩展页并按该组筛选（暂无成员）。自建分组与
+    // 固定分类同一行、排在视频后面，不另开一行。
     await tester.tap(find.text('最爱'));
     await settle(tester);
-    expect(find.text('全部分组 5'), findsOneWidget);
+    expect(find.text('全部分组 5'), findsNothing);
+    expect(find.text('全部 5'), findsOneWidget);
     expect(find.text('稍后看 0'), findsOneWidget);
     expect(find.text('最爱 0'), findsOneWidget);
-    expect(find.textContaining('「最爱」里还没有'), findsOneWidget);
-    await tester.tap(find.byKey(const ValueKey('extension-custom-group-all')));
+    final videoPill = find.byKey(const ValueKey('extension-group-video'));
+    final favoritePill = find.byKey(
+      ValueKey('extension-custom-group-${groups.last.id}'),
+    );
+    expect(tester.getCenter(favoritePill).dy, tester.getCenter(videoPill).dy);
+    expect(
+      tester.getCenter(favoritePill).dx,
+      greaterThan(tester.getCenter(videoPill).dx),
+    );
+    expect(find.text('最爱分组还没有扩展'), findsOneWidget);
+    await tester.tap(find.byKey(const ValueKey('extension-group-all')));
     await settle(tester);
     expect(find.text('小说扩展'), findsOneWidget);
 
@@ -230,8 +248,12 @@ void main() {
       isNot(contains('t.audio')),
     );
 
-    // 回扩展页：自建分组与类型分组交叉筛选。
+    // 回扩展页：同一行单选，自建组与固定分类互斥切换。
     await tester.tap(find.byTooltip('返回'));
+    await settle(tester);
+    await tester.ensureVisible(
+      find.byKey(ValueKey('extension-custom-group-${favorite.id}')),
+    );
     await settle(tester);
     await tester.tap(
       find.byKey(ValueKey('extension-custom-group-${favorite.id}')),
@@ -241,6 +263,10 @@ void main() {
     expect(find.text('漫画扩展'), findsOneWidget);
     expect(find.text('聚合扩展'), findsNothing);
     expect(find.text('视频扩展'), findsNothing);
+    await tester.ensureVisible(
+      find.byKey(const ValueKey('extension-group-comic')),
+    );
+    await settle(tester);
     await tester.tap(find.byKey(const ValueKey('extension-group-comic')));
     await settle(tester);
     expect(find.text('漫画扩展'), findsOneWidget);

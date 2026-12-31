@@ -305,7 +305,7 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
-  testWidgets('扩展页左上扩展工具入口可见 + 管理页底栏动作', (tester) async {
+  testWidgets('扩展页右上扩展工具入口可见 + 管理页底栏动作', (tester) async {
     setSize(tester);
     await tester.runAsync(() async {
       await store.importScript(_script('com.demo.a', '大书城'));

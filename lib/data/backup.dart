@@ -214,8 +214,10 @@ const backupSettingsWhitelist = <String>{
   'shelf_pinned_ids_v1',
   'treasure_groups_v1',
   'treasure_book_groups_v1',
+  'treasure_group_row_v1',
   'extension_groups_v1',
   'extension_group_members_v1',
+  'extension_group_row_v1',
 };
 
 /// app_settings keys that only existed for removed features

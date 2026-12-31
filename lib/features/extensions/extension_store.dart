@@ -33,10 +33,10 @@ Future<Uint8List> decodeComicBase64(String text) async {
   return compute(_decodeBase64Sync, text);
 }
 
-/// 用户自建扩展分组（batch134）：与「我的分组」同口径，始终显示、
-/// 没有显示开关，只能新建和拖动排序；扩展页按组筛选，扩展管理
-/// 里批量移动。类型分组（全部/聚合/小说/漫画/视频）是另一套，
-/// 两者交叉筛选。
+/// 用户自建扩展分组（batch134）。batch135 起与「我的分组」完全
+/// 同口径：固定分类（全部/聚合/小说/漫画/视频）与自建分组在
+/// 同一条分组行里，自建排在后面不另开一行；整行可拖动换位置、
+/// 每项可开关显示，扩展管理里批量移动。
 class ExtensionGroup {
   const ExtensionGroup({required this.id, required this.name});
 
@@ -51,6 +51,7 @@ class _SharedExtensionList {
   List<InstalledExtension>? cache;
   List<ExtensionGroup>? groupsCache;
   Map<String, String>? groupMembersCache;
+  (List<String>, Set<String>)? groupRowCache;
   final ValueNotifier<int> revision = ValueNotifier<int>(0);
 }
 
@@ -68,6 +69,18 @@ class ExtensionStore {
   static const _listKey = 'extensions_v1';
   static const groupsSettingKey = 'extension_groups_v1';
   static const groupMembersSettingKey = 'extension_group_members_v1';
+  static const groupRowSettingKey = 'extension_group_row_v1';
+
+  /// Fixed group-row categories, in default order. Audio
+  /// extensions are not a fixed group; they show under 全部.
+  static const fixedGroupKeys = [
+    'fixed:all',
+    'fixed:aggregate',
+    'fixed:book',
+    'fixed:comic',
+    'fixed:video',
+  ];
+  static String customGroupKey(String groupId) => 'custom:$groupId';
 
   /// 视频地址内存缓存（batch98）：退出重进/上下滑回切同集
   /// 不再查库+JSON 解码，进程内直接命中；过期按内容
@@ -509,11 +522,42 @@ class ExtensionStore {
       name: trimmed,
     );
     await _saveGroups([...items, group]);
+    // New groups append behind everything already in the row.
+    final row = await groupRow();
+    await _saveGroupRow(row.$1, row.$2);
     return group;
   }
 
-  /// 拖动排序（onReorderItem 语义：newIndex 已按移除旧项调整）。
-  /// 分组没有显示开关，顺序是唯一排布。
+  /// 删除自建分组（batch136）。组内扩展不删除，只移出分组。
+  /// 固定分类不是自建分组、删不掉（id 不存在返回 false）。
+  /// 分组行顺序/隐藏一并清理；删掉最后一个可见项时把剩下的
+  /// 第一项重新显示，分组行不会消失。
+  Future<bool> deleteGroup(String groupId) async {
+    final items = await groups();
+    if (!items.any((e) => e.id == groupId)) return false;
+    final key = customGroupKey(groupId);
+    final members = await extensionGroupIds();
+    final row = await groupRow();
+    final order = [
+      for (final k in row.$1)
+        if (k != key) k,
+    ];
+    final hidden = {...row.$2}..remove(key);
+    if (order.every(hidden.contains)) hidden.remove(order.first);
+    await _saveGroupMembers({
+      for (final entry in members.entries)
+        if (entry.value != groupId) entry.key: entry.value,
+    });
+    await _saveGroups([
+      for (final g in items)
+        if (g.id != groupId) g,
+    ]);
+    await _saveGroupRow(order, hidden);
+    return true;
+  }
+
+  /// 拖动排序自建分组（legacy 入口；分组页拖整行走
+  /// [reorderGroupRow]）。
   Future<void> reorderGroup(int oldIndex, int newIndex) async {
     final items = await groups();
     if (oldIndex < 0 || oldIndex >= items.length) return;
@@ -521,6 +565,106 @@ class ExtensionStore {
     final group = next.removeAt(oldIndex);
     next.insert(newIndex.clamp(0, next.length), group);
     await _saveGroups(next);
+    final row = await groupRow();
+    final customKeys = [for (final g in next) customGroupKey(g.id)];
+    var slot = 0;
+    await _saveGroupRow([
+      for (final key in row.$1)
+        key.startsWith('custom:') ? customKeys[slot++] : key,
+    ], row.$2);
+  }
+
+  static (List<String>, Set<String>) _decodeGroupRow(String? raw) {
+    if (raw == null || raw.isEmpty) return (const [], const {});
+    try {
+      final decoded = jsonDecode(raw);
+      if (decoded is! Map) return (const [], const {});
+      List<String> strings(Object? value) => value is List
+          ? [
+              for (final e in value)
+                if (e is String) e,
+            ]
+          : const [];
+      return (strings(decoded['order']), strings(decoded['hidden']).toSet());
+    } catch (_) {
+      return (const [], const {});
+    }
+  }
+
+  /// Unified group row (batch135): (entry keys in arranged
+  /// order, hidden keys). Sanitized against current groups —
+  /// missing fixed categories and new custom groups append at
+  /// the end, stale keys drop out.
+  Future<(List<String>, Set<String>)> groupRow() async {
+    var cached = _listState.groupRowCache;
+    if (cached == null) {
+      cached = _decodeGroupRow(await repository.getSetting(groupRowSettingKey));
+      _listState.groupRowCache = cached;
+    }
+    final custom = await groups();
+    final valid = <String>{
+      ...fixedGroupKeys,
+      for (final g in custom) customGroupKey(g.id),
+    };
+    final seen = <String>{};
+    final order = [
+      for (final key in cached.$1)
+        if (valid.contains(key) && seen.add(key)) key,
+      for (final key in fixedGroupKeys)
+        if (seen.add(key)) key,
+      for (final g in custom)
+        if (seen.add(customGroupKey(g.id))) customGroupKey(g.id),
+    ];
+    return (order, {...cached.$2.where(valid.contains)});
+  }
+
+  Future<void> _saveGroupRow(List<String> order, Set<String> hidden) async {
+    await repository.setSetting(
+      groupRowSettingKey,
+      jsonEncode({
+        'order': order,
+        'hidden': [
+          for (final key in order)
+            if (hidden.contains(key)) key,
+        ],
+      }),
+    );
+    _listState.groupRowCache = (List.of(order), {...hidden});
+    listRevision.value++;
+  }
+
+  /// Drag-reorder the whole group row (fixed + custom together).
+  /// Custom-group order follows the row.
+  Future<void> reorderGroupRow(int oldIndex, int newIndex) async {
+    final row = await groupRow();
+    final keys = row.$1;
+    if (oldIndex < 0 || oldIndex >= keys.length) return;
+    final next = [...keys];
+    final moved = next.removeAt(oldIndex);
+    next.insert(newIndex.clamp(0, next.length), moved);
+    final custom = await groups();
+    final byId = {for (final g in custom) g.id: g};
+    await _saveGroups([
+      for (final key in next)
+        if (key.startsWith('custom:')) byId[key.substring(7)]!,
+    ]);
+    await _saveGroupRow(next, row.$2);
+  }
+
+  /// Show/hide one group-row entry. The last visible entry
+  /// cannot be hidden, so the row never disappears entirely.
+  Future<void> setGroupRowVisible(String key, bool visible) async {
+    final row = await groupRow();
+    if (!row.$1.contains(key)) return;
+    final hidden = {...row.$2};
+    if (visible) {
+      if (!hidden.remove(key)) return;
+    } else {
+      final visibleCount = row.$1.where((k) => !hidden.contains(k)).length;
+      if (hidden.contains(key) || visibleCount <= 1) return;
+      hidden.add(key);
+    }
+    await _saveGroupRow(row.$1, hidden);
   }
 
   /// 把扩展移入 [groupId]，null 为移出分组。目标分组不存在时

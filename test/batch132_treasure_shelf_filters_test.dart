@@ -123,6 +123,10 @@ void main() {
     expect(visibleTitles(), hasLength(3));
 
     // 交叉内容分类：未完成 × 视频只剩本地视频。
+    await tester.ensureVisible(
+      find.byKey(const ValueKey('shelf-content-video')),
+    );
+    await tester.pump(const Duration(milliseconds: 300));
     await tester.tap(find.byKey(const ValueKey('shelf-content-video')));
     await tester.pump(const Duration(milliseconds: 300));
     expect(visibleTitles(), ['在看视频']);
@@ -133,6 +137,8 @@ void main() {
     expect(visibleTitles(), ['聚合短剧']);
 
     // 回到全部 × 全部，截图留证。
+    await tester.ensureVisible(find.byKey(const ValueKey('shelf-content-all')));
+    await tester.pump(const Duration(milliseconds: 300));
     await tester.tap(find.byKey(const ValueKey('shelf-content-all')));
     await tester.pump(const Duration(milliseconds: 200));
     await tester.tap(find.text('全部 6').first);

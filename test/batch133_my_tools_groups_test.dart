@@ -1,5 +1,6 @@
-// batch133：我的工具/我的管理/我的布局/我的分组；分组可新建、
-// 拖动排序、无显示开关；我的管理可批量移动分组，宝藏页按组筛选。
+// batch133：我的工具/我的管理/我的布局/我的分组；我的管理可
+// 批量移动分组，宝藏页按组筛选。batch135 起固定分类与自建
+// 分组同一行（自建在后面），整行可拖动、每项可开关。
 import 'dart:io';
 import 'dart:ui' as ui;
 
@@ -51,7 +52,7 @@ void main() {
         );
   }
 
-  testWidgets('我的分组新建拖动无开关，管理移动并筛选截图', (tester) async {
+  testWidgets('我的分组新建拖动开关，管理移动并筛选截图', (tester) async {
     tester.view.physicalSize = const Size(412 * 2, 915 * 2);
     tester.view.devicePixelRatio = 2;
     addTearDown(tester.view.reset);
@@ -98,8 +99,16 @@ void main() {
       ),
     );
     await tester.pump(const Duration(milliseconds: 300));
-    expect(find.text('全部分组 3'), findsOneWidget);
+    // 固定分类与自建分组同一行：最爱在视频后面、同高，不另开一行。
+    expect(find.text('全部分组 3'), findsNothing);
     expect(find.text('最爱 1'), findsOneWidget);
+    final videoPill = find.byKey(const ValueKey('shelf-content-video'));
+    final favoritePill = find.byKey(ValueKey('shelf-group-${favorite.id}'));
+    expect(tester.getCenter(favoritePill).dy, tester.getCenter(videoPill).dy);
+    expect(
+      tester.getCenter(favoritePill).dx,
+      greaterThan(tester.getCenter(videoPill).dx),
+    );
 
     await tester.tap(find.text('打开我的工具'));
     await tester.pumpAndSettle();
@@ -112,7 +121,10 @@ void main() {
     await tester.tap(find.text('我的分组'));
     await tester.pumpAndSettle();
     expect(find.text('我的分组'), findsOneWidget);
-    expect(find.byType(Switch), findsNothing);
+    // 固定五项 + 自建两项，每项一个显示开关。
+    expect(find.byType(Switch), findsNWidgets(7));
+    expect(find.text('全部'), findsOneWidget);
+    expect(find.text('小说'), findsOneWidget);
 
     // 新建分组。
     await tester.tap(find.byTooltip('新建分组'));

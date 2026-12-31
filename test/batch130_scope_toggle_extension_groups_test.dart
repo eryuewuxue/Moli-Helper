@@ -111,6 +111,10 @@ void main() {
     await _shot(tester, 'batch130-extension-groups.png');
 
     Future<void> tapGroup(String group) async {
+      await tester.ensureVisible(
+        find.byKey(ValueKey('extension-group-$group')),
+      );
+      await tester.pump(const Duration(milliseconds: 200));
       await tester.tap(find.byKey(ValueKey('extension-group-$group')));
       await tester.pump(const Duration(milliseconds: 100));
     }

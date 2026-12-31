@@ -22,6 +22,7 @@ import '../../widgets/moli_refresh_indicator.dart';
 import '../../widgets/edge_blur_band.dart';
 import '../../widgets/floating_button.dart';
 import '../../widgets/moli_dialog.dart';
+import '../../widgets/moli_group_row.dart';
 import '../../widgets/moli_floating_page.dart';
 import '../../widgets/moli_loading.dart';
 import '../../widgets/moli_page_route.dart';
@@ -201,10 +202,10 @@ ExtensionStore _storeOf(BuildContext context) {
 }
 
 /// 扩展页（底栏「扩展」）：我的扩展。搜索与 + 与「我的」页同一个
-/// 搜索页面、同一个导入抽屉（由外壳注入回调）；标题行左上角
-/// 「扩展工具」（图标同「我的工具」）打开抽屉：扩展管理（新页面，
-/// 多选功能同旧多选并加移动分组）/ 扩展分组（同「我的分组」：
-/// 新建、拖动排序、无开关、点按筛选）；
+/// 搜索页面、同一个导入抽屉（由外壳注入回调）；标题行右上角
+/// 「扩展工具」（位置、高度、图标与「我的工具」一致）打开抽屉：
+/// 扩展管理（新页面，多选功能同旧多选并加移动分组）/ 扩展分组
+/// （同「我的分组」：固定分类与自建分组同一行，拖动+开关）；
 /// 卡片拖动手柄换位置并持久化，终端图标进调试+源码编辑页。
 /// 顶部与「我的/统计/设置」对齐（insets.top+74、serif 31/36 标题），
 /// 上下模糊带高度与「我的」页一致（top+150 / bottom+110）。
@@ -232,24 +233,24 @@ class _ExtensionDiscoverPageState extends State<ExtensionDiscoverPage> {
   bool _loading = true;
   String? _error;
 
-  /// 类型分组：全部 / 聚合 / 小说 / 漫画 / 视频，点分组只显该类
-  /// 扩展。音频扩展不在分组里单列，只出现在「全部」。
-  String _group = 'all';
-
-  /// 用户自建扩展分组（batch134，同「我的分组」）：与类型分组
-  /// 交叉筛选；null = 全部分组。
+  /// Unified group row (batch135), same as 我的宝藏： fixed
+  /// categories （全部/聚合/小说/漫画/视频；音频只在全部） and
+  /// user groups in ONE row, custom appended behind. One
+  /// selection: `fixed:<type>` or `custom:<groupId>`.
+  String _selectedGroupKey = 'fixed:all';
   List<ExtensionGroup> _customGroups = const [];
   Map<String, String> _extensionGroupIds = const {};
-  String? _selectedCustomGroupId;
-  static const _groups = [
-    ('all', '全部'),
-    ('aggregate', '聚合'),
-    ('book', '小说'),
-    ('comic', '漫画'),
-    ('video', '视频'),
+  List<String> _groupRowOrder = ExtensionStore.fixedGroupKeys;
+  Set<String> _groupRowHidden = const {};
+  static const _fixedGroups = [
+    ('all', '全部', Icons.apps_rounded),
+    ('aggregate', '聚合', Icons.hub_outlined),
+    ('book', '小说', Icons.menu_book_rounded),
+    ('comic', '漫画', Icons.photo_library_rounded),
+    ('video', '视频', Icons.play_circle_rounded),
   ];
 
-  bool _inGroup(InstalledExtension ext, String group) {
+  bool _inFixedGroup(InstalledExtension ext, String group) {
     final config = ext.config;
     return switch (group) {
       'all' => true,
@@ -259,10 +260,53 @@ class _ExtensionDiscoverPageState extends State<ExtensionDiscoverPage> {
     };
   }
 
-  bool _isVisible(InstalledExtension ext) =>
-      _inGroup(ext, _group) &&
-      (_selectedCustomGroupId == null ||
-          _extensionGroupIds[ext.config.id] == _selectedCustomGroupId);
+  bool _isVisible(InstalledExtension ext) {
+    final key = _selectedGroupKey;
+    if (key.startsWith('custom:')) {
+      return _extensionGroupIds[ext.config.id] == key.substring(7);
+    }
+    return _inFixedGroup(ext, key.substring(6));
+  }
+
+  List<MoliGroupEntry> get _groupEntries => [
+    for (final key in _groupRowOrder)
+      if (key.startsWith('custom:'))
+        MoliGroupEntry(
+          key: key,
+          label:
+              _customGroups
+                  .where((g) => g.id == key.substring(7))
+                  .firstOrNull
+                  ?.name ??
+              key.substring(7),
+          count: _customGroupCount(key.substring(7)),
+          icon: Icons.folder_outlined,
+          fixed: false,
+          visible: !_groupRowHidden.contains(key),
+        )
+      else
+        () {
+          final (group, label, icon) = _fixedGroups.firstWhere(
+            (e) => 'fixed:${e.$1}' == key,
+          );
+          return MoliGroupEntry(
+            key: key,
+            label: label,
+            count: _extensions.where((e) => _inFixedGroup(e, group)).length,
+            icon: icon,
+            fixed: true,
+            visible: !_groupRowHidden.contains(key),
+          );
+        }(),
+  ];
+
+  List<MoliGroupEntry> get _visibleGroupEntries {
+    final visible = [
+      for (final e in _groupEntries)
+        if (e.visible) e,
+    ];
+    return visible.isEmpty ? _groupEntries : visible;
+  }
 
   List<InstalledExtension> get _visibleExtensions => [
     for (final e in _extensions)
@@ -429,12 +473,14 @@ class _ExtensionDiscoverPageState extends State<ExtensionDiscoverPage> {
     List<InstalledExtension> items,
     List<ExtensionGroup> groups,
     Map<String, String> members,
+    (List<String>, Set<String>) row,
   ) => [
     for (final e in items)
       '${e.config.id}|${e.config.name}|${e.config.version}|'
           '${e.config.icon}|${e.enabled}',
     for (final g in groups) 'g:${g.id}|${g.name}',
     for (final entry in members.entries) 'm:${entry.key}|${entry.value}',
+    'row:${row.$1.join(',')}|${(row.$2.toList()..sort()).join(',')}',
   ].join(';');
 
   Future<void> _reload() async {
@@ -451,15 +497,17 @@ class _ExtensionDiscoverPageState extends State<ExtensionDiscoverPage> {
           final items = await _store.list();
           final groups = await _store.groups();
           final members = await _store.extensionGroupIds();
+          final row = await _store.groupRow();
           if (!mounted) return;
           // 内容没变不重建（排序落库广播等），防列表闪动。
           if (!_loading &&
               _error == null &&
-              _listSignature(items, groups, members) ==
+              _listSignature(items, groups, members, row) ==
                   _listSignature(
                     _extensions,
                     _customGroups,
                     _extensionGroupIds,
+                    (_groupRowOrder, _groupRowHidden),
                   )) {
             continue;
           }
@@ -467,9 +515,12 @@ class _ExtensionDiscoverPageState extends State<ExtensionDiscoverPage> {
             _extensions = items;
             _customGroups = groups;
             _extensionGroupIds = members;
-            if (_selectedCustomGroupId != null &&
-                !groups.any((e) => e.id == _selectedCustomGroupId)) {
-              _selectedCustomGroupId = null;
+            _groupRowOrder = row.$1;
+            _groupRowHidden = row.$2;
+            // Selection stays on a visible entry.
+            final visible = _visibleGroupEntries;
+            if (!visible.any((e) => e.key == _selectedGroupKey)) {
+              _selectedGroupKey = visible.first.key;
             }
             _loading = false;
             _error = null;
@@ -546,8 +597,8 @@ class _ExtensionDiscoverPageState extends State<ExtensionDiscoverPage> {
     if (mounted) await _reload();
   }
 
-  /// 左上角「扩展工具」抽屉（同「我的工具」）：扩展管理进新页面
-  /// 多选（同旧多选 + 移动分组），扩展分组同「我的分组」。
+  /// 右上角「扩展工具」抽屉（同「我的工具」位置高度）：扩展管理
+  /// 进新页面多选（同旧多选 + 移动分组），扩展分组同「我的分组」。
   Future<void> _openExtensionTools() async {
     final tool = await showMoliSheet<String>(
       context: context,
@@ -577,11 +628,9 @@ class _ExtensionDiscoverPageState extends State<ExtensionDiscoverPage> {
         MoliPageRoute<void>(
           builder: (_) => ExtensionGroupsPage(
             store: _store,
-            selectedGroupId: _selectedCustomGroupId,
-            onSelect: (groupId) {
-              if (mounted) {
-                setState(() => _selectedCustomGroupId = groupId);
-              }
+            selectedGroupKey: _selectedGroupKey,
+            onSelect: (key) {
+              if (mounted) setState(() => _selectedGroupKey = key);
             },
           ),
         ),
@@ -592,7 +641,7 @@ class _ExtensionDiscoverPageState extends State<ExtensionDiscoverPage> {
 
   Future<void> _onReorder(int oldIndex, int newIndex) async {
     // onReorderItem 的 newIndex 已按移除旧项调整过，索引是当前
-    // 可见列表（类型分组 × 自建分组）的。原地放下不重排。
+    // 可见列表（当前分组）的。原地放下不重排。
     if (oldIndex == newIndex) return;
     final visible = _visibleExtensions;
     final nextVisibleIds = [for (final e in visible) e.config.id];
@@ -650,15 +699,6 @@ class _ExtensionDiscoverPageState extends State<ExtensionDiscoverPage> {
                           padding: const EdgeInsets.only(top: 4, bottom: 8),
                           child: Row(
                             children: [
-                              // 左上角扩展工具：图标与「我的工具」
-                              // 一致（widgets），随页面滚动。
-                              ShelfRoundAction(
-                                key: const ValueKey('extension-tools'),
-                                tooltip: '扩展工具',
-                                icon: Icons.widgets_rounded,
-                                onTap: _openExtensionTools,
-                              ),
-                              const SizedBox(width: 12),
                               Expanded(
                                 child: Semantics(
                                   header: true,
@@ -674,6 +714,14 @@ class _ExtensionDiscoverPageState extends State<ExtensionDiscoverPage> {
                                   ),
                                 ),
                               ),
+                              // 右上角扩展工具：位置、高度、图标
+                              // 与「我的工具」一致，随页面滚动。
+                              ShelfRoundAction(
+                                key: const ValueKey('extension-tools'),
+                                tooltip: '扩展工具',
+                                icon: Icons.widgets_rounded,
+                                onTap: _openExtensionTools,
+                              ),
                             ],
                           ),
                         ),
@@ -682,15 +730,19 @@ class _ExtensionDiscoverPageState extends State<ExtensionDiscoverPage> {
                         SliverToBoxAdapter(
                           child: Padding(
                             padding: const EdgeInsets.only(bottom: 14),
-                            child: Column(
-                              crossAxisAlignment: CrossAxisAlignment.stretch,
-                              children: [
-                                _groupRow(),
-                                if (_customGroups.isNotEmpty) ...[
-                                  const SizedBox(height: 10),
-                                  _customGroupRow(),
-                                ],
-                              ],
+                            child: MoliGroupRow(
+                              key: const ValueKey('extension-group-row'),
+                              entries: _visibleGroupEntries,
+                              selectedKey: _selectedGroupKey,
+                              onSelect: (key) =>
+                                  setState(() => _selectedGroupKey = key),
+                              pillKeyOf: (entry) => entry.fixed
+                                  ? ValueKey(
+                                      'extension-group-${entry.key.substring(6)}',
+                                    )
+                                  : ValueKey(
+                                      'extension-custom-group-${entry.key.substring(7)}',
+                                    ),
                             ),
                           ),
                         ),
@@ -779,113 +831,6 @@ class _ExtensionDiscoverPageState extends State<ExtensionDiscoverPage> {
     );
   }
 
-  /// 分组行：全部/聚合/小说/漫画/视频，五等分一排全显，带计数，
-  /// 选中主蓝色。点分组只过滤列表，不重载。
-  Widget _groupRow() {
-    final scheme = Theme.of(context).colorScheme;
-    return Row(
-      children: [
-        for (final (index, (group, label)) in _groups.indexed) ...[
-          if (index > 0) const SizedBox(width: 8),
-          Expanded(
-            child: Material(
-              color: _group == group
-                  ? scheme.primary
-                  : scheme.surfaceContainerHighest.withValues(alpha: 0.66),
-              borderRadius: BorderRadius.circular(999),
-              child: InkWell(
-                key: ValueKey('extension-group-$group'),
-                borderRadius: BorderRadius.circular(999),
-                onTap: () => setState(() => _group = group),
-                child: Padding(
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 4,
-                    vertical: 8,
-                  ),
-                  child: FittedBox(
-                    fit: BoxFit.scaleDown,
-                    child: Text(
-                      '$label ${_extensions.where((e) => _inGroup(e, group)).length}',
-                      maxLines: 1,
-                      style: MoliType.sans(
-                        fontSize: 13.5,
-                        fontWeight: FontWeight.w600,
-                        color: _group == group
-                            ? scheme.onPrimary
-                            : scheme.onSurface,
-                      ),
-                    ),
-                  ),
-                ),
-              ),
-            ),
-          ),
-        ],
-      ],
-    );
-  }
-
-  /// 自建分组行（同宝藏页）：全部分组 + 各分组横滑胶囊，带计数，
-  /// 选中主蓝色；与类型分组交叉筛选。分组始终显示、无开关，
-  /// 顺序由扩展分组页拖动决定。
-  Widget _customGroupRow() {
-    final scheme = Theme.of(context).colorScheme;
-    Widget pill({
-      required Key key,
-      required String label,
-      required bool selected,
-      required VoidCallback onTap,
-    }) {
-      return Material(
-        color: selected
-            ? scheme.primary
-            : scheme.surfaceContainerHighest.withValues(alpha: 0.66),
-        borderRadius: BorderRadius.circular(999),
-        child: InkWell(
-          key: key,
-          borderRadius: BorderRadius.circular(999),
-          onTap: onTap,
-          child: Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
-            child: Text(
-              label,
-              maxLines: 1,
-              style: MoliType.sans(
-                fontSize: 13.5,
-                fontWeight: FontWeight.w600,
-                color: selected ? scheme.onPrimary : scheme.onSurface,
-              ),
-            ),
-          ),
-        ),
-      );
-    }
-
-    return SizedBox(
-      height: 36,
-      child: ListView(
-        scrollDirection: Axis.horizontal,
-        children: [
-          pill(
-            key: const ValueKey('extension-custom-group-all'),
-            label: '全部分组 ${_extensions.length}',
-            selected: _selectedCustomGroupId == null,
-            onTap: () => setState(() => _selectedCustomGroupId = null),
-          ),
-          for (final group in _customGroups) ...[
-            const SizedBox(width: 8),
-            pill(
-              key: ValueKey('extension-custom-group-${group.id}'),
-              label: '${group.name} ${_customGroupCount(group.id)}',
-              selected: _selectedCustomGroupId == group.id,
-              onTap: () => setState(() => _selectedCustomGroupId = group.id),
-            ),
-          ],
-        ],
-      ),
-    );
-  }
-
   Widget _buildBodySliver() {
     if (_loading) {
       return const SliverToBoxAdapter(
@@ -933,19 +878,11 @@ class _ExtensionDiscoverPageState extends State<ExtensionDiscoverPage> {
     }
     final visible = _visibleExtensions;
     if (visible.isEmpty) {
-      final typeLabel = _groups
-          .where((g) => g.$1 == _group)
-          .map((g) => g.$2)
-          .first;
-      final customLabel = _selectedCustomGroupId == null
-          ? null
-          : _customGroups
-                .where((g) => g.id == _selectedCustomGroupId)
-                .map((g) => g.name)
-                .firstOrNull;
-      final label = customLabel == null
-          ? '$typeLabel分组还没有扩展'
-          : '「$customLabel」里还没有$typeLabel扩展';
+      final entryLabel = _groupEntries
+          .where((e) => e.key == _selectedGroupKey)
+          .map((e) => e.label)
+          .firstOrNull;
+      final label = '${entryLabel ?? ''}分组还没有扩展';
       return SliverToBoxAdapter(
         child: Padding(
           padding: const EdgeInsets.only(top: 64),
@@ -1138,32 +1075,47 @@ class _CreateExtensionGroupDialogState
   }
 }
 
-/// 扩展分组：同「我的分组」——新建、拖动排序、点按筛选。
-/// 分组始终显示，没有开关；顺序同步到扩展页自建分组行。
+/// 扩展分组（batch135）：与「我的分组」完全一样——固定分类
+/// 与自建分组同一列，拖动换位置、开关决定是否出现在扩展页
+/// 分组行；新建分组追加到行尾。点按选中并返回扩展页。
 class ExtensionGroupsPage extends StatefulWidget {
   const ExtensionGroupsPage({
     super.key,
     required this.store,
-    required this.selectedGroupId,
+    required this.selectedGroupKey,
     required this.onSelect,
   });
 
   final ExtensionStore store;
-  final String? selectedGroupId;
-  final ValueChanged<String?> onSelect;
+  final String selectedGroupKey;
+  final ValueChanged<String> onSelect;
 
   @override
   State<ExtensionGroupsPage> createState() => _ExtensionGroupsPageState();
 }
 
 class _ExtensionGroupsPageState extends State<ExtensionGroupsPage> {
+  List<InstalledExtension> _extensions = const [];
   List<ExtensionGroup> _groups = const [];
   Map<String, String> _members = const {};
-  Set<String> _extensionIds = const {};
+  List<String> _rowOrder = ExtensionStore.fixedGroupKeys;
+  Set<String> _rowHidden = const {};
   bool _loading = true;
   String? _error;
   bool _reloading = false;
   bool _reloadQueued = false;
+
+  /// 长按多选删除自建分组（batch137），同我的分组。
+  bool _selectionMode = false;
+  final Set<String> _selectedIds = {};
+
+  static const _fixedGroups = [
+    ('all', '全部', Icons.apps_rounded),
+    ('aggregate', '聚合', Icons.hub_outlined),
+    ('book', '小说', Icons.menu_book_rounded),
+    ('comic', '漫画', Icons.photo_library_rounded),
+    ('video', '视频', Icons.play_circle_rounded),
+  ];
 
   @override
   void initState() {
@@ -1195,11 +1147,14 @@ class _ExtensionGroupsPageState extends State<ExtensionGroupsPage> {
           final extensions = await widget.store.list();
           final groups = await widget.store.groups();
           final members = await widget.store.extensionGroupIds();
+          final row = await widget.store.groupRow();
           if (!mounted) return;
           setState(() {
-            _extensionIds = {for (final e in extensions) e.config.id};
+            _extensions = extensions;
             _groups = groups;
             _members = members;
+            _rowOrder = row.$1;
+            _rowHidden = row.$2;
             _loading = false;
             _error = null;
           });
@@ -1216,139 +1171,251 @@ class _ExtensionGroupsPageState extends State<ExtensionGroupsPage> {
     }
   }
 
-  int _count(String groupId) => _members.entries
-      .where((e) => e.value == groupId && _extensionIds.contains(e.key))
-      .length;
+  void _enterSelection(String groupId) {
+    setState(() {
+      _selectionMode = true;
+      _selectedIds
+        ..clear()
+        ..add(groupId);
+    });
+  }
+
+  void _exitSelection() {
+    setState(() {
+      _selectionMode = false;
+      _selectedIds.clear();
+    });
+  }
+
+  void _toggle(String groupId) {
+    setState(() {
+      if (!_selectedIds.remove(groupId)) _selectedIds.add(groupId);
+    });
+  }
+
+  void _toggleAll(List<MoliGroupEntry> entries) {
+    final customIds = [
+      for (final e in entries)
+        if (!e.fixed) e.key.substring(7),
+    ];
+    setState(() {
+      if (_selectedIds.length == customIds.length) {
+        _selectedIds.clear();
+      } else {
+        _selectedIds
+          ..clear()
+          ..addAll(customIds);
+      }
+    });
+  }
+
+  /// 批量删除所选自建分组（batch137，长按多选）：组内扩展
+  /// 只移出不删；固定分类不可选。删掉当前选中组时选择落到
+  /// 第一个可见项。
+  Future<void> _confirmDelete(List<MoliGroupEntry> entries) async {
+    final targets = [
+      for (final e in entries)
+        if (!e.fixed && _selectedIds.contains(e.key.substring(7))) e,
+    ];
+    if (targets.isEmpty) return;
+    final extCount = targets.fold<int>(0, (sum, e) => sum + e.count);
+    final confirmed = await showMoliConfirmDialog(
+      context,
+      title: '删除分组',
+      content: '删除所选 ${targets.length} 个分组？组内 $extCount 个扩展不会删除，只会移出分组。',
+      confirmLabel: '删除',
+    );
+    if (!confirmed || !mounted) return;
+    final deletedKeys = <String>{};
+    for (final entry in targets) {
+      if (await widget.store.deleteGroup(entry.key.substring(7))) {
+        deletedKeys.add(entry.key);
+      }
+    }
+    if (!mounted) return;
+    _exitSelection();
+    if (deletedKeys.contains(widget.selectedGroupKey)) {
+      final row = await widget.store.groupRow();
+      final visible = [
+        for (final key in row.$1)
+          if (!row.$2.contains(key)) key,
+      ];
+      widget.onSelect(visible.isEmpty ? row.$1.first : visible.first);
+    }
+    if (mounted && deletedKeys.isNotEmpty) {
+      showMoliSnackBar(context, '已删除 ${deletedKeys.length} 个分组');
+    }
+  }
+
+  int _fixedCount(String group) => _extensions.where((e) {
+    final config = e.config;
+    return switch (group) {
+      'all' => true,
+      'aggregate' => config.isAggregate,
+      _ => !config.isAggregate && config.type == group,
+    };
+  }).length;
+
+  List<MoliGroupEntry> get _entries => [
+    for (final key in _rowOrder)
+      if (key.startsWith('custom:'))
+        MoliGroupEntry(
+          key: key,
+          label:
+              _groups
+                  .where((g) => g.id == key.substring(7))
+                  .firstOrNull
+                  ?.name ??
+              key.substring(7),
+          count: _members.entries
+              .where(
+                (e) =>
+                    e.value == key.substring(7) &&
+                    _extensions.any((x) => x.config.id == e.key),
+              )
+              .length,
+          icon: Icons.folder_outlined,
+          fixed: false,
+          visible: !_rowHidden.contains(key),
+        )
+      else
+        () {
+          final (group, label, icon) = _fixedGroups.firstWhere(
+            (e) => 'fixed:${e.$1}' == key,
+          );
+          return MoliGroupEntry(
+            key: key,
+            label: label,
+            count: _fixedCount(group),
+            icon: icon,
+            fixed: true,
+            visible: !_rowHidden.contains(key),
+          );
+        }(),
+  ];
 
   @override
   Widget build(BuildContext context) {
-    final scheme = Theme.of(context).colorScheme;
-    return MoliFloatingScaffold(
-      title: '扩展分组',
-      trailing: [
-        MoliFloatingButton(
-          icon: Icons.create_new_folder_outlined,
-          tooltip: '新建分组',
-          onPressed: () =>
-              showCreateExtensionGroupDialog(context, widget.store),
-        ),
-      ],
-      body: _loading
-          ? const Center(child: MoliSpinner())
-          : _error != null
-          ? _ErrorState(message: _error!, onRetry: _reload)
-          : _groups.isEmpty
-          ? Center(
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  Icon(
-                    Icons.folder_outlined,
-                    size: 42,
-                    color: scheme.onSurfaceVariant,
-                  ),
-                  const SizedBox(height: 12),
-                  Text(
-                    '还没有分组',
-                    style: MoliType.serif(
-                      fontSize: 17,
-                      color: scheme.onSurfaceVariant,
-                    ),
-                  ),
-                  const SizedBox(height: 14),
-                  FilledButton.icon(
-                    onPressed: () =>
-                        showCreateExtensionGroupDialog(context, widget.store),
-                    icon: const Icon(Icons.add_rounded),
-                    label: const Text('新建分组'),
-                  ),
-                ],
-              ),
+    final entries = _entries;
+    final visibleCount = entries.where((e) => e.visible).length;
+    final customCount = entries.where((e) => !e.fixed).length;
+    _selectedIds.removeWhere(
+      (id) => !entries.any((e) => !e.fixed && e.key == 'custom:$id'),
+    );
+    return PopScope(
+      canPop: !_selectionMode,
+      onPopInvokedWithResult: (didPop, _) {
+        if (!didPop && _selectionMode) _exitSelection();
+      },
+      child: MoliFloatingScaffold(
+        title: _selectionMode ? '删除分组' : '扩展分组',
+        onBack: _selectionMode ? _exitSelection : null,
+        trailing: [
+          if (_selectionMode)
+            MoliFloatingButton(
+              icon: Icons.close_rounded,
+              tooltip: '退出多选',
+              onPressed: _exitSelection,
             )
-          : ReorderableListView.builder(
-              padding: EdgeInsets.fromLTRB(
-                18,
-                MoliFloatingScaffold.topPadding(context) + 6,
-                18,
-                MoliFloatingScaffold.bottomPadding(context),
-              ),
-              buildDefaultDragHandles: false,
-              itemCount: _groups.length,
-              onReorderItem: (oldIndex, newIndex) async {
-                final next = [..._groups];
-                final group = next.removeAt(oldIndex);
-                next.insert(newIndex.clamp(0, next.length), group);
-                setState(() => _groups = next);
-                await widget.store.reorderGroup(oldIndex, newIndex);
-              },
-              itemBuilder: (context, index) {
-                final group = _groups[index];
-                final selected = widget.selectedGroupId == group.id;
-                return Padding(
-                  key: ValueKey('extension-group-row-${group.id}'),
-                  padding: const EdgeInsets.only(bottom: 10),
-                  child: Material(
-                    color: selected
-                        ? scheme.primaryContainer.withValues(alpha: 0.55)
-                        : scheme.surfaceContainerLow,
-                    borderRadius: BorderRadius.circular(18),
-                    clipBehavior: Clip.antiAlias,
-                    child: InkWell(
-                      onTap: () {
-                        widget.onSelect(group.id);
-                        Navigator.of(context).maybePop();
+          else
+            MoliFloatingButton(
+              icon: Icons.create_new_folder_outlined,
+              tooltip: '新建分组',
+              onPressed: () =>
+                  showCreateExtensionGroupDialog(context, widget.store),
+            ),
+        ],
+        bottomBar: _selectionMode
+            ? MoliGroupDeleteBar(
+                selectedCount: _selectedIds.length,
+                totalCount: customCount,
+                allSelected:
+                    customCount > 0 && _selectedIds.length == customCount,
+                onCancel: _exitSelection,
+                onToggleAll: () => _toggleAll(entries),
+                onDelete: _selectedIds.isEmpty
+                    ? null
+                    : () => _confirmDelete(entries),
+                keyPrefix: 'extension-group',
+              )
+            : null,
+        body: _loading
+            ? const Center(child: MoliSpinner())
+            : _error != null
+            ? _ErrorState(message: _error!, onRetry: _reload)
+            : ReorderableListView.builder(
+                padding: EdgeInsets.fromLTRB(
+                  18,
+                  MoliFloatingScaffold.topPadding(context) + 6,
+                  18,
+                  MoliFloatingScaffold.bottomPadding(
+                    context,
+                    hasBar: _selectionMode,
+                  ),
+                ),
+                buildDefaultDragHandles: false,
+                itemCount: entries.length,
+                onReorderItem: (oldIndex, newIndex) async {
+                  final next = [..._rowOrder];
+                  final moved = next.removeAt(oldIndex);
+                  next.insert(newIndex.clamp(0, next.length), moved);
+                  setState(() => _rowOrder = next);
+                  await widget.store.reorderGroupRow(oldIndex, newIndex);
+                },
+                itemBuilder: (context, index) {
+                  final entry = entries[index];
+                  return Padding(
+                    key: ValueKey('extension-group-row-${entry.key}'),
+                    padding: const EdgeInsets.only(bottom: 10),
+                    child: MoliGroupListTile(
+                      entry: entry,
+                      index: index,
+                      selected: widget.selectedGroupKey == entry.key,
+                      canHide: visibleCount > 1,
+                      selectionMode: _selectionMode,
+                      checked:
+                          !entry.fixed &&
+                          _selectedIds.contains(entry.key.substring(7)),
+                      checkKey: entry.fixed
+                          ? null
+                          : ValueKey(
+                              'extension-group-check-${entry.key.substring(7)}',
+                            ),
+                      onTap: () async {
+                        if (_selectionMode) {
+                          if (!entry.fixed) _toggle(entry.key.substring(7));
+                          return;
+                        }
+                        // Selecting a hidden entry shows it again.
+                        if (!entry.visible) {
+                          await widget.store.setGroupRowVisible(
+                            entry.key,
+                            true,
+                          );
+                        }
+                        widget.onSelect(entry.key);
+                        if (context.mounted) {
+                          Navigator.of(context).maybePop();
+                        }
                       },
-                      child: Padding(
-                        padding: const EdgeInsets.fromLTRB(14, 13, 8, 13),
-                        child: Row(
-                          children: [
-                            Icon(
-                              Icons.folder_outlined,
-                              color: selected
-                                  ? scheme.primary
-                                  : scheme.onSurfaceVariant,
-                            ),
-                            const SizedBox(width: 12),
-                            Expanded(
-                              child: Text(
-                                group.name,
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: MoliType.sans(
-                                  fontSize: 15.5,
-                                  fontWeight: FontWeight.w700,
-                                  color: scheme.onSurface,
-                                ),
-                              ),
-                            ),
-                            Text(
-                              '${_count(group.id)}',
-                              style: MoliType.sans(
-                                fontSize: 13,
-                                color: scheme.onSurfaceVariant,
-                              ),
-                            ),
-                            ReorderableDragStartListener(
-                              index: index,
-                              child: Padding(
-                                key: ValueKey(
-                                  'extension-group-drag-${group.id}',
-                                ),
-                                padding: const EdgeInsets.all(8),
-                                child: Icon(
-                                  Icons.drag_handle_rounded,
-                                  color: scheme.onSurfaceVariant,
-                                ),
-                              ),
-                            ),
-                          ],
-                        ),
+                      onLongPress: entry.fixed || _selectionMode
+                          ? null
+                          : () => _enterSelection(entry.key.substring(7)),
+                      onVisibleChanged: (visible) =>
+                          widget.store.setGroupRowVisible(entry.key, visible),
+                      dragKey: ValueKey(
+                        entry.fixed
+                            ? 'extension-group-drag-${entry.key}'
+                            : 'extension-group-drag-${entry.key.substring(7)}',
+                      ),
+                      switchKey: ValueKey(
+                        'extension-group-switch-${entry.key}',
                       ),
                     ),
-                  ),
-                );
-              },
-            ),
+                  );
+                },
+              ),
+      ),
     );
   }
 }

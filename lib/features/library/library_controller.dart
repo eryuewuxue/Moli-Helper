@@ -51,9 +51,11 @@ extension ShelfContentFilterLabel on ShelfContentFilter {
   String? get typeKey => this == ShelfContentFilter.all ? null : name;
 }
 
-/// A user-created treasure group (batch133). Groups are always
-/// shown (there is deliberately no show/hide switch); only their
-/// order can be changed by dragging.
+/// A user-created treasure group (batch133). Since batch135 it
+/// lives in the same single group row as the fixed categories
+/// (全部/小说/漫画/音频/视频）, appended behind them; the whole
+/// row can be reordered by dragging and each entry shown/hidden
+/// with a switch in 我的分组.
 class ShelfGroup {
   const ShelfGroup({required this.id, required this.name});
 
@@ -116,7 +118,18 @@ class LibraryController extends ChangeNotifier {
   String? _loadError;
   String _query = '';
   ShelfFilter _filter = ShelfFilter.all;
-  ShelfContentFilter _contentFilter = ShelfContentFilter.all;
+
+  /// Unified group-row selection (batch135): `fixed:<type>` for
+  /// the fixed categories, `custom:<groupId>` for user groups.
+  /// One selection for the one row — fixed and custom no longer
+  /// cross-filter from two rows.
+  String _selectedGroupKey = 'fixed:all';
+
+  /// Group-row arrangement: entry keys in display order plus the
+  /// hidden set. Defaults to fixed categories then custom groups
+  /// in creation order; 我的分组 drags/switches persist here.
+  List<String> _groupRowOrder = const [];
+  Set<String> _groupRowHidden = {};
 
   /// Settled content type per extension book id, loaded after each
   /// reload (local items resolve synchronously from their format).
@@ -130,7 +143,6 @@ class LibraryController extends ChangeNotifier {
   Set<String> _pinnedIds = {};
   List<ShelfGroup> _groups = const [];
   Map<String, String> _bookGroupIds = const {};
-  String? _selectedGroupId;
   bool _prefsLoaded = false;
   String? _continueChapterTitle;
   String? _continueChapterBookId;
@@ -238,14 +250,63 @@ class LibraryController extends ChangeNotifier {
   String? get loadError => _loadError;
   String get query => _query;
   ShelfFilter get filter => _filter;
-  ShelfContentFilter get contentFilter => _contentFilter;
+
+  /// Fixed category behind the current group selection, or
+  /// [ShelfContentFilter.all] when a custom group is selected.
+  ShelfContentFilter get contentFilter => ShelfContentFilter.values.firstWhere(
+    (e) => 'fixed:${e.name}' == _selectedGroupKey,
+    orElse: () => ShelfContentFilter.all,
+  );
+  String get selectedGroupKey => _selectedGroupKey;
   ShelfSort get sort => _sort;
   ShelfLayout get layout => _layout;
   bool get showTitle => _showTitle;
   bool get showAuthor => _showAuthor;
   bool isPinned(String bookId) => _pinnedIds.contains(bookId);
   List<ShelfGroup> get groups => List.unmodifiable(_groups);
-  String? get selectedGroupId => _selectedGroupId;
+
+  /// Custom group behind the current selection, if any.
+  String? get selectedGroupId => _selectedGroupKey.startsWith('custom:')
+      ? _selectedGroupKey.substring('custom:'.length)
+      : null;
+
+  static String fixedGroupKey(ShelfContentFilter filter) =>
+      'fixed:${filter.name}';
+  static String customGroupKey(String groupId) => 'custom:$groupId';
+
+  /// Every group-row entry key in arranged order (fixed + custom,
+  /// hidden included). Sanitized against current groups, so a
+  /// stale saved order can never drop or invent entries: missing
+  /// fixed categories and new custom groups append at the end.
+  List<String> get groupRowKeys {
+    final valid = <String>{
+      for (final f in ShelfContentFilter.values) fixedGroupKey(f),
+      for (final g in _groups) customGroupKey(g.id),
+    };
+    final seen = <String>{};
+    return [
+      for (final key in _groupRowOrder)
+        if (valid.contains(key) && seen.add(key)) key,
+      for (final f in ShelfContentFilter.values)
+        if (seen.add(fixedGroupKey(f))) fixedGroupKey(f),
+      for (final g in _groups)
+        if (seen.add(customGroupKey(g.id))) customGroupKey(g.id),
+    ];
+  }
+
+  bool isGroupRowVisible(String key) => !_groupRowHidden.contains(key);
+
+  /// Visible entry keys in arranged order; never empty (the last
+  /// visible entry cannot be hidden, and a corrupt saved state
+  /// falls back to showing everything).
+  List<String> get visibleGroupRowKeys {
+    final visible = [
+      for (final key in groupRowKeys)
+        if (isGroupRowVisible(key)) key,
+    ];
+    return visible.isEmpty ? groupRowKeys : visible;
+  }
+
   ShelfGroup? groupForBook(String bookId) {
     final id = _bookGroupIds[bookId];
     if (id == null) return null;
@@ -408,12 +469,11 @@ class LibraryController extends ChangeNotifier {
         ShelfFilter.finished => item.isFinished,
       };
       if (!matchesFilter) return false;
-      if (_contentFilter != ShelfContentFilter.all &&
-          contentTypeOf(item) != _contentFilter.typeKey) {
-        return false;
-      }
-      if (_selectedGroupId != null &&
-          _bookGroupIds[item.book.id] != _selectedGroupId) {
+      final key = _selectedGroupKey;
+      if (key.startsWith('custom:')) {
+        if (_bookGroupIds[item.book.id] != key.substring(7)) return false;
+      } else if (key != 'fixed:all' &&
+          contentTypeOf(item) != key.substring(6)) {
         return false;
       }
       if (q.isEmpty) return true;
@@ -479,6 +539,7 @@ class LibraryController extends ChangeNotifier {
   static const _legacyBookGroupsSettingKey = 'shelf_book_groups_v1';
   static const groupsSettingKey = 'treasure_groups_v1';
   static const bookGroupsSettingKey = 'treasure_book_groups_v1';
+  static const groupRowSettingKey = 'treasure_group_row_v1';
 
   Future<void> _loadShelfPrefs() async {
     if (_prefsLoaded) return;
@@ -493,6 +554,7 @@ class LibraryController extends ChangeNotifier {
         repository.getSetting(_pinnedSettingKey),
         repository.getSetting(groupsSettingKey),
         repository.getSetting(bookGroupsSettingKey),
+        repository.getSetting(groupRowSettingKey),
       ]);
       _sort = ShelfSort.values.firstWhere(
         (e) => e.name == values[0],
@@ -516,6 +578,10 @@ class LibraryController extends ChangeNotifier {
       }
       _groups = _decodeGroups(values[5]);
       _bookGroupIds = _decodeBookGroups(values[6]);
+      final row = _decodeGroupRow(values[7]);
+      _groupRowOrder = row.$1;
+      _groupRowHidden = {...row.$2};
+      _ensureSelectedVisible();
       // Old shelf-group records stay purged; batch133 groups use
       // new keys so a legacy backup cannot resurrect stale data.
       unawaited(
@@ -622,6 +688,91 @@ class LibraryController extends ChangeNotifier {
     _persistSetting(bookGroupsSettingKey, jsonEncode(_bookGroupIds));
   }
 
+  static (List<String>, Set<String>) _decodeGroupRow(String? raw) {
+    if (raw == null || raw.isEmpty) return (const [], const {});
+    try {
+      final decoded = jsonDecode(raw);
+      if (decoded is! Map) return (const [], const {});
+      List<String> strings(Object? value) => value is List
+          ? [
+              for (final e in value)
+                if (e is String) e,
+            ]
+          : const [];
+      return (strings(decoded['order']), strings(decoded['hidden']).toSet());
+    } catch (_) {
+      return (const [], const {});
+    }
+  }
+
+  void _persistGroupRow() {
+    _persistSetting(
+      groupRowSettingKey,
+      jsonEncode({
+        'order': groupRowKeys,
+        'hidden': [
+          for (final key in groupRowKeys)
+            if (_groupRowHidden.contains(key)) key,
+        ],
+      }),
+    );
+  }
+
+  /// Selection must stay on a visible entry: hiding the selected
+  /// group falls back to the first visible one.
+  void _ensureSelectedVisible() {
+    final visible = visibleGroupRowKeys;
+    if (!visible.contains(_selectedGroupKey)) {
+      _selectedGroupKey = visible.first;
+      _invalidateDerived();
+    }
+  }
+
+  void setSelectedGroupKey(String key) {
+    if (_selectedGroupKey == key || !groupRowKeys.contains(key)) return;
+    // Selecting a hidden entry (from the groups page) shows it.
+    if (_groupRowHidden.remove(key)) _persistGroupRow();
+    _selectedGroupKey = key;
+    _invalidateDerived();
+    notifyListeners();
+  }
+
+  /// Show/hide one group-row entry. The last visible entry
+  /// cannot be hidden, so the row never disappears entirely.
+  void setGroupRowVisible(String key, bool visible) {
+    if (!groupRowKeys.contains(key)) return;
+    if (visible) {
+      if (!_groupRowHidden.remove(key)) return;
+    } else {
+      if (_groupRowHidden.contains(key)) return;
+      if (visibleGroupRowKeys.length <= 1) return;
+      _groupRowHidden = {..._groupRowHidden, key};
+    }
+    _ensureSelectedVisible();
+    notifyListeners();
+    _persistGroupRow();
+  }
+
+  /// Drag-reorder the whole group row (fixed + custom together,
+  /// onReorderItem semantics). Custom-group order follows the
+  /// row so 我的管理/移动分组 lists stay in the same order.
+  void reorderGroupRow(int oldIndex, int newIndex) {
+    final keys = groupRowKeys;
+    if (oldIndex < 0 || oldIndex >= keys.length) return;
+    final next = [...keys];
+    final moved = next.removeAt(oldIndex);
+    next.insert(newIndex.clamp(0, next.length), moved);
+    _groupRowOrder = next;
+    final byId = {for (final g in _groups) g.id: g};
+    _groups = [
+      for (final key in next)
+        if (key.startsWith('custom:')) byId[key.substring(7)]!,
+    ];
+    notifyListeners();
+    _persistGroupRow();
+    _persistGroups();
+  }
+
   /// Creates a group and returns it, or null for a blank/duplicate
   /// name. New groups append to the end; drag to reorder.
   ShelfGroup? createGroup(String name) {
@@ -635,30 +786,72 @@ class LibraryController extends ChangeNotifier {
       name: trimmed,
     );
     _groups = [..._groups, group];
+    // New groups append behind everything already in the row.
+    _groupRowOrder = [...groupRowKeys];
     notifyListeners();
     _persistGroups();
+    _persistGroupRow();
     return group;
   }
 
-  /// Reorders groups (onReorderItem semantics: [newIndex] is
-  /// already adjusted for the removed item). Groups have no
-  /// visibility switch, so order is the only arrangement.
+  /// Deletes a user-created group (batch136). Books in it are
+  /// NOT deleted — they just leave the group. Fixed categories
+  /// are not groups and cannot be deleted (unknown id → false).
+  /// Row order/hidden and the current selection are cleaned up:
+  /// deleting the selected group falls back to the first visible
+  /// entry, and deleting the last visible entry unhides the
+  /// first remaining one so the row never disappears.
+  bool deleteGroup(String groupId) {
+    if (!_groups.any((e) => e.id == groupId)) return false;
+    final key = customGroupKey(groupId);
+    _groups = [
+      for (final g in _groups)
+        if (g.id != groupId) g,
+    ];
+    _bookGroupIds = {
+      for (final entry in _bookGroupIds.entries)
+        if (entry.value != groupId) entry.key: entry.value,
+    };
+    _groupRowOrder = [
+      for (final k in groupRowKeys)
+        if (k != key) k,
+    ];
+    _groupRowHidden = {..._groupRowHidden}..remove(key);
+    if (visibleGroupRowKeys.every(_groupRowHidden.contains)) {
+      _groupRowHidden.remove(groupRowKeys.first);
+    }
+    _ensureSelectedVisible();
+    _invalidateDerived();
+    notifyListeners();
+    _persistGroups();
+    _persistBookGroups();
+    _persistGroupRow();
+    return true;
+  }
+
+  /// Reorders custom groups among themselves (legacy entry; the
+  /// groups page drags the unified row via [reorderGroupRow]).
   void reorderGroup(int oldIndex, int newIndex) {
     if (oldIndex < 0 || oldIndex >= _groups.length) return;
     final next = [..._groups];
     final group = next.removeAt(oldIndex);
     next.insert(newIndex.clamp(0, next.length), group);
     _groups = next;
+    // Keep custom entries in the row in the same relative order.
+    final customKeys = [for (final g in next) customGroupKey(g.id)];
+    var slot = 0;
+    _groupRowOrder = [
+      for (final key in groupRowKeys)
+        key.startsWith('custom:') ? customKeys[slot++] : key,
+    ];
     notifyListeners();
     _persistGroups();
+    _persistGroupRow();
   }
 
-  void setSelectedGroup(String? groupId) {
-    if (_selectedGroupId == groupId) return;
-    _selectedGroupId = groupId;
-    _invalidateDerived();
-    notifyListeners();
-  }
+  void setSelectedGroup(String? groupId) => setSelectedGroupKey(
+    groupId == null ? 'fixed:all' : customGroupKey(groupId),
+  );
 
   /// Moves books into [groupId], or out of any group when null.
   void moveBooksToGroup(Iterable<String> bookIds, String? groupId) {
@@ -838,12 +1031,8 @@ class LibraryController extends ChangeNotifier {
     notifyListeners();
   }
 
-  void setContentFilter(ShelfContentFilter value) {
-    if (_contentFilter == value) return;
-    _contentFilter = value;
-    _invalidateDerived();
-    notifyListeners();
-  }
+  void setContentFilter(ShelfContentFilter value) =>
+      setSelectedGroupKey(fixedGroupKey(value));
 
   /// Imports one picked/shared document. The native side hands over
   /// pending in-app candidates or a saved third-party document. The

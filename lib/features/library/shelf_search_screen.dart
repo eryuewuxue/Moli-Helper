@@ -1,3 +1,6 @@
+import 'dart:async';
+import 'dart:convert';
+
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 
@@ -23,8 +26,53 @@ import 'search_history.dart';
 class _SearchScope {
   const _SearchScope({this.shelf = true, this.extensionIds});
 
+  /// 搜索范围持久化键（app_settings）。extensionIds 为 null 与空集
+  /// 语义不同：null 是「全部已启用扩展」（新装扩展自动纳入），
+  /// 空集是「不搜扩展」，编码时必须原样保留。
+  static const settingKey = 'shelf_search_scope_v1';
+
   final bool shelf;
   final Set<String>? extensionIds;
+
+  String encode() => jsonEncode({
+    'shelf': shelf,
+    'extensionIds': extensionIds == null
+        ? null
+        : (extensionIds!.toList()..sort()),
+  });
+
+  /// 解码持久化范围；损坏、类型不对或空选一律返回 null，
+  /// 调用方回退默认「全部」，不让坏数据堵死搜索。
+  /// 已停用/已删除扩展的 id 原样保留：重新启用/装回同 id 时
+  /// 选择自动恢复，聚合搜索本身只会调已启用扩展。
+  static _SearchScope? tryDecode(String? raw) {
+    if (raw == null || raw.isEmpty) return null;
+    try {
+      final decoded = jsonDecode(raw);
+      if (decoded is! Map) return null;
+      final shelf = decoded['shelf'];
+      if (shelf is! bool || !decoded.containsKey('extensionIds')) {
+        return null;
+      }
+      final rawIds = decoded['extensionIds'];
+      final Set<String>? ids;
+      if (rawIds == null) {
+        ids = null;
+      } else if (rawIds is List) {
+        ids = {
+          for (final id in rawIds)
+            if (id is String && id.isNotEmpty) id,
+        };
+        if (ids.length != rawIds.length) return null;
+      } else {
+        return null;
+      }
+      final scope = _SearchScope(shelf: shelf, extensionIds: ids);
+      return scope.isEmpty ? null : scope;
+    } catch (_) {
+      return null;
+    }
+  }
 
   bool get hasExtensions => extensionIds == null || extensionIds!.isNotEmpty;
 
@@ -83,6 +131,13 @@ class _ShelfSearchScreenState extends State<ShelfSearchScreen> {
   String _query = '';
   _SearchScope _scope = const _SearchScope();
 
+  /// 持久化范围的首次加载；打开范围抽屉前等它完成，
+  /// 避免抽屉先按默认「全部」渲染、加载完又跳变。
+  Future<void>? _scopeLoad;
+
+  /// 用户已在本页确认过新范围后，迟到的首次加载不得再覆盖它。
+  bool _scopeApplied = false;
+
   /// 已启用书籍扩展（范围胶囊命名与抽屉共用，进页面先加载）。
   List<InstalledExtension> _knownExtensions = const [];
   List<AggregateEntry> _extEntries = const [];
@@ -113,7 +168,7 @@ class _ShelfSearchScreenState extends State<ShelfSearchScreen> {
     super.initState();
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (mounted) _focusNode.requestFocus();
-      _loadKnownExtensions();
+      _scopeLoad = _loadScopeAndExtensions();
     });
   }
 
@@ -125,9 +180,22 @@ class _ShelfSearchScreenState extends State<ShelfSearchScreen> {
     super.dispose();
   }
 
-  Future<void> _loadKnownExtensions() async {
+  /// 进页面恢复上次的搜索范围，并加载已启用扩展供胶囊命名。
+  /// 范围读取失败/数据损坏时保持默认「全部」，不打扰搜索。
+  Future<void> _loadScopeAndExtensions() async {
+    final repository = context.read<LibraryController>().repository;
+    final store = extensionStoreOf(context);
+    _SearchScope? restored;
+    var extensions = const <InstalledExtension>[];
     try {
-      final list = (await extensionStoreOf(context).list())
+      restored = _SearchScope.tryDecode(
+        await repository.getSetting(_SearchScope.settingKey),
+      );
+    } catch (_) {
+      // 读不到就用默认全部。
+    }
+    try {
+      extensions = (await store.list())
           .where(
             (e) =>
                 e.enabled &&
@@ -138,9 +206,33 @@ class _ShelfSearchScreenState extends State<ShelfSearchScreen> {
                     e.config.type == 'aggregate'),
           )
           .toList();
-      if (mounted) setState(() => _knownExtensions = list);
     } catch (_) {
       // 范围抽屉打开时还会再读并报错，这里不打扰。
+    }
+    if (!mounted) return;
+    final scopeChanged =
+        !_scopeApplied && restored != null && !restored.sameAs(_scope);
+    setState(() {
+      _knownExtensions = extensions;
+      if (!_scopeApplied && restored != null) _scope = restored;
+    });
+    // 加载完成前用户已按默认范围提交搜索：按恢复的范围重搜，
+    // 不让默认范围的结果冒充记住的选择。
+    if (scopeChanged && _query.isNotEmpty) {
+      _runId++;
+      setState(() {
+        _extEntries = const [];
+        _extErrors.clear();
+        _extKey = '';
+        _extPage = 1;
+        _extSearching = false;
+        _extPending = 0;
+        _extHasMore = false;
+        _merger = null;
+      });
+      if (_scope.hasExtensions) {
+        unawaited(_searchExtensions(reset: true));
+      }
     }
   }
 
@@ -219,6 +311,9 @@ class _ShelfSearchScreenState extends State<ShelfSearchScreen> {
 
   /// 范围抽屉：全部 / 书架 / 各个已启用书籍扩展，可多选组合。
   Future<void> _pickScope() async {
+    // 等持久化范围恢复完，抽屉勾选才与上次选择一致。
+    await (_scopeLoad ??= _loadScopeAndExtensions());
+    if (!mounted) return;
     var extensions = const <InstalledExtension>[];
     try {
       extensions = (await extensionStoreOf(context).list())
@@ -247,6 +342,15 @@ class _ShelfSearchScreenState extends State<ShelfSearchScreen> {
 
   void _applyScope(_SearchScope next) {
     if (next.sameAs(_scope)) return;
+    _scopeApplied = true;
+    // 确认即落盘，下次进搜索页恢复同一选择；写失败不阻断本次搜索。
+    unawaited(
+      context
+          .read<LibraryController>()
+          .repository
+          .setSetting(_SearchScope.settingKey, next.encode())
+          .catchError((_) {}),
+    );
     _runId++; // 作废在途搜索的回调，避免旧范围结果串进来。
     setState(() {
       _scope = next;

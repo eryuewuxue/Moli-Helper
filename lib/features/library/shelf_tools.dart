@@ -9,6 +9,7 @@ import '../../widgets/moli_floating_page.dart';
 import '../../widgets/moli_page_route.dart';
 import '../../widgets/moli_sheet.dart';
 import '../../widgets/moli_snackbar.dart';
+import '../../widgets/moli_group_row.dart';
 import 'library_controller.dart';
 
 /// Compact search button used at the shelf's top-right corner.
@@ -55,9 +56,11 @@ class ShelfRoundAction extends StatelessWidget {
 }
 
 /// Filter controls for the shelf. 排序已移入我的布局页，这里只留筛选。
-/// 上行完成状态（全部/未完成/已完成）用独立胶囊；下行内容分类
-/// （全部/小说/漫画/音频/视频，按内容本身分）用整条分段控件，
-/// 两行形状刻意不同，一眼分得清是两套筛选。
+/// 上行完成状态（全部/未完成/已完成）；下行是统一分组行
+/// （batch135）：固定分类（全部/小说/漫画/音频/视频，按内容
+/// 本身分）与自建分组同一行横滑，自建排在后面不另开一行，
+/// 与扩展页分组行同高同形。整行顺序/显示在「我的分组」里
+/// 拖动+开关安排。
 class ShelfControls extends StatelessWidget {
   const ShelfControls({super.key, required this.controller});
 
@@ -87,128 +90,74 @@ class ShelfControls extends StatelessWidget {
             ),
           ),
           const SizedBox(height: 10),
-          _ShelfContentSegments(controller: controller),
-          if (controller.groups.isNotEmpty) ...[
-            const SizedBox(height: 10),
-            SizedBox(
-              height: 36,
-              child: ListView(
-                key: const ValueKey('shelf-group-row'),
-                scrollDirection: Axis.horizontal,
-                children: [
-                  _ShelfPill(
-                    key: const ValueKey('shelf-group-all'),
-                    label: '全部分组 ${controller.allItems.length}',
-                    selected: controller.selectedGroupId == null,
-                    onTap: () => controller.setSelectedGroup(null),
-                  ),
-                  for (final group in controller.groups) ...[
-                    const SizedBox(width: 8),
-                    _ShelfPill(
-                      key: ValueKey('shelf-group-${group.id}'),
-                      label: '${group.name} ${controller.groupCount(group.id)}',
-                      selected: controller.selectedGroupId == group.id,
-                      onTap: () => controller.setSelectedGroup(group.id),
-                    ),
-                  ],
-                ],
-              ),
-            ),
-          ],
+          MoliGroupRow(
+            key: const ValueKey('shelf-group-row'),
+            entries: shelfGroupEntries(controller, visibleOnly: true),
+            selectedKey: controller.selectedGroupKey,
+            onSelect: controller.setSelectedGroupKey,
+            pillKeyOf: (entry) => entry.fixed
+                ? ValueKey('shelf-content-${entry.key.substring(6)}')
+                : ValueKey('shelf-group-${entry.key.substring(7)}'),
+          ),
         ],
       ),
     );
   }
 }
 
-/// 内容分类分段条：一条圆角轨道内五等分，选中段主色填充。
-class _ShelfContentSegments extends StatelessWidget {
-  const _ShelfContentSegments({required this.controller});
+const _shelfGroupIcons = {
+  ShelfContentFilter.all: Icons.apps_rounded,
+  ShelfContentFilter.book: Icons.menu_book_rounded,
+  ShelfContentFilter.comic: Icons.photo_library_rounded,
+  ShelfContentFilter.audio: Icons.headphones_rounded,
+  ShelfContentFilter.video: Icons.play_circle_rounded,
+};
 
-  final LibraryController controller;
-
-  static const _icons = {
-    ShelfContentFilter.all: Icons.apps_rounded,
-    ShelfContentFilter.book: Icons.menu_book_rounded,
-    ShelfContentFilter.comic: Icons.photo_library_rounded,
-    ShelfContentFilter.audio: Icons.headphones_rounded,
-    ShelfContentFilter.video: Icons.play_circle_rounded,
-  };
-
-  @override
-  Widget build(BuildContext context) {
-    final scheme = Theme.of(context).colorScheme;
-    return Container(
-      height: 44,
-      padding: const EdgeInsets.all(4),
-      decoration: BoxDecoration(
-        color: scheme.surfaceContainerHighest.withValues(alpha: 0.58),
-        borderRadius: BorderRadius.circular(16),
-        border: Border.all(
-          color: scheme.outlineVariant.withValues(alpha: 0.56),
-        ),
-      ),
-      child: Row(
-        children: [
-          for (final filter in ShelfContentFilter.values)
-            Expanded(
-              child: Material(
-                color: controller.contentFilter == filter
-                    ? scheme.primary
-                    : Colors.transparent,
-                borderRadius: BorderRadius.circular(12),
-                clipBehavior: Clip.antiAlias,
-                child: InkWell(
-                  key: ValueKey('shelf-content-${filter.name}'),
-                  onTap: () => controller.setContentFilter(filter),
-                  child: Center(
-                    child: FittedBox(
-                      fit: BoxFit.scaleDown,
-                      child: Row(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          Icon(
-                            _icons[filter],
-                            size: 15,
-                            color: controller.contentFilter == filter
-                                ? scheme.onPrimary
-                                : scheme.onSurfaceVariant,
-                          ),
-                          const SizedBox(width: 4),
-                          Text(
-                            '${filter.label} '
-                            '${controller.contentCountFor(filter)}',
-                            maxLines: 1,
-                            style: MoliType.sans(
-                              fontSize: 13,
-                              fontWeight: controller.contentFilter == filter
-                                  ? FontWeight.w700
-                                  : FontWeight.w600,
-                              color: controller.contentFilter == filter
-                                  ? scheme.onPrimary
-                                  : scheme.onSurfaceVariant,
-                            ),
-                          ),
-                        ],
-                      ),
-                    ),
-                  ),
-                ),
-              ),
-            ),
-        ],
-      ),
-    );
-  }
+/// Unified group-row entries for 我的宝藏 (batch135), in arranged
+/// order. Fixed categories count by content type; custom groups
+/// count their members.
+List<MoliGroupEntry> shelfGroupEntries(
+  LibraryController controller, {
+  bool visibleOnly = false,
+}) {
+  final keys = visibleOnly
+      ? controller.visibleGroupRowKeys
+      : controller.groupRowKeys;
+  return [
+    for (final key in keys)
+      if (key.startsWith('custom:'))
+        MoliGroupEntry(
+          key: key,
+          label:
+              controller.groups
+                  .where((g) => g.id == key.substring(7))
+                  .firstOrNull
+                  ?.name ??
+              key.substring(7),
+          count: controller.groupCount(key.substring(7)),
+          icon: Icons.folder_outlined,
+          fixed: false,
+          visible: controller.isGroupRowVisible(key),
+        )
+      else
+        () {
+          final filter = ShelfContentFilter.values.firstWhere(
+            (e) => LibraryController.fixedGroupKey(e) == key,
+          );
+          return MoliGroupEntry(
+            key: key,
+            label: filter.label,
+            count: controller.contentCountFor(filter),
+            icon: _shelfGroupIcons[filter]!,
+            fixed: true,
+            visible: controller.isGroupRowVisible(key),
+          );
+        }(),
+  ];
 }
 
 class _ShelfPill extends StatelessWidget {
-  const _ShelfPill({
-    super.key,
-    required this.label,
-    required this.selected,
-    this.onTap,
-  });
+  const _ShelfPill({required this.label, required this.selected, this.onTap});
 
   final String label;
   final bool selected;
@@ -375,132 +324,193 @@ class _CreateShelfGroupDialogState extends State<_CreateShelfGroupDialog> {
   }
 }
 
-/// 我的分组：新建、拖动排序、点按筛选。分组始终显示，
-/// 没有开关；顺序同步到宝藏页分组行。
-class ShelfGroupsPage extends StatelessWidget {
+/// 我的分组（batch135）：与扩展分组完全一样——固定分类与
+/// 自建分组同一列，拖动换位置、开关决定是否出现在宝藏页
+/// 分组行；新建分组追加到行尾。点按选中并返回宝藏页。
+/// 删除自建分组走长按多选（batch137）：长按自建组进多选，
+/// 可逐个勾选或全选后批量删除，组内书只移出不删；固定
+/// 分类不可选，只能开关隐藏。
+class ShelfGroupsPage extends StatefulWidget {
   const ShelfGroupsPage({super.key, required this.controller});
 
   final LibraryController controller;
 
   @override
+  State<ShelfGroupsPage> createState() => _ShelfGroupsPageState();
+}
+
+class _ShelfGroupsPageState extends State<ShelfGroupsPage> {
+  bool _selectionMode = false;
+  final Set<String> _selectedIds = {};
+
+  LibraryController get controller => widget.controller;
+
+  void _enterSelection(String groupId) {
+    setState(() {
+      _selectionMode = true;
+      _selectedIds
+        ..clear()
+        ..add(groupId);
+    });
+  }
+
+  void _exitSelection() {
+    setState(() {
+      _selectionMode = false;
+      _selectedIds.clear();
+    });
+  }
+
+  void _toggle(String groupId) {
+    setState(() {
+      if (!_selectedIds.remove(groupId)) _selectedIds.add(groupId);
+    });
+  }
+
+  void _toggleAll(List<MoliGroupEntry> entries) {
+    final customIds = [
+      for (final e in entries)
+        if (!e.fixed) e.key.substring(7),
+    ];
+    setState(() {
+      if (_selectedIds.length == customIds.length) {
+        _selectedIds.clear();
+      } else {
+        _selectedIds
+          ..clear()
+          ..addAll(customIds);
+      }
+    });
+  }
+
+  Future<void> _confirmDelete(List<MoliGroupEntry> entries) async {
+    final targets = [
+      for (final e in entries)
+        if (!e.fixed && _selectedIds.contains(e.key.substring(7))) e,
+    ];
+    if (targets.isEmpty) return;
+    final bookCount = targets.fold<int>(0, (sum, e) => sum + e.count);
+    final confirmed = await showMoliConfirmDialog(
+      context,
+      title: '删除分组',
+      content: '删除所选 ${targets.length} 个分组？组内 $bookCount 本书不会删除，只会移出分组。',
+      confirmLabel: '删除',
+    );
+    if (!confirmed || !mounted) return;
+    var deleted = 0;
+    for (final entry in targets) {
+      if (controller.deleteGroup(entry.key.substring(7))) deleted++;
+    }
+    _exitSelection();
+    if (deleted > 0 && mounted) {
+      showMoliSnackBar(context, '已删除 $deleted 个分组');
+    }
+  }
+
+  @override
   Widget build(BuildContext context) {
-    final scheme = Theme.of(context).colorScheme;
     return ListenableBuilder(
       listenable: controller,
-      builder: (context, _) => MoliFloatingScaffold(
-        title: '我的分组',
-        trailing: [
-          MoliFloatingButton(
-            icon: Icons.create_new_folder_outlined,
-            tooltip: '新建分组',
-            onPressed: () => showCreateShelfGroupDialog(context, controller),
-          ),
-        ],
-        body: controller.groups.isEmpty
-            ? Center(
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    Icon(
-                      Icons.folder_outlined,
-                      size: 42,
-                      color: scheme.onSurfaceVariant,
-                    ),
-                    const SizedBox(height: 12),
-                    Text(
-                      '还没有分组',
-                      style: MoliType.serif(
-                        fontSize: 17,
-                        color: scheme.onSurfaceVariant,
-                      ),
-                    ),
-                    const SizedBox(height: 14),
-                    FilledButton.icon(
-                      onPressed: () =>
-                          showCreateShelfGroupDialog(context, controller),
-                      icon: const Icon(Icons.add_rounded),
-                      label: const Text('新建分组'),
-                    ),
-                  ],
+      builder: (context, _) {
+        final entries = shelfGroupEntries(controller);
+        final visibleCount = entries.where((e) => e.visible).length;
+        final customCount = entries.where((e) => !e.fixed).length;
+        // Groups deleted elsewhere drop out of the selection.
+        _selectedIds.removeWhere(
+          (id) => !entries.any((e) => !e.fixed && e.key == 'custom:$id'),
+        );
+        return PopScope(
+          canPop: !_selectionMode,
+          onPopInvokedWithResult: (didPop, _) {
+            if (!didPop && _selectionMode) _exitSelection();
+          },
+          child: MoliFloatingScaffold(
+            title: _selectionMode ? '删除分组' : '我的分组',
+            onBack: _selectionMode ? _exitSelection : null,
+            trailing: [
+              if (_selectionMode)
+                MoliFloatingButton(
+                  icon: Icons.close_rounded,
+                  tooltip: '退出多选',
+                  onPressed: _exitSelection,
+                )
+              else
+                MoliFloatingButton(
+                  icon: Icons.create_new_folder_outlined,
+                  tooltip: '新建分组',
+                  onPressed: () =>
+                      showCreateShelfGroupDialog(context, controller),
                 ),
-              )
-            : ReorderableListView.builder(
-                padding: EdgeInsets.fromLTRB(
-                  18,
-                  MoliFloatingScaffold.topPadding(context) + 6,
-                  18,
-                  MoliFloatingScaffold.bottomPadding(context),
+            ],
+            bottomBar: _selectionMode
+                ? MoliGroupDeleteBar(
+                    selectedCount: _selectedIds.length,
+                    totalCount: customCount,
+                    allSelected:
+                        customCount > 0 && _selectedIds.length == customCount,
+                    onCancel: _exitSelection,
+                    onToggleAll: () => _toggleAll(entries),
+                    onDelete: _selectedIds.isEmpty
+                        ? null
+                        : () => _confirmDelete(entries),
+                    keyPrefix: 'shelf-group',
+                  )
+                : null,
+            body: ReorderableListView.builder(
+              padding: EdgeInsets.fromLTRB(
+                18,
+                MoliFloatingScaffold.topPadding(context) + 6,
+                18,
+                MoliFloatingScaffold.bottomPadding(
+                  context,
+                  hasBar: _selectionMode,
                 ),
-                buildDefaultDragHandles: false,
-                itemCount: controller.groups.length,
-                onReorderItem: controller.reorderGroup,
-                itemBuilder: (context, index) {
-                  final group = controller.groups[index];
-                  final selected = controller.selectedGroupId == group.id;
-                  return Padding(
-                    key: ValueKey('shelf-group-row-${group.id}'),
-                    padding: const EdgeInsets.only(bottom: 10),
-                    child: Material(
-                      color: selected
-                          ? scheme.primaryContainer.withValues(alpha: 0.55)
-                          : scheme.surfaceContainerLow,
-                      borderRadius: BorderRadius.circular(18),
-                      clipBehavior: Clip.antiAlias,
-                      child: InkWell(
-                        onTap: () {
-                          controller.setSelectedGroup(group.id);
-                          Navigator.of(context).maybePop();
-                        },
-                        child: Padding(
-                          padding: const EdgeInsets.fromLTRB(14, 13, 8, 13),
-                          child: Row(
-                            children: [
-                              Icon(
-                                Icons.folder_outlined,
-                                color: selected
-                                    ? scheme.primary
-                                    : scheme.onSurfaceVariant,
-                              ),
-                              const SizedBox(width: 12),
-                              Expanded(
-                                child: Text(
-                                  group.name,
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: MoliType.sans(
-                                    fontSize: 15.5,
-                                    fontWeight: FontWeight.w700,
-                                    color: scheme.onSurface,
-                                  ),
-                                ),
-                              ),
-                              Text(
-                                '${controller.groupCount(group.id)}',
-                                style: MoliType.sans(
-                                  fontSize: 13,
-                                  color: scheme.onSurfaceVariant,
-                                ),
-                              ),
-                              ReorderableDragStartListener(
-                                index: index,
-                                child: Padding(
-                                  key: ValueKey('shelf-group-drag-${group.id}'),
-                                  padding: const EdgeInsets.all(8),
-                                  child: Icon(
-                                    Icons.drag_handle_rounded,
-                                    color: scheme.onSurfaceVariant,
-                                  ),
-                                ),
-                              ),
-                            ],
-                          ),
-                        ),
-                      ),
-                    ),
-                  );
-                },
               ),
-      ),
+              buildDefaultDragHandles: false,
+              itemCount: entries.length,
+              onReorderItem: controller.reorderGroupRow,
+              itemBuilder: (context, index) {
+                final entry = entries[index];
+                final groupId = entry.fixed ? null : entry.key.substring(7);
+                return Padding(
+                  key: ValueKey('shelf-group-row-${entry.key}'),
+                  padding: const EdgeInsets.only(bottom: 10),
+                  child: MoliGroupListTile(
+                    entry: entry,
+                    index: index,
+                    selected: controller.selectedGroupKey == entry.key,
+                    canHide: visibleCount > 1,
+                    selectionMode: _selectionMode,
+                    checked: groupId != null && _selectedIds.contains(groupId),
+                    checkKey: groupId == null
+                        ? null
+                        : ValueKey('shelf-group-check-$groupId'),
+                    onTap: () {
+                      if (_selectionMode) {
+                        if (groupId != null) _toggle(groupId);
+                        return;
+                      }
+                      controller.setSelectedGroupKey(entry.key);
+                      Navigator.of(context).maybePop();
+                    },
+                    onLongPress: groupId == null || _selectionMode
+                        ? null
+                        : () => _enterSelection(groupId),
+                    onVisibleChanged: (visible) =>
+                        controller.setGroupRowVisible(entry.key, visible),
+                    dragKey: ValueKey(
+                      entry.fixed
+                          ? 'shelf-group-drag-${entry.key}'
+                          : 'shelf-group-drag-${entry.key.substring(7)}',
+                    ),
+                    switchKey: ValueKey('shelf-group-switch-${entry.key}'),
+                  ),
+                );
+              },
+            ),
+          ),
+        );
+      },
     );
   }
 }

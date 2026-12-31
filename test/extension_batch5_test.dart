@@ -105,7 +105,7 @@ void main() {
       latest: '第3000章',
     );
 
-    // 扩展页：扩展工具左上常驻（batch134）。
+    // 扩展页：扩展工具右上常驻（batch134）。
     await tester.pumpWidget(wrap(const ExtensionDiscoverPage()));
     await tester.pump(const Duration(milliseconds: 300));
     expect(find.byKey(const ValueKey('extension-tools')), findsOneWidget);

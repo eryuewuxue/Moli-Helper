@@ -229,10 +229,10 @@ void main() {
       ),
     );
 
-    // 扩展页：卡片终端图标 + 拖动手柄 + 左上扩展工具。
+    // 扩展页：卡片终端图标 + 拖动手柄 + 右上扩展工具。
     await tester.pumpWidget(wrap(const ExtensionDiscoverPage(), 'disc'));
     await tester.pump(const Duration(milliseconds: 400));
-    // 扩展工具左上常驻可见，图标同我的工具。
+    // 扩展工具右上常驻可见，图标同我的工具。
     expect(find.byKey(const ValueKey('extension-tools')), findsOneWidget);
     expect(
       find.byKey(const ValueKey('extension-terminal-com.demo.a')),
