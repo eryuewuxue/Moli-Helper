@@ -9,6 +9,7 @@ import 'package:flutter/gestures.dart'
         GestureDisposition,
         ScaleGestureRecognizer;
 import 'package:flutter/material.dart';
+import 'package:flutter/scheduler.dart' show SchedulerPhase;
 import 'package:flutter/services.dart';
 import 'package:provider/provider.dart';
 
@@ -342,6 +343,7 @@ class ComicReaderScreen extends StatefulWidget {
     this.debugImages,
     this.debugImageBytes,
     this.debugHoldImages = false,
+    this.debugChapterLoader,
   });
 
   final Book book;
@@ -358,6 +360,10 @@ class ComicReaderScreen extends StatefulWidget {
 
   /// 测试注入：图片永不返回，验未加载页占位与连翻。
   final bool debugHoldImages;
+
+  /// 测试注入：按章返回图片列表（可模拟邻章取图失败后
+  /// 重试成功），验条漫章间衔接的失败/重试路径。
+  final Future<List<ComicImage>> Function(int chapter)? debugChapterLoader;
 
   static const modeSettingKey = 'comic_reader_mode';
 
@@ -476,6 +482,15 @@ class _ComicReaderScreenState extends State<ComicReaderScreen>
   /// 时视口位置由锚点锁定，当前画面不动。
   final Map<int, List<ComicImage>> _stripChapters = {};
   final Set<int> _stripLoading = {};
+
+  /// 邻章段取图失败原因（章下标 -> 错误）：旧逻辑失败静默，
+  /// 章尾只剩一条死提示、滑到尽头再也滑不动，用户无从
+  /// 重试。现章尾提示条据此显示失败并可点按重试。
+  final Map<int, String> _stripErrors = {};
+
+  /// 衔接提示条局部刷新计数：加载状态变化只重建提示条，
+  /// 不整页 setState 重建图片层（滚动帧上抢帧）。
+  final _stripBoundaryRevision = ValueNotifier<int>(0);
   int? _stripAnchorChapter;
   bool _chapterTransitioning = false;
   Offset? _tapDownPos;
@@ -664,6 +679,7 @@ class _ComicReaderScreenState extends State<ComicReaderScreen>
     _chromeBarrierLongTimer?.cancel();
     _seekDragValue.dispose();
     _brightnessDragValue.dispose();
+    _stripBoundaryRevision.dispose();
     // 离开漫画容器把亮度交还系统（与书籍阅读器一致）。
     // 直接发不带超时计时器，dispose 后不留 pending timer。
     unawaited(
@@ -772,6 +788,8 @@ class _ComicReaderScreenState extends State<ComicReaderScreen>
       List<ComicImage> images;
       if (prefetchedImages != null) {
         images = prefetchedImages;
+      } else if (widget.debugChapterLoader != null) {
+        images = await widget.debugChapterLoader!(chapter);
       } else if (widget.debugImages != null) {
         images = widget.debugImages!;
       } else {
@@ -979,21 +997,29 @@ class _ComicReaderScreenState extends State<ComicReaderScreen>
       _schedulePrefetch(entry.page, delay: const Duration(milliseconds: 300));
     }
     _scheduleSave();
-    // 边界兜底：邻章段还没拼上（拉取失败/未就绪）且已滚
-    // 到拼接列表边缘时再拉一次，拼上后继续连续滚动；
-    // 不再整章切换。已拼上的方向不触发。
+    // 边界兜底：以已拼窗口的最后一章/第一章为准找再邻
+    // 章（旧逻辑按当前章找：当前章检测滞后或邻章已拼上
+    // 时目标恒为已拼章，滚到尽头也不会再拉下一章，章尾
+    // 提示条成了死胡同滑不动）。接近边缘就提前拼再下一
+    // 章，跨章前备好、连续滚动不等待；失败的段不在此
+    // 自动重拉（防滚动中反复打源站），章尾点按重试。
     final pos = _scrollController.position;
-    final nextChapter = _adjacentChapter(1);
-    if (nextChapter != null &&
-        !_stripChapters.containsKey(nextChapter) &&
-        pos.pixels >= pos.maxScrollExtent - 600) {
-      unawaited(_ensureStripSegment(nextChapter));
-    }
-    final prevChapter = _adjacentChapter(-1);
-    if (prevChapter != null &&
-        !_stripChapters.containsKey(prevChapter) &&
-        pos.pixels <= pos.minScrollExtent + 600) {
-      unawaited(_ensureStripSegment(prevChapter));
+    if (_stripChapters.isNotEmpty) {
+      final loaded = _stripChapters.keys.toList()..sort();
+      final nextChapter = _adjacentChapterFrom(loaded.last, 1);
+      if (nextChapter != null &&
+          !_stripChapters.containsKey(nextChapter) &&
+          !_stripErrors.containsKey(nextChapter) &&
+          pos.pixels >= pos.maxScrollExtent - 600) {
+        unawaited(_ensureStripSegment(nextChapter));
+      }
+      final prevChapter = _adjacentChapterFrom(loaded.first, -1);
+      if (prevChapter != null &&
+          !_stripChapters.containsKey(prevChapter) &&
+          !_stripErrors.containsKey(prevChapter) &&
+          pos.pixels <= pos.minScrollExtent + 600) {
+        unawaited(_ensureStripSegment(prevChapter));
+      }
     }
   }
 
@@ -1270,6 +1296,9 @@ class _ComicReaderScreenState extends State<ComicReaderScreen>
   Future<List<ComicImage>> _loadChapterImages(int chapter) async {
     final neighbor = _neighborChapterImages[chapter];
     if (neighbor != null && neighbor.isNotEmpty) return neighbor;
+    if (widget.debugChapterLoader != null) {
+      return widget.debugChapterLoader!(chapter);
+    }
     if (widget.debugImages != null) return widget.debugImages!;
     final row = await widget.repository.getChapter(widget.book.id, chapter);
     final cached = _decodeCached(row?.blocksJson ?? '');
@@ -1294,24 +1323,48 @@ class _ComicReaderScreenState extends State<ComicReaderScreen>
   }
 
   /// 把邻章图片段拼进条漫列表：往后拼不影响位置，往前拼
-  /// 由 center 锚点锁定视口，当前画面不跳。失败静默，
-  /// 滚到边界时再重试（见 _onScroll 边界兜底）。
+  /// 由 center 锚点锁定视口，当前画面不跳。失败不再静默：
+  /// 错误记入 _stripErrors，章尾/章首提示条显示失败原因
+  /// 并可点按重试（旧逻辑静默吞错，滑到章尾只剩死提示
+  /// 再也滑不动）。重试时先清错误再拉。
   Future<void> _ensureStripSegment(int chapter) async {
     if (_stripChapters.containsKey(chapter) || !_stripLoading.add(chapter)) {
       return;
     }
+    _stripErrors.remove(chapter);
+    _refreshStripBoundary();
     try {
       final images = await _loadChapterImages(chapter);
-      if (!mounted || images.isEmpty) return;
+      if (!mounted) return;
+      if (images.isEmpty) {
+        throw StateError('本章没有图片');
+      }
       _neighborChapterImages[chapter] = images;
       setState(() {
         _stripChapters[chapter] = images;
+        _stripErrors.remove(chapter);
         if (chapter == _chapter) _images = images;
       });
-    } catch (_) {
-      // 失败静默：边界兜底再拉。
+    } catch (e) {
+      if (!mounted) return;
+      _stripErrors[chapter] = '$e';
     } finally {
       _stripLoading.remove(chapter);
+      _refreshStripBoundary();
+    }
+  }
+
+  /// 刷新章尾/章首提示条的加载状态（局部通知，不重建
+  /// 图片层）。滚动监听可能在帧内触发，通知推迟到帧后。
+  void _refreshStripBoundary() {
+    if (!mounted || _mode != 'scroll') return;
+    if (WidgetsBinding.instance.schedulerPhase ==
+        SchedulerPhase.persistentCallbacks) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted && _mode == 'scroll') _stripBoundaryRevision.value++;
+      });
+    } else {
+      _stripBoundaryRevision.value++;
     }
   }
 
@@ -1330,6 +1383,7 @@ class _ComicReaderScreenState extends State<ComicReaderScreen>
   void _resetStrip(int chapter, [List<ComicImage>? images]) {
     _stripAnchorChapter = chapter;
     _stripChapters.clear();
+    _stripErrors.clear();
     if (images != null && images.isNotEmpty) {
       _stripChapters[chapter] = images;
     }
@@ -2584,6 +2638,81 @@ class _ComicReaderScreenState extends State<ComicReaderScreen>
     );
   }
 
+  /// 章尾/章首衔接提示条：邻章段还没拼上时显示。加载中
+  /// 转圈明示在拉（不是滑不动）、失败显示原因可点按重试、
+  /// 未开始点按立即加载；拼上后提示条自然被邻章图片顶
+  /// 替，继续连续滚动。target 为 null 表示已是首/末章。
+  Widget _stripBoundarySliver(int delta, int? target) {
+    return SliverToBoxAdapter(
+      child: ValueListenableBuilder<int>(
+        valueListenable: _stripBoundaryRevision,
+        builder: (context, _, _) => _stripBoundaryContent(delta, target),
+      ),
+    );
+  }
+
+  Widget _stripBoundaryContent(int delta, int? target) {
+    final label = delta > 0 ? '下一章' : '上一章';
+    Widget content;
+    if (target == null) {
+      content = Text(
+        delta > 0 ? '已经是最后一章' : '已经是第一章',
+        style: const TextStyle(color: Colors.grey, fontSize: 13),
+      );
+    } else if (_stripLoading.contains(target)) {
+      content = Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          const MoliSpinner(size: 16, strokeWidth: 2),
+          const SizedBox(width: 10),
+          Text(
+            '正在加载$label · ${_metas[target].title}',
+            style: const TextStyle(color: Colors.grey, fontSize: 13),
+          ),
+        ],
+      );
+    } else if (_stripErrors.containsKey(target)) {
+      content = Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Text(
+            '$label加载失败，点按重试',
+            style: const TextStyle(
+              color: Colors.white70,
+              fontSize: 14,
+              fontWeight: FontWeight.w600,
+            ),
+          ),
+          const SizedBox(height: 6),
+          Text(
+            _stripErrors[target]!,
+            maxLines: 2,
+            overflow: TextOverflow.ellipsis,
+            textAlign: TextAlign.center,
+            style: const TextStyle(color: Colors.grey, fontSize: 12),
+          ),
+        ],
+      );
+    } else {
+      content = Text(
+        '$label · ${_metas[target].title}',
+        style: const TextStyle(color: Colors.grey, fontSize: 13),
+      );
+    }
+    return InkWell(
+      key: ValueKey(
+        delta > 0 ? 'comic-strip-next-boundary' : 'comic-strip-prev-boundary',
+      ),
+      onTap: target == null || _stripLoading.contains(target)
+          ? null
+          : () => unawaited(_ensureStripSegment(target)),
+      child: Padding(
+        padding: const EdgeInsets.symmetric(vertical: 28, horizontal: 24),
+        child: Center(child: content),
+      ),
+    );
+  }
+
   /// 条漫多章连续拼接列表：已加载章节段图片首尾相接，
   /// 上下滑动直接滚进邻章，不整章切换/回顶。锚点章段是
   /// center sliver，往前拼上一章时视口锁定当前画面不跳；
@@ -2634,36 +2763,15 @@ class _ComicReaderScreenState extends State<ComicReaderScreen>
       scrollCacheExtent: const ScrollCacheExtent.pixels(1400),
       center: const ValueKey('comic-strip-center'),
       slivers: [
-        // 章首提示（上一章未拼上时）：反向段，供给顺序
-        // 与视觉相反，单条目无影响。
-        if (prev != null)
-          SliverToBoxAdapter(
-            child: Padding(
-              padding: const EdgeInsets.symmetric(vertical: 28),
-              child: Center(
-                child: Text(
-                  '上一章 · ${_metas[prev].title}',
-                  style: const TextStyle(color: Colors.grey, fontSize: 13),
-                ),
-              ),
-            ),
-          ),
+        // 章首衔接条（上一章未拼上时）：反向段，供给顺序
+        // 与视觉相反，单条目无影响。加载中/失败重试同章尾。
+        if (prev != null) _stripBoundarySliver(-1, prev),
         for (final chapter in chapters.where((c) => c < anchor))
           segmentSliver(chapter, reversed: true),
         segmentSliver(anchor, reversed: false),
         for (final chapter in chapters.where((c) => c > anchor))
           segmentSliver(chapter, reversed: false),
-        SliverToBoxAdapter(
-          child: Padding(
-            padding: const EdgeInsets.symmetric(vertical: 28),
-            child: Center(
-              child: Text(
-                next != null ? '下一章 · ${_metas[next].title}' : '已经是最后一章',
-                style: const TextStyle(color: Colors.grey, fontSize: 13),
-              ),
-            ),
-          ),
-        ),
+        _stripBoundarySliver(1, next),
       ],
     );
   }

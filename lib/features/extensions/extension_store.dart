@@ -2717,12 +2717,17 @@ class ExtensionStore {
     }
     final ctx = await _resolveChapter(bookId, chapterId);
     final video = await getVideoContent(ctx.ext, ctx.chapter, ctx.item);
-    await _writeChapterPayload(
-      bookId,
-      chapterId,
-      'video:${jsonEncode(video.toCacheJson())}',
+    // 地址到手立即返回播放：章节缓存落盘与 chapter.open
+    // 事件都转后台（旧实现串行 await，事件 handler 慢/排队
+    // 时地址明明拿到了也一直转圈不出画面）。
+    unawaited(
+      _writeChapterPayload(
+        bookId,
+        chapterId,
+        'video:${jsonEncode(video.toCacheJson())}',
+      ).catchError((_) {}),
     );
-    await runtimeFor(ctx.ext).emit('chapter.open', {
+    emitEventLater(ctx.ext, 'chapter.open', {
       'item': ctx.item.toJson(),
       'chapter': ctx.chapter.toJson(),
       'container': effectiveBookType(ctx.ext, ctx.item),

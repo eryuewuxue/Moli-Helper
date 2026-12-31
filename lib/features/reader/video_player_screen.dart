@@ -4,6 +4,7 @@ import 'dart:io';
 import 'dart:typed_data';
 import 'dart:ui' as ui;
 
+import 'package:flutter/foundation.dart' show compute;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:path_provider/path_provider.dart';
@@ -33,10 +34,16 @@ import 'danmaku_overlay.dart';
 /// 横竖屏两档手动切换（竖屏/横屏），不自动探测，默认竖屏。
 
 /// 画面铺满保持比例（contain）：在可用区域内取最大尺寸，
-/// 居中显示，黑边对称。未知尺寸时占满区域。
+/// 居中显示，黑边对称。未知尺寸时先按 16:9 锁比例
+/// （batch122）：旧实现占满区域，横竖屏切换时画面盒
+/// 比例随屏幕翻转（竖 9:19 ⇄ 横 19:9），Surface 旧
+/// 缓冲被拉到新盒子上一帧即变形；锁 16:9 后转屏盒子
+/// 比例恒定，真尺寸到达再一次落位（原生 SCALE_TO_FIT
+/// 在盒内留黑边，画面本身不变形）。
 Size videoContainSize(Size bounds, int? width, int? height) {
   if (width == null || height == null || width <= 0 || height <= 0) {
-    return bounds;
+    width = 16;
+    height = 9;
   }
   final scale = (bounds.width / width) < (bounds.height / height)
       ? bounds.width / width
@@ -71,11 +78,10 @@ bool videoBufferingVisible({
   return consecutivePolls >= 2;
 }
 
-/// 回前台是否必须重新 setVideoURI 全量重载：原生播放器还
-/// prepared、地址没变、无错误时只需 seek+resume 同位置续播
-/// （缓冲数据还在），全量重载会黑屏转圈从头缓冲——切后台
-/// 回来重新加载的根因。只有播放器已死/报错/地址对不上
-/// 才重载。位置漂移由 seek 修正，不构成重载理由。
+/// 回前台是否必须重新全量重载：同一原生播放器还 prepared、
+/// 地址没变、无错误时什么都不做（退后台从未暂停、位置连续），
+/// 绝不 seek/resume 打断。只有播放器已死/报错/地址对不上
+/// 才兜底重载。
 bool videoResumeNeedsReload({
   required bool prepared,
   required bool error,
@@ -143,6 +149,39 @@ double videoChromeOpacity({
   required bool pageDragging,
   required bool rotating,
 }) => (controlsVisible && !pageDragging && !rotating) ? 1 : 0;
+
+/// 首帧看门狗动作：play 已下达但长时间无首帧（原生卡在
+/// prepare/首片请求挂死）时先自动重播一次，仍无首帧就
+/// 明确报错给重试入口——不再无限转圈。慢网给足 15 秒，
+/// 只防挂死不催正常缓冲；后台/兜底/已报错不介入。
+enum VideoFirstFrameAction { wait, retry, fail }
+
+VideoFirstFrameAction videoFirstFrameAction({
+  required Duration elapsed,
+  required int retries,
+  required bool firstFrameSeen,
+  required bool hasError,
+  required bool fallbackVisible,
+  required bool backgrounded,
+}) {
+  if (firstFrameSeen || hasError || fallbackVisible || backgrounded) {
+    return VideoFirstFrameAction.wait;
+  }
+  if (elapsed < const Duration(seconds: 15)) {
+    return VideoFirstFrameAction.wait;
+  }
+  return retries < 1 ? VideoFirstFrameAction.retry : VideoFirstFrameAction.fail;
+}
+
+/// 邻集预取是否该启动：首帧已出且当前集缓冲/播放有余量
+/// 才预取，绝不与当前集首片抢带宽和扩展 worker 队列
+/// （旧实现加载完 500ms 就双邻集并发预取，当前集还没
+/// 出画面带宽已被邻集占走，越预取越转圈）。
+bool videoPrefetchReady({
+  required bool firstFrameSeen,
+  required double buffered,
+  required int positionSeconds,
+}) => firstFrameSeen && (buffered >= 0.2 || positionSeconds >= 15);
 
 String videoErrorText(Object error) {
   var text = '$error'.trim();
@@ -299,7 +338,7 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
   bool _posterVisible = false;
   Timer? _posterTimer;
 
-  /// 转屏中：控件淡出、画面盒尺寸动画过渡，转完淡回。
+  /// 转屏中：控件淡出、画面盒一次落位（不动画，batch122），转完淡回。
   bool _rotating = false;
   Timer? _rotateTimer;
 
@@ -324,6 +363,24 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
   DateTime _lastSaveAt = DateTime.fromMillisecondsSinceEpoch(0);
   bool _prefetchedNext = false;
   Timer? _prefetchTimer;
+
+  /// 加载世代：快速切集/上下滑时旧集取址回来不得覆盖
+  /// 新集画面与 loading 状态（旧实现无世代守卫，慢的旧
+  /// 请求后到会把新集冲掉、finally 还会误关新集光圈）。
+  int _loadGen = 0;
+
+  /// 首帧看门狗：play 下达后计时，无首帧先自动重播一次，
+  /// 仍无首帧明确报错，不无限转圈。
+  Timer? _firstFrameTimer;
+  DateTime? _playIssuedAt;
+  bool _firstFrameSeen = false;
+  int _firstFrameRetries = 0;
+
+  /// 字幕/弹幕延后取：不与首帧抢扩展 worker 与带宽。
+  Timer? _auxTimer;
+
+  /// 轮询防重叠：snapshot 通道慢时不堆叠并发调用。
+  bool _pollInFlight = false;
   bool? _appliedLandscape;
   int? _videoWidth;
   int? _videoHeight;
@@ -363,12 +420,12 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
   bool _switchedAway = false;
   Uint8List? _coverBytes;
 
-  /// 封面预载 Future：切后台交接上岛前等它完成（限时），
+  /// 封面预载 Future：切后台挂岛前等它完成（限时），
   /// 不再因预载未完就带空封面交接、岛上无图。
   Future<Uint8List?>? _coverFuture;
 
   /// 当前实际播放地址/解密（画质切换后与 content.url 不同）：
-  /// 后台交接必须交这一份，CENC 带 key 由音频服务起解密代理。
+  /// 回前台判定同一播放器地址、CENC 兜底重载用。
   String? _activeUrl;
   String? _activeDecryptScheme;
   String? _activeDecryptKey;
@@ -400,7 +457,7 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
         _wasPlayingBeforeBg = _playing;
         // 立即落盘当前进度，不等 5 秒节流（切屏后进程可能被杀）。
         _saveProgress();
-        _handoffToBackground();
+        _attachBackgroundSession();
       }
     }
   }
@@ -416,20 +473,20 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
     });
   }
 
-  /// 后台播放上岛：切后台/息屏时把播放交给音频前台服务
-  /// （MediaSession+通知封面，岛上显示），回前台接回视频
-  /// 画面同位置续播。自定义播放器兜底页不交接。
-  Future<void> _handoffToBackground() async {
+  /// 后台播放上岛（batch121 同播放器）：切后台只给同一个
+  /// 视频 MediaPlayer 挂前台服务/MediaSession，绝不暂停
+  /// 视频、绝不另起音频播放器从旧位置重播。原生层退后台
+  /// 只摘 Surface 继续播声音，回前台重新挂 Surface。
+  /// 自定义播放器兜底页不挂。
+  Future<void> _attachBackgroundSession() async {
     final content = _content;
-    final url = _activeUrl ?? content?.url;
-    if (_backgroundActive || !_playing || _fallbackVisible || url == null) {
+    if (_backgroundActive || !_playing || _fallbackVisible || content == null) {
       return;
     }
     final gen = _bgGen;
     _backgroundActive = true;
     try {
-      // 封面等预载完成（限时 3 秒），无书籍封面再下章节封面，
-      // 岛上封面不再因竞态为空。
+      // 封面等待期间同一播放器照常推进，不存在旧位置交接。
       var cover = _coverBytes;
       if (cover == null && _coverFuture != null) {
         cover = await _coverFuture!.timeout(
@@ -439,38 +496,28 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
         _coverBytes = cover;
       }
       cover ??= await downloadCoverBytes(
-        content?.cover,
-        headers: content?.headers ?? const {},
+        content.cover,
+        headers: content.headers,
       ).timeout(const Duration(seconds: 3), onTimeout: () => null);
       if (cover != null) _coverBytes = cover;
-      // 等封面期间用户已回前台：放弃交接，不暂停已续播画面。
       if (gen != _bgGen || !_backgrounded) {
         _backgroundActive = false;
         return;
       }
-      // 先起后台服务再停画面：顺序反了中间有一段无声空窗。
-      await _audioChannel.invokeMethod<void>('play', {
-        'url': url,
-        'headers': content?.headers ?? const <String, String>{},
+      await _audioChannel.invokeMethod<void>('attachVideo', {
         'title': _metas.isEmpty ? '' : _metas[_chapter].title,
         'bookTitle': widget.book.title,
         'coverBytes': await artworkBytes(cover),
-        'positionMs': _position.inMilliseconds,
         'speed': _speed,
-        // CENC 加密流（红果）：key 交音频服务起本地解密代理，
-        // 后台不再把加密地址直喂 MediaPlayer 无声/报错。
-        'decryptScheme': _activeDecryptScheme ?? content?.decryptScheme ?? '',
-        'decryptKey': _activeDecryptKey ?? content?.decryptKey ?? '',
-        'decryptKid': _activeDecryptKid ?? content?.decryptKid ?? '',
       });
       if (gen != _bgGen || !_backgrounded) {
-        // 起服务期间回了前台：停掉刚起的后台服务，画面不暂停。
         _backgroundActive = false;
-        await _audioChannel.invokeMethod<void>('stop').catchError((_) {});
-        return;
+        await _audioChannel
+            .invokeMethod<void>('detachVideo')
+            .catchError((_) {});
       }
-      await _channel.invokeMethod('pause', {'viewId': _viewId});
     } catch (_) {
+      // 挂岛失败也不暂停同一播放器，后台声音尽量连续。
       _backgroundActive = false;
     }
   }
@@ -480,34 +527,18 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
     _resuming = true;
     try {
       final content = _content;
+      final hadBackground = _backgroundActive;
+      _backgroundActive = false;
+      // 只撤岛/通知；同一播放器不暂停、不 seek、不重载。
+      if (hadBackground) {
+        await _audioChannel
+            .invokeMethod<void>('detachVideo')
+            .catchError((_) {});
+      }
       if (_fallbackVisible || content?.url == null || _viewId < 0) {
-        if (_backgroundActive) {
-          _backgroundActive = false;
-          await _audioChannel.invokeMethod<void>('stop').catchError((_) {});
-        }
         _startPoller();
         return;
       }
-      var posMs = _resumePosition.inMilliseconds;
-      var wasPlaying = _wasPlayingBeforeBg;
-      final hadBackground = _backgroundActive;
-      if (hadBackground) {
-        _backgroundActive = false;
-        try {
-          final snap = await _audioChannel.invokeMapMethod<String, dynamic>(
-            'snapshot',
-          );
-          final audioPos = (snap?['positionMs'] as num?)?.toInt() ?? 0;
-          // 后台音频位置只进不退：服务被杀/未准备时 snapshot
-          // 为 0，不得把切屏前位置冲掉从头播。
-          if (audioPos > posMs) posMs = audioPos;
-          wasPlaying = snap?['state'] == 'playing' || wasPlaying;
-        } catch (_) {}
-      }
-      _position = Duration(milliseconds: posMs);
-      // 先问原生播放器还活着没：还 prepared 就 seek+resume
-      // 同位置续播（缓冲还在、不黑屏不转圈）；旧实现不问
-      // 直接重新 setVideoURI，每次切后台回来全量重新加载。
       Map<String, dynamic>? snap;
       try {
         snap = await _channel.invokeMapMethod<String, dynamic>('snapshot', {
@@ -522,43 +553,43 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
         nativeUrl: snap?['currentUrl'] as String?,
         expectedUrl: expectedUrl,
       );
-      try {
-        if (!needsReload) {
-          final nativePos = (snap?['positionMs'] as num?)?.toInt() ?? 0;
-          // 位置漂移（后台音频已推进）才 seek；暂停态也 seek
-          // 一次让 surface 重绘当前帧，不留黑屏。
-          if ((nativePos - posMs).abs() > 1200 || !wasPlaying) {
-            await _channel.invokeMethod('seek', {
+      final nativePos = (snap?['positionMs'] as num?)?.toInt() ?? 0;
+      final pausedByUser = snap?['pausedByExternalControl'] == true;
+      var playing = snap?['playing'] == true;
+      if (!needsReload) {
+        // 同一播放器位置即真相，直接同步 UI；仅系统意外暂停
+        // 且用户没在岛上暂停时原地 start，仍不 seek。
+        if (nativePos > 0) _position = Duration(milliseconds: nativePos);
+        if (_wasPlayingBeforeBg && !playing && !pausedByUser) {
+          await _channel
+              .invokeMethod('resume', {'viewId': _viewId})
+              .catchError((_) {});
+          playing = true;
+        }
+      } else {
+        // 播放器真死了才兜底重载，位置只进不退。
+        final posMs = nativePos > _resumePosition.inMilliseconds
+            ? nativePos
+            : _resumePosition.inMilliseconds;
+        _position = Duration(milliseconds: posMs);
+        playing = _wasPlayingBeforeBg && !pausedByUser;
+        await _channel
+            .invokeMethod('play', {
               'viewId': _viewId,
+              'url': expectedUrl,
+              'headers': content!.headers,
               'positionMs': posMs,
-            });
-          }
-          await _channel.invokeMethod(wasPlaying ? 'resume' : 'pause', {
-            'viewId': _viewId,
-          });
-        } else {
-          await _channel.invokeMethod('play', {
-            'viewId': _viewId,
-            'url': expectedUrl,
-            'headers': content!.headers,
-            'positionMs': posMs,
-            'speed': _speed,
-            'autoplay': wasPlaying,
-            'decryptScheme':
-                _activeDecryptScheme ?? content.decryptScheme ?? '',
-            'decryptKey': _activeDecryptKey ?? content.decryptKey ?? '',
-            'decryptKid': _activeDecryptKid ?? content.decryptKid ?? '',
-          });
-          if (expectedUrl != null) {
-            _markPlayed(_viewId, _chapter, expectedUrl);
-          }
-        }
-        // 画面接回后再停后台服务，不留无声空窗。
-        if (hadBackground) {
-          await _audioChannel.invokeMethod<void>('stop');
-        }
-      } catch (_) {}
-      if (mounted) setState(() => _playing = wasPlaying);
+              'speed': _speed,
+              'autoplay': playing,
+              'decryptScheme':
+                  _activeDecryptScheme ?? content.decryptScheme ?? '',
+              'decryptKey': _activeDecryptKey ?? content.decryptKey ?? '',
+              'decryptKid': _activeDecryptKid ?? content.decryptKid ?? '',
+            })
+            .catchError((_) {});
+        if (expectedUrl != null) _markPlayed(_viewId, _chapter, expectedUrl);
+      }
+      if (mounted) setState(() => _playing = playing);
       _progressTick.value++;
       _startPoller();
     } finally {
@@ -597,8 +628,11 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
+    _loadGen++;
     _poller?.cancel();
     _prefetchTimer?.cancel();
+    _firstFrameTimer?.cancel();
+    _auxTimer?.cancel();
     _pageController.dispose();
     _progressTick.dispose();
     _subtitleTick.dispose();
@@ -611,7 +645,7 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
     _saveProgress();
     _channel.invokeMethod('stop', {'viewId': _viewId}).catchError((_) {});
     if (_backgroundActive) {
-      _audioChannel.invokeMethod<void>('stop').catchError((_) {});
+      _audioChannel.invokeMethod<void>('detachVideo').catchError((_) {});
     }
     // 退出恢复自由方向+系统栏，延迟到转场后一帧再改，
     // 不在退出动画中途触发底层页重排掉帧；新播放页已
@@ -682,8 +716,9 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
   }
 
   /// 方向按钮两档切换：竖屏 ⇄ 横屏。转屏期间控件先淡出、
-  /// 画面盒尺寸动画过渡，尺寸落定（didChangeMetrics）后
-  /// 控件淡回——不再控件/画面同帧硬跳割裂。
+  /// 画面盒在系统转屏里一次落位（不逐帧动画，batch122
+  /// 防 Surface 拉伸变形），尺寸落定（didChangeMetrics）
+  /// 后控件淡回。
   void _cycleOrientation() {
     setState(() {
       _landscape = !_landscape;
@@ -791,9 +826,16 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
       });
       return;
     }
+    final gen = ++_loadGen;
+    bool stale() => !mounted || gen != _loadGen;
     final prevChapter = _chapter;
     final firstLoad = _content == null && debugContent == null;
     _chapter = index.clamp(0, _metas.length - 1);
+    _firstFrameSeen = false;
+    _firstFrameRetries = 0;
+    _playIssuedAt = null;
+    _firstFrameTimer?.cancel();
+    _auxTimer?.cancel();
     // 切集/首进上海报层交叉淡入（同集刷新/换画质不盖，
     // 画面原地续播不闪海报）。
     if (debugContent == null && (firstLoad || _chapter != prevChapter)) {
@@ -848,7 +890,19 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
           forceRefresh: forceRefresh,
         );
       }
+      if (stale()) return;
       fetched = content;
+      // 首进平台视图还没建：先预热首片暖连接/CDN，与转场
+      // 和建视图并行，play 下达时首片已在路上。已有画面
+      // 切集不预热，避免与原生播放重复抢同一首片带宽。
+      final warmUrl = urlOverride ?? content.url;
+      if (firstLoad &&
+          warmUrl != null &&
+          warmUrl.startsWith('http') &&
+          content.decryptKey == null &&
+          !content.needsWebViewSniff) {
+        unawaited(ExtensionHttp.warmup(warmUrl, content.headers));
+      }
       // 不提前赋值 _content：赋值即建 AndroidView，首进要
       // 等转场播完（下方 _entranceDone 门），取址先并行。
       // 嗅探/兜底前先按声明尺寸定方向，进页不翻转。
@@ -864,6 +918,7 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
                 content.headers,
                 baseUrl: content.webviewBaseUrl,
               );
+        if (stale()) return;
         if (found == null) {
           // 嗅探不到：跳转自定义播放器可见全屏播放，不报错铺屏。
           _content = content;
@@ -892,6 +947,7 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
       // 首进：取址已与转场并行完成，建平台视图等转场播完
       // 再赋值触发，避免转场期建 AndroidView 抢帧。
       if (firstLoad && _entranceDone != null) await _entranceDone;
+      if (stale()) return;
       _content = content;
       // 不清旧尺寸：新集尺寸未到时 contain 盒保持旧比例，
       // 避免盒子先撑满再缩回的画面跳变/割裂。
@@ -899,11 +955,24 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
       _subtitles = content.lyrics;
       _danmaku = content.danmaku;
       if (content.duration != null) _duration = content.duration!;
-      if (_subtitles.isEmpty) {
-        unawaited(_fetchSubtitles(_chapter, force: forceRefresh));
-      }
-      if (_danmaku.isEmpty) {
-        unawaited(_fetchDanmaku(_chapter, force: forceRefresh));
+      // 字幕/弹幕延后 3 秒串行取：旧实现与首帧同刻并发
+      // 占扩展 worker 队列和带宽，首片被挤到后面转圈。
+      // 内容自带字幕/弹幕时不取；切集世代变化自动作废。
+      if (_subtitles.isEmpty || _danmaku.isEmpty) {
+        final auxChapter = _chapter;
+        final needSub = _subtitles.isEmpty;
+        final needDan = _danmaku.isEmpty;
+        _auxTimer?.cancel();
+        _auxTimer = Timer(const Duration(seconds: 3), () async {
+          if (stale() || _chapter != auxChapter) return;
+          if (needSub) {
+            await _fetchSubtitles(auxChapter, force: forceRefresh);
+          }
+          if (stale() || _chapter != auxChapter) return;
+          if (needDan) {
+            await _fetchDanmaku(auxChapter, force: forceRefresh);
+          }
+        });
       }
       var url = urlOverride ?? content.url;
       final format =
@@ -919,7 +988,11 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
         final file = File(
           '${dir.path}/moli_video_${widget.book.id.hashCode}_$_chapter.${format ?? 'mp4'}',
         );
-        await file.writeAsBytes(base64Decode(content.dataBase64!), flush: true);
+        // 大字节 base64 解码放后台 isolate，不冻主线程转场。
+        final bytes = await compute(base64Decode, content.dataBase64!);
+        if (stale()) return;
+        await file.writeAsBytes(bytes, flush: true);
+        if (stale()) return;
         url = file.path;
       }
       // CENC 加密流：key 交原生本地代理边下边解密；
@@ -947,30 +1020,28 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
             ? overrideDecryptKid
             : content.decryptKid;
       }
-      if (url != null &&
-          _viewId >= 0 &&
-          !_alreadyPlayed(_viewId, _chapter, url)) {
-        _markPlayed(_viewId, _chapter, url);
-        await _channel.invokeMethod('play', {
-          'viewId': _viewId,
-          'url': url,
-          'headers': content.headers,
-          'positionMs': position.inMilliseconds,
-          'speed': _speed,
-          'decryptScheme': decryptScheme ?? '',
-          'decryptKey': decryptKey ?? '',
-          'decryptKid':
-              (urlOverride != null ? overrideDecryptKid : content.decryptKid) ??
-              '',
-        });
-        _playing = true;
-      }
+      // 轮询先于 play 启动：首帧/缓冲/原生错误从下达那刻
+      // 就被观察，不等 play 回包才开始看。
       _startPoller();
+      if (url != null && _viewId >= 0) {
+        await _issuePlay(
+          url: url,
+          headers: content.headers,
+          position: position,
+          decryptScheme: decryptScheme,
+          decryptKey: decryptKey,
+          decryptKid: urlOverride != null
+              ? overrideDecryptKid
+              : content.decryptKid,
+        );
+        if (stale()) return;
+      }
       _armHide();
     } on MissingPluginException {
       // 测试环境无原生通道：保留内容供截图验证。
-      _playing = false;
+      if (!stale()) _playing = false;
     } catch (e) {
+      if (stale()) return;
       // 原生解密不支持/失败且扩展给了播放器页：回退可见播放。
       final fallbackSource = fetched ?? _content;
       if (!_fallbackTried && fallbackSource?.fallbackHtml != null) {
@@ -981,18 +1052,113 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
         _error = videoErrorText(e);
       }
     } finally {
-      _loadingSpinnerTimer?.cancel();
-      _loadingSpinnerDelayed = false;
-      // 出错/兜底/测试环境海报立即撤，不盖错误页与截图画面；
-      // 正常播放等首帧信号（poller）淡出。
-      if (_error != null || _fallbackVisible || debugContent != null) {
+      // 旧世代收尾不碰新集的 loading/海报/预取。
+      if (!stale()) {
+        _loadingSpinnerTimer?.cancel();
+        _loadingSpinnerDelayed = false;
+        // 出错/兜底/测试环境海报立即撤，不盖错误页与截图画面；
+        // 正常播放等首帧信号（poller）淡出。
+        if (_error != null || _fallbackVisible || debugContent != null) {
+          _posterVisible = false;
+          _posterChapter = null;
+          _posterTimer?.cancel();
+        }
+        if (mounted) setState(() => _loading = false);
+        _scheduleNeighborPrefetch();
+      }
+    }
+  }
+
+  /// 统一下达原生 play：去重、10 秒防挂死（通道无回包
+  /// 不再无限转圈，抛错走重试/兜底）、首帧看门狗计时。
+  /// 平台视图回调与 _loadChapter 谁先谁后只播一次。
+  Future<void> _issuePlay({
+    required String url,
+    required Map<String, String> headers,
+    required Duration position,
+    String? decryptScheme,
+    String? decryptKey,
+    String? decryptKid,
+    bool force = false,
+  }) async {
+    if (_viewId < 0) return;
+    if (!force && _alreadyPlayed(_viewId, _chapter, url)) return;
+    _markPlayed(_viewId, _chapter, url);
+    _playIssuedAt = DateTime.now();
+    _armFirstFrameWatchdog();
+    try {
+      await _channel
+          .invokeMethod('play', {
+            'viewId': _viewId,
+            'url': url,
+            'headers': headers,
+            'positionMs': position.inMilliseconds,
+            'speed': _speed,
+            'decryptScheme': decryptScheme ?? '',
+            'decryptKey': decryptKey ?? '',
+            'decryptKid': decryptKid ?? '',
+          })
+          .timeout(const Duration(seconds: 10));
+      _playing = true;
+    } catch (_) {
+      // 下达失败清去重标记，允许重试真正重发。
+      if (_playedKey == '$_viewId|$_chapter|$url') _playedKey = null;
+      rethrow;
+    }
+  }
+
+  void _armFirstFrameWatchdog() {
+    _firstFrameTimer?.cancel();
+    _firstFrameTimer = Timer(const Duration(seconds: 15), () {
+      if (!mounted || _playIssuedAt == null) return;
+      final action = videoFirstFrameAction(
+        elapsed: DateTime.now().difference(_playIssuedAt!),
+        retries: _firstFrameRetries,
+        firstFrameSeen: _firstFrameSeen,
+        hasError: _error != null,
+        fallbackVisible: _fallbackVisible,
+        backgrounded: _backgrounded,
+      );
+      if (action == VideoFirstFrameAction.wait) {
+        // 后台回来等首帧信号再判，不误杀。
+        if (!_firstFrameSeen && _error == null && !_fallbackVisible) {
+          _armFirstFrameWatchdog();
+        }
+        return;
+      }
+      final url = _activeUrl ?? _content?.url;
+      if (action == VideoFirstFrameAction.retry && url != null) {
+        _firstFrameRetries++;
+        unawaited(
+          _issuePlay(
+            url: url,
+            headers: _content?.headers ?? const {},
+            position: _position,
+            decryptScheme: _activeDecryptScheme ?? _content?.decryptScheme,
+            decryptKey: _activeDecryptKey ?? _content?.decryptKey,
+            decryptKid: _activeDecryptKid ?? _content?.decryptKid,
+            force: true,
+          ).catchError((_) {}),
+        );
+        return;
+      }
+      // 重播仍无首帧：明确报错给重试/换源，不无限转圈。
+      _firstFrameTimer?.cancel();
+      if (_content?.fallbackHtml != null && !_fallbackTried) {
+        _fallbackTried = true;
+        unawaited(_openFallbackHtml(_content!));
+        return;
+      }
+      setState(() {
+        _error = '视频加载超时，可重试或换一集';
+        _playing = false;
+        _buffering = false;
+        _showControls = true;
         _posterVisible = false;
         _posterChapter = null;
-        _posterTimer?.cancel();
-      }
-      if (mounted) setState(() => _loading = false);
-      _scheduleNeighborPrefetch();
-    }
+      });
+      _spinnerTick.value++;
+    });
   }
 
   /// 章节缓存落盘（与 ExtensionStore 同槽同前缀 'video:'）：
@@ -1272,15 +1438,30 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
   void _startPoller() {
     _poller?.cancel();
     _poller = Timer.periodic(const Duration(milliseconds: 500), (_) async {
-      // 后台不轮询：surface 销毁后 snapshot 位置归 0，
-      // 写回会冲掉进度并落盘（切屏回来从头）。
-      if (_backgrounded) return;
+      // 上一轮 snapshot 未回不叠新轮：通道慢时并发堆叠
+      // 会让位置/缓冲状态乱序回写。
+      if (_pollInFlight) return;
+      _pollInFlight = true;
       try {
         final snap = await _channel.invokeMapMethod<String, dynamic>(
           'snapshot',
           {'viewId': _viewId},
         );
         if (snap == null || !mounted) return;
+        if (_backgrounded) {
+          // 同一播放器后台继续播：只同步位置并节流落盘，
+          // 不刷新 UI、不干预播放；进程被杀也不丢进度。
+          final bgPos = (snap['positionMs'] as num?)?.toInt() ?? 0;
+          if (bgPos > 0) _position = Duration(milliseconds: bgPos);
+          final bgDur = (snap['durationMs'] as num?)?.toInt() ?? 0;
+          if (bgDur > 0) _duration = Duration(milliseconds: bgDur);
+          _playing = snap['playing'] == true;
+          if (DateTime.now().difference(_lastSaveAt).inSeconds >= 5) {
+            _lastSaveAt = DateTime.now();
+            _saveProgress();
+          }
+          return;
+        }
         final wasPlaying = _playing;
         _position = Duration(
           milliseconds: (snap['positionMs'] as num?)?.toInt() ?? 0,
@@ -1309,6 +1490,10 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
         final firstFrame =
             snap['firstFrame'] == true ||
             (_playing && _position.inMilliseconds > 0);
+        if (firstFrame && !_firstFrameSeen) {
+          _firstFrameSeen = true;
+          _firstFrameTimer?.cancel();
+        }
         if (_posterVisible && firstFrame && !rawBuffering) _hidePoster();
         final bufferingChanged = buffering != _buffering;
         _buffering = buffering;
@@ -1360,7 +1545,10 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
           _saveProgress();
         }
         _maybePrefetchNext();
-      } catch (_) {}
+      } catch (_) {
+      } finally {
+        _pollInFlight = false;
+      }
     });
   }
 
@@ -1368,37 +1556,54 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
   /// 不与当前集初始缓冲抢带宽），切集直接命中不转圈。
   void _maybePrefetchNext() {
     if (_prefetchedNext || _fallbackVisible || _loading) return;
-    if (_buffered < 0.5 && _position.inSeconds < 30) return;
+    if (!videoPrefetchReady(
+      firstFrameSeen: _firstFrameSeen,
+      buffered: _buffered,
+      positionSeconds: _position.inSeconds,
+    )) {
+      return;
+    }
     _scheduleNeighborPrefetch();
   }
 
-  /// 预加载上下邻集地址进章节缓存：上下滑落位直接命中，
-  /// 不现取转圈。延后 2 秒不抢当前集初始缓冲。
+  /// 预加载邻集地址进章节缓存：上下滑落位直接命中不现取
+  /// 转圈。首帧已出且缓冲有余量才启动，下一集优先、串行
+  /// 再上一集——旧实现加载完 500ms 双邻集并发，与当前集
+  /// 首片抢带宽和扩展 worker，当前集反而一直转圈。
   void _scheduleNeighborPrefetch() {
     if (_prefetchedNext) return;
     _prefetchedNext = true;
     final forChapter = _chapter;
-    _prefetchTimer = Timer(const Duration(milliseconds: 500), () {
+    final gen = _loadGen;
+    _prefetchTimer?.cancel();
+    _prefetchTimer = Timer(const Duration(seconds: 2), () async {
       if (!mounted || _fallbackVisible || _chapter != forChapter) return;
-      for (final i in [forChapter - 1, forChapter + 1]) {
+      if (!videoPrefetchReady(
+        firstFrameSeen: _firstFrameSeen,
+        buffered: _buffered,
+        positionSeconds: _position.inSeconds,
+      )) {
+        // 还没余量：交回轮询，条件满足再触发。
+        _prefetchedNext = false;
+        return;
+      }
+      for (final i in [forChapter + 1, forChapter - 1]) {
+        if (!mounted || gen != _loadGen || _chapter != forChapter) return;
         if (i < 0 || i >= _metas.length) continue;
         final locator = _metas[i].locator;
         if (locator == null) continue;
-        unawaited(
-          ExtensionStore(widget.repository)
-              .fetchChapterVideo(widget.book.id, locator)
-              .then((content) {
-                // 地址到手顺带预热首片（batch98）：暖连接与
-                // CDN 边缘，上下滑落位首帧更快；加密/网页
-                // 形态无直链不预热。
-                final url = content.url;
-                if (url != null &&
-                    content.decryptKey == null &&
-                    !content.needsWebViewSniff) {
-                  unawaited(ExtensionHttp.warmup(url, content.headers));
-                }
-              }, onError: (_) {}),
-        );
+        try {
+          final content = await ExtensionStore(widget.repository)
+              .fetchChapterVideo(widget.book.id, locator);
+          // 地址到手顺带预热首片：暖连接与 CDN 边缘，上下滑
+          // 落位首帧更快；加密/网页形态无直链不预热。
+          final url = content.url;
+          if (url != null &&
+              content.decryptKey == null &&
+              !content.needsWebViewSniff) {
+            unawaited(ExtensionHttp.warmup(url, content.headers));
+          }
+        } catch (_) {}
       }
     });
   }
@@ -1852,19 +2057,16 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
     }
     _onVideoSize(content.width, content.height);
     _activeUrl = found;
-    if (_viewId >= 0 && !_alreadyPlayed(_viewId, _chapter, found)) {
-      _markPlayed(_viewId, _chapter, found);
-      try {
-        await _channel.invokeMethod('play', {
-          'viewId': _viewId,
-          'url': found,
-          'headers': content.headers,
-          'positionMs': _position.inMilliseconds,
-          'speed': _speed,
-        });
-      } catch (_) {}
-    }
+    _firstFrameSeen = false;
+    _firstFrameRetries = 0;
     _startPoller();
+    try {
+      await _issuePlay(
+        url: found,
+        headers: content.headers,
+        position: _position,
+      );
+    } catch (_) {}
     _armHide();
   }
 
@@ -2212,16 +2414,15 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
             _videoHeight,
           );
           return Center(
-            // 画面盒尺寸动画过渡：转屏/视频尺寸到达时平滑
-            // 缩放，不再同帧硬跳（contain 比例始终保持）。
-            child: AnimatedContainer(
+            // 画面盒尺寸一次落位、绝不动画（batch122）：
+            // AndroidView/SurfaceView 尺寸跟随 Flutter 布局
+            // 是异步的，旧实现转屏 320ms 逐帧改盒子尺寸，
+            // 原生 Surface 缓冲 resize 滞后，旧缓冲被拉伸
+            // 到新尺寸上，画面变形一下才恢复。主流播放器
+            // 转屏只在系统转屏动画里一次 snap，盒子比例
+            // 恒为视频比例，变形窗口不存在。
+            child: SizedBox(
               key: const ValueKey('video-surface'),
-              // 尺寸动画只在转屏时（batch98）：加载期尺寸到达
-              // 直接落位，宽高独立插值会让画面短暂拉伸扭曲。
-              duration: _rotating
-                  ? const Duration(milliseconds: 320)
-                  : Duration.zero,
-              curve: Curves.easeOutCubic,
               width: surfaceSize.width,
               height: surfaceSize.height,
               child: widget.debugContent == null && _content?.url == null
@@ -2248,31 +2449,22 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
                         final url = _activeUrl ?? _content?.url;
                         // 与 _loadChapter 只播一次：谁先下达
                         // play 另一方跳过，防同地址二次缓冲。
-                        if (url != null &&
-                            !_backgrounded &&
-                            !_alreadyPlayed(id, _chapter, url)) {
-                          _markPlayed(id, _chapter, url);
-                          _channel
-                              .invokeMethod('play', {
-                                'viewId': id,
-                                'url': url,
-                                'headers': _content!.headers,
-                                'positionMs': _position.inMilliseconds,
-                                'speed': _speed,
-                                'decryptScheme':
-                                    _activeDecryptScheme ??
-                                    _content!.decryptScheme ??
-                                    '',
-                                'decryptKey':
-                                    _activeDecryptKey ??
-                                    _content!.decryptKey ??
-                                    '',
-                                'decryptKid':
-                                    _activeDecryptKid ??
-                                    _content!.decryptKid ??
-                                    '',
-                              })
-                              .catchError((_) {});
+                        if (url != null && !_backgrounded) {
+                          _startPoller();
+                          unawaited(
+                            _issuePlay(
+                              url: url,
+                              headers: _content!.headers,
+                              position: _position,
+                              decryptScheme:
+                                  _activeDecryptScheme ??
+                                  _content!.decryptScheme,
+                              decryptKey:
+                                  _activeDecryptKey ?? _content!.decryptKey,
+                              decryptKid:
+                                  _activeDecryptKid ?? _content!.decryptKid,
+                            ).catchError((_) {}),
+                          );
                         }
                       },
                     ),

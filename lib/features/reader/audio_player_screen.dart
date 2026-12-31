@@ -163,6 +163,10 @@ class AudioPlayerController extends ChangeNotifier with WidgetsBindingObserver {
   @visibleForTesting
   void debugSyncLocalNotifiers() => _syncLocalNotifiers();
 
+  /// 测试注入：跑一轮原生 snapshot 轮询。
+  @visibleForTesting
+  Future<void> debugPoll() => _poll();
+
   @override
   void notifyListeners() {
     _syncLocalNotifiers();
@@ -225,6 +229,11 @@ class AudioPlayerController extends ChangeNotifier with WidgetsBindingObserver {
   bool sleepAtChapterEnd = false;
 
   Timer? _poller;
+
+  /// 切集世代（batch120）：loadChapter 递增；加载期轮询
+  /// 与旧世代异步结果一律丢弃，旧集 position/duration/
+  /// buffered 不回写新集进度条（切集闪上一集进度）。
+  int _loadGeneration = 0;
   Timer? _sleepTimer;
   int _saveTick = 0;
   int _retryCount = 0;
@@ -375,6 +384,7 @@ class AudioPlayerController extends ChangeNotifier with WidgetsBindingObserver {
       notifyListeners();
       return;
     }
+    final generation = ++_loadGeneration;
     chapter = index.clamp(0, metas.length - 1);
     _miniPlayerSuppressed = false;
     _outroSkippedChapter = -1;
@@ -384,8 +394,13 @@ class AudioPlayerController extends ChangeNotifier with WidgetsBindingObserver {
     loading = true;
     error = null;
     state = 'preparing';
+    // 新集进度从目标位置起、时长/缓冲清零并立即同步
+    // 局部快照；旧集内容/字幕一并清掉，不闪旧进度。
     this.position = position;
     duration = Duration.zero;
+    buffered = 0;
+    content = null;
+    subtitleLines = const [];
     notifyListeners();
     AudioContent? resolved;
     try {
@@ -398,6 +413,7 @@ class AudioPlayerController extends ChangeNotifier with WidgetsBindingObserver {
               : await _fetch(chapter, forceRefresh: forceRefresh));
       // 扩展只给播放网页：WebView 嗅探地址后进原生播放器。
       final audio = await _resolveWebView(fetched);
+      if (generation != _loadGeneration) return;
       resolved = audio;
       _nextContent = null;
       _nextContentChapter = null;
@@ -422,6 +438,7 @@ class AudioPlayerController extends ChangeNotifier with WidgetsBindingObserver {
       final cover =
           await loadBookCoverBytes(repository!, book!) ??
           await downloadCoverBytes(audio.cover, headers: audio.headers);
+      if (generation != _loadGeneration) return;
       await _channel.invokeMethod<void>('play', {
         'url': audio.url,
         'file': filePath,
@@ -439,16 +456,21 @@ class AudioPlayerController extends ChangeNotifier with WidgetsBindingObserver {
       }
       _startPoller();
     } on MissingPluginException {
+      if (generation != _loadGeneration) return;
       // 测试/无原生通道：保留内容供截图与交互验证。
       state = 'paused';
       content = resolved ?? debugContent ?? content;
       if (content?.duration != null) duration = content!.duration!;
     } catch (e) {
+      if (generation != _loadGeneration) return;
       state = 'error';
       error = '$e';
     } finally {
-      loading = false;
-      notifyListeners();
+      // 旧世代收尾不关新集 loading、不刷旧状态。
+      if (generation == _loadGeneration) {
+        loading = false;
+        notifyListeners();
+      }
     }
   }
 
@@ -481,9 +503,15 @@ class AudioPlayerController extends ChangeNotifier with WidgetsBindingObserver {
   }
 
   Future<void> _poll() async {
+    // 切集加载期原生仍是旧集：整轮丢弃（pendingChapterDelta
+    // 不消费、加载完下一轮再处理），旧进度不闪回新集。
+    if (loading) return;
+    final generation = _loadGeneration;
     try {
       final snap = await _channel.invokeMapMethod<String, dynamic>('snapshot');
       if (snap == null) return;
+      // 轮询在途时发生切集：这份快照属于旧集，丢弃。
+      if (generation != _loadGeneration || loading) return;
       final delta = (snap['pendingChapterDelta'] as num?)?.toInt() ?? 0;
       if (delta != 0) {
         await _channel.invokeMethod<int>('consumeChapterDelta');
@@ -1422,7 +1450,12 @@ class _AudioPlayerScreenState extends State<AudioPlayerScreen> {
                         ),
                       ),
                     _AudioSubtitleLeaf(controller: _c),
-                    _AudioProgressLeaf(controller: _c),
+                    // key 随章节：切集重建进度叶节点，
+                    // 上一集拖动值不带到新集。
+                    _AudioProgressLeaf(
+                      key: ValueKey('audio-progress-${_c.chapter}'),
+                      controller: _c,
+                    ),
                     Padding(
                       padding: const EdgeInsets.symmetric(vertical: 8),
                       child: Row(
@@ -1653,7 +1686,7 @@ class _AudioSubtitleLeaf extends StatelessWidget {
 /// 进度叶节点（batch114）：进度条+时间只监听进度快照，
 /// 拖动状态自持，轮询/拖动都不整页重建。
 class _AudioProgressLeaf extends StatefulWidget {
-  const _AudioProgressLeaf({required this.controller});
+  const _AudioProgressLeaf({super.key, required this.controller});
 
   final AudioPlayerController controller;
 

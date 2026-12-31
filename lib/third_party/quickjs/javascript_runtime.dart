@@ -3,8 +3,8 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:ffi';
 
-import 'package:flutter/foundation.dart';
-
+// batch117：不 import flutter/foundation——QuickJS 跑在后台
+// isolate，传递依赖保持纯 Dart，不碰 dart:ui。
 import 'js_eval_result.dart';
 
 class FlutterJsPlatformEmpty extends JavascriptRuntime {
@@ -65,7 +65,6 @@ class FlutterJsPlatformEmpty extends JavascriptRuntime {
 abstract class JavascriptRuntime {
   static bool debugEnabled = false;
 
-  @protected
   JavascriptRuntime init() {
     initChannelFunctions();
     _setupConsoleLog();
@@ -95,7 +94,6 @@ abstract class JavascriptRuntime {
 
   String jsonStringify(JsEvalResult jsValue);
 
-  @protected
   void initChannelFunctions();
 
   int executePendingJob();

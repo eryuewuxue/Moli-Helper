@@ -40,6 +40,8 @@ class AudioPlaybackService : Service() {
         const val ACTION_VOLUME = "com.moli.reader.audio.VOLUME"
         const val ACTION_NEXT = "com.moli.reader.audio.NEXT"
         const val ACTION_PREV = "com.moli.reader.audio.PREV"
+        const val ACTION_ATTACH_EXTERNAL = "com.moli.reader.audio.ATTACH_EXTERNAL"
+        const val ACTION_DETACH_EXTERNAL = "com.moli.reader.audio.DETACH_EXTERNAL"
         const val EXTRA_URL = "url"
         const val EXTRA_FILE = "file"
         const val EXTRA_HEADERS = "headers"
@@ -57,6 +59,25 @@ class AudioPlaybackService : Service() {
 
         @Volatile private var running = false
         @Volatile private var instance: AudioPlaybackService? = null
+
+        /** 视频同播放器后台模式：服务只提供前台通知/MediaSession，
+         * 播放仍由视频页同一个 MediaPlayer 连续进行，不另起音频
+         * 播放器交接（交接必然暂停、旧位置重播、回前台再 seek）。 */
+        interface ExternalControl {
+            fun pause()
+            fun resume()
+            fun seek(positionMs: Int)
+            fun snapshot(): Map<String, Any?>
+        }
+        @Volatile var externalControl: ExternalControl? = null
+        fun notifyExternalStateChanged() {
+            instance?.let { svc ->
+                if (svc.externalMode) {
+                    svc.syncExternalState()
+                    try { svc.updateSession(); svc.notifyUpdate() } catch (_: Exception) {}
+                }
+            }
+        }
 
         /** 章节切换回调（通知/耳机上一章下一章）：Dart 轮询 snapshot
          *  的 pendingChapterDelta 消费，服务本身不解析下一章地址。 */
@@ -99,6 +120,7 @@ class AudioPlaybackService : Service() {
     private var focusRequest: AudioFocusRequest? = null
     private var artwork: Bitmap? = null
     private var cencProxy: CencDecryptProxy? = null
+    private var externalMode = false
 
     override fun onCreate() {
         super.onCreate()
@@ -171,6 +193,8 @@ class AudioPlaybackService : Service() {
             }
             ACTION_NEXT -> pendingChapterDelta += 1
             ACTION_PREV -> pendingChapterDelta -= 1
+            ACTION_ATTACH_EXTERNAL -> attachExternal(intent)
+            ACTION_DETACH_EXTERNAL -> detachExternal()
         }
         } catch (e: Exception) {
             state = "error"
@@ -211,7 +235,48 @@ class AudioPlaybackService : Service() {
         }
     }
 
+    private fun attachExternal(intent: Intent) {
+        // 同一视频播放器继续播：只挂前台服务/岛，不创建第二个播放器。
+        releasePlayer()
+        externalMode = true
+        title = intent.getStringExtra(EXTRA_TITLE) ?: ""
+        bookTitle = intent.getStringExtra(EXTRA_BOOK) ?: ""
+        CoverArtwork.decode(intent.getByteArrayExtra(EXTRA_COVER))
+            ?.let { artwork = it }
+        speed = intent.getDoubleExtra(EXTRA_SPEED, 1.0).toFloat()
+            .coerceIn(0.5f, 3.0f)
+        error = ""
+        requestFocus()
+        syncExternalState()
+        try { updateSession(); notifyUpdate() } catch (_: Exception) {}
+    }
+
+    private fun detachExternal() {
+        // 回前台只撤通知/岛，视频播放器不暂停、不 seek、不重载。
+        externalMode = false
+        state = "idle"
+        try { updateSession() } catch (_: Exception) {}
+        try { stopForeground(STOP_FOREGROUND_REMOVE) } catch (_: Exception) {}
+        try { stopSelf() } catch (_: Exception) {}
+    }
+
+    private fun syncExternalState() {
+        val snap = try { externalControl?.snapshot() } catch (_: Exception) { null }
+        state = when {
+            snap == null -> "preparing"
+            snap["error"] == true -> "error"
+            snap["completed"] == true -> "completed"
+            snap["playing"] == true -> "playing"
+            snap["prepared"] == true -> "paused"
+            else -> "preparing"
+        }
+        (snap?.get("speed") as? Number)?.let {
+            speed = it.toFloat().coerceIn(0.5f, 3.0f)
+        }
+    }
+
     private fun playInternal(intent: Intent) {
+        externalMode = false
         title = intent.getStringExtra(EXTRA_TITLE) ?: ""
         bookTitle = intent.getStringExtra(EXTRA_BOOK) ?: ""
         // 岛/通知封面：带字节才更新（切章重发同封面），无字节保留旧图。
@@ -313,9 +378,22 @@ class AudioPlaybackService : Service() {
     }
 
     private fun currentPosition(): Int =
-        try { player?.currentPosition ?: 0 } catch (_: Exception) { 0 }
+        if (externalMode) {
+            try {
+                (externalControl?.snapshot()?.get("positionMs") as? Number)
+                    ?.toInt() ?: 0
+            } catch (_: Exception) { 0 }
+        } else {
+            try { player?.currentPosition ?: 0 } catch (_: Exception) { 0 }
+        }
 
     private fun pauseInternal() {
+        if (externalMode) {
+            try { externalControl?.pause() } catch (_: Exception) {}
+            syncExternalState()
+            try { updateSession(); notifyUpdate() } catch (_: Exception) {}
+            return
+        }
         try {
             if (player?.isPlaying == true) player?.pause()
         } catch (_: Exception) {
@@ -326,6 +404,12 @@ class AudioPlaybackService : Service() {
 
     private fun resumeInternal() {
         requestFocus()
+        if (externalMode) {
+            try { externalControl?.resume() } catch (_: Exception) {}
+            syncExternalState()
+            try { updateSession(); notifyUpdate() } catch (_: Exception) {}
+            return
+        }
         try {
             player?.start()
             if (prepared) state = "playing"
@@ -336,6 +420,11 @@ class AudioPlaybackService : Service() {
 
     private fun seekInternal(positionMs: Int) {
         val target = positionMs.coerceAtLeast(0)
+        if (externalMode) {
+            try { externalControl?.seek(target) } catch (_: Exception) {}
+            updateSession()
+            return
+        }
         if (!prepared) {
             pendingSeekMs = target
             return
@@ -345,6 +434,12 @@ class AudioPlaybackService : Service() {
     }
 
     private fun stopInternal() {
+        if (externalMode) {
+            // 通知停止只暂停同一视频播放器并撤岛，不销毁视频页播放器。
+            try { externalControl?.pause() } catch (_: Exception) {}
+            detachExternal()
+            return
+        }
         releasePlayer()
         state = "idle"
         try { updateSession() } catch (_: Exception) {}
@@ -371,19 +466,28 @@ class AudioPlaybackService : Service() {
         super.onDestroy()
     }
 
-    private fun snapshotInternal(): Map<String, Any?> = hashMapOf(
+    private fun snapshotInternal(): Map<String, Any?> {
+        if (externalMode) syncExternalState()
+        val externalSnap = if (externalMode) {
+            try { externalControl?.snapshot() } catch (_: Exception) { null }
+        } else null
+        return hashMapOf(
         "state" to state,
         "positionMs" to currentPosition(),
-        "durationMs" to (try {
-            if (prepared) player?.duration ?: 0 else 0
-        } catch (_: Exception) { 0 }),
+        "durationMs" to ((externalSnap?.get("durationMs") as? Number)?.toInt()
+            ?: (try {
+                if (prepared) player?.duration ?: 0 else 0
+            } catch (_: Exception) { 0 })),
         "speed" to speed.toDouble(),
         "title" to title,
         "bookTitle" to bookTitle,
         "error" to error,
         "pendingChapterDelta" to pendingChapterDelta,
-        "bufferedPercent" to bufferedPercent,
-    )
+        "bufferedPercent" to ((externalSnap?.get("bufferedPercent") as? Number)
+            ?.toInt() ?: bufferedPercent),
+        "external" to externalMode,
+        )
+    }
 
     private fun updateSession() {
         val ms = session ?: return

@@ -413,6 +413,26 @@ class MainActivity : FlutterActivity() {
                         }
                         result.success(true)
                     }
+                    "attachVideo" -> {
+                        send(AudioPlaybackService.ACTION_ATTACH_EXTERNAL) {
+                            putExtra(AudioPlaybackService.EXTRA_TITLE,
+                                call.argument<String>("title") ?: "")
+                            putExtra(AudioPlaybackService.EXTRA_BOOK,
+                                call.argument<String>("bookTitle") ?: "")
+                            putExtra(AudioPlaybackService.EXTRA_COVER,
+                                call.argument<ByteArray>("coverBytes"))
+                            putExtra(AudioPlaybackService.EXTRA_SPEED,
+                                (call.argument<Number>("speed") ?: 1.0).toDouble())
+                        }
+                        result.success(true)
+                    }
+                    "detachVideo" -> {
+                        // 服务没在外部模式时不为 detach 误启前台服务闪通知。
+                        if (AudioPlaybackService.snapshot()["external"] == true) {
+                            send(AudioPlaybackService.ACTION_DETACH_EXTERNAL)
+                        }
+                        result.success(true)
+                    }
                     "pause" -> { send(AudioPlaybackService.ACTION_PAUSE); result.success(true) }
                     "resume" -> { send(AudioPlaybackService.ACTION_RESUME); result.success(true) }
                     "stop" -> { send(AudioPlaybackService.ACTION_STOP); result.success(true) }

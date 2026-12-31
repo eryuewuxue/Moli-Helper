@@ -14,7 +14,13 @@ dynamic _parseJSException(Pointer<JSContext> ctx, [Pointer<JSValue>? perr]) {
   try {
     err = _jsToDart(ctx, e);
   } catch (exception) {
-    err = exception;
+    // _jsToDart 解析异常值本身失败时直读 C 字符串兜底，保留
+    // JS 异常原文，不把解析失败冒充成扩展错误（batch117）。
+    try {
+      err = JSError(jsToCString(ctx, e));
+    } catch (_) {
+      err = JSError('JS 异常（解析失败：$exception）');
+    }
   }
   if (perr == null) jsFreeValue(ctx, e);
   return err;

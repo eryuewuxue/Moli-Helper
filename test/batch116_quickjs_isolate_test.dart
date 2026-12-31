@@ -319,6 +319,9 @@ function ok() { return "alive"; }
   });
 
   test('活跃上限 LRU 回收 + 闲置回收（定时器存活不回收）', () async {
+    // batch117 上限提至 8；本用例注入 3 验证 LRU 语义本身。
+    ExtensionRuntime.maxActiveWorkers = 3;
+    addTearDown(() => ExtensionRuntime.maxActiveWorkers = 8);
     final made = <ExtensionRuntime>[];
     for (var i = 0; i < 4; i++) {
       final runtime = makeRuntime(

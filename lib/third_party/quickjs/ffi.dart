@@ -196,17 +196,42 @@ _jsNewRuntime = _qjsLib
     .asFunction();
 
 class _RuntimeOpaque {
-  final _JSChannel _channel;
   List<JSRef> _ref = [];
   final ReceivePort _port;
+
+  /// 本 runtime 专属的 channel 回调（batch117）：必须 isolate
+  /// 本地创建。旧实现 Pointer.fromFunction(顶层函数) 在多个
+  /// worker isolate 间共享同一回调地址并绑定首个 isolate，
+  /// 其它 worker 的宿主回调（__hostCall/__hostDone/定时器/
+  /// finalizer）进错 isolate，runtimeOpaques 查不到或串话，
+  /// 表现为扩展一直加载/搜索挂死。NativeCallable.isolateLocal
+  /// 每 runtime 一个，jsFreeRuntime 后关闭。
+  final NativeCallable<_JSChannelNative> nativeCallable;
   int? _dartObjectClassId;
-  _RuntimeOpaque(this._channel, this._port);
+  _RuntimeOpaque(this._port, this.nativeCallable);
 
   int? get dartObjectClassId => _dartObjectClassId;
 
   void addRef(JSRef ref) => _ref.add(ref);
 
   bool removeRef(JSRef ref) => _ref.remove(ref);
+
+  /// GC finalizer（FREE_OBJECT）待清理队列（batch117）：
+  /// finalizer 里同步 destroy 会 JS_FreeValue 重入 GC 污染堆，
+  /// 只登记，evaluate/executePendingJob 安全点再真正释放。
+  final List<JSRef> pendingFree = [];
+
+  void queueFree(JSRef ref) {
+    _ref.remove(ref);
+    pendingFree.add(ref);
+  }
+
+  void drainPendingFree() {
+    var guard = 0;
+    while (pendingFree.isNotEmpty && guard++ < 10000) {
+      pendingFree.removeAt(0).free();
+    }
+  }
 
   List<JSRef> snapshotRefs() => List<JSRef>.of(_ref);
 
@@ -219,24 +244,17 @@ class _RuntimeOpaque {
 
 final Map<Pointer<JSRuntime>, _RuntimeOpaque> runtimeOpaques = Map();
 
-Pointer<JSValue> channelDispacher(
-  Pointer<JSContext> ctx,
-  int type,
-  Pointer<JSValue> argv,
-) {
-  final rt = type == JSChannelType.FREE_OBJECT
-      ? ctx.cast<JSRuntime>()
-      : jsGetRuntime(ctx);
-  return runtimeOpaques[rt]!._channel(ctx, type, argv);
-}
-
 Pointer<JSRuntime> jsNewRuntime(
   _JSChannel callback,
   int timeout,
   ReceivePort port,
 ) {
-  final rt = _jsNewRuntime(Pointer.fromFunction(channelDispacher), timeout);
-  runtimeOpaques[rt] = _RuntimeOpaque(callback, port);
+  final nativeCallable = NativeCallable<_JSChannelNative>.isolateLocal(
+    (Pointer<JSContext> ctx, int type, Pointer<JSValue> argv) =>
+        callback(ctx, type, argv),
+  );
+  final rt = _jsNewRuntime(nativeCallable.nativeFunction, timeout);
+  runtimeOpaques[rt] = _RuntimeOpaque(port, nativeCallable);
   return rt;
 }
 
@@ -277,6 +295,9 @@ void jsFreeRuntime(Pointer<JSRuntime> rt) {
   final opaque = runtimeOpaques.remove(rt);
   opaque?._ref.clear();
   _jsFreeRuntime(rt);
+  // finalizer 在 _jsFreeRuntime 期间仍可能回调 channel，
+  // 释放完 runtime 后再关 isolate 本地回调（batch117）。
+  opaque?.nativeCallable.close();
 }
 
 /// void *JS_GetRuntimeOpaque(JSRuntime *rt)

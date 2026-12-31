@@ -32,10 +32,11 @@ void main() {
     final size = videoContainSize(const Size(915, 412), 1920, 1080);
     expect(size.height, 412);
     expect(size.width, closeTo(732.4, 0.1));
-    expect(
-      videoContainSize(const Size(412, 915), null, null),
-      const Size(412, 915),
-    );
+    // 未知尺寸先锁 16:9（batch122），不再占满区域随
+    // 横竖屏翻转比例拉伸 Surface。
+    final unknown = videoContainSize(const Size(412, 915), null, null);
+    expect(unknown.width, 412);
+    expect(unknown.height, closeTo(231.75, 0.1));
   });
 
   test('avi/flv/rmvb/wmv 等格式识别为不支持', () {
@@ -182,11 +183,13 @@ void main() {
       expect(png.length, greaterThan(1000));
     });
 
-    // 两档切换：竖屏 ⇄ 横屏。
+    // 两档切换：竖屏 ⇄ 横屏。转屏期间控件淡出不可点，
+    // 等淡回（batch122 修点按时机）再点回。
     await tester.tap(find.text('竖屏'));
     await tester.pump();
     expect(find.text('横屏'), findsOneWidget);
     expect(orientationCalls.toString(), contains('landscapeLeft'));
+    await tester.pump(const Duration(milliseconds: 1000));
     await tester.tap(find.text('横屏'));
     await tester.pump();
     expect(find.text('竖屏'), findsOneWidget);

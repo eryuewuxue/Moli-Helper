@@ -65,20 +65,20 @@ void main() {
       'android/app/src/main/kotlin/com/moli/reader/moli_reader/'
       'VideoPlayerView.kt',
     ).readAsStringSync();
-    expect(kt, contains('ContainVideoView'));
+    expect(kt, contains('SurfaceView'));
     expect(kt, contains('MATCH_PARENT'));
     expect(kt, isNot(contains('LayoutParams.WRAP_CONTENT')));
     expect(kt, contains('VIDEO_SCALING_MODE_SCALE_TO_FIT'));
     expect(kt, isNot(contains('SCALE_TO_FIT_WITH_CROPPING')));
-    // 不覆盖 VideoView 内部尺寸监听。
-    expect(kt, isNot(contains('mp.setOnVideoSizeChangedListener {')));
+    // 自有 MediaPlayer 尺寸监听回填 contain 盒子。
+    expect(kt, contains('setOnVideoSizeChangedListener'));
     final dart = File('lib/features/reader/video_player_screen.dart')
         .readAsStringSync();
     // immersiveSticky 吞第一次返回手势，已弃用。
     expect(dart, isNot(contains('SystemUiMode.immersiveSticky')));
     expect(dart, contains('SystemUiMode.manual'));
-    // 后台交接音频前台服务上岛（封面字节随行）。
-    expect(dart, contains('_handoffToBackground'));
+    // 后台同播放器挂前台服务上岛（封面字节随行）。
+    expect(dart, contains('_attachBackgroundSession'));
     expect(dart, contains("'coverBytes'"));
     expect(dart, contains('com.moli.reader/audio'));
   });

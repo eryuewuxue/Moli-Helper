@@ -1,20 +1,27 @@
 package com.moli.reader.moli_reader
 
 import android.content.Context
+import android.media.AudioAttributes
+import android.media.MediaPlayer
 import android.net.Uri
+import android.os.PowerManager
 import android.view.Gravity
+import android.view.SurfaceHolder
+import android.view.SurfaceView
 import android.view.View
 import android.widget.FrameLayout
-import android.widget.VideoView
 import io.flutter.plugin.common.BinaryMessenger
 import io.flutter.plugin.common.MethodCall
 import io.flutter.plugin.common.MethodChannel
+import io.flutter.plugin.common.StandardMessageCodec
 import io.flutter.plugin.platform.PlatformView
 import io.flutter.plugin.platform.PlatformViewFactory
-import io.flutter.plugin.common.StandardMessageCodec
 
-/// 原生 VideoView 平台视图：mp4/webm/m3u8 等系统解码，
-/// setVideoURI 带 headers（Referer/UA 防盗链）。
+/// 原生视频平台视图：自有 MediaPlayer + SurfaceView。
+/// 退后台只摘 Surface（setDisplay(null)），同一个播放器继续
+/// 播声音；回前台重新挂 Surface 出画面。不暂停、不另起音频
+/// 播放器交接、不 seek、不重新 setDataSource——旧 VideoView+
+/// 音频服务双播放器交接必然打断、旧位置重播、回来再 seek。
 class VideoPlayerViewFactory(
     private val messenger: BinaryMessenger
 ) : PlatformViewFactory(StandardMessageCodec.INSTANCE) {
@@ -23,39 +30,17 @@ class VideoPlayerViewFactory(
     }
 }
 
-/// contain 最大化不裁切：Dart 已按视频比例算好最大尺寸盒子，
-/// 原生视图必须占满盒子。VideoView 默认 onMeasure 在
-/// WRAP_CONTENT 下按视频像素尺寸量自身（真机小画面居中、
-/// 四周大黑边），故强制取满父给的 spec 尺寸，画面比例由
-/// MediaPlayer SCALE_TO_FIT 在盒内保持（盒比例=视频比例，
-/// 正好铺满不裁切）。
-private class ContainVideoView(context: Context) : VideoView(context) {
-    override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
-        val wMode = MeasureSpec.getMode(widthMeasureSpec)
-        val hMode = MeasureSpec.getMode(heightMeasureSpec)
-        if (wMode == MeasureSpec.UNSPECIFIED ||
-            hMode == MeasureSpec.UNSPECIFIED
-        ) {
-            super.onMeasure(widthMeasureSpec, heightMeasureSpec)
-            return
-        }
-        setMeasuredDimension(
-            MeasureSpec.getSize(widthMeasureSpec),
-            MeasureSpec.getSize(heightMeasureSpec)
-        )
-    }
-}
-
 class VideoPlayerView(
-    context: Context,
+    private val context: Context,
     messenger: BinaryMessenger,
     private val viewId: Int
-) : PlatformView, MethodChannel.MethodCallHandler {
-    private val videoView = ContainVideoView(context)
+) : PlatformView, MethodChannel.MethodCallHandler,
+    AudioPlaybackService.Companion.ExternalControl {
+    private val surfaceView = SurfaceView(context)
     private val container = FrameLayout(context).apply {
         setBackgroundColor(android.graphics.Color.BLACK)
         addView(
-            videoView,
+            surfaceView,
             FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
                 FrameLayout.LayoutParams.MATCH_PARENT,
@@ -64,87 +49,230 @@ class VideoPlayerView(
         )
     }
     private val channel = MethodChannel(messenger, "com.moli.reader/video")
+    private var player: MediaPlayer? = null
+    private var surfaceHolder: SurfaceHolder? = null
     private var completed = false
     private var prepared = false
     private var pendingPositionMs = 0
     private var autoplay = true
+    private var desiredPlaying = false
     private var speed = 1.0f
     private var videoWidth = 0
     private var videoHeight = 0
     private var bufferedPercent = 0
     private var playbackError = false
     private var buffering = false
-    // 首帧真渲染信号（batch98）：Dart 据此撤海报，避免首帧
-    // 未出露出黑屏/解码噪点闪画面。
     private var firstFrame = false
-    private var player: android.media.MediaPlayer? = null
-    // 当前实际播放的原始地址（CENC 代理前的地址）：Dart 回
-    // 前台靠它+prepared 判断能否 seek 续播免全量重载。
     private var currentUrl = ""
     private var cencProxy: CencDecryptProxy? = null
 
+    /// 岛/通知上用户主动暂停：回前台不得自动恢复播放。
+    private var pausedByExternalControl = false
+
     init {
         channel.setMethodCallHandler(this)
-        // 缓冲起止经 VideoView 转发（不直接覆盖 mp 监听，
-        // 内部监听还要处理渲染开始等事件）。
-        videoView.setOnInfoListener { _, what, _ ->
+        AudioPlaybackService.externalControl = this
+        surfaceView.holder.addCallback(object : SurfaceHolder.Callback {
+            override fun surfaceCreated(holder: SurfaceHolder) {
+                surfaceHolder = holder
+                // 回前台只重新挂画面，播放时钟从未停过。
+                try { player?.setDisplay(holder) } catch (_: Exception) {}
+            }
+
+            override fun surfaceChanged(
+                holder: SurfaceHolder, format: Int, width: Int, height: Int
+            ) {
+                surfaceHolder = holder
+                try { player?.setDisplay(holder) } catch (_: Exception) {}
+            }
+
+            override fun surfaceDestroyed(holder: SurfaceHolder) {
+                // 退后台/息屏：只摘画面，绝不 pause/release。
+                if (surfaceHolder === holder) surfaceHolder = null
+                try { player?.setDisplay(null) } catch (_: Exception) {}
+            }
+        })
+    }
+
+    /// Surface 缓冲固定为视频比例（batch122）：默认缓冲
+    /// 跟随 View 尺寸，转屏 resize 异步滞后时旧缓冲被
+    /// 合成器拉到新 View 尺寸上，画面变形一下。固定
+    /// 缓冲比例后合成器只做等比缩放；长边封顶 1920，
+    /// 4K 源不分配整幅大缓冲。
+    private var fixedSurfaceWidth = 0
+    private var fixedSurfaceHeight = 0
+
+    private fun applyFixedSurfaceSize(width: Int, height: Int) {
+        if (width <= 0 || height <= 0) return
+        val scale = minOf(1.0, 1920.0 / maxOf(width, height))
+        val w = (width * scale).toInt().coerceAtLeast(2)
+        val h = (height * scale).toInt().coerceAtLeast(2)
+        if (w == fixedSurfaceWidth && h == fixedSurfaceHeight) return
+        fixedSurfaceWidth = w
+        fixedSurfaceHeight = h
+        try { surfaceView.holder.setFixedSize(w, h) } catch (_: Exception) {}
+    }
+
+    override fun getView(): View = container
+
+    override fun dispose() {
+        if (AudioPlaybackService.externalControl === this) {
+            AudioPlaybackService.externalControl = null
+        }
+        releasePlayer()
+        cencProxy?.stop()
+        cencProxy = null
+        currentUrl = ""
+    }
+
+    private fun releasePlayer() {
+        prepared = false
+        desiredPlaying = false
+        try { player?.setDisplay(null) } catch (_: Exception) {}
+        try { player?.stop() } catch (_: Exception) {}
+        try { player?.release() } catch (_: Exception) {}
+        player = null
+    }
+
+    private fun startPlayer(url: String, headers: Map<String, String>) {
+        releasePlayer()
+        completed = false
+        prepared = false
+        bufferedPercent = 0
+        playbackError = false
+        buffering = true
+        firstFrame = false
+        videoWidth = 0
+        videoHeight = 0
+        pausedByExternalControl = false
+        desiredPlaying = autoplay
+        val mp = MediaPlayer()
+        player = mp
+        try {
+            mp.setWakeMode(context.applicationContext, PowerManager.PARTIAL_WAKE_LOCK)
+        } catch (_: Exception) {}
+        try { mp.setScreenOnWhilePlaying(true) } catch (_: Exception) {}
+        mp.setAudioAttributes(
+            AudioAttributes.Builder()
+                .setUsage(AudioAttributes.USAGE_MEDIA)
+                .setContentType(AudioAttributes.CONTENT_TYPE_MOVIE)
+                .build()
+        )
+        surfaceHolder?.let { holder ->
+            try { mp.setDisplay(holder) } catch (_: Exception) {}
+        }
+        mp.setOnInfoListener { _, what, _ ->
             when (what) {
-                android.media.MediaPlayer.MEDIA_INFO_BUFFERING_START ->
-                    buffering = true
-                android.media.MediaPlayer.MEDIA_INFO_BUFFERING_END ->
-                    buffering = false
-                android.media.MediaPlayer.MEDIA_INFO_VIDEO_RENDERING_START -> {
+                MediaPlayer.MEDIA_INFO_BUFFERING_START -> buffering = true
+                MediaPlayer.MEDIA_INFO_BUFFERING_END -> buffering = false
+                MediaPlayer.MEDIA_INFO_VIDEO_RENDERING_START -> {
                     buffering = false
                     firstFrame = true
                 }
             }
             false
         }
-        videoView.setOnPreparedListener { mp ->
-            player = mp
+        mp.setOnBufferingUpdateListener { _, percent -> bufferedPercent = percent }
+        mp.setOnVideoSizeChangedListener { _, width, height ->
+            if (width > 0) videoWidth = width
+            if (height > 0) videoHeight = height
+            applyFixedSurfaceSize(videoWidth, videoHeight)
+        }
+        mp.setOnPreparedListener { preparedPlayer ->
+            if (player !== preparedPlayer) return@setOnPreparedListener
             prepared = true
-            mp.setOnBufferingUpdateListener { _, percent ->
-                bufferedPercent = percent
-            }
-            try { mp.setScreenOnWhilePlaying(true) } catch (_: Exception) {}
-            // contain 不裁切（主流播放器默认），明确指定防厂商默认差异。
+            buffering = false
+            videoWidth = preparedPlayer.videoWidth
+            videoHeight = preparedPlayer.videoHeight
+            applyFixedSurfaceSize(videoWidth, videoHeight)
             try {
-                mp.setVideoScalingMode(
-                    android.media.MediaPlayer.VIDEO_SCALING_MODE_SCALE_TO_FIT
+                preparedPlayer.setVideoScalingMode(
+                    MediaPlayer.VIDEO_SCALING_MODE_SCALE_TO_FIT
                 )
             } catch (_: Exception) {}
-            videoWidth = mp.videoWidth
-            videoHeight = mp.videoHeight
-            // 不覆盖 mp.setOnVideoSizeChangedListener：那是 VideoView
-            // 内部监听（更新自身 mVideoWidth/holder 固定尺寸），
-            // 覆盖会让内部尺寸恒为 0。尺寸改由 snapshot 读 mp。
-            buffering = false
-            try { mp.playbackParams = mp.playbackParams.setSpeed(speed) } catch (_: Exception) {}
-            if (pendingPositionMs > 0) videoView.seekTo(pendingPositionMs)
-            // 切屏回来暂停态重定位：只定位出帧不播放。
-            if (autoplay) {
-                videoView.start()
-            } else {
-                videoView.start()
-                videoView.pause()
+            try {
+                preparedPlayer.playbackParams =
+                    preparedPlayer.playbackParams.setSpeed(speed)
+            } catch (_: Exception) {}
+            if (pendingPositionMs > 0) {
+                try { preparedPlayer.seekTo(pendingPositionMs) } catch (_: Exception) {}
             }
+            if (desiredPlaying) {
+                try { preparedPlayer.start() } catch (_: Exception) {}
+            }
+            AudioPlaybackService.notifyExternalStateChanged()
         }
-        videoView.setOnCompletionListener { completed = true }
-        videoView.setOnErrorListener { _, _, _ ->
+        mp.setOnSeekCompleteListener {
+            if (prepared) firstFrame = true
+        }
+        mp.setOnCompletionListener {
+            completed = true
+            desiredPlaying = false
+            AudioPlaybackService.notifyExternalStateChanged()
+        }
+        mp.setOnErrorListener { _, _, _ ->
             playbackError = true
             prepared = false
+            buffering = false
+            desiredPlaying = false
+            AudioPlaybackService.notifyExternalStateChanged()
             true
+        }
+        if (headers.isEmpty()) {
+            mp.setDataSource(context, Uri.parse(url))
+        } else {
+            mp.setDataSource(context, Uri.parse(url), headers)
+        }
+        mp.prepareAsync()
+    }
+
+    // ExternalControl：岛/通知控制同一个视频播放器。
+    override fun pause() {
+        pausedByExternalControl = true
+        desiredPlaying = false
+        if (prepared) try { player?.pause() } catch (_: Exception) {}
+    }
+
+    override fun resume() {
+        pausedByExternalControl = false
+        desiredPlaying = true
+        if (prepared) try { player?.start() } catch (_: Exception) {}
+    }
+
+    override fun seek(positionMs: Int) {
+        if (prepared) {
+            try { player?.seekTo(positionMs.coerceAtLeast(0)) } catch (_: Exception) {}
+        } else {
+            pendingPositionMs = positionMs.coerceAtLeast(0)
         }
     }
 
-    override fun getView(): View = container
+    override fun snapshot(): Map<String, Any?> = snapshotMap()
 
-    override fun dispose() {
-        prepared = false
-        currentUrl = ""
-        try { videoView.stopPlayback() } catch (_: Exception) {}
-        cencProxy?.stop()
-        cencProxy = null
+    private fun snapshotMap(): Map<String, Any?> {
+        val mp = player
+        return mapOf(
+            "positionMs" to (try { mp?.currentPosition ?: 0 } catch (_: Exception) { 0 }),
+            "durationMs" to (try {
+                if (prepared) mp?.duration ?: 0 else 0
+            } catch (_: Exception) { 0 }),
+            "playing" to (try { mp?.isPlaying == true } catch (_: Exception) { false }),
+            "completed" to completed,
+            "videoWidth" to (try {
+                mp?.videoWidth?.takeIf { it > 0 } ?: videoWidth
+            } catch (_: Exception) { videoWidth }),
+            "videoHeight" to (try {
+                mp?.videoHeight?.takeIf { it > 0 } ?: videoHeight
+            } catch (_: Exception) { videoHeight }),
+            "bufferedPercent" to bufferedPercent,
+            "error" to playbackError,
+            "buffering" to buffering,
+            "firstFrame" to firstFrame,
+            "prepared" to prepared,
+            "currentUrl" to currentUrl,
+            "speed" to speed.toDouble(),
+            "pausedByExternalControl" to pausedByExternalControl
+        )
     }
 
     override fun onMethodCall(call: MethodCall, result: MethodChannel.Result) {
@@ -164,17 +292,7 @@ class VideoPlayerView(
                         (call.argument<Number>("positionMs"))?.toInt() ?: 0
                     autoplay = call.argument<Boolean>("autoplay") ?: true
                     speed = (call.argument<Number>("speed"))?.toFloat() ?: 1.0f
-                    completed = false
-                    prepared = false
                     currentUrl = url
-                    bufferedPercent = 0
-                    playbackError = false
-                    buffering = true
-                    firstFrame = false
-                    videoWidth = 0
-                    videoHeight = 0
-                    // CENC 加密流：本地解密代理边下边解，
-                    // 播放器只连 127.0.0.1 明文地址。
                     cencProxy?.stop()
                     cencProxy = null
                     val decryptKey = call.argument<String>("decryptKey") ?: ""
@@ -195,60 +313,44 @@ class VideoPlayerView(
                         cencProxy = proxy
                         playHeaders = emptyMap()
                     }
-                    if (playHeaders.isEmpty()) {
-                        videoView.setVideoURI(Uri.parse(playUrl))
-                    } else {
-                        videoView.setVideoURI(Uri.parse(playUrl), playHeaders)
-                    }
-                    videoView.requestFocus()
+                    AudioPlaybackService.externalControl = this
+                    startPlayer(playUrl, playHeaders)
                     result.success(null)
                 }
-                // prepared 时 pause 即使已暂停也执行：回前台
-                // 暂停态靠 seek+pause 重绘当前帧不留黑屏。
-                "pause" -> { if (prepared) videoView.pause(); result.success(null) }
-                "resume" -> { if (prepared) videoView.start(); result.success(null) }
+                "pause" -> {
+                    desiredPlaying = false
+                    if (prepared) try { player?.pause() } catch (_: Exception) {}
+                    result.success(null)
+                }
+                "resume" -> {
+                    pausedByExternalControl = false
+                    desiredPlaying = true
+                    if (prepared) try { player?.start() } catch (_: Exception) {}
+                    result.success(null)
+                }
                 "seek" -> {
-                    val pos = (call.argument<Number>("positionMs"))?.toInt() ?: 0
-                    if (prepared) videoView.seekTo(pos) else pendingPositionMs = pos
+                    seek((call.argument<Number>("positionMs"))?.toInt() ?: 0)
                     result.success(null)
                 }
                 "setSpeed" -> {
                     speed = (call.argument<Number>("speed"))?.toFloat() ?: 1.0f
-                    try {
-                        player?.let { it.playbackParams = it.playbackParams.setSpeed(speed) }
-                    } catch (_: Exception) {}
+                    if (prepared) {
+                        try {
+                            player?.let {
+                                it.playbackParams = it.playbackParams.setSpeed(speed)
+                            }
+                        } catch (_: Exception) {}
+                    }
                     result.success(null)
                 }
                 "stop" -> {
-                    prepared = false
                     currentUrl = ""
-                    videoView.stopPlayback()
+                    releasePlayer()
                     cencProxy?.stop()
                     cencProxy = null
                     result.success(null)
                 }
-                "snapshot" -> result.success(
-                    mapOf(
-                        "positionMs" to videoView.currentPosition,
-                        "durationMs" to videoView.duration,
-                        "playing" to videoView.isPlaying,
-                        "completed" to completed,
-                        // 尺寸实时读 mp（内部监听已更新），
-                        // prepared 时缓存值作兜底。
-                        "videoWidth" to (player?.videoWidth?.takeIf { it > 0 }
-                            ?: videoWidth),
-                        "videoHeight" to (player?.videoHeight?.takeIf { it > 0 }
-                            ?: videoHeight),
-                        "bufferedPercent" to bufferedPercent,
-                        "error" to playbackError,
-                        "buffering" to buffering,
-                        "firstFrame" to firstFrame,
-                        // 回前台续播判定：还 prepared 且地址没变
-                        // 就 seek+resume，不重新 setVideoURI。
-                        "prepared" to prepared,
-                        "currentUrl" to currentUrl
-                    )
-                )
+                "snapshot" -> result.success(snapshotMap())
                 else -> result.notImplemented()
             }
         } catch (e: Exception) {

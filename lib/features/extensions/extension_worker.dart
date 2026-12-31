@@ -12,24 +12,27 @@ import 'extension_crypto.dart';
 import 'extension_models.dart';
 import 'extension_prelude.dart';
 
-/// QuickJS 后台 worker（batch116）：每扩展一个后台 isolate，
-/// 脚本解析/执行、prelude、__hostSync 纯计算（crypto/定时器/
-/// 日志）、AES/DES/HMAC/archive 与 HTTP 响应体解码都在这里跑，
-/// 主 isolate 只做消息往返与平台能力代理（OkHttp 通道、存储、
-/// Cookie jar、UI 动作，见 extension_runtime.dart）。
+/// QuickJS 后台 worker（batch116 起后台 isolate，batch117 改
+/// 单 isolate 多 session）：全部扩展共用一个后台 isolate，
+/// 每扩展一个独立 QuickJS runtime（session），JS 在 worker
+/// 线程串行执行，await fetch/UI 等待期间不占线程，聚合搜索
+/// 网络等待全并行，UI 线程永不跑 JS。主 isolate 只做消息
+/// 往返与平台能力代理（OkHttp 通道、存储、Cookie jar、UI）。
 ///
-/// FFI 约束实测：QuickJS 桥的 channel 回调是同线程同步回调
-/// （Pointer.fromFunction），worker 在自己线程里 jsEval、原生
-/// 同步回调回 worker 的 Dart 闭包，自洽可用（云端 Linux 桥
-/// 真跑验证；真机同 .so 同机制，待真机验收）。
+/// batch117 实测约束：多个 QuickJS runtime 在不同线程同时
+/// 执行会互相污染（并发 evaluate 抛异常/挂死、宿主回调进错
+/// isolate），v0.0.70 每扩展一个 isolate 因此好多扩展打开/
+/// 搜索一直加载。单 worker 线程串行 JS 与 v0.0.69 前主线程
+/// 串行语义一致，只是搬离 UI 线程。channel 回调每 runtime
+/// 用 NativeCallable.isolateLocal（见 ffi.dart）。
 ///
-/// 协议（List 消息）：
+/// 协议（List 消息，第二项恒为 extensionId）：
 /// 主→worker：load / call / hostResult / query / shutdown
 /// worker→主：ready / loaded / result / host / log / timers /
 ///            queryResult / fatal
+@pragma('vm:entry-point')
 void extensionWorkerMain(SendPort mainPort) {
-  final worker = _ExtensionWorker(mainPort);
-  worker.run();
+  _ExtensionWorkerManager(mainPort).run();
 }
 
 /// worker 内本地完成的异步宿主调用：纯 Dart 计算，不回主线程。
@@ -44,11 +47,102 @@ const _localHostCalls = {
   'archive.unzipText',
 };
 
-class _ExtensionWorker {
-  _ExtensionWorker(this._main);
+class _ExtensionWorkerManager {
+  _ExtensionWorkerManager(this._main);
 
   final SendPort _main;
   final ReceivePort _port = ReceivePort();
+  final Map<String, _ExtensionSession> _sessions = {};
+
+  /// 消息串行链：JS 执行段在 worker 线程逐个跑，不并发。
+  Future<void> _chain = Future.value();
+
+  void run() {
+    _main.send(['ready', _port.sendPort]);
+    _port.listen((message) {
+      final list = message as List;
+      _enqueue(list.length > 1 ? '${list[1]}' : null, () => _handle(list));
+    });
+  }
+
+  void _enqueue(String? extensionId, void Function() task) {
+    _chain = _chain.then((_) => task()).catchError((
+      Object e,
+      StackTrace stack,
+    ) {
+      _main.send(['fatal', extensionId, '$e\n$stack']);
+    });
+  }
+
+  void _handle(List message) {
+    final extensionId = message[1] as String;
+    switch (message[0]) {
+      case 'load':
+        _sessions.remove(extensionId)?.shutdown();
+        final session = _ExtensionSession(
+          _main,
+          extensionId,
+          (task) => _enqueue(extensionId, task),
+        );
+        _sessions[extensionId] = session;
+        session.load(
+          script: message[2] as String,
+          version: message[3] as String,
+          allowNetwork: message[4] as bool,
+          seed: (message[5] as Map).cast<String, dynamic>(),
+          executionTimeoutMs: message[6] as int,
+        );
+      case 'call':
+        final session = _sessions[extensionId];
+        if (session == null) {
+          _main.send([
+            'result',
+            extensionId,
+            message[2],
+            false,
+            '扩展运行时未加载',
+            const [],
+          ]);
+          return;
+        }
+        session.call(
+          id: message[2] as int,
+          kind: message[3] as String,
+          name: message[4] as String,
+          args: message[5],
+          argsIsJson: message[6] as bool,
+        );
+      case 'hostResult':
+        _sessions[extensionId]?.resolveHost(
+          message[2] as int,
+          message[3] as bool,
+          message[4],
+        );
+      case 'query':
+        final session = _sessions[extensionId];
+        if (session == null) {
+          _main.send([
+            'queryResult',
+            extensionId,
+            message[2],
+            false,
+            '扩展运行时未加载',
+          ]);
+          return;
+        }
+        session.query(message[2] as int, message[3] as String);
+      case 'shutdown':
+        _sessions.remove(extensionId)?.shutdown();
+    }
+  }
+}
+
+class _ExtensionSession {
+  _ExtensionSession(this._main, this._extensionId, this._enqueue);
+
+  final SendPort _main;
+  final String _extensionId;
+  final void Function(void Function()) _enqueue;
   QuickJsRuntime2? _js;
   int _executionTimeoutMs = 300000;
   final Map<int, Timer> _timers = {};
@@ -58,55 +152,15 @@ class _ExtensionWorker {
   /// 回调，靠这里把在途调用明确报错而不是挂到 call 超时。
   final Set<int> _pendingCallIds = {};
 
-  void run() {
-    _main.send(['ready', _port.sendPort]);
-    _port.listen((message) {
-      try {
-        _handle(message as List);
-      } catch (e) {
-        _main.send(['fatal', '$e']);
-      }
-    });
-  }
+  void _log(String message) => _main.send(['log', _extensionId, message]);
 
-  void _log(String message) => _main.send(['log', message]);
-
-  void _handle(List message) {
-    switch (message[0]) {
-      case 'load':
-        _load(
-          script: message[1] as String,
-          version: message[2] as String,
-          allowNetwork: message[3] as bool,
-          seed: (message[4] as Map).cast<String, dynamic>(),
-          executionTimeoutMs: message[5] as int,
-          extensionId: message[6] as String,
-        );
-      case 'call':
-        _call(
-          id: message[1] as int,
-          kind: message[2] as String,
-          name: message[3] as String,
-          args: message[4],
-          argsIsJson: message[5] as bool,
-        );
-      case 'hostResult':
-        _resolveHost(message[1] as int, message[2] as bool, message[3]);
-      case 'query':
-        _query(message[1] as int, message[2] as String);
-      case 'shutdown':
-        _shutdown();
-    }
-  }
-
-  void _shutdown() {
+  void shutdown() {
     for (final timer in _timers.values) {
       timer.cancel();
     }
     _timers.clear();
     _js?.dispose();
     _js = null;
-    _port.close();
   }
 
   List<dynamic> _buttonsSnapshot() {
@@ -122,13 +176,12 @@ class _ExtensionWorker {
     }
   }
 
-  void _load({
+  void load({
     required String script,
     required String version,
     required bool allowNetwork,
     required Map<String, dynamic> seed,
     required int executionTimeoutMs,
-    required String extensionId,
   }) {
     _executionTimeoutMs = executionTimeoutMs;
     try {
@@ -143,6 +196,7 @@ class _ExtensionWorker {
             for (final pendingId in ids) {
               _main.send([
                 'result',
+                _extensionId,
                 pendingId,
                 false,
                 '扩展 JS 执行超过 CPU 上限 ${executionTimeoutMs}ms 被打断'
@@ -172,6 +226,7 @@ class _ExtensionWorker {
         if (decoded['ok'] == true) {
           _main.send([
             'result',
+            _extensionId,
             callId.toInt(),
             true,
             decoded['value'],
@@ -180,6 +235,7 @@ class _ExtensionWorker {
         } else {
           _main.send([
             'result',
+            _extensionId,
             callId.toInt(),
             false,
             '${decoded['error']}',
@@ -200,21 +256,21 @@ class _ExtensionWorker {
         '${allowNetwork ? '' : '__moliNoNetwork = true;'}'
         '__moliLocalStorageSeed(${jsonEncode(seed)});',
       );
-      final result = js.evaluate(script, name: '<$extensionId>');
+      final result = js.evaluate(script, name: '<$_extensionId>');
       if (result.isError) {
         throw ExtensionException(
           '扩展脚本加载失败：${result.stringResult}',
-          extensionId: extensionId,
+          extensionId: _extensionId,
         );
       }
       js.executePendingJob();
-      _main.send(['loaded', true, null, _buttonsSnapshot()]);
+      _main.send(['loaded', _extensionId, true, null, _buttonsSnapshot()]);
     } catch (e) {
-      _main.send(['loaded', false, '$e', const []]);
+      _main.send(['loaded', _extensionId, false, '$e', const []]);
     }
   }
 
-  void _call({
+  void call({
     required int id,
     required String kind,
     required String name,
@@ -230,7 +286,7 @@ class _ExtensionWorker {
         : jsonEncode(kind == 'emit' ? (args as List).first : args);
     final js = _js;
     if (js == null) {
-      _main.send(['result', id, false, '扩展运行时未加载', const []]);
+      _main.send(['result', _extensionId, id, false, '扩展运行时未加载', const []]);
       return;
     }
     _pendingCallIds.add(id);
@@ -243,6 +299,7 @@ class _ExtensionWorker {
       _pendingCallIds.remove(id);
       _main.send([
         'result',
+        _extensionId,
         id,
         false,
         kind == 'emit' ? r.stringResult : '$name 调用失败：${r.stringResult}',
@@ -253,10 +310,10 @@ class _ExtensionWorker {
     js.executePendingJob();
   }
 
-  void _query(int reqId, String what) {
+  void query(int reqId, String what) {
     final js = _js;
     if (js == null) {
-      _main.send(['queryResult', reqId, false, '扩展运行时未加载']);
+      _main.send(['queryResult', _extensionId, reqId, false, '扩展运行时未加载']);
       return;
     }
     try {
@@ -277,12 +334,18 @@ JSON.stringify({
       };
       final r = js.evaluate(code);
       if (r.isError) {
-        _main.send(['queryResult', reqId, false, r.stringResult]);
+        _main.send(['queryResult', _extensionId, reqId, false, r.stringResult]);
         return;
       }
-      _main.send(['queryResult', reqId, true, jsonDecode(r.stringResult)]);
+      _main.send([
+        'queryResult',
+        _extensionId,
+        reqId,
+        true,
+        jsonDecode(r.stringResult),
+      ]);
     } catch (e) {
-      _main.send(['queryResult', reqId, false, '$e']);
+      _main.send(['queryResult', _extensionId, reqId, false, '$e']);
     }
   }
 
@@ -293,17 +356,17 @@ JSON.stringify({
       try {
         final payload = (jsonDecode(payloadJson) as Map)
             .cast<String, dynamic>();
-        _resolveHost(callId, true, _dispatchLocal(name, payload));
+        resolveHost(callId, true, _dispatchLocal(name, payload));
       } catch (e) {
         _log('宿主调用 $name 失败：$e');
-        _resolveHost(callId, false, '$e');
+        resolveHost(callId, false, '$e');
       }
       return;
     }
-    _main.send(['host', callId, name, payloadJson]);
+    _main.send(['host', _extensionId, callId, name, payloadJson]);
   }
 
-  void _resolveHost(int callId, bool ok, Object? value) {
+  void resolveHost(int callId, bool ok, Object? value) {
     final js = _js;
     if (js == null) return;
     Object? resolved = value;
@@ -464,13 +527,17 @@ JSON.stringify({
         final ms = (spec['ms'] as num).toInt();
         _timers.remove(timerId)?.cancel();
         void fire() {
-          final js = _js;
-          if (js == null) return;
-          js.setExecutionTimeout(_executionTimeoutMs);
-          final r = js.evaluate('__moliTimerFire($timerId)');
-          if (r.isError) _log('定时器回调失败：${r.stringResult}');
-          js.executePendingJob();
-          _main.send(['timers', _timers.length]);
+          // 定时器回调也是 JS 执行段：进 worker 串行链
+          // （batch117 单线程串行），不与其它扩展 JS 并发。
+          _enqueue(() {
+            final js = _js;
+            if (js == null) return;
+            js.setExecutionTimeout(_executionTimeoutMs);
+            final r = js.evaluate('__moliTimerFire($timerId)');
+            if (r.isError) _log('定时器回调失败：${r.stringResult}');
+            js.executePendingJob();
+            _main.send(['timers', _extensionId, _timers.length]);
+          });
         }
 
         _timers[timerId] = spec['interval'] == true
@@ -479,11 +546,11 @@ JSON.stringify({
                 _timers.remove(timerId);
                 fire();
               });
-        _main.send(['timers', _timers.length]);
+        _main.send(['timers', _extensionId, _timers.length]);
         return '';
       case 'timer.clear':
         _timers.remove(int.tryParse(arg))?.cancel();
-        _main.send(['timers', _timers.length]);
+        _main.send(['timers', _extensionId, _timers.length]);
         return '';
       case 'crypto.randomBytes':
         final count = int.tryParse(arg) ?? 0;

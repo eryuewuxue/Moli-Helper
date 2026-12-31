@@ -84,8 +84,9 @@ void main() {
     // 首帧真渲染信号才撤海报；未在播不兜底撤海报露噪点。
     expect(video, contains("snap['firstFrame']"));
     expect(video, contains('if (_playing) _hidePoster()'));
-    // 加载期尺寸直接落位不插值拉伸，转屏才动画。
-    expect(video, contains('_rotating\n                  ? const Duration'));
+    // 尺寸直接落位不插值拉伸，转屏也不动画（batch122：
+    // 平台视图逐帧 resize 会拉伸 Surface 变形）。
+    expect(video, contains('画面盒尺寸一次落位、绝不动画'));
     // 海报封面高质量过滤防放大噪点。
     expect(video, contains('filterQuality: FilterQuality.high'));
     // 邻集预取 500ms + 首片预热；设置不挡首帧。

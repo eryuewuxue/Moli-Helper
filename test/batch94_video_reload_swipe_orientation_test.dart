@@ -185,11 +185,12 @@ void main() {
     );
     // 同地址只播一次。
     expect(dart, contains('_alreadyPlayed'));
-    // 海报交叉淡入 + 拖动/转屏控件淡出 + 画面盒动画。
+    // 海报交叉淡入 + 拖动/转屏控件淡出；画面盒不动画
+    // 一次落位（batch122 防 Surface 拉伸变形）。
     expect(dart, contains("ValueKey('video-poster-overlay')"));
     expect(dart, contains('_posterOverlay()'));
     expect(dart, contains('videoChromeOpacity('));
-    expect(dart, contains('AnimatedContainer('));
+    expect(dart, isNot(contains('AnimatedContainer(')));
     expect(dart, contains('AnimatedPositioned('));
     expect(dart, contains('didChangeMetrics'));
     // 原生 snapshot 回报 prepared/currentUrl。

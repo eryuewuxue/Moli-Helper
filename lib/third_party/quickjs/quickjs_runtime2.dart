@@ -110,8 +110,11 @@ class QuickJsRuntime2 extends JavascriptRuntime {
             }
             return nullptr;
           case JSChannelType.FREE_OBJECT:
+            // GC finalizer 内只登记待清理，不同步 JS_FreeValue
+            // 重入 GC（batch117，见 ffi.dart pendingFree）。
             final rt = ctx.cast<JSRuntime>();
-            _DartObject.fromAddress(rt, ptr.address)?.free();
+            final obj = _DartObject.fromAddress(rt, ptr.address);
+            if (obj != null) runtimeOpaques[rt]?.queueFree(obj);
             return nullptr;
         }
         throw JSError('call channel with wrong type');
@@ -170,6 +173,7 @@ class QuickJsRuntime2 extends JavascriptRuntime {
       // after jsFreeContext() dereferences a freed JSContext* in
       // _JSObject.destroy() -> jsGetRuntime()/jsFreeValue().
       final opaque = runtimeOpaques[rt];
+      opaque?.drainPendingFree();
       for (final obj in localContext.values.toList()) {
         if (obj is JSRef) obj.destroy();
       }
@@ -194,6 +198,7 @@ class QuickJsRuntime2 extends JavascriptRuntime {
     final rt = _rt;
     final ctx = _ctx;
     if (rt == null || ctx == null) return;
+    runtimeOpaques[rt]?.drainPendingFree();
     _armExecutionDeadline();
     while (true) {
       int err = jsExecutePendingJob(rt);
@@ -224,6 +229,8 @@ class QuickJsRuntime2 extends JavascriptRuntime {
     String? sourceUrl,
   }) {
     _ensureEngine();
+    // 安全点释放 GC finalizer 登记的 DartObject（batch117）。
+    if (_rt != null) runtimeOpaques[_rt]?.drainPendingFree();
     _armExecutionDeadline();
     final ctx = _ctx!;
     final jsval = jsEval(
@@ -235,7 +242,11 @@ class QuickJsRuntime2 extends JavascriptRuntime {
 
     if (jsIsException(jsval) != 0) {
       jsFreeValue(ctx, jsval);
-      JSError exception = _parseJSException(ctx);
+      // _parseJSException 可能返回非 JSError（_jsToDart 自身抛
+      // Dart 异常时原样返回）：包装后按错误结果返回，不能让
+      // 类型转换异常穿透 evaluate 把调用方挂死（batch117）。
+      final parsed = _parseJSException(ctx);
+      final exception = parsed is JSError ? parsed : JSError(parsed);
       return JsEvalResult(exception.toString(), exception, isError: true);
     }
     final result = _jsToDart(ctx, jsval);

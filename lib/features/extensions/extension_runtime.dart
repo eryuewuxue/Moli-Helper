@@ -26,16 +26,18 @@ class ExtensionLogEntry {
 }
 
 /// 一个扩展一个 QuickJS 作用域（batch116 起跑在后台 isolate，
-/// 见 extension_worker.dart）：脚本解析/执行、同步宿主纯计算与
-/// 响应体解码不占主线程；主 isolate 只代理平台能力（原生
-/// OkHttp 通道/系统代理、storage/Cookie jar 落盘、UI 动作）。
-/// Cookie/storage 按扩展隔离，诊断日志不静默（函数名、耗时、
-/// 返回条数、异常原文、HTTP 状态）。
+/// batch117 改全部扩展共用一个后台 isolate、每扩展独立
+/// session，见 extension_worker.dart）：脚本解析/执行、同步
+/// 宿主纯计算与响应体解码不占主线程，JS 在 worker 线程串行
+/// （多 runtime 跨线程并发执行实测互相污染）；主 isolate 只
+/// 代理平台能力（原生 OkHttp 通道/系统代理、storage/Cookie
+/// jar 落盘、UI 动作）。Cookie/storage 按扩展隔离，诊断日志
+/// 不静默（函数名、耗时、返回条数、异常原文、HTTP 状态）。
 ///
-/// 活跃 worker 全局上限 [maxActiveWorkers]（每 worker QuickJS
-/// 堆上限仍 256MiB，不下调以免大扩展 OOM）：超限先 LRU 回收
-/// 空闲 worker，全忙时排队等槽位；闲置 [idleRecycle] 后回收，
-/// 下次调用重新加载脚本（storage/Cookie 已落盘，JS 内存态重置）。
+/// 活跃 session 全局上限 [maxActiveWorkers]（每 session
+/// QuickJS 堆上限仍 256MiB）：超限先 LRU 回收空闲 session，
+/// 全忙时排队等槽位；闲置 [idleRecycle] 后回收，下次调用
+/// 重新加载脚本（storage/Cookie 已落盘，JS 内存态重置）。
 class ExtensionRuntime {
   ExtensionRuntime(
     this.extension, {
@@ -49,8 +51,17 @@ class ExtensionRuntime {
     this.emitTimeout = const Duration(minutes: 2),
   });
 
-  /// 同时活跃的后台 worker 上限（内存护栏：3 × 256MiB 堆上限）。
-  static const maxActiveWorkers = 3;
+  /// 同时活跃的扩展 session 上限。batch117 由 3 提至 8：聚合
+  /// 搜索全扩展并发扇出，session 多数时间在等网络不吃 CPU，
+  /// 上限 3 会把慢源串成波浪、其余扩展长时间排队转圈。每
+  /// session QuickJS 堆上限仍 256MiB（天花板非预分配），超限
+  /// LRU 回收空闲 session，闲置回收不变。非 const 供测试注入。
+  static int maxActiveWorkers = 8;
+
+  /// 槽位排队等待上限（batch117）：全忙时排队等待有界，超时
+  /// 明确报错而不是无限转圈；正常排队在 worker 变空闲时即被
+  /// 唤醒（见 _wakeSlotWaiters 调用点），不会等到超时。
+  static Duration slotWaitTimeout = const Duration(seconds: 120);
 
   /// worker 闲置回收时长（有 JS 定时器时不回收，见 _scheduleIdle）。
   static Duration idleRecycle = const Duration(minutes: 3);
@@ -60,6 +71,18 @@ class ExtensionRuntime {
 
   static final Set<ExtensionRuntime> _liveWorkers = {};
   static final List<Completer<void>> _slotWaiters = [];
+
+  /// 共享后台 worker isolate（batch117 单 isolate 多 session）。
+  static Isolate? _sharedIsolate;
+  static SendPort? _sharedPort;
+  static ReceivePort? _sharedMainPort;
+  static ReceivePort? _sharedExitPort;
+  static ReceivePort? _sharedErrorPort;
+  static Future<void>? _sharedSpawnFuture;
+
+  /// 已加载/加载中的 session 按扩展 id 路由 worker 消息。
+  static final Map<String, ExtensionRuntime> _sessions = {};
+  static int _probeSeq = 0;
 
   /// 单段 JS 执行 CPU 上限（QuickJS interrupt）：宽松防挂死，
   /// 与网络等待分离——fetch 等待不计入，正常长请求不误杀。
@@ -84,12 +107,8 @@ class ExtensionRuntime {
       'Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 '
       '(KHTML, like Gecko) Chrome/126.0 Mobile Safari/537.36';
 
-  Isolate? _isolate;
-  SendPort? _workerPort;
-  ReceivePort? _mainPort;
-  ReceivePort? _exitPort;
-  ReceivePort? _errorPort;
   bool _loaded = false;
+  Completer<void>? _loadCompleter;
   bool _loading = false;
   Future<void>? _loadFuture;
   bool _disposed = false;
@@ -107,7 +126,11 @@ class ExtensionRuntime {
   Map<String, dynamic>? _storageCache;
   final List<ExtensionLogEntry> logs = [];
 
-  bool get _busy => _loading || _pendingCalls.isNotEmpty || _hostInFlight > 0;
+  bool get _busy =>
+      _loading ||
+      _pendingCalls.isNotEmpty ||
+      _pendingQueries.isNotEmpty ||
+      _hostInFlight > 0;
 
   /// worker 是否已加载（测试/诊断）。
   bool get debugWorkerLoaded => _loaded;
@@ -234,31 +257,76 @@ class ExtensionRuntime {
 
   // ---- 后台 worker 生命周期（池/LRU/闲置回收/熔断） ----
 
+  /// LRU 空闲 worker（无在途 call/host/query）：可回收让槽位。
+  ExtensionRuntime? _idleVictim() {
+    ExtensionRuntime? victim;
+    for (final other in _liveWorkers) {
+      if (other == this || other._busy) continue;
+      if (victim == null || other._lastUsed.isBefore(victim._lastUsed)) {
+        victim = other;
+      }
+    }
+    return victim;
+  }
+
   Future<void> _acquireSlot() async {
+    if (_liveWorkers.contains(this)) return;
+    final sw = Stopwatch()..start();
+    var queued = false;
     while (!_liveWorkers.contains(this)) {
+      if (_disposed) {
+        throw ExtensionException('扩展运行时已释放', extensionId: id);
+      }
       if (_liveWorkers.length < maxActiveWorkers) {
         _liveWorkers.add(this);
-        return;
+        break;
       }
-      // LRU 回收空闲 worker（无在途 call/host）：JS 内存态重置，
-      // storage/Cookie 已落盘，下次调用重新加载。
-      ExtensionRuntime? victim;
-      for (final other in _liveWorkers) {
-        if (other._busy) continue;
-        if (victim == null || other._lastUsed.isBefore(victim._lastUsed)) {
-          victim = other;
-        }
-      }
+      // LRU 回收空闲 worker：JS 内存态重置，storage/Cookie 已
+      // 落盘，下次调用重新加载。
+      final victim = _idleVictim();
       if (victim != null) {
         victim._log('后台 worker 被 LRU 回收（活跃上限 $maxActiveWorkers）');
         victim._teardownWorker();
         _liveWorkers.add(this);
-        return;
+        break;
       }
-      // 全忙：排队等槽位（聚合搜索扇出时最多 3 个扩展并行跑 JS）。
+      // 全忙：排队等槽位。batch117 修复：等待者必须在 worker
+      // 变空闲时被唤醒（result/host 完成处调 _wakeSlotWaiters），
+      // 此前只在 worker 销毁时唤醒，聚合搜索前几个跑完后其余
+      // 排队到 3 分钟闲置回收才动，界面一直加载。排队记日志，
+      // 等待有界超时明确报错，不无限转圈。
+      if (!queued) {
+        queued = true;
+        _log(
+          '等待后台 worker 槽位（活跃 ${_liveWorkers.length}/'
+          '$maxActiveWorkers，全忙排队）',
+        );
+      }
       final waiter = Completer<void>();
       _slotWaiters.add(waiter);
+      var timedOut = false;
+      final fuse = Zone.root.run(
+        () => Timer(slotWaitTimeout, () {
+          timedOut = true;
+          _slotWaiters.remove(waiter);
+          if (!waiter.isCompleted) waiter.complete();
+        }),
+      );
       await waiter.future;
+      fuse.cancel();
+      if (timedOut &&
+          !_liveWorkers.contains(this) &&
+          _liveWorkers.length >= maxActiveWorkers &&
+          _idleVictim() == null) {
+        throw ExtensionException(
+          '等待后台 worker 槽位超时（${slotWaitTimeout.inSeconds} 秒，'
+          '活跃 ${_liveWorkers.length}/$maxActiveWorkers 全忙），请稍后重试',
+          extensionId: id,
+        );
+      }
+    }
+    if (queued) {
+      _log('已获得后台 worker 槽位（等待 ${sw.elapsedMilliseconds}ms）');
     }
   }
 
@@ -273,12 +341,12 @@ class ExtensionRuntime {
 
   void _scheduleIdleRecycle() {
     _idleTimer?.cancel();
-    if (_disposed || _isolate == null) return;
+    if (_disposed || !_loaded) return;
     // 墙钟 housekeeping：root zone 定时器，不被调用方 zone
     // （如 widget test fake-async）挂起/计入待处理断言。
     _idleTimer = Zone.root.run(
       () => Timer(idleRecycle, () {
-        if (_disposed || _isolate == null) return;
+        if (_disposed || !_loaded) return;
         if (_busy) {
           _scheduleIdleRecycle();
           return;
@@ -300,27 +368,23 @@ class ExtensionRuntime {
     _scheduleIdleRecycle();
   }
 
-  /// 销毁 worker（回收/熔断/dispose 共用）：在途 call 明确报错，
-  /// 不静默挂死；按钮缓存保留，UI 不闪烁。
+  /// 销毁本扩展 session（回收/dispose 共用）：通知共享 worker
+  /// 释放该 QuickJS runtime，在途 call 明确报错，不静默挂死；
+  /// 按钮缓存保留，UI 不闪烁。共享 isolate 本身不杀。
   void _teardownWorker({String? failPendingReason}) {
     _idleTimer?.cancel();
     _idleTimer = null;
-    final isolate = _isolate;
-    _isolate = null;
-    _workerPort = null;
+    final wasLive = _liveWorkers.remove(this);
+    if (_sessions[id] == this) _sessions.remove(id);
+    final hadSession = _loaded || _loading;
     _loaded = false;
     _loading = false;
     _loadFuture = null;
+    _loadCompleter = null;
     _jsTimerCount = 0;
     _hostInFlight = 0;
-    _mainPort?.close();
-    _exitPort?.close();
-    _errorPort?.close();
-    _mainPort = null;
-    _exitPort = null;
-    _errorPort = null;
-    isolate?.kill(priority: Isolate.immediate);
-    if (_liveWorkers.remove(this)) _wakeSlotWaiters();
+    if (hadSession) _sharedPort?.send(['shutdown', id]);
+    if (wasLive) _wakeSlotWaiters();
     if (failPendingReason != null) {
       final pending = Map.of(_pendingCalls);
       _pendingCalls.clear();
@@ -343,45 +407,159 @@ class ExtensionRuntime {
     }
   }
 
-  void _onWorkerMessage(dynamic message) {
-    if (message is! List || message.isEmpty) return;
+  /// 熔断共享 worker（call/emit 超时、worker 意外退出）：JS
+  /// 段可能挂死 worker 线程，只能杀 isolate 重生；全部 session
+  /// 在途调用明确报错，下次调用重新加载。正常扩展互不影响
+  /// 的代价只在真挂死时付出。
+  static void _fuseSharedWorker(String reason) {
+    final isolate = _sharedIsolate;
+    _sharedIsolate = null;
+    _sharedPort = null;
+    _sharedSpawnFuture = null;
+    _sharedMainPort?.close();
+    _sharedExitPort?.close();
+    _sharedErrorPort?.close();
+    _sharedMainPort = null;
+    _sharedExitPort = null;
+    _sharedErrorPort = null;
+    final sessions = List.of(_sessions.values);
+    _sessions.clear();
+    for (final runtime in sessions) {
+      runtime._log('共享后台 worker 熔断（$reason），下次调用重新加载');
+      runtime._teardownWorker(failPendingReason: reason);
+    }
+    isolate?.kill(priority: Isolate.immediate);
+    _wakeSlotWaiters();
+  }
+
+  static Future<void> _ensureSharedWorker() {
+    if (_sharedPort != null) return Future.value();
+    return _sharedSpawnFuture ??= _spawnSharedWorker().whenComplete(() {
+      _sharedSpawnFuture = null;
+    });
+  }
+
+  static Future<void> _spawnSharedWorker() async {
+    final mainPort = ReceivePort();
+    final exitPort = ReceivePort();
+    final errorPort = ReceivePort();
+    _sharedMainPort = mainPort;
+    _sharedExitPort = exitPort;
+    _sharedErrorPort = errorPort;
+    final ready = Completer<SendPort>();
+    ready.future.ignore();
+    mainPort.listen((message) {
+      if (message is List && message.isNotEmpty && message[0] == 'ready') {
+        if (!ready.isCompleted) ready.complete(message[1] as SendPort);
+        return;
+      }
+      _dispatchWorkerMessage(message);
+    });
+    exitPort.listen((_) {
+      if (_sharedIsolate != null) {
+        _fuseSharedWorker('扩展后台 worker 意外退出');
+      }
+    });
+    errorPort.listen((error) {
+      for (final runtime in List.of(_sessions.values)) {
+        runtime._log('后台 worker 未捕获异常：$error');
+      }
+    });
+    try {
+      _sharedIsolate = await Isolate.spawn(
+        extensionWorkerMain,
+        mainPort.sendPort,
+        onExit: exitPort.sendPort,
+        onError: errorPort.sendPort,
+        debugName: 'moli-ext-worker',
+      );
+      final readyFuse = Zone.root.run(
+        () => Timer(const Duration(seconds: 30), () {
+          if (!ready.isCompleted) {
+            ready.completeError(const ExtensionException('扩展后台 worker 启动超时'));
+          }
+        }),
+      );
+      try {
+        _sharedPort = await ready.future;
+      } finally {
+        readyFuse.cancel();
+      }
+    } catch (e) {
+      _fuseSharedWorker('扩展后台 worker 启动失败：$e');
+      rethrow;
+    }
+  }
+
+  /// worker 消息按 extensionId 路由到对应 session 运行时。
+  static void _dispatchWorkerMessage(dynamic message) {
+    if (message is! List || message.length < 2) return;
+    final runtime = _sessions['${message[1]}'];
+    if (runtime == null) {
+      if (message[0] == 'fatal') {
+        // session 已回收的迟到异常无处归属，忽略不打扰其它扩展。
+        return;
+      }
+      return;
+    }
+    runtime._onWorkerMessage(message);
+  }
+
+  void _onWorkerMessage(List message) {
     switch (message[0]) {
-      case 'log':
-        _log('${message[1]}');
-      case 'timers':
-        _jsTimerCount = (message[1] as num).toInt();
-      case 'result':
-        final completer = _pendingCalls.remove(message[1] as int);
+      case 'loaded':
         _updateButtons(message[4]);
+        final completer = _loadCompleter;
+        if (completer == null || completer.isCompleted) return;
+        if (message[2] == true) {
+          completer.complete();
+        } else {
+          completer.completeError(
+            ExtensionException('${message[3]}', extensionId: id),
+          );
+        }
+      case 'log':
+        _log('${message[2]}');
+      case 'timers':
+        _jsTimerCount = (message[2] as num).toInt();
+      case 'result':
+        final completer = _pendingCalls.remove(message[2] as int);
+        _updateButtons(message[5]);
         _touch();
-        if (completer == null || completer.isCompleted) return;
-        if (message[2] == true) {
-          completer.complete(message[3]);
-        } else {
-          completer.completeError(
-            ExtensionException('${message[3]}', extensionId: id),
-          );
+        if (completer != null && !completer.isCompleted) {
+          if (message[3] == true) {
+            completer.complete(message[4]);
+          } else {
+            completer.completeError(
+              ExtensionException('${message[4]}', extensionId: id),
+            );
+          }
         }
+        // 本 session 可能刚变空闲：唤醒槽位等待者重新评估
+        // （batch117，此前只在销毁时唤醒，排队者挂到闲置回收）。
+        if (!_busy) _wakeSlotWaiters();
       case 'queryResult':
-        final completer = _pendingQueries.remove(message[1] as int);
-        if (completer == null || completer.isCompleted) return;
-        if (message[2] == true) {
-          completer.complete(message[3]);
-        } else {
-          completer.completeError(
-            ExtensionException('${message[3]}', extensionId: id),
-          );
+        final completer = _pendingQueries.remove(message[2] as int);
+        if (completer != null && !completer.isCompleted) {
+          if (message[3] == true) {
+            completer.complete(message[4]);
+          } else {
+            completer.completeError(
+              ExtensionException('${message[4]}', extensionId: id),
+            );
+          }
         }
+        if (!_busy) _wakeSlotWaiters();
       case 'host':
         unawaited(
           _handleHostCall(
-            message[2] as String,
             message[3] as String,
-            message[1] as int,
+            message[4] as String,
+            message[2] as int,
           ),
         );
       case 'fatal':
-        _log('后台 worker 异常：${message[1]}');
+        _log('后台 worker 异常：${message[2]}');
     }
   }
 
@@ -393,7 +571,7 @@ class ExtensionRuntime {
     ];
   }
 
-  /// 异步确保脚本已在后台 worker 加载（先预载 storage 种子）。
+  /// 异步确保脚本已在共享 worker 加载（先预载 storage 种子）。
   /// 并发调用共享同一次加载；加载失败明确报错并释放槽位。
   Future<void> ensureLoaded() {
     if (_loaded) return Future.value();
@@ -413,74 +591,27 @@ class ExtensionRuntime {
       if (_disposed) {
         throw ExtensionException('扩展运行时已释放', extensionId: id);
       }
-      final mainPort = ReceivePort();
-      final exitPort = ReceivePort();
-      final errorPort = ReceivePort();
-      _mainPort = mainPort;
-      _exitPort = exitPort;
-      _errorPort = errorPort;
-      final ready = Completer<SendPort>();
-      final loaded = Completer<void>();
-      mainPort.listen((message) {
-        if (message is List && message.isNotEmpty) {
-          if (message[0] == 'ready') {
-            if (!ready.isCompleted) ready.complete(message[1] as SendPort);
-            return;
-          }
-          if (message[0] == 'loaded') {
-            _updateButtons(message[3]);
-            if (message[1] == true) {
-              if (!loaded.isCompleted) loaded.complete();
-            } else if (!loaded.isCompleted) {
-              loaded.completeError(
-                ExtensionException('${message[2]}', extensionId: id),
-              );
-            }
-            return;
-          }
-        }
-        _onWorkerMessage(message);
-      });
-      exitPort.listen((_) {
-        // 正常 teardown 已先关端口；走到这里是 worker 自行退出。
-        if (_isolate != null) {
-          _log('后台 worker 意外退出，已熔断，下次调用重新加载');
-          _teardownWorker(failPendingReason: '扩展后台 worker 意外退出');
-        }
-      });
-      errorPort.listen((error) {
-        _log('后台 worker 未捕获异常：$error');
-      });
-      _isolate = await Isolate.spawn(
-        extensionWorkerMain,
-        mainPort.sendPort,
-        onExit: exitPort.sendPort,
-        onError: errorPort.sendPort,
-        debugName: 'moli-ext-$id',
-      );
-      final readyFuse = Zone.root.run(
-        () => Timer(const Duration(seconds: 30), () {
-          if (!ready.isCompleted) {
-            ready.completeError(
-              ExtensionException('扩展后台 worker 启动超时', extensionId: id),
-            );
-          }
-        }),
-      );
-      try {
-        _workerPort = await ready.future;
-      } finally {
-        readyFuse.cancel();
+      final existing = _sessions[id];
+      if (existing != null && existing != this) {
+        existing._teardownWorker(failPendingReason: '扩展运行时已被新实例替换');
       }
+      _sessions[id] = this;
+      await _ensureSharedWorker();
+      if (_disposed) {
+        throw ExtensionException('扩展运行时已释放', extensionId: id);
+      }
+      final loaded = Completer<void>();
+      loaded.future.ignore();
+      _loadCompleter = loaded;
       final seed = _storageCache?['__localStorage'];
-      _workerPort!.send([
+      _sharedPort!.send([
         'load',
+        id,
         extension.script,
         extension.config.version,
         allowNetwork,
         seed is Map ? seed.cast<String, dynamic>() : <String, dynamic>{},
         executionTimeoutMs,
-        id,
       ]);
       // 加载看门狗：顶层死循环先被 QuickJS interrupt（CPU 上限）
       // 打断报错；看门狗只兜 interrupt 失效，宽松不误杀大脚本解析。
@@ -501,6 +632,7 @@ class ExtensionRuntime {
         await loaded.future;
       } finally {
         loadFuse.cancel();
+        if (_loadCompleter == loaded) _loadCompleter = null;
       }
       if (_disposed) {
         throw ExtensionException('扩展运行时已释放', extensionId: id);
@@ -536,19 +668,28 @@ class ExtensionRuntime {
       _log('宿主调用 $name 失败：$e');
     } finally {
       _hostInFlight--;
+      // fire-and-forget 宿主调用（如 localStorage.sync）可能在
+      // call 结果之后才完成，此时变空闲也要唤醒槽位等待者。
+      if (!_busy) _wakeSlotWaiters();
     }
-    final port = _workerPort;
+    final port = _sharedPort;
     if (port == null) return;
     _touch();
     try {
-      port.send(['hostResult', callId, ok, value]);
+      port.send(['hostResult', id, callId, ok, value]);
     } on ArgumentError {
       // 值不可跨 isolate 发送（如 UI handler 返回了非 JSON 对象）：
       // 退回 JSON 字符串，worker 侧按普通值解析。
       try {
-        port.send(['hostResult', callId, ok, jsonDecode(jsonEncode(value))]);
+        port.send([
+          'hostResult',
+          id,
+          callId,
+          ok,
+          jsonDecode(jsonEncode(value)),
+        ]);
       } catch (e) {
-        port.send(['hostResult', callId, false, '宿主结果不可序列化：$e']);
+        port.send(['hostResult', id, callId, false, '宿主结果不可序列化：$e']);
       }
     }
   }
@@ -868,13 +1009,17 @@ class ExtensionRuntime {
   /// 超时用 root zone 墙钟 Timer 手动熔断，不用 Future.timeout
   /// （跨 zone 错误传播会被 fake-async 测试区误报未处理）。
   Future<dynamic> call(String functionName, List<dynamic> args) async {
-    await ensureLoaded();
+    // 先登记在途再加载（batch117）：_busy 在加载与发送间隙
+    // 保持为真，槽位等待者不会把刚加载/刚变空闲的本 worker
+    // LRU 抢占掉，导致发送时 worker 已没了。
     final callId = ++_callSeq;
     final completer = Completer<dynamic>();
+    // 加载失败/dispose 时 completer 可能在被 await 前被报错，
+    // ignore 防未处理异常；后续 await 仍能收到结果/错误。
+    completer.future.ignore();
     _pendingCalls[callId] = completer;
     final sw = Stopwatch()..start();
     _touch();
-    _sendCall(callId, 'call', functionName, args);
     var timedOut = false;
     final fuse = Zone.root.run(
       () => Timer(callTimeout, () {
@@ -884,7 +1029,7 @@ class ExtensionRuntime {
           '$functionName 超时（已等 ${callTimeout.inMinutes} 分钟），'
           '已熔断销毁后台 worker，下次调用重新加载',
         );
-        _teardownWorker();
+        _fuseSharedWorker('$functionName 超时熔断');
         if (!completer.isCompleted) {
           completer.completeError(
             ExtensionException(
@@ -898,6 +1043,8 @@ class ExtensionRuntime {
       }),
     );
     try {
+      await ensureLoaded();
+      if (!timedOut) _sendCall(callId, 'call', functionName, args);
       final value = await completer.future;
       final count = value is List
           ? '${value.length} 条'
@@ -907,6 +1054,7 @@ class ExtensionRuntime {
       _log('$functionName → $count（${sw.elapsedMilliseconds}ms）');
       return value;
     } catch (e) {
+      _pendingCalls.remove(callId);
       if (!timedOut) _log('$functionName 失败：$e');
       rethrow;
     } finally {
@@ -915,7 +1063,7 @@ class ExtensionRuntime {
   }
 
   void _sendCall(int callId, String kind, String name, List<dynamic> args) {
-    final port = _workerPort;
+    final port = _sharedPort;
     if (port == null) {
       final completer = _pendingCalls.remove(callId);
       completer?.completeError(
@@ -925,20 +1073,22 @@ class ExtensionRuntime {
     }
     // args JSON 编码在 worker 做；不可发送的参数退回主侧编码。
     try {
-      port.send(['call', callId, kind, name, args, false]);
+      port.send(['call', id, callId, kind, name, args, false]);
     } on ArgumentError {
-      port.send(['call', callId, kind, name, jsonEncode(args), true]);
+      port.send(['call', id, callId, kind, name, jsonEncode(args), true]);
     }
   }
 
   /// 广播事件给扩展 handler，返回 handler 指令（可为 null）。
   Future<dynamic> emit(String event, Map<String, dynamic> ctx) async {
-    await ensureLoaded();
+    // 先登记在途再加载，防槽位等待者抢占（同 call，batch117）。
     final callId = ++_callSeq;
     final completer = Completer<dynamic>();
+    // 加载失败/dispose 时 completer 可能在被 await 前被报错，
+    // ignore 防未处理异常；后续 await 仍能收到结果/错误。
+    completer.future.ignore();
     _pendingCalls[callId] = completer;
     _touch();
-    _sendCall(callId, 'emit', event, [ctx]);
     var timedOut = false;
     final fuse = Zone.root.run(
       () => Timer(emitTimeout, () {
@@ -948,7 +1098,7 @@ class ExtensionRuntime {
           '事件 $event 超时（已等 ${emitTimeout.inMinutes} 分钟），'
           '已熔断销毁后台 worker',
         );
-        _teardownWorker();
+        _fuseSharedWorker('事件 $event 超时熔断');
         if (!completer.isCompleted) {
           completer.completeError(
             ExtensionException('事件 $event 超时', extensionId: id),
@@ -957,6 +1107,8 @@ class ExtensionRuntime {
       }),
     );
     try {
+      await ensureLoaded();
+      if (!timedOut) _sendCall(callId, 'emit', event, [ctx]);
       return await completer.future;
     } catch (e) {
       _pendingCalls.remove(callId);
@@ -993,8 +1145,8 @@ class ExtensionRuntime {
     // 注：widget test 里须在 runAsync 内调用（fake-async 区
     // 无法投递 isolate 消息，直接 await 会挂死）。
     final probe = InstalledExtension(
-      config: const ExtensionConfig(
-        id: '__probe__',
+      config: ExtensionConfig(
+        id: '__probe_${++_probeSeq}__',
         name: 'probe',
         version: '0',
         type: 'book',
@@ -1008,12 +1160,15 @@ class ExtensionRuntime {
       allowNetwork: false,
       executionTimeoutMs: executionTimeoutMs,
     );
+    // 先登记查询再加载：_busy 含 pendingQueries，槽位等待者
+    // 不会抢占刚加载的探针 worker（batch117）。
+    final reqId = ++runtime._callSeq;
+    final completer = Completer<dynamic>();
+    completer.future.ignore();
+    runtime._pendingQueries[reqId] = completer;
     try {
       await runtime.ensureLoaded();
-      final reqId = ++runtime._callSeq;
-      final completer = Completer<dynamic>();
-      runtime._pendingQueries[reqId] = completer;
-      runtime._workerPort!.send(['query', reqId, 'config']);
+      _sharedPort!.send(['query', runtime.id, reqId, 'config']);
       final decoded = (await completer.future.timeout(
         Duration(milliseconds: executionTimeoutMs) +
             const Duration(seconds: 60),
@@ -1022,6 +1177,9 @@ class ExtensionRuntime {
     } on ExtensionException catch (e) {
       throw FormatException(e.message);
     } finally {
+      // 加载失败时查询从未发出：先注销登记再 dispose，避免
+      // teardown 给无人监听的 completer 报错成未处理异常。
+      runtime._pendingQueries.remove(reqId);
       runtime.dispose();
     }
   }
