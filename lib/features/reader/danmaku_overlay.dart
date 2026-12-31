@@ -6,6 +6,37 @@ import 'package:flutter/scheduler.dart';
 
 import '../extensions/extension_models.dart';
 
+/// 弹幕区域矩形（batch129）：只按稳定的物理安全区
+/// [viewPadding]（刘海/状态栏/手势条实际占用）与整屏可用
+/// 高度算，绝不读随系统栏显隐变化的 padding——旧实现
+/// top = padding.top + 64，横屏呼出菜单时状态栏出现、
+/// padding.top 由 0 变状态栏高，整片弹幕跟着下移；且
+/// 区域比例乘的是扣掉顶栏 64 + 底部控件 118 后的剩余
+/// 高度，横屏高仅约 412 时「半屏」实际只有约 28% 屏高、
+/// 「全屏」只有约 56%，分布被压在上半截。现 1/4、1/3、
+/// 1/2、全屏即占可用高度的对应比例，菜单只是浮在弹幕
+/// 之上，呼出/隐藏不挪动弹幕；左右避开横屏刘海。
+Rect danmakuAreaRect({
+  required Size screenSize,
+  required EdgeInsets viewPadding,
+  required double areaFraction,
+}) {
+  final fraction = areaFraction.clamp(0.0, 1.0);
+  final usableHeight =
+      (screenSize.height - viewPadding.top - viewPadding.bottom).clamp(
+        0.0,
+        double.infinity,
+      );
+  final usableWidth = (screenSize.width - viewPadding.left - viewPadding.right)
+      .clamp(0.0, double.infinity);
+  return Rect.fromLTWH(
+    viewPadding.left,
+    viewPadding.top,
+    usableWidth,
+    usableHeight * fraction,
+  );
+}
+
 /// 视频弹幕层：滚动弹幕右→左、顶部/底部固定弹幕居中停留。
 /// 自带 Ticker 按播放位置推算帧间位置（轮询只有 500ms，
 /// 直接用会一跳一跳）；只画当前时间窗内的弹幕。滚动弹幕

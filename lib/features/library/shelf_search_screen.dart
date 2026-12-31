@@ -13,6 +13,7 @@ import '../../widgets/moli_snackbar.dart';
 import '../extensions/extension_aggregate.dart';
 import '../extensions/extension_models.dart';
 import '../extensions/extension_screens.dart';
+import '../extensions/extension_store.dart' show ExtensionStore;
 import '../reader/comic_reader_screen.dart';
 import 'library_controller.dart';
 import 'search_history.dart';
@@ -94,6 +95,15 @@ class _ShelfSearchScreenState extends State<ShelfSearchScreen> {
   AggregateMerger? _merger;
   int _runId = 0;
 
+  /// 结果分类筛选（出结果时显示）：all/book/comic/audio/video。
+  /// 只过滤已出的结果，不重新搜索；流式出结果与翻页时保持。
+  String _resultType = 'all';
+
+  /// 书架扩展书的容器类型缓存（format=extension 时异步查，
+  /// 本地文件按格式同步判）。查到前只出现在「全部」。
+  final Map<String, String> _shelfTypeById = {};
+  final Set<String> _shelfTypeLoading = {};
+
   /// 历史多选删除态：长按进入（该条默认选中），点选切换。
   bool _historySelecting = false;
   final Set<String> _selectedHistory = {};
@@ -145,6 +155,7 @@ class _ShelfSearchScreenState extends State<ShelfSearchScreen> {
     SearchHistoryStore.instance.add(term);
     setState(() {
       _query = term;
+      _resultType = 'all';
       _exitHistorySelection();
     });
     if (_scope.hasExtensions) {
@@ -239,6 +250,7 @@ class _ShelfSearchScreenState extends State<ShelfSearchScreen> {
     _runId++; // 作废在途搜索的回调，避免旧范围结果串进来。
     setState(() {
       _scope = next;
+      _resultType = 'all';
       _extEntries = const [];
       _extErrors.clear();
       _extKey = '';
@@ -531,6 +543,137 @@ class _ShelfSearchScreenState extends State<ShelfSearchScreen> {
     );
   }
 
+  static const _resultTypes = <(String, String)>[
+    ('all', '全部'),
+    ('book', '小说'),
+    ('comic', '漫画'),
+    ('audio', '音频'),
+    ('video', '视频'),
+  ];
+
+  /// 聚合条目的类型集合：同名同作者不同类型会合并成一条，
+  /// 任一来源属于该分类即算该分类（来源 chips 点开仍是各自容器）。
+  /// 聚合扩展未定型条目（aggregate）只出现在「全部」。
+  Set<String> _entryTypes(AggregateEntry entry) => {
+    for (final source in entry.sources)
+      if (normalizeExtensionContentType(
+            ExtensionStore.effectiveBookType(source.extension, source.item),
+          )
+          case final type?)
+        type,
+  };
+
+  bool _entryMatchesType(AggregateEntry entry, String type) =>
+      type == 'all' || _entryTypes(entry).contains(type);
+
+  /// 书架条目类型：本地文件按格式判，扩展书查缓存（未查到为 null，
+  /// 只出现在「全部」，查到后自动归类）。
+  String? _shelfItemType(BookShelfItem item) {
+    final format = item.book.format.toLowerCase();
+    if (format == 'extension') return _shelfTypeById[item.book.id];
+    return switch (format) {
+      'txt' || 'epub' || 'markdown' || 'md' || 'mobi' || 'azw3' => 'book',
+      'cbz' || 'zip' || 'jpg' || 'jpeg' || 'png' || 'webp' => 'comic',
+      'mp3' ||
+      'm4a' ||
+      'm4b' ||
+      'aac' ||
+      'ogg' ||
+      'opus' ||
+      'flac' ||
+      'wav' => 'audio',
+      'mp4' ||
+      'm4v' ||
+      'webm' ||
+      'mkv' ||
+      'mov' ||
+      'ts' ||
+      '3gp' ||
+      'm3u8' => 'video',
+      _ => null,
+    };
+  }
+
+  bool _shelfMatchesType(BookShelfItem item, String type) =>
+      type == 'all' || _shelfItemType(item) == type;
+
+  /// 书架命中里的扩展书异步补类型（每本只查一次）。
+  void _ensureShelfTypes(List<BookShelfItem> matches) {
+    final missing = [
+      for (final item in matches)
+        if (item.book.format == 'extension' &&
+            !_shelfTypeById.containsKey(item.book.id) &&
+            !_shelfTypeLoading.contains(item.book.id))
+          item.book.id,
+    ];
+    if (missing.isEmpty) return;
+    _shelfTypeLoading.addAll(missing);
+    final store = extensionStoreOf(context);
+    WidgetsBinding.instance.addPostFrameCallback((_) async {
+      var changed = false;
+      for (final id in missing) {
+        try {
+          final type = normalizeExtensionContentType(await store.bookType(id));
+          if (type != null) {
+            _shelfTypeById[id] = type;
+            changed = true;
+          }
+        } catch (_) {
+          // 查不到就只留在「全部」，不打扰搜索。
+        } finally {
+          _shelfTypeLoading.remove(id);
+        }
+      }
+      if (changed && mounted) setState(() {});
+    });
+  }
+
+  /// 结果分类行：全部/小说/漫画/音频/视频，带已出结果计数。
+  /// 五等分一排全显，不横滑藏分类。
+  Widget _resultTypeRow(Map<String, int> counts) {
+    final scheme = Theme.of(context).colorScheme;
+    return Row(
+      children: [
+        for (final (index, (type, label)) in _resultTypes.indexed) ...[
+          if (index > 0) const SizedBox(width: 8),
+          Expanded(
+            child: Material(
+              color: _resultType == type
+                  ? scheme.primary
+                  : scheme.surfaceContainerHighest.withValues(alpha: 0.66),
+              borderRadius: BorderRadius.circular(999),
+              child: InkWell(
+                key: ValueKey('shelf-search-type-$type'),
+                borderRadius: BorderRadius.circular(999),
+                onTap: () => setState(() => _resultType = type),
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 4,
+                    vertical: 8,
+                  ),
+                  child: FittedBox(
+                    fit: BoxFit.scaleDown,
+                    child: Text(
+                      '$label ${counts[type] ?? 0}',
+                      maxLines: 1,
+                      style: MoliType.sans(
+                        fontSize: 13.5,
+                        fontWeight: FontWeight.w600,
+                        color: _resultType == type
+                            ? scheme.onPrimary
+                            : scheme.onSurface,
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ],
+      ],
+    );
+  }
+
   Widget _results(BuildContext context, LibraryController controller) {
     final scheme = Theme.of(context).colorScheme;
     final q = _query.toLowerCase();
@@ -541,6 +684,7 @@ class _ShelfSearchScreenState extends State<ShelfSearchScreen> {
               item.book.author.toLowerCase().contains(q),
         )
         .toList();
+    if (_scope.shelf) _ensureShelfTypes(shelfMatches);
     final searchedExtensions = _extKey == _query && _extKey.isNotEmpty;
     final showShelf = _scope.shelf;
     final showExtensions = _scope.hasExtensions;
@@ -553,6 +697,46 @@ class _ShelfSearchScreenState extends State<ShelfSearchScreen> {
                   .firstOrNull ??
               '扩展'
         : null;
+    // 分类计数与过滤：书架 + 扩展已出结果一起算，流式出结果时实时变。
+    final counts = <String, int>{
+      for (final (type, _) in _resultTypes)
+        type:
+            (showShelf
+                ? shelfMatches
+                      .where((item) => _shelfMatchesType(item, type))
+                      .length
+                : 0) +
+            (showExtensions && searchedExtensions
+                ? _extEntries
+                      .where((entry) => _entryMatchesType(entry, type))
+                      .length
+                : 0),
+    };
+    final filteredShelf = [
+      for (final item in shelfMatches)
+        if (_shelfMatchesType(item, _resultType)) item,
+    ];
+    final filteredEntries = [
+      for (final entry in _extEntries)
+        if (_entryMatchesType(entry, _resultType)) entry,
+    ];
+    final hasAnyResult =
+        (showShelf && shelfMatches.isNotEmpty) ||
+        (showExtensions && searchedExtensions && _extEntries.isNotEmpty);
+    final typeLabel = _resultTypes
+        .where((t) => t.$1 == _resultType)
+        .map((t) => t.$2)
+        .first;
+    // 分类过滤后某段为空就整段不显（全部时保持原样，含空提示）。
+    final shelfVisible =
+        showShelf && (_resultType == 'all' || filteredShelf.isNotEmpty);
+    final extVisible =
+        showExtensions &&
+        (_resultType == 'all' ||
+            filteredEntries.isNotEmpty ||
+            _extSearching ||
+            !searchedExtensions ||
+            _extEntries.isNotEmpty);
     return NotificationListener<ScrollNotification>(
       onNotification: _onScrollNotification,
       child: ListView(
@@ -562,9 +746,28 @@ class _ShelfSearchScreenState extends State<ShelfSearchScreen> {
           bottom: MoliFloatingScaffold.bottomPadding(context),
         ),
         children: [
-          if (showShelf) ...[
-            _sectionHeader('书架', '${shelfMatches.length} 本'),
-            if (shelfMatches.isEmpty)
+          if (hasAnyResult) ...[
+            _resultTypeRow(counts),
+            const SizedBox(height: 14),
+          ],
+          if (_resultType != 'all' &&
+              hasAnyResult &&
+              !shelfVisible &&
+              !extVisible &&
+              !_extSearching)
+            Padding(
+              padding: const EdgeInsets.only(bottom: 16),
+              child: Text(
+                '「$typeLabel」分类下没有「$_query」',
+                style: MoliType.sans(
+                  fontSize: 14,
+                  color: scheme.onSurfaceVariant,
+                ),
+              ),
+            ),
+          if (shelfVisible) ...[
+            _sectionHeader('书架', '${filteredShelf.length} 本'),
+            if (filteredShelf.isEmpty)
               Padding(
                 padding: const EdgeInsets.only(bottom: 16),
                 child: Text(
@@ -576,17 +779,17 @@ class _ShelfSearchScreenState extends State<ShelfSearchScreen> {
                 ),
               )
             else
-              for (final item in shelfMatches) _shelfTile(item, controller),
+              for (final item in filteredShelf) _shelfTile(item, controller),
           ],
-          if (showShelf && showExtensions) const SizedBox(height: 12),
-          if (showExtensions) ...[
+          if (shelfVisible && extVisible) const SizedBox(height: 12),
+          if (extVisible) ...[
             _sectionHeader(
               single ? singleName! : '扩展',
               _extSearching
                   ? single
                         ? '搜索中…'
                         : '聚合搜索中…还剩 $_extPending 个'
-                  : '${_extEntries.length} 本',
+                  : '${filteredEntries.length} 本',
             ),
             if (!searchedExtensions)
               Padding(
@@ -603,11 +806,15 @@ class _ShelfSearchScreenState extends State<ShelfSearchScreen> {
                 height: 420,
                 child: MoliSkeletonList(rows: 4, padding: EdgeInsets.zero),
               )
-            else if (_extEntries.isEmpty)
+            else if (filteredEntries.isEmpty)
               Padding(
                 padding: const EdgeInsets.only(bottom: 16),
                 child: Text(
-                  single ? '「$singleName」里没有找到「$_query」' : '扩展里没有找到「$_query」',
+                  _resultType != 'all' && _extEntries.isNotEmpty
+                      ? '「$typeLabel」分类下扩展里没有「$_query」'
+                      : single
+                      ? '「$singleName」里没有找到「$_query」'
+                      : '扩展里没有找到「$_query」',
                   style: MoliType.sans(
                     fontSize: 14,
                     color: scheme.onSurfaceVariant,
@@ -615,7 +822,7 @@ class _ShelfSearchScreenState extends State<ShelfSearchScreen> {
                 ),
               )
             else
-              for (final entry in _extEntries)
+              for (final entry in filteredEntries)
                 AggregateEntryTile(
                   entry: entry,
                   onTapSource: (source) => Navigator.of(context).push(
@@ -629,6 +836,24 @@ class _ShelfSearchScreenState extends State<ShelfSearchScreen> {
                 ),
             if (searchedExtensions && _extEntries.isNotEmpty)
               AutoLoadFooter(loading: _extSearching, hasMore: _extHasMore),
+            // 分类过滤后列表太短滑不到底时，给手动加载下一页入口，
+            // 否则该分类结果在后续页永远出不来。
+            if (searchedExtensions &&
+                _resultType != 'all' &&
+                filteredEntries.isEmpty &&
+                _extHasMore &&
+                !_extSearching)
+              Padding(
+                padding: const EdgeInsets.only(bottom: 16),
+                child: FilledButton.tonal(
+                  key: const ValueKey('shelf-search-type-load-more'),
+                  onPressed: () {
+                    _extPage++;
+                    _searchExtensions(reset: false);
+                  },
+                  child: const Text('加载更多结果'),
+                ),
+              ),
             for (final e in _extErrors)
               Padding(
                 padding: const EdgeInsets.only(top: 6),

@@ -93,14 +93,21 @@ class ExtensionRuntime {
   final Duration callTimeout;
   final Duration emitTimeout;
 
-  final InstalledExtension extension;
+  /// 当前扩展声明：同脚本复用运行时时由 store 刷新为最新
+  /// InstalledExtension（config 展示字段可能已更新）；脚本
+  /// 变化则 store 直接 dispose 重建，不走刷新。
+  InstalledExtension extension;
   final ExtensionStorageLoad loadStorage;
   final ExtensionStorageSave saveStorage;
-  final ExtensionUiHandler? uiHandler;
+
+  /// UI 动作处理器：运行时被多份 ExtensionStore 共享时，
+  /// 由带 handler 的 store 刷新绑定（batch124），避免先创建
+  /// 的无 handler store 把 UI 动作永久堵死。
+  ExtensionUiHandler? uiHandler;
 
   /// 导入提取阶段为 false：只读 config 与函数表，禁网络。
   final bool allowNetwork;
-  final void Function(ExtensionLogEntry)? onLog;
+  void Function(ExtensionLogEntry)? onLog;
 
   /// 扩展未自带 UA 时的默认 UA（prelude 里 navigator.userAgent 同值）。
   static const defaultUserAgent =
@@ -134,6 +141,9 @@ class ExtensionRuntime {
 
   /// worker 是否已加载（测试/诊断）。
   bool get debugWorkerLoaded => _loaded;
+
+  /// 是否已 dispose（共享注册表复用前判活，batch124）。
+  bool get isDisposed => _disposed;
 
   /// localStorage 增量落盘串行队列，避免并发 sync 互相覆盖。
   Future<void> _localStorageQueue = Future.value();
@@ -1009,6 +1019,22 @@ class ExtensionRuntime {
   /// 超时用 root zone 墙钟 Timer 手动熔断，不用 Future.timeout
   /// （跨 zone 错误传播会被 fake-async 测试区误报未处理）。
   Future<dynamic> call(String functionName, List<dynamic> args) async {
+    try {
+      return await _callOnce(functionName, args);
+    } on ExtensionException catch (e) {
+      // worker session 缺失（batch128）：本运行时以为已加载，
+      // 但 session 已被更新 dispose/回收拆掉，worker 直接回
+      // 「扩展运行时未加载」——JS 根本没执行，重载重试一次
+      // 无重复副作用。更新源后首次点详情/目录/正文不再先
+      // 失败一次。其它错误（JS 已执行）不重试，原文抛出。
+      if (_disposed || !e.message.contains('扩展运行时未加载')) rethrow;
+      _log('$functionName 命中已拆 session，自动重载重试一次');
+      _teardownWorker();
+      return _callOnce(functionName, args);
+    }
+  }
+
+  Future<dynamic> _callOnce(String functionName, List<dynamic> args) async {
     // 先登记在途再加载（batch117）：_busy 在加载与发送间隙
     // 保持为真，槽位等待者不会把刚加载/刚变空闲的本 worker
     // LRU 抢占掉，导致发送时 worker 已没了。

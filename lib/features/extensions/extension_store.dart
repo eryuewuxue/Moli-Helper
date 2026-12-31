@@ -33,6 +33,12 @@ Future<Uint8List> decodeComicBase64(String text) async {
   return compute(_decodeBase64Sync, text);
 }
 
+/// 同 repository 全部 ExtensionStore 共享的列表状态（batch128）。
+class _SharedExtensionList {
+  List<InstalledExtension>? cache;
+  final ValueNotifier<int> revision = ValueNotifier<int>(0);
+}
+
 class ExtensionStore {
   ExtensionStore(this.repository, {this.comicCacheDirProvider});
 
@@ -97,7 +103,19 @@ class ExtensionStore {
     return '${chapters.length}:${hash.toRadixString(16)}';
   }
 
-  final Map<String, ExtensionRuntime> _runtimes = {};
+  /// 运行时注册表按 repository 共享（batch124）：ExtensionStore
+  /// 在阅读器/按钮抽屉/详情入口等多处被新建，若每份 store
+  /// 各自缓存 runtime，单 worker isolate 下同扩展新实例加载
+  /// 会拆掉旧实例在途调用（详情补全失败「扩展运行时已被新
+  /// 实例替换」）。同 repository 全部 store 共用一份注册表，
+  /// 一个扩展只有一个 runtime；Expando 弱键不阻止 repository
+  /// 回收，测试多 repository 互不污染。
+  static final _sharedRuntimes = Expando<Map<String, ExtensionRuntime>>(
+    'extensionRuntimes',
+  );
+
+  Map<String, ExtensionRuntime> get _runtimes =>
+      _sharedRuntimes[repository] ??= {};
 
   /// ext_book 元数据内存缓存（fetchChapterText 每章打开都解码
   /// 数百 KB 是阅读器打开掉帧之一）；upsert/remove 时失效。
@@ -105,16 +123,31 @@ class ExtensionStore {
   ExtensionUiHandler? uiHandler;
   void Function(ExtensionLogEntry)? onLog;
 
+  /// 扩展列表缓存与变更广播按 repository 共享（batch128）：
+  /// store 在多处新建，导入更新常走另一份 store；缓存若按
+  /// 实例隔离，长驻 store 与已打开页面在更新后仍拿旧脚本，
+  /// 旧运行时已被导入 dispose 拆掉 session，首次点详情/
+  /// 目录/正文就失败或跑旧版，第二次才被新实例顶上。
+  /// 共享后任一 store 落库，全部 store 立即看到新列表，
+  /// 广播也只发一份。Expando 弱键同 _sharedRuntimes。
+  static final _sharedListState = Expando<_SharedExtensionList>(
+    'extensionListState',
+  );
+
+  _SharedExtensionList get _listState =>
+      _sharedListState[repository] ??= _SharedExtensionList();
+
   /// 扩展列表变更广播：导入/覆盖/启停/删除/排序/改脚本落库后
   /// 立即 +1。扩展页常驻底栏不重建，靠它在导入成功当刻刷新
   /// 列表（不等从导入页返回、不用重启），从「我的」页 + 或
   /// 第三方打开导入也一样。
-  final ValueNotifier<int> listRevision = ValueNotifier<int>(0);
+  ValueNotifier<int> get listRevision => _listState.revision;
 
   /// 已解析扩展列表缓存：extensions_v1 含全部脚本（可达 MB
   /// 级），旧逻辑每拉一页漫画图都整包 jsonDecode 一次在
   /// 主线程，是滚动出图卡顿大头。_saveList 同步更新缓存。
-  List<InstalledExtension>? _listCache;
+  List<InstalledExtension>? get _listCache => _listState.cache;
+  set _listCache(List<InstalledExtension>? value) => _listState.cache = value;
 
   Future<List<InstalledExtension>> list() async {
     final cached = _listCache;
@@ -470,10 +503,43 @@ class ExtensionStore {
     }
   }
 
-  ExtensionRuntime runtimeFor(InstalledExtension extension) {
-    return _runtimes.putIfAbsent(
-      extension.config.id,
-      () => ExtensionRuntime(
+  /// UI 动作分发闭包：动态读本 store 的 uiHandler，页面注入
+  /// 后即生效；共享 runtime 复用时由带 handler 的 store 重绑。
+  ExtensionUiHandler get _uiDispatch => (action, payload) async {
+    final handler = uiHandler;
+    if (handler == null) {
+      throw ExtensionException('当前环境不支持 $action');
+    }
+    return handler(action, payload);
+  };
+
+  ExtensionRuntime runtimeFor(InstalledExtension passed) {
+    // 已打开页面手里可能是更新前的旧对象（batch128）：共享
+    // 列表缓存里有同 id 最新脚本时以它为准，首次点击详情/
+    // 目录/正文直接跑新版，不先失败一次再恢复。缓存未命中
+    // （手动构造/未导入）保持传入对象原语义。
+    var extension = passed;
+    final cached = _listCache;
+    if (cached != null) {
+      for (final e in cached) {
+        if (e.config.id == passed.config.id) {
+          extension = e;
+          break;
+        }
+      }
+    }
+    final runtimes = _runtimes;
+    var runtime = runtimes[extension.config.id];
+    if (runtime != null &&
+        (runtime.isDisposed || runtime.extension.script != extension.script)) {
+      // 脚本已变（覆盖更新未走本 store 的 dispose 路径时）：
+      // 旧运行时拆掉重建，新脚本立即生效。
+      runtimes.remove(extension.config.id);
+      runtime.dispose();
+      runtime = null;
+    }
+    if (runtime == null) {
+      runtime = ExtensionRuntime(
         extension,
         loadStorage: () async {
           final raw = await repository.getSetting(
@@ -490,16 +556,18 @@ class ExtensionStore {
           _storageKey(extension.config.id),
           jsonEncode(map),
         ),
-        uiHandler: (action, payload) async {
-          final handler = uiHandler;
-          if (handler == null) {
-            throw ExtensionException('当前环境不支持 $action');
-          }
-          return handler(action, payload);
-        },
+        uiHandler: _uiDispatch,
         onLog: onLog,
-      ),
-    );
+      );
+      runtimes[extension.config.id] = runtime;
+    } else {
+      // 共享复用：刷新扩展声明；带 UI handler / 日志回调的
+      // store 重绑，避免先创建的无 handler store 堵死动作。
+      runtime.extension = extension;
+      if (uiHandler != null) runtime.uiHandler = _uiDispatch;
+      if (onLog != null) runtime.onLog = onLog;
+    }
+    return runtime;
   }
 
   // ---- 书籍函数（归一化 + 丢弃日志） ----

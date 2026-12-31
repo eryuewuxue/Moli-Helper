@@ -187,6 +187,12 @@ class _ExtensionSession {
     try {
       final js = QuickJsRuntime2(
         timeout: executionTimeoutMs,
+        // 后台 isolate 线程原生栈小于主线程：1MB 栈限在深递归
+        // 时可能先撞原生栈底（云端实测 depth2000 segfault），
+        // 768KB 让 QuickJS 先抛 stack overflow 而不是崩进程
+        // （云端 depth1000 可过、2000 优雅报错）；顶层入口
+        // 重设 stack top 见 ffi.dart batch126。
+        stackSize: 768 * 1024,
         memoryLimit: 256 * 1024 * 1024,
         hostPromiseRejectionHandler: (reason) {
           _log('未捕获 Promise 异常：$reason');

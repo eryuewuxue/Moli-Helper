@@ -208,6 +208,11 @@ class _RuntimeOpaque {
   /// 每 runtime 一个，jsFreeRuntime 后关闭。
   final NativeCallable<_JSChannelNative> nativeCallable;
   int? _dartObjectClassId;
+
+  /// JS 执行嵌套深度（batch126）：顶层入口（evaluate/call/
+  /// pending job）进入时重设 QuickJS stack top，嵌套入口
+  /// （宿主回调里同步 resolve 等）不重设，栈限不被逐层推远。
+  int entryDepth = 0;
   _RuntimeOpaque(this._port, this.nativeCallable);
 
   int? get dartObjectClassId => _dartObjectClassId;
@@ -264,6 +269,38 @@ final void Function(Pointer<JSRuntime>, int) jsSetMaxStackSize = _qjsLib
       'jsSetMaxStackSize',
     )
     .asFunction();
+
+/// void JS_UpdateStackTop(JSRuntime *rt)（batch126）
+/// QuickJS 的 stack_limit = 创建 runtime 时捕获的 stack_top
+/// 减 stack_size。扩展跑在后台 isolate 后，Dart isolate 会
+/// 在 OS 线程池间迁移：runtime 在线程 A 创建、调用在线程 B
+/// 执行时，两条线程栈地址区间不同，基准错位——B 区间更低
+/// 时一进 evaluate 解析就报 SyntaxError: stack overflow
+/// at <eval>:1:1（getDetail/getChapters 间歇失败），B 区间
+/// 更高时栈限远低于真实栈底，深递归先撞原生栈。每次顶层
+/// JS 入口先把 stack_top 重设为当前线程当前 SP，栈限语义
+/// 与旧主线程（固定线程）一致。旧桥不导出时跳过（保持旧
+/// 行为，不在加载期崩）。
+final bool _hasUpdateStackTop = _qjsLib.providesSymbol('JS_UpdateStackTop');
+final void Function(Pointer<JSRuntime>) _jsUpdateStackTopNative = _qjsLib
+    .lookup<NativeFunction<Void Function(Pointer<JSRuntime>)>>(
+      'JS_UpdateStackTop',
+    )
+    .asFunction();
+
+void _enterJs(Pointer<JSRuntime> rt) {
+  final opaque = runtimeOpaques[rt];
+  if (opaque == null) return;
+  if (opaque.entryDepth == 0 && _hasUpdateStackTop) {
+    _jsUpdateStackTopNative(rt);
+  }
+  opaque.entryDepth++;
+}
+
+void _exitJs(Pointer<JSRuntime> rt) {
+  final opaque = runtimeOpaques[rt];
+  if (opaque != null && opaque.entryDepth > 0) opaque.entryDepth--;
+}
 
 /// The shipped Android bridge exports the canonical QuickJS API, not the
 /// older `jsSetMemoryLimit` wrapper. Development builds may use a different
@@ -428,13 +465,14 @@ Pointer<JSValue> jsEval(
 ) {
   final utf8input = input.toNativeUtf8();
   final utf8filename = filename.toNativeUtf8();
-  final val = _jsEval(
-    ctx,
-    utf8input,
-    utf8input.length,
-    utf8filename,
-    evalFlags,
-  );
+  final rt = jsGetRuntime(ctx);
+  _enterJs(rt);
+  final Pointer<JSValue> val;
+  try {
+    val = _jsEval(ctx, utf8input, utf8input.length, utf8filename, evalFlags);
+  } finally {
+    _exitJs(rt);
+  }
   malloc.free(utf8input);
   malloc.free(utf8filename);
   runtimeOpaques[jsGetRuntime(ctx)]?._port.sendPort.send(#eval);
@@ -884,7 +922,14 @@ Pointer<JSValue> jsCall(
   }
   final func1 = jsDupValue(ctx, funcObj);
   final _thisObj = thisObj;
-  final jsRet = _jsCall(ctx, funcObj, _thisObj, argv.length, jsArgs);
+  final rt = jsGetRuntime(ctx);
+  _enterJs(rt);
+  final Pointer<JSValue> jsRet;
+  try {
+    jsRet = _jsCall(ctx, funcObj, _thisObj, argv.length, jsArgs);
+  } finally {
+    _exitJs(rt);
+  }
   jsFreeValue(ctx, func1);
   malloc.free(jsArgs);
   runtimeOpaques[jsGetRuntime(ctx)]?._port.sendPort.send(#call);
@@ -904,11 +949,20 @@ final Pointer<JSValue> Function(Pointer<JSContext> ctx) jsGetException = _qjsLib
     .asFunction();
 
 /// int jsExecutePendingJob(JSRuntime *rt)
-final int Function(Pointer<JSRuntime> ctx) jsExecutePendingJob = _qjsLib
+final int Function(Pointer<JSRuntime> ctx) _jsExecutePendingJobNative = _qjsLib
     .lookup<NativeFunction<Int32 Function(Pointer<JSRuntime>)>>(
       'jsExecutePendingJob',
     )
     .asFunction();
+
+int jsExecutePendingJob(Pointer<JSRuntime> rt) {
+  _enterJs(rt);
+  try {
+    return _jsExecutePendingJobNative(rt);
+  } finally {
+    _exitJs(rt);
+  }
+}
 
 /// JSValue *jsNewPromiseCapability(JSContext *ctx, JSValue *resolving_funcs)
 final Pointer<JSValue> Function(

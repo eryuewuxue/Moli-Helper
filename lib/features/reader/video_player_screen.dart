@@ -2846,20 +2846,18 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
                   ),
                 ),
               if (_danmakuOn && _danmaku.isNotEmpty && !_fallbackVisible)
-                Positioned(
-                  // 避开顶栏标题与底部进度/功能行；区域按所选
-                  // 比例（1/4、1/3、1/2、全屏）从画面区顶部起。
-                  top: insets.top + 64,
-                  left: 0,
-                  right: 0,
-                  height:
-                      (MediaQuery.sizeOf(context).height -
-                              insets.top -
-                              64 -
-                              insets.bottom -
-                              118)
-                          .clamp(0.0, double.infinity) *
-                      _danmakuArea,
+                Positioned.fromRect(
+                  // batch129：区域只按物理安全区与整屏可用
+                  // 高度算（见 danmakuAreaRect），不读随菜单/
+                  // 系统栏显隐变化的 insets，横屏呼出菜单
+                  // 弹幕不下移；1/4、1/3、1/2、全屏为可用
+                  // 高度的真实比例，不再扣顶/底控件压缩。
+                  key: const ValueKey('video-danmaku-area'),
+                  rect: danmakuAreaRect(
+                    screenSize: MediaQuery.sizeOf(context),
+                    viewPadding: MediaQuery.viewPaddingOf(context),
+                    areaFraction: _danmakuArea,
+                  ),
                   child: IgnorePointer(
                     child: AnimatedOpacity(
                       opacity: (_pageDragging || _rotating) ? 0 : 1,
