@@ -128,9 +128,12 @@ class _MoliHorizontalScrollState extends State<MoliHorizontalScroll> {
                 if (max > 0 && trackWidth > 0) {
                   scrollable = true;
                   final viewport = position.viewportDimension;
+                  // batch163: thumb capped short (64) — proportional
+                  // width read as a long bar when only slightly
+                  // overflowing; position still mirrors progress.
                   thumbWidth = (trackWidth * viewport / (viewport + max)).clamp(
-                    28.0,
-                    trackWidth,
+                    24.0,
+                    trackWidth < 64 ? trackWidth : 64.0,
                   );
                   thumbLeft =
                       (trackWidth - thumbWidth) *

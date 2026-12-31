@@ -1882,11 +1882,10 @@ class _ReaderScreenState extends State<ReaderScreen>
         }());
       });
     } catch (error) {
-      // Never render raw exception text (paths, sqlite details).
-      _error = userFacingErrorMessage(
-        error,
-        '这本书暂时打不开，文件可能已移动或损坏。可返回书架，或重新选择文件。',
-      );
+      // batch163: show the real error verbatim — the generic
+      // "文件可能已移动或损坏" hid the actual cause and made
+      // every failure look the same.
+      _error = '真实错误：$error';
     }
     if (!mounted) return;
     setState(() {
@@ -5731,7 +5730,7 @@ class _ReaderScreenState extends State<ReaderScreen>
     } catch (error) {
       if (!mounted || generation != _navGeneration) return;
       _pendingChapterTimer?.cancel();
-      final message = userFacingErrorMessage(error, '这一章暂时打不开，请稍后重试。');
+      final message = '这一章打不开，真实错误：$error';
       setState(() {
         _switchingChapter = false;
         _turnFromSnapshot = null;
@@ -16369,7 +16368,7 @@ class _ReaderError extends StatelessWidget {
               ),
             ),
             const SizedBox(height: 10),
-            Text(
+            SelectableText(
               message,
               textAlign: TextAlign.center,
               style: MoliType.sans(

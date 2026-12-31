@@ -94,7 +94,7 @@ void main() {
       received = await utf8.decoder.bind(request).join();
       request.response
         ..statusCode = 200
-        ..write('https://0x0.st/AbCd.js\n');
+        ..write('{"data":"AbCd.js"}');
       await request.response.close();
     });
     final payload = buildExtensionExport([_ext('t.one', '甲扩展')]);
@@ -103,9 +103,9 @@ void main() {
       client: HttpClient(),
       endpoint: Uri.parse('http://127.0.0.1:${server.port}/'),
     );
-    expect(link, 'https://0x0.st/AbCd.js');
+    expect(link, 'https://sy.vv9v.cn/download/AbCd.js');
     expect(userAgent, contains('Moli-Helper'));
-    expect(received, contains('name="secret"'));
+    expect(received, contains('name="file"'));
     expect(received, contains('filename="t.one.js"'));
     expect(received, contains('甲扩展'));
   });

@@ -8,8 +8,12 @@ import 'system_proxy.dart';
 
 /// 扩展导出（batch155）：单个扩展原样导出为 .js；多个扩展打包为
 /// 一个 bundle .js（base64 列表），茉莉导入时自动拆开逐个安装，
-/// 网络链接导入同样适用。网络托管用 0x0.st（免账号、免梯子外
-/// 的公开文件托管，secret 长链接，文件小保留约一年）。
+/// 网络链接导入同样适用。
+///
+/// batch163：原托管 0x0.st 已关闭上传（实测 503 uploads
+/// disabled），改「导出指向」：默认知秋网盘一条，用户可在设置
+/// 里删除/添加自己的指向（名称、上传地址、文件字段名、返回取
+/// 链接方式、下载前缀），导出时可选指向。
 const extensionBundleMarker = '// moli-extension-bundle-v1';
 
 class ExtensionExportPayload {
@@ -82,14 +86,76 @@ List<String>? decodeExtensionBundle(String script) {
   ];
 }
 
-/// 上传到 0x0.st，返回可直接导入的网络链接。
-/// [client]/[endpoint] 仅供测试注入本地服务。
+/// 一个导出指向：把扩展文件 multipart POST 到 [uploadUrl]，
+/// 文件字段名 [fileField]；返回取链接方式 [linkMode]：
+/// - 'jsonData'：返回 JSON 取 $.data，拼 [downloadPrefix] 成直链
+///   （知秋网盘：POST /upload，data 拼 /download/<data>）；
+/// - 'plainUrl'：返回纯文本即链接本身。
+class ExportTarget {
+  const ExportTarget({
+    required this.id,
+    required this.name,
+    required this.uploadUrl,
+    this.fileField = 'file',
+    this.linkMode = 'jsonData',
+    this.downloadPrefix = '',
+  });
+
+  final String id;
+  final String name;
+  final String uploadUrl;
+  final String fileField;
+  final String linkMode;
+  final String downloadPrefix;
+
+  static const defaultTarget = ExportTarget(
+    id: 'zhiqiu',
+    name: '知秋网盘',
+    uploadUrl: 'https://sy.vv9v.cn/upload',
+    fileField: 'file',
+    linkMode: 'jsonData',
+    downloadPrefix: 'https://sy.vv9v.cn/download/',
+  );
+
+  Map<String, Object?> toJson() => {
+    'id': id,
+    'name': name,
+    'uploadUrl': uploadUrl,
+    'fileField': fileField,
+    'linkMode': linkMode,
+    'downloadPrefix': downloadPrefix,
+  };
+
+  static ExportTarget? fromJson(Object? raw) {
+    if (raw is! Map) return null;
+    final name = '${raw['name'] ?? ''}'.trim();
+    final uploadUrl = '${raw['uploadUrl'] ?? ''}'.trim();
+    if (name.isEmpty || uploadUrl.isEmpty) return null;
+    return ExportTarget(
+      id: '${raw['id'] ?? ''}'.trim().isEmpty
+          ? 'target-${name.hashCode}'
+          : '${raw['id']}',
+      name: name,
+      uploadUrl: uploadUrl,
+      fileField: '${raw['fileField'] ?? 'file'}'.trim().isEmpty
+          ? 'file'
+          : '${raw['fileField']}'.trim(),
+      linkMode: raw['linkMode'] == 'plainUrl' ? 'plainUrl' : 'jsonData',
+      downloadPrefix: '${raw['downloadPrefix'] ?? ''}'.trim(),
+    );
+  }
+}
+
+/// 上传到导出指向，返回可直接导入的网络链接。
+/// [client]/[endpoint] 仅供测试注入本地服务（endpoint 覆盖
+/// target.uploadUrl）。失败时错误带服务真实返回原文。
 Future<String> uploadExtensionExport(
   ExtensionExportPayload payload, {
+  ExportTarget target = ExportTarget.defaultTarget,
   HttpClient? client,
   Uri? endpoint,
 }) async {
-  final uri = endpoint ?? Uri.parse('https://0x0.st');
+  final uri = endpoint ?? Uri.parse(target.uploadUrl);
   final ownClient = client == null;
   final http = client ?? HttpClient();
   try {
@@ -103,15 +169,9 @@ Future<String> uploadExtensionExport(
         '${Random().nextInt(1 << 32)}';
     final body = <int>[];
     void addText(String text) => body.addAll(utf8.encode(text));
-    // secret：长随机链接，不容易被猜到。
     addText(
       '--$boundary\r\n'
-      'Content-Disposition: form-data; name="secret"\r\n\r\n'
-      '\r\n',
-    );
-    addText(
-      '--$boundary\r\n'
-      'Content-Disposition: form-data; name="file"; '
+      'Content-Disposition: form-data; name="${target.fileField}"; '
       'filename="${payload.fileName}"\r\n'
       'Content-Type: text/javascript; charset=utf-8\r\n\r\n',
     );
@@ -134,16 +194,41 @@ Future<String> uploadExtensionExport(
     if (response.statusCode != 200) {
       final detail = text.trim();
       throw FormatException(
-        '上传失败：HTTP ${response.statusCode}'
-        '${detail.isEmpty ? '' : '（$detail）'}',
+        '上传到「${target.name}」失败：HTTP ${response.statusCode}'
+        '${detail.isEmpty ? '' : '，服务返回：${detail.length > 300 ? detail.substring(0, 300) : detail}'}',
       );
     }
-    final link = text.trim();
+    final String link;
+    if (target.linkMode == 'plainUrl') {
+      link = text.trim();
+    } else {
+      Object? decoded;
+      try {
+        decoded = jsonDecode(text);
+      } catch (_) {
+        throw FormatException(
+          '上传到「${target.name}」失败：返回不是 JSON，原文：'
+          '${text.trim().length > 300 ? text.trim().substring(0, 300) : text.trim()}',
+        );
+      }
+      final data = decoded is Map ? decoded['data'] : null;
+      final value = '${data ?? ''}'.trim();
+      if (value.isEmpty) {
+        throw FormatException(
+          '上传到「${target.name}」失败：返回 JSON 没有 data，原文：'
+          '${text.trim().length > 300 ? text.trim().substring(0, 300) : text.trim()}',
+        );
+      }
+      link = value.startsWith('http://') || value.startsWith('https://')
+          ? value
+          : '${target.downloadPrefix}'
+                '${value.startsWith('/') ? value.substring(1) : value}';
+    }
     final parsed = Uri.tryParse(link);
     if (parsed == null ||
         (parsed.scheme != 'https' && parsed.scheme != 'http') ||
         parsed.host.isEmpty) {
-      throw FormatException('上传失败：托管服务返回的不是链接（$link）');
+      throw FormatException('上传失败：拼出的不是链接（$link）');
     }
     return link;
   } finally {

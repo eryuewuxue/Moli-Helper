@@ -9,7 +9,8 @@ import '../../widgets/edge_blur_band.dart';
 import '../../widgets/moli_action_row.dart';
 import '../../widgets/moli_snackbar.dart';
 import '../browser/browser_screen.dart';
-import '../extensions/extension_screens.dart' show ExtensionManagePage;
+import '../extensions/extension_screens.dart'
+    show ExportTargetsPage, ExtensionManagePage;
 import '../extensions/extension_store.dart' show ExtensionStore;
 import 'backup_actions.dart';
 import 'import_dir.dart';
@@ -321,6 +322,20 @@ class _SettingsScreenState extends State<SettingsScreen> {
                         onTap: () => Navigator.of(context).push(
                           MoliPageRoute<void>(
                             builder: (_) => ExtensionManagePage(
+                              store: ExtensionStore(widget.repository),
+                            ),
+                          ),
+                        ),
+                      ),
+                      MoliActionRow(
+                        key: const ValueKey('settings-export-targets'),
+                        showChevron: true,
+                        icon: Icons.link_rounded,
+                        title: '导出直链',
+                        subtitle: '导出为网络链接时上传到的地方',
+                        onTap: () => Navigator.of(context).push(
+                          MoliPageRoute<void>(
+                            builder: (_) => ExportTargetsPage(
                               store: ExtensionStore(widget.repository),
                             ),
                           ),

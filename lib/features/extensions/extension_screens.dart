@@ -14,7 +14,6 @@ import '../../data/library_repository.dart' show Book;
 import '../library/book_detail_screen.dart';
 import '../library/library_controller.dart';
 import '../library/search_history.dart';
-import '../library/shelf_search_screen.dart';
 import '../library/shelf_tools.dart' show ShelfRoundAction;
 import '../../widgets/book_cover.dart';
 import '../../widgets/export_text.dart' show saveTextFile;
@@ -32,7 +31,6 @@ import '../../widgets/moli_snackbar.dart';
 import '../reader/change_source.dart';
 import '../reader/contents_sheet.dart';
 import '../reader/comic_reader_screen.dart';
-import '../reader/reader_screen.dart';
 import 'extension_aggregate.dart';
 import 'extension_buttons.dart';
 import 'extension_export.dart';
@@ -259,6 +257,25 @@ class _ExtensionDiscoverPageState extends State<ExtensionDiscoverPage> {
     ('aggregate', '聚合', Icons.hub_outlined),
   ];
 
+  /// batch163: title-row inline search. Tapping the search icon
+  /// (left of 扩展工具） turns the space right of 「我的扩展」 into
+  /// an input with × at the far right; typing filters the list
+  /// in place for quick locating. The old floating search/+ are
+  /// deleted.
+  bool _searching = false;
+  String _searchQuery = '';
+  final _searchController = TextEditingController();
+  final _searchFocus = FocusNode();
+
+  bool _matchesSearch(InstalledExtension ext) {
+    final q = _searchQuery.trim().toLowerCase();
+    if (q.isEmpty) return true;
+    final c = ext.config;
+    return c.name.toLowerCase().contains(q) ||
+        c.id.toLowerCase().contains(q) ||
+        (c.author ?? '').toLowerCase().contains(q);
+  }
+
   bool _inFixedGroup(InstalledExtension ext, String group) {
     final config = ext.config;
     return switch (group) {
@@ -319,7 +336,7 @@ class _ExtensionDiscoverPageState extends State<ExtensionDiscoverPage> {
 
   List<InstalledExtension> get _visibleExtensions => [
     for (final e in _extensions)
-      if (_isVisible(e)) e,
+      if (_isVisible(e) && _matchesSearch(e)) e,
   ];
 
   int _customGroupCount(String groupId) => _extensions
@@ -370,6 +387,8 @@ class _ExtensionDiscoverPageState extends State<ExtensionDiscoverPage> {
     _listenedStore?.listRevision.removeListener(_onListRevision);
     _scrollController.removeListener(_onScroll);
     _scrollController.dispose();
+    _searchController.dispose();
+    _searchFocus.dispose();
     _scrolling.dispose();
     super.dispose();
   }
@@ -489,8 +508,12 @@ class _ExtensionDiscoverPageState extends State<ExtensionDiscoverPage> {
     (List<String>, Set<String>) row,
   ) => [
     for (final e in items)
+      // 脚本指纹入签名（batch164）：同名同版本重导新脚本时
+      // 页面必须换上新对象（分类/筛选随脚本变），否则顶着
+      // 旧分类打开失败、退出重进才正常。
       '${e.config.id}|${e.config.name}|${e.config.version}|'
-          '${e.config.icon}|${e.enabled}',
+          '${e.config.icon}|${e.enabled}|'
+          '${ExtensionStore.scriptFingerprint(e.script)}',
     for (final g in groups) 'g:${g.id}|${g.name}',
     for (final entry in members.entries) 'm:${entry.key}|${entry.value}',
     'row:${row.$1.join(',')}|${(row.$2.toList()..sort()).join(',')}',
@@ -556,58 +579,6 @@ class _ExtensionDiscoverPageState extends State<ExtensionDiscoverPage> {
       MoliPageRoute<bool>(builder: (_) => const ExtensionImportPage()),
     );
     if (imported == true) await _reload();
-  }
-
-  /// 搜索：与「我的」页同一个搜索页面。
-  Future<void> _openSearch() async {
-    if (widget.onSearch != null) {
-      await widget.onSearch!.call();
-    } else {
-      await Navigator.of(context)
-          .push(MoliPageRoute<void>(builder: (_) => const ShelfSearchScreen()));
-    }
-    if (mounted) await _reload();
-  }
-
-  /// +：与「我的」页同一个导入抽屉（导入本地文件 / 导入 JS 扩展）。
-  Future<void> _openPlus() async {
-    if (widget.onPlus != null) {
-      await widget.onPlus!.call();
-    } else {
-      await showMoliImportDrawer(
-        context,
-        onImportBook: () async {
-          final controller = context.read<LibraryController>();
-          final outcomes = await controller.pickAndImport();
-          if (!mounted || outcomes.isEmpty) return;
-          // 导入后自动进入第一本（批量也只进第一本）。
-          final first = outcomes
-              .where((o) => o.status.name == 'imported' && o.bookId != null)
-              .firstOrNull;
-          final item = first == null
-              ? null
-              : controller.allItems
-                    .where((e) => e.book.id == first.bookId)
-                    .firstOrNull;
-          if (item != null) {
-            await Navigator.of(context).push(
-              MoliPageRoute<void>(
-                builder: (_) => ReaderScreen(
-                  book: item.book,
-                  repository: controller.repository,
-                  onReselectSource: () =>
-                      controller.rebindBookSource(item.book.id),
-                ),
-              ),
-            );
-            if (mounted) await controller.reload();
-            return;
-          }
-          showMoliSnackBar(context, '没有可导入的书籍');
-        },
-      );
-    }
-    if (mounted) await _reload();
   }
 
   /// 右上角「扩展工具」抽屉（同「我的工具」位置高度）：扩展管理
@@ -712,29 +683,99 @@ class _ExtensionDiscoverPageState extends State<ExtensionDiscoverPage> {
                           padding: const EdgeInsets.only(top: 4, bottom: 8),
                           child: Row(
                             children: [
-                              Expanded(
-                                child: Semantics(
-                                  header: true,
-                                  child: Text(
-                                    '我的扩展',
-                                    style: MoliType.serif(
-                                      fontSize: width < 560 ? 31 : 36,
-                                      fontWeight: FontWeight.w700,
-                                      height: 1.2,
-                                      letterSpacing: 1.2,
-                                      color: scheme.onSurface,
-                                    ),
+                              Semantics(
+                                header: true,
+                                child: Text(
+                                  '我的扩展',
+                                  style: MoliType.serif(
+                                    fontSize: width < 560 ? 31 : 36,
+                                    fontWeight: FontWeight.w700,
+                                    height: 1.2,
+                                    letterSpacing: 1.2,
+                                    color: scheme.onSurface,
                                   ),
                                 ),
                               ),
-                              // 右上角扩展工具：位置、高度、图标
-                              // 与「我的工具」一致，随页面滚动。
-                              ShelfRoundAction(
-                                key: const ValueKey('extension-tools'),
-                                tooltip: '扩展工具',
-                                icon: Icons.widgets_rounded,
-                                onTap: _openExtensionTools,
-                              ),
+                              const SizedBox(width: 12),
+                              if (_searching) ...[
+                                // batch163: 「我的扩展」右边全变输入框，
+                                // 最右边 × 关闭并清空过滤。
+                                Expanded(
+                                  child: Container(
+                                    key: const ValueKey(
+                                      'extension-inline-search',
+                                    ),
+                                    height: 44,
+                                    padding: const EdgeInsets.symmetric(
+                                      horizontal: 14,
+                                    ),
+                                    decoration: BoxDecoration(
+                                      color: scheme.surfaceContainerHighest
+                                          .withValues(alpha: 0.76),
+                                      borderRadius: BorderRadius.circular(999),
+                                      border: Border.all(
+                                        color: scheme.outlineVariant.withValues(
+                                          alpha: 0.56,
+                                        ),
+                                      ),
+                                    ),
+                                    child: TextField(
+                                      controller: _searchController,
+                                      focusNode: _searchFocus,
+                                      autofocus: true,
+                                      textInputAction: TextInputAction.search,
+                                      decoration: const InputDecoration(
+                                        hintText: '搜索扩展',
+                                        filled: false,
+                                        border: InputBorder.none,
+                                        enabledBorder: InputBorder.none,
+                                        focusedBorder: InputBorder.none,
+                                        isDense: true,
+                                        contentPadding: EdgeInsets.symmetric(
+                                          vertical: 12,
+                                        ),
+                                      ),
+                                      onChanged: (value) =>
+                                          setState(() => _searchQuery = value),
+                                    ),
+                                  ),
+                                ),
+                                const SizedBox(width: 8),
+                                ShelfRoundAction(
+                                  key: const ValueKey(
+                                    'extension-inline-search-close',
+                                  ),
+                                  tooltip: '关闭搜索',
+                                  icon: Icons.close_rounded,
+                                  onTap: () => setState(() {
+                                    _searching = false;
+                                    _searchQuery = '';
+                                    _searchController.clear();
+                                  }),
+                                ),
+                              ] else ...[
+                                const Spacer(),
+                                // 搜索图标在扩展工具左边（batch163）。
+                                ShelfRoundAction(
+                                  key: const ValueKey(
+                                    'extension-inline-search-open',
+                                  ),
+                                  tooltip: '搜索扩展',
+                                  icon: Icons.search_rounded,
+                                  onTap: () => setState(() {
+                                    _searching = true;
+                                  }),
+                                ),
+                                const SizedBox(width: 8),
+                                // 右上角扩展工具：位置、高度、图标
+                                // 与「我的工具」一致，随页面滚动。
+                                ShelfRoundAction(
+                                  key: const ValueKey('extension-tools'),
+                                  tooltip: '扩展工具',
+                                  icon: Icons.widgets_rounded,
+                                  onTap: _openExtensionTools,
+                                ),
+                              ],
                             ],
                           ),
                         ),
@@ -796,49 +837,6 @@ class _ExtensionDiscoverPageState extends State<ExtensionDiscoverPage> {
               ),
             ),
           ),
-          ...[
-            // 与「我的」页一致：右下悬浮搜索（48 圆钮）+ 56 primary
-            // + 圆钮，两钮中心对齐（搜索 right 22、+ right 18），
-            // 且进同一个搜索页面、同一个导入抽屉。
-            Positioned(
-              right: 22,
-              bottom: insets.bottom + 180,
-              child: MoliFloatingButton(
-                key: const ValueKey('extension-search'),
-                icon: Icons.search_rounded,
-                tooltip: '搜索',
-                onPressed: _openSearch,
-              ),
-            ),
-            Positioned(
-              right: 18,
-              bottom: insets.bottom + 112,
-              child: Semantics(
-                key: const ValueKey('extension-plus'),
-                button: true,
-                label: '导入',
-                child: Material(
-                  color: scheme.primary,
-                  shape: const CircleBorder(),
-                  elevation: 6,
-                  shadowColor: scheme.primary.withValues(alpha: 0.38),
-                  child: InkWell(
-                    customBorder: const CircleBorder(),
-                    onTap: _openPlus,
-                    child: SizedBox(
-                      width: 56,
-                      height: 56,
-                      child: Icon(
-                        Icons.add_rounded,
-                        size: 31,
-                        color: scheme.onPrimary,
-                      ),
-                    ),
-                  ),
-                ),
-              ),
-            ),
-          ],
         ],
       ),
     );
@@ -895,7 +893,9 @@ class _ExtensionDiscoverPageState extends State<ExtensionDiscoverPage> {
           .where((e) => e.key == _selectedGroupKey)
           .map((e) => e.label)
           .firstOrNull;
-      final label = '${entryLabel ?? ''}分组还没有扩展';
+      final label = _searchQuery.trim().isNotEmpty
+          ? '没有找到「${_searchQuery.trim()}」'
+          : '${entryLabel ?? ''}分组还没有扩展';
       return SliverToBoxAdapter(
         child: Padding(
           padding: const EdgeInsets.only(top: 64),
@@ -1436,6 +1436,232 @@ class _ExtensionGroupsPageState extends State<ExtensionGroupsPage> {
   }
 }
 
+/// 导出直链管理（batch163，设置入口）：默认知秋网盘一条，
+/// 可删除、可添加。规则简单版：名称、上传地址、文件字段名、
+/// 返回取链接方式（JSON data 拼下载前缀 / 纯文本链接）、下载
+/// 前缀。导出为网络链接时可选直链。
+class ExportTargetsPage extends StatefulWidget {
+  const ExportTargetsPage({super.key, required this.store});
+
+  final ExtensionStore store;
+
+  @override
+  State<ExportTargetsPage> createState() => _ExportTargetsPageState();
+}
+
+class _ExportTargetsPageState extends State<ExportTargetsPage> {
+  List<ExportTarget> _targets = const [];
+  bool _loading = true;
+
+  @override
+  void initState() {
+    super.initState();
+    _load();
+  }
+
+  Future<void> _load() async {
+    final targets = await widget.store.exportTargets();
+    if (mounted) {
+      setState(() {
+        _targets = targets;
+        _loading = false;
+      });
+    }
+  }
+
+  Future<void> _save(List<ExportTarget> targets) async {
+    setState(() => _targets = targets);
+    await widget.store.saveExportTargets(targets);
+  }
+
+  Future<void> _delete(ExportTarget target) async {
+    final confirmed = await showMoliDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('删除导出直链'),
+        content: Text('删除「${target.name}」？'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text('删除'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed == true) {
+      await _save([
+        for (final t in _targets)
+          if (t.id != target.id) t,
+      ]);
+    }
+  }
+
+  Future<void> _add() async {
+    final name = TextEditingController();
+    final uploadUrl = TextEditingController();
+    final fileField = TextEditingController(text: 'file');
+    final downloadPrefix = TextEditingController();
+    var linkMode = 'jsonData';
+    final added = await showMoliDialog<bool>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setDialogState) => AlertDialog(
+          title: const Text('添加导出直链'),
+          content: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                TextField(
+                  key: const ValueKey('export-target-name'),
+                  controller: name,
+                  decoration: const InputDecoration(labelText: '名称'),
+                ),
+                TextField(
+                  key: const ValueKey('export-target-upload-url'),
+                  controller: uploadUrl,
+                  decoration: const InputDecoration(labelText: '上传地址'),
+                ),
+                TextField(
+                  key: const ValueKey('export-target-file-field'),
+                  controller: fileField,
+                  decoration: const InputDecoration(labelText: '文件字段名'),
+                ),
+                const SizedBox(height: 12),
+                SegmentedButton<String>(
+                  segments: const [
+                    ButtonSegment(value: 'jsonData', label: Text('JSON data')),
+                    ButtonSegment(value: 'plainUrl', label: Text('纯文本链接')),
+                  ],
+                  selected: {linkMode},
+                  onSelectionChanged: (v) =>
+                      setDialogState(() => linkMode = v.single),
+                ),
+                if (linkMode == 'jsonData')
+                  TextField(
+                    key: const ValueKey('export-target-download-prefix'),
+                    controller: downloadPrefix,
+                    decoration: const InputDecoration(labelText: '下载前缀'),
+                  ),
+              ],
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx, false),
+              child: const Text('取消'),
+            ),
+            FilledButton(
+              key: const ValueKey('export-target-add-confirm'),
+              onPressed: () => Navigator.pop(ctx, true),
+              child: const Text('添加'),
+            ),
+          ],
+        ),
+      ),
+    );
+    if (added != true) return;
+    final targetName = name.text.trim();
+    final url = uploadUrl.text.trim();
+    if (targetName.isEmpty || url.isEmpty) {
+      if (mounted) showMoliSnackBar(context, '名称和上传地址不能为空');
+      return;
+    }
+    await _save([
+      ..._targets,
+      ExportTarget(
+        id: 'target-${DateTime.now().microsecondsSinceEpoch}',
+        name: targetName,
+        uploadUrl: url,
+        fileField: fileField.text.trim().isEmpty
+            ? 'file'
+            : fileField.text.trim(),
+        linkMode: linkMode,
+        downloadPrefix: downloadPrefix.text.trim(),
+      ),
+    ]);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    return MoliFloatingScaffold(
+      title: '导出直链',
+      trailing: [
+        MoliFloatingButton(
+          key: const ValueKey('export-target-add'),
+          icon: Icons.add_rounded,
+          tooltip: '添加导出直链',
+          onPressed: _add,
+        ),
+      ],
+      body: _loading
+          ? const Center(child: MoliSpinner())
+          : _targets.isEmpty
+          ? const Center(child: Text('还没有导出直链，点右上角 + 添加'))
+          : ListView.separated(
+              padding: EdgeInsets.fromLTRB(
+                18,
+                MoliFloatingScaffold.topPadding(context) + 6,
+                18,
+                MoliFloatingScaffold.bottomPadding(context),
+              ),
+              itemCount: _targets.length,
+              separatorBuilder: (_, _) => const SizedBox(height: 10),
+              itemBuilder: (context, index) {
+                final target = _targets[index];
+                return Container(
+                  key: ValueKey('export-target-${target.id}'),
+                  padding: const EdgeInsets.fromLTRB(16, 12, 8, 12),
+                  decoration: BoxDecoration(
+                    color: scheme.surfaceContainerHighest.withValues(
+                      alpha: 0.55,
+                    ),
+                    borderRadius: BorderRadius.circular(18),
+                  ),
+                  child: Row(
+                    children: [
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              target.name,
+                              style: MoliType.sans(
+                                fontSize: 15,
+                                fontWeight: FontWeight.w700,
+                                color: scheme.onSurface,
+                              ),
+                            ),
+                            const SizedBox(height: 3),
+                            Text(
+                              target.uploadUrl,
+                              style: MoliType.sans(
+                                fontSize: 12,
+                                color: scheme.onSurfaceVariant,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                      IconButton(
+                        key: ValueKey('export-target-delete-${target.id}'),
+                        tooltip: '删除',
+                        icon: const Icon(Icons.delete_outline_rounded),
+                        onPressed: () => _delete(target),
+                      ),
+                    ],
+                  ),
+                );
+              },
+            ),
+    );
+  }
+}
+
 /// 扩展管理：新页面多选，功能同旧扩展页多选（选择全部/校验/
 /// 删除/启用/停用/置顶/置底/长按选中整组拖动排序），另加移动分组。
 /// 校验全链跑搜索→发现→详情→目录→正文，行内红绿标记失效。
@@ -1807,12 +2033,39 @@ class _ExtensionManagePageState extends State<ExtensionManagePage> {
   Future<void> _exportAsLink() async {
     if (_exporting || _extensions.isEmpty) return;
     final payload = buildExtensionExport(_exportTargets);
+    // batch163: 导出可选指向；只有一个直接用，多个先选。
+    final targets = await widget.store.exportTargets();
+    if (!mounted) return;
+    if (targets.isEmpty) {
+      showMoliSnackBar(context, '没有导出直链，请先在设置「导出直链」里添加');
+      return;
+    }
+    ExportTarget? target = targets.length == 1 ? targets.single : null;
+    if (target == null) {
+      target = await showMoliSheet<ExportTarget>(
+        context: context,
+        builder: (sheetContext) => MoliMenuSheet(
+          title: '导出到',
+          items: [
+            for (final t in targets)
+              MoliMenuItem(
+                key: ValueKey('extension-export-target-${t.id}'),
+                icon: Icons.cloud_upload_outlined,
+                label: t.name,
+                onTap: () => Navigator.pop(sheetContext, t),
+              ),
+          ],
+        ),
+      );
+      if (!mounted || target == null) return;
+    }
+    final chosen = target;
     final confirmed = await showMoliDialog<bool>(
       context: context,
       builder: (ctx) => AlertDialog(
         title: const Text('导出为网络链接'),
         content: Text(
-          '将 ${payload.count} 个扩展上传到免费托管 0x0.st，'
+          '将 ${payload.count} 个扩展上传到「${chosen.name}」，'
           '生成一个可直接导入的链接。拿到链接的人都能下载，'
           '请只发给可信的人。',
         ),
@@ -1832,7 +2085,7 @@ class _ExtensionManagePageState extends State<ExtensionManagePage> {
     if (confirmed != true || !mounted) return;
     setState(() => _exporting = true);
     try {
-      final link = await uploadExtensionExport(payload);
+      final link = await uploadExtensionExport(payload, target: chosen);
       if (!mounted) return;
       var copied = false;
       await showMoliDialog<void>(

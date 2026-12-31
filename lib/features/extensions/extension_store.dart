@@ -13,7 +13,7 @@ import '../../data/chapter_codec.dart';
 import '../../data/database.dart';
 import '../../data/library_repository.dart';
 import 'extension_aggregate.dart';
-import 'extension_export.dart' show decodeExtensionBundle;
+import 'extension_export.dart' show ExportTarget, decodeExtensionBundle;
 import 'extension_html_content.dart';
 import 'extension_http.dart';
 import 'extension_models.dart';
@@ -51,6 +51,15 @@ class ExtensionGroup {
 /// 同 repository 全部 ExtensionStore 共享的列表状态（batch128）。
 class _SharedExtensionList {
   List<InstalledExtension>? cache;
+
+  /// 列表落库代次（batch164）：list() 查库期间若有导入落库，
+  /// 迟到的旧查询结果不得覆盖新缓存（否则刚导入的扩展从
+  /// 列表消失/退回旧脚本，要退出重进才恢复）。
+  int cacheGeneration = 0;
+
+  /// 导入/编辑保存串行队列（batch164）：多入口并发导入时
+  /// 各自拿旧列表落库会互相覆盖，后落库的把先导入的抹掉。
+  Future<void> mutationQueue = Future.value();
   List<ExtensionGroup>? groupsCache;
   Map<String, String>? groupMembersCache;
   (List<String>, Set<String>)? groupRowCache;
@@ -133,6 +142,27 @@ class ExtensionStore {
   static const groupMembersSettingKey = 'extension_group_members_v1';
   static const groupRowSettingKey = 'extension_group_row_v1';
   static const validationSettingKey = 'extension_validation_v1';
+  static const exportTargetsSettingKey = 'extension_export_targets_v1';
+
+  /// 导出指向（batch163）：从未设置过时默认知秋网盘一条；
+  /// 用户删光后存空列表，不再自动补回默认。
+  Future<List<ExportTarget>> exportTargets() async {
+    final raw = await repository.getSetting(exportTargetsSettingKey);
+    if (raw == null) return const [ExportTarget.defaultTarget];
+    try {
+      final decoded = jsonDecode(raw);
+      if (decoded is List) {
+        return [for (final item in decoded) ?ExportTarget.fromJson(item)];
+      }
+    } catch (_) {}
+    return const [ExportTarget.defaultTarget];
+  }
+
+  Future<void> saveExportTargets(List<ExportTarget> targets) =>
+      repository.setSetting(
+        exportTargetsSettingKey,
+        jsonEncode([for (final t in targets) t.toJson()]),
+      );
 
   /// Fixed group-row categories, in default order — same as
   /// 我的宝藏 (全部/小说/漫画/音频/视频）, with the
@@ -485,7 +515,13 @@ class ExtensionStore {
   Future<List<InstalledExtension>> list() async {
     final cached = _listCache;
     if (cached != null) return List.of(cached);
+    final generation = _listState.cacheGeneration;
     final raw = await repository.getSetting(_listKey);
+    // 查库期间已有导入落库并更新缓存：旧查询结果作废，
+    // 直接用新缓存，不把刚导入的扩展覆盖没（batch164）。
+    if (_listState.cacheGeneration != generation && _listCache != null) {
+      return List.of(_listCache!);
+    }
     if (raw == null || raw.isEmpty) {
       _listCache = const [];
       return const [];
@@ -496,6 +532,9 @@ class ExtensionStore {
         for (final e in decoded)
           if (e is Map) InstalledExtension.fromJson(e.cast<String, dynamic>()),
       ];
+      if (_listState.cacheGeneration != generation && _listCache != null) {
+        return List.of(_listCache!);
+      }
       _listCache = items;
       return List.of(items);
     } catch (_) {
@@ -509,12 +548,50 @@ class ExtensionStore {
       jsonEncode([for (final e in items) e.toJson()]),
     );
     _listCache = List.of(items);
+    _listState.cacheGeneration++;
     listRevision.value++;
+  }
+
+  /// 导入/编辑保存串行执行（batch164）：同 repository 全部
+  /// store 共用一条队列，后来的等先完成再拿最新列表落库。
+  Future<T> _serializedMutation<T>(Future<T> Function() action) {
+    final result = _listState.mutationQueue.then((_) => action());
+    _listState.mutationQueue = result.then((_) {}, onError: (Object _) {});
+    return result;
+  }
+
+  /// 落库后清理旧运行时：只拆脚本已变的旧运行时；同脚本
+  /// 重导保留现运行时（首次打开不重载）；广播后页面新建的
+  /// 新脚本运行时不误拆。清理失败只记日志，绝不把已落库
+  /// 的导入报成失败（batch164 假失败根因之一）。
+  void _disposeStaleRuntime(String id, String script) {
+    final runtime = _runtimes[id];
+    if (runtime == null || runtime.extension.script == script) return;
+    _runtimes.remove(id);
+    try {
+      runtime.dispose();
+    } catch (e) {
+      _log(id, '导入后释放旧运行时失败（扩展已导入）：$e');
+    }
+  }
+
+  /// 落库后清旧章节缓存：失败只记日志不报导入失败——扩展
+  /// 已经装好，清缓存失败最多旧正文形态多留一轮，刷新可解；
+  /// 报失败会让用户以为没装上、反复重导（batch164）。
+  Future<void> _clearChapterCacheAfterInstall(String id) async {
+    try {
+      await repository.clearExtensionChapterCacheForExtension(id);
+    } catch (e) {
+      _log(id, '导入后清旧章节缓存失败（扩展已导入）：$e');
+    }
   }
 
   /// 导入脚本：沙盒校验 config 与函数表，同 id 视为覆盖更新，
   /// 在扩展列表保持原位置不换位，启停状态与安装时间保留。
-  Future<InstalledExtension> importScript(String script) async {
+  Future<InstalledExtension> importScript(String script) =>
+      _serializedMutation(() => _importScriptLocked(script));
+
+  Future<InstalledExtension> _importScriptLocked(String script) async {
     if (script.trim().isEmpty) {
       throw const FormatException('扩展脚本为空');
     }
@@ -524,7 +601,7 @@ class ExtensionStore {
     if (bundle != null) {
       InstalledExtension? first;
       for (var i = bundle.length - 1; i >= 0; i--) {
-        final installed = await importScript(bundle[i]);
+        final installed = await _importScriptLocked(bundle[i]);
         if (i == 0) first = installed;
       }
       return first!;
@@ -573,11 +650,13 @@ class ExtensionStore {
               i == oldIndex ? installed : items[i],
           ];
     await _saveList(next);
-    _runtimes.remove(config.id)?.dispose();
+    // 已落库即导入成功：后续清理失败只记日志不假报失败，
+    // 同脚本重导保留现运行时（batch164）。
+    _disposeStaleRuntime(config.id, script);
     if (old != null && old.script != script) {
       // 覆盖更新：旧章节缓存是旧版扩展的正文形态，清掉重拉
       // （进度/书签/划线保留），新版图片/样式立即生效。
-      await repository.clearExtensionChapterCacheForExtension(config.id);
+      await _clearChapterCacheAfterInstall(config.id);
     }
     return installed;
   }
@@ -1031,7 +1110,13 @@ class ExtensionStore {
   /// FormatException 且不落库（原脚本原样保留）；config.id 不许改
   /// （storage/Cookie/书架元数据都按 id 挂靠）。保留启停、安装
   /// 时间与列表位置，保存后释放旧运行时，下次调用跑新脚本。
-  Future<InstalledExtension> updateScript(String id, String script) async {
+  Future<InstalledExtension> updateScript(String id, String script) =>
+      _serializedMutation(() => _updateScriptLocked(id, script));
+
+  Future<InstalledExtension> _updateScriptLocked(
+    String id,
+    String script,
+  ) async {
     if (script.trim().isEmpty) {
       throw const FormatException('扩展脚本为空，未保存');
     }
@@ -1071,9 +1156,9 @@ class ExtensionStore {
     await _saveList([
       for (var i = 0; i < items.length; i++) i == index ? updated : items[i],
     ]);
-    _runtimes.remove(id)?.dispose();
+    _disposeStaleRuntime(id, script);
     if (old.script != script) {
-      await repository.clearExtensionChapterCacheForExtension(id);
+      await _clearChapterCacheAfterInstall(id);
     }
     return updated;
   }
