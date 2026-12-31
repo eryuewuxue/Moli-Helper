@@ -15,8 +15,96 @@
 /// one reading day into two.
 library;
 
+import '../core/moli_date.dart';
+
 /// One day's banked reading seconds.
 typedef ReadingDay = ({DateTime day, int seconds});
+
+/// Content types statistics split by (batch144): the same fixed
+/// four as 我的宝藏 / 我的扩展 grouping. Statistics cover every
+/// browsed item — preview records that never joined 我的宝藏
+/// count too, not only shelved ones.
+const statsContentTypes = ['book', 'comic', 'audio', 'video'];
+
+/// Normalises a stored/declared type to one of [statsContentTypes];
+/// aggregate/unknown read as null (only shown under 全部）.
+String? normalizeStatsContentType(String? raw) {
+  return switch (raw?.trim().toLowerCase()) {
+    'book' || 'novel' || 'text' || 'txt' || 'epub' => 'book',
+    'comic' || 'manga' || 'manhua' || 'image' || 'images' => 'comic',
+    'audio' || 'music' || 'sound' || 'podcast' => 'audio',
+    'video' || 'movie' || 'tv' || 'film' || 'drama' => 'video',
+    _ => null,
+  };
+}
+
+/// A local item's content type from its stored format (same
+/// mapping as the treasure grouping). Extension items resolve
+/// through their settled `ext_type:` marker instead.
+String? statsContentTypeForFormat(String format) {
+  return switch (format.toLowerCase()) {
+    'txt' ||
+    'epub' ||
+    'markdown' ||
+    'md' ||
+    'mobi' ||
+    'azw3' ||
+    'book' => 'book',
+    'comic' ||
+    'cbz' ||
+    'zip' ||
+    'jpg' ||
+    'jpeg' ||
+    'png' ||
+    'webp' ||
+    'gif' ||
+    'bmp' ||
+    'avif' => 'comic',
+    'audio' ||
+    'mp3' ||
+    'm4a' ||
+    'm4b' ||
+    'aac' ||
+    'ogg' ||
+    'opus' ||
+    'flac' ||
+    'wav' ||
+    'amr' => 'audio',
+    'video' ||
+    'mp4' ||
+    'm4v' ||
+    'webm' ||
+    'mkv' ||
+    'mov' ||
+    'ts' ||
+    '3gp' ||
+    'm3u8' => 'video',
+    _ => null,
+  };
+}
+
+/// One browsed item as statistics need it: every book record
+/// (shelved or preview), its settled content type and whether
+/// its progress is finished.
+class StatsBook {
+  const StatsBook({
+    required this.id,
+    required this.title,
+    required this.author,
+    this.coverAssetId,
+    this.type,
+    this.finished = false,
+  });
+
+  final String id;
+  final String title;
+  final String author;
+  final int? coverAssetId;
+
+  /// One of [statsContentTypes], or null when not settled yet.
+  final String? type;
+  final bool finished;
+}
 
 /// Everything the statistics root page shows, read in one go by
 /// `LibraryRepository.readingStats`.
@@ -29,6 +117,10 @@ class ReadingStatsSnapshot {
     required this.noteCount,
     required this.bookmarkCount,
     this.byBook = const {},
+    this.finishedComics = 0,
+    this.finishedAudios = 0,
+    this.finishedVideos = 0,
+    this.books = const {},
   });
 
   /// Per-day seconds keyed by local midnight; only days with a
@@ -55,6 +147,27 @@ class ReadingStatsSnapshot {
   /// per-book counter yet, so an absent entry simply means zero.
   final Map<String, int> byBook;
 
+  /// Finished works per non-book type （追完漫画 / 听完音频 /
+  /// 看完视频）, batch144. Derived from finished progress plus
+  /// the once-only counters, whichever is larger, so works
+  /// finished before the counters existed still count and
+  /// removing a finished work afterwards does not uncount it.
+  final int finishedComics;
+  final int finishedAudios;
+  final int finishedVideos;
+
+  /// Every book record by id, shelved or preview — statistics
+  /// are not limited to 我的宝藏.
+  final Map<String, StatsBook> books;
+
+  /// Finished count for one of [statsContentTypes].
+  int finishedForType(String type) => switch (type) {
+    'comic' => finishedComics,
+    'audio' => finishedAudios,
+    'video' => finishedVideos,
+    _ => finishedBooks,
+  };
+
   /// True when nothing has ever been recorded: no reading time,
   /// no finished book, no excerpt. The page shows its empty card
   /// only then — a reader with highlights but no banked minute
@@ -63,6 +176,9 @@ class ReadingStatsSnapshot {
       byDay.isEmpty &&
       totalSeconds <= 0 &&
       finishedBooks <= 0 &&
+      finishedComics <= 0 &&
+      finishedAudios <= 0 &&
+      finishedVideos <= 0 &&
       highlightCount <= 0 &&
       noteCount <= 0 &&
       bookmarkCount <= 0 &&
@@ -72,6 +188,22 @@ class ReadingStatsSnapshot {
   /// aggregate counters so existing databases keep working untouched.
   int secondsForBook(String bookId) => byBook[bookId] ?? 0;
 }
+
+/// Lifetime browsed seconds across all four containers.
+const statsTotalSecondsKey = 'stats_total_seconds';
+
+/// Once-only finished counters per type (batch144; books keep
+/// the historical key).
+String statsFinishedCountKey(String type) => switch (type) {
+  'comic' => 'stats_finished_comics',
+  'audio' => 'stats_finished_audios',
+  'video' => 'stats_finished_videos',
+  _ => 'stats_finished_books',
+};
+
+/// Per-item guard so finishing the same work twice counts once.
+String statsFinishedGuardKey(String type, String bookId) =>
+    'stats_finished_${type}_$bookId';
 
 /// Prefix used by the reader for a single book's lifetime seconds.
 const statsBookSecondsPrefix = 'stats_book_seconds_';
@@ -299,14 +431,60 @@ int statsSecondsToNextLevel(int totalSeconds) {
   return statsSecondsPerLevel - inLevel;
 }
 
-/// A display title matching the reader's current level band.
+/// A display title matching the current level band. Titles are
+/// media-neutral: the same ladder covers novels, comics, audio and
+/// video, so none of them is named after reading alone.
 String statsLevelTitle(int level) {
-  if (level >= 1000) return '阅界宗师';
-  if (level >= 600) return '书海行者';
-  if (level >= 300) return '阅界行者';
-  if (level >= 100) return '博阅者';
-  if (level >= 50) return '藏书家';
-  if (level >= 30) return '研读者';
-  if (level >= 10) return '书友';
-  return '初读者';
+  if (level >= 1000) return '万象宗师';
+  if (level >= 600) return '星海行者';
+  if (level >= 300) return '巡游者';
+  if (level >= 100) return '博览家';
+  if (level >= 50) return '收藏家';
+  if (level >= 30) return '沉浸者';
+  if (level >= 10) return '漫游者';
+  return '初探者';
+}
+
+/// Splits one browsing segment [start, end) at local midnights:
+/// microseconds per `stats_today_seconds_YYYY-MM-DD` day key
+/// (batch144, shared by the comic/audio/video containers; the
+/// novel reader keeps its original copy in reader_screen).
+Map<String, int> statsMicrosByDayShared(DateTime start, DateTime end) {
+  final byDay = <String, int>{};
+  var cursor = start;
+  while (cursor.isBefore(end)) {
+    final midnight = DateTime(cursor.year, cursor.month, cursor.day + 1);
+    final segmentEnd = end.isBefore(midnight) ? end : midnight;
+    final micros = segmentEnd.difference(cursor).inMicroseconds;
+    if (micros > 0) {
+      final key = statsDayKey(cursor);
+      byDay[key] = (byDay[key] ?? 0) + micros;
+    }
+    cursor = segmentEnd;
+  }
+  return byDay;
+}
+
+/// Allocates banked segments to whole seconds per day, carrying
+/// sub-second remainders per day across flushes.
+({Map<String, int> secondsByDay, Map<String, int> remainderMicros})
+statsFlushAllocationShared(
+  List<({DateTime start, DateTime end})> segments,
+  Map<String, int> remainderMicros,
+) {
+  final microsByDay = Map<String, int>.of(remainderMicros);
+  for (final segment in segments) {
+    statsMicrosByDayShared(segment.start, segment.end).forEach((key, micros) {
+      microsByDay[key] = (microsByDay[key] ?? 0) + micros;
+    });
+  }
+  final secondsByDay = <String, int>{};
+  final remainder = <String, int>{};
+  microsByDay.forEach((key, micros) {
+    final seconds = micros ~/ Duration.microsecondsPerSecond;
+    if (seconds > 0) secondsByDay[key] = seconds;
+    final rest = micros % Duration.microsecondsPerSecond;
+    if (rest > 0) remainder[key] = rest;
+  });
+  return (secondsByDay: secondsByDay, remainderMicros: remainder);
 }

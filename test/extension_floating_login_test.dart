@@ -92,7 +92,7 @@ void main() {
     await tester.tap(plus);
     await tester.pumpAndSettle();
     expect(find.text('导入本地文件'), findsOneWidget);
-    expect(find.text('导入 JS 扩展'), findsOneWidget);
+    expect(find.text('导入扩展'), findsOneWidget);
     expect(find.text('扩展管理'), findsNothing);
     expect(find.text('扩展布局'), findsNothing);
     expect(find.text('扩展分类'), findsNothing);

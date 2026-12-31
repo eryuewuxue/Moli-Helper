@@ -120,7 +120,7 @@ void main() {
       'AudioPlaybackService.kt',
     ).readAsStringSync();
     expect(audioSvc, contains('setOnBufferingUpdateListener'));
-    expect(audioSvc, contains('"bufferedPercent" to'));
+    expect(audioSvc, contains('"bufferedPercent" to bufferedPercent'));
 
     final comic = File('lib/features/reader/comic_reader_screen.dart')
         .readAsStringSync();

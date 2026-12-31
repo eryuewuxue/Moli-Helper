@@ -373,12 +373,11 @@ void main() {
       // Default profile + level card (600 分钟 = Lv.2, 距下一级 2小时…
       // level span is 6h, in-level 4小时 → 距下一级 2小时).
       expect(find.text('用户'), findsOneWidget);
-      expect(find.text('Lv.2 · 初读者'), findsOneWidget);
-      expect(find.text('Lv.2 / 1000'), findsOneWidget);
+      expect(find.text('Lv.2 · 初探者'), findsOneWidget);
+      expect(find.text('累计浏览 10小时'), findsOneWidget);
       expect(find.text('距下一级 2小时'), findsOneWidget);
-      // 概览 2×2 + 摘录三等分.
-      expect(find.text('累计阅读'), findsOneWidget);
-      expect(find.text('10小时'), findsOneWidget);
+      // 概览六卡（累计浏览在等级卡）+ 摘录三等分.
+      expect(find.text('累计阅读'), findsNothing);
       expect(find.text('读完书籍'), findsOneWidget);
       expect(find.text('2 本'), findsOneWidget);
       expect(find.text('阅读天数'), findsOneWidget);
@@ -407,7 +406,7 @@ void main() {
       // 时长 tab: no per-book counters seeded → empty hint.
       await tester.tap(find.text('时长'));
       await tester.pump();
-      expect(find.text('还没有单书阅读时长'), findsOneWidget);
+      expect(find.text('还没有浏览时长'), findsOneWidget);
 
       // 足迹 tab: heatmap + summary.
       await tester.tap(find.text('足迹'));
@@ -418,7 +417,7 @@ void main() {
       expect(find.text('最长连续'), findsOneWidget);
       expect(find.textContaining('最佳单日 ·'), findsOneWidget);
       expect(find.text('近 15 周 · 每格一天'), findsOneWidget);
-      expect(find.text('点按格子，查看某一天的阅读时长'), findsOneWidget);
+      expect(find.text('点按格子，查看某一天的浏览时长'), findsOneWidget);
       // Tap today's cell (last column, today's weekday row).
       final heat = find.byKey(const ValueKey('stats-heatmap-chart'));
       final heatRect = tester.getRect(heat);
@@ -525,9 +524,12 @@ void main() {
       await pumpStats(tester, onGoShelf: () => wentShelf = true);
       expect(find.text('还没有阅读记录'), findsOneWidget);
       expect(find.text('用户'), findsOneWidget);
-      expect(find.text('Lv.1 · 初读者'), findsOneWidget);
+      expect(find.text('Lv.1 · 初探者'), findsOneWidget);
       expect(find.text('概览'), findsOneWidget);
       expect(find.text('42分钟'), findsNothing);
+      // 六卡概览后空状态卡在屏下，先滚到它。
+      await tester.ensureVisible(find.text('去书架'));
+      await tester.pump();
       await tester.tap(find.text('去书架'));
       await tester.pump();
       expect(wentShelf, isTrue);
@@ -545,7 +547,7 @@ void main() {
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 300));
       expect(find.text('统计读取失败'), findsNothing);
-      expect(find.text('1小时'), findsOneWidget);
+      expect(find.text('累计浏览 1小时'), findsOneWidget);
       expect(tester.takeException(), isNull);
     });
 

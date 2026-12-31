@@ -787,17 +787,14 @@ class _BookDetailScreenState extends State<BookDetailScreen> {
     final String sourceLine;
     if (isExtension) {
       // 与 ExtensionDetailPage 完全一致的拼法：作者（书架行
-      // 优先，用户编辑过的不被元数据盖回）· kind · 万字 ·
-      // 分；最新 · 共 N 章。元数据未加载/缺失时用书架行字段
-      // 同形态兜底。
+      // 优先，用户编辑过的不被元数据盖回）；蓝色标签只留
+      // 最新章（完整章节信息）· 共 N 章，字数/评分不进
+      // 蓝色标签（batch148）。元数据未加载/缺失时用书架行
+      // 字段同形态兜底。
       final author = book.author.isNotEmpty ? book.author : extItem?.author;
-      final wordCount =
-          extItem?.wordCount ?? (book.totalWords > 0 ? book.totalWords : null);
       final chapterCount = _extChapterCount ?? stats?.chapterCount;
       authorLine = (author != null && author.isNotEmpty) ? author : null;
       metaItems = [
-        if (wordCount != null) '${(wordCount / 10000).toStringAsFixed(1)}万字',
-        if (extItem?.score != null) '${extItem!.score}分',
         if (extItem?.latest != null) '最新：${extItem!.latest}',
         if (chapterCount != null && chapterCount > 0) '共 $chapterCount 章',
       ];

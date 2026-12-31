@@ -35,6 +35,7 @@ import 'audio_player_screen.dart';
 import 'change_source.dart';
 import 'contents_sheet.dart';
 import 'reader_screen.dart';
+import 'stats_banking.dart';
 import 'video_player_screen.dart';
 
 /// 从图片文件头解析宽高比（只读头、不解码）：占位先按真实
@@ -456,6 +457,9 @@ class _ComicReaderScreenState extends State<ComicReaderScreen>
   /// 防重复 dispose 多减引用计数）。
   bool _imageCacheBoostHeld = false;
 
+  /// 浏览时长记账（batch144）：漫画前台停留计入我的统计。
+  final _statsBanker = StatsTimeBanker();
+  bool _finishedClaimed = false;
   List<ChapterMeta> _metas = const [];
 
   /// 目录后台刷新（batch140）：新章追加时原位扩目录，
@@ -744,6 +748,8 @@ class _ComicReaderScreenState extends State<ComicReaderScreen>
     });
     _applySystemBars();
     WidgetsBinding.instance.addObserver(this);
+    _statsBanker.bind(widget.repository, widget.book.id);
+    _statsBanker.setCounting(true);
     if (widget.book.format == 'extension') {
       _tocStore.tocUpdates.addListener(_onTocUpdated);
     }
@@ -763,7 +769,9 @@ class _ComicReaderScreenState extends State<ComicReaderScreen>
       // （进程被杀时防抖未触发会回退到旧位置/从头）。
       _saveTimer?.cancel();
       _saveProgress();
+      _statsBanker.setCounting(false);
     } else if (state == AppLifecycleState.resumed) {
+      _statsBanker.setCounting(true);
       // 回前台重申系统栏与亮度（系统可能已恢复默认）。
       _applySystemBars();
       _pushBrightness();
@@ -772,6 +780,7 @@ class _ComicReaderScreenState extends State<ComicReaderScreen>
 
   @override
   void dispose() {
+    _statsBanker.dispose();
     _tocStore.tocUpdates.removeListener(_onTocUpdated);
     if (_imageCacheBoostHeld) {
       _imageCacheBoostHeld = false;
@@ -1149,6 +1158,10 @@ class _ComicReaderScreenState extends State<ComicReaderScreen>
     final fraction = total == 0
         ? 0.0
         : (done + (_page + 1) / _images.length) / total;
+    if (fraction >= 0.999 && !_finishedClaimed) {
+      _finishedClaimed = true;
+      claimFinishedWork(widget.repository, 'comic', widget.book.id);
+    }
     unawaited(
       widget.repository
           .saveProgress(

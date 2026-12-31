@@ -405,7 +405,7 @@ void main() {
     expect(find.textContaining('导入失败：'), findsOneWidget);
     expect(find.textContaining('导入成功「beta」'), findsOneWidget);
     // 成功不自动返回，仍在导入页。
-    expect(find.text('导入 JS 扩展'), findsOneWidget);
+    expect(find.text('导入扩展'), findsOneWidget);
     await tester.pump(const Duration(milliseconds: 400));
     await _shot(tester, 'batch44-import-multi-report.png');
     // 用户自己返回。
@@ -439,7 +439,7 @@ void main() {
       }
     }
     expect(find.textContaining('导入成功「粘贴扩展」'), findsOneWidget);
-    expect(find.text('导入 JS 扩展'), findsOneWidget);
+    expect(find.text('导入扩展'), findsOneWidget);
     await tester.tap(find.byTooltip('返回'));
     await tester.pumpAndSettle();
     expect(find.text('打开导入'), findsOneWidget);

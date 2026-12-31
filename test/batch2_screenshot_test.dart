@@ -125,7 +125,7 @@ void main() {
     await tester.tap(find.byKey(const ValueKey('extension-plus')));
     await tester.pumpAndSettle();
     expect(find.text('导入本地文件'), findsOneWidget);
-    expect(find.text('导入 JS 扩展'), findsOneWidget);
+    expect(find.text('导入扩展'), findsOneWidget);
     await _shoot(tester, 'disc', 'batch2-extension-drawer.png');
     await tester.tapAt(const Offset(206, 120));
     await tester.pumpAndSettle();

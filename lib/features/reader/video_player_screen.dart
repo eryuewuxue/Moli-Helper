@@ -25,6 +25,7 @@ import 'change_source.dart';
 import 'contents_sheet.dart';
 import 'cover_artwork.dart';
 import 'danmaku_overlay.dart';
+import 'stats_banking.dart';
 
 /// 视频容器：全屏黑底白字白图标（不用胶囊白蓝）、
 /// 点按呼出/隐藏菜单、双击左右快退/快进10秒、横滑进度、
@@ -272,6 +273,16 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
   double _danmakuArea = 1.0;
   bool _loading = true;
   bool _playing = false;
+
+  /// 浏览时长记账（batch144）：实际播放时计入（含后台续播），
+  /// 暂停不计；可见自定义播放器兜底时按前台停留计。
+  final _statsBanker = StatsTimeBanker();
+  bool _finishedWork = false;
+
+  void _syncStatsCounting() {
+    _statsBanker.setCounting(_playing || _fallbackVisible);
+  }
+
   bool _showControls = true;
   String? _error;
   Duration _position = Duration.zero;
@@ -624,6 +635,7 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
   void initState() {
     super.initState();
     _myGen = ++_immersiveGen;
+    _statsBanker.bind(widget.repository, widget.book.id);
     WidgetsBinding.instance.addObserver(this);
     _syncBars(true, force: true);
     _pageController = PageController(initialPage: widget.initialChapter ?? 0);
@@ -653,6 +665,7 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
 
   @override
   void dispose() {
+    _statsBanker.dispose();
     _tocStore.tocUpdates.removeListener(_onTocUpdated);
     WidgetsBinding.instance.removeObserver(this);
     _loadGen++;
@@ -1498,6 +1511,7 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
         final dur = (snap['durationMs'] as num?)?.toInt() ?? 0;
         if (dur > 0) _duration = Duration(milliseconds: dur);
         _playing = snap['playing'] == true;
+        _syncStatsCounting();
         _buffered =
             ((snap['bufferedPercent'] as num?)?.toDouble() ?? 0).clamp(0, 100) /
             100;
@@ -1567,6 +1581,15 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
         if (snap['completed'] == true && _chapter + 1 < _metas.length) {
           await _loadChapter(_chapter + 1);
           return;
+        }
+        if (snap['completed'] == true && !_finishedWork) {
+          // 最后一集播完：看完视频计数 + 进度 finished（batch144，
+          // 此前视频 finished 恒 false，统计永远数不到）。
+          _finishedWork = true;
+          _playing = false;
+          _syncStatsCounting();
+          claimFinishedWork(widget.repository, 'video', widget.book.id);
+          _saveProgress();
         }
         // 进度落库节流 5 秒（原每 500ms 写库抢主线程/IO）。
         if (DateTime.now().difference(_lastSaveAt).inSeconds >= 5) {
@@ -1649,7 +1672,7 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
             percent: _duration.inMilliseconds == 0
                 ? 0
                 : _position.inMilliseconds / _duration.inMilliseconds,
-            finished: false,
+            finished: _finishedWork,
           )
           .catchError((_) {}),
     );

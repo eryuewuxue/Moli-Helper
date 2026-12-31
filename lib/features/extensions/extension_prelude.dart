@@ -693,6 +693,7 @@ async function fetch(input, init) {
   if (init.body !== undefined) body = init.body;
   var options = { headers: hdrs._toObject(), wantBytes: true };
   if (init.timeout !== undefined) options.timeout = init.timeout;
+  if (init.charset !== undefined) options.charset = init.charset;
   if (init.redirect === 'manual') options.followRedirects = false;
   else if (init.redirect === 'error') options.redirectError = true;
   if (body !== undefined && body !== null) {

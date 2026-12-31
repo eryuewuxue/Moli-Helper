@@ -48,10 +48,7 @@ class _FakeRepository implements LibraryRepository {
   }
 
   @override
-  Future<List<ChapterMeta>> getChapterMetas(
-    String bookId, {
-    bool forceRefresh = false,
-  }) async {
+  Future<List<ChapterMeta>> getChapterMetas(String bookId) async {
     metaReads++;
     return const <ChapterMeta>[];
   }

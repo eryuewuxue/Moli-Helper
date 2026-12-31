@@ -68,7 +68,7 @@ Future<bool> showMoliImportDrawer(
         ),
         MoliMenuItem(
           icon: Icons.extension_outlined,
-          label: '导入 JS 扩展',
+          label: '导入扩展 / 阅读书源',
           onTap: () => Navigator.pop(ctx, 'extension'),
         ),
       ],
@@ -872,14 +872,14 @@ class _ExtensionDiscoverPageState extends State<ExtensionDiscoverPage> {
                 ),
                 const SizedBox(height: 8),
                 const Text(
-                  '导入一个纯 JS 扩展文件，书籍内容会出现在这里。',
+                  '导入 JS 扩展或阅读 JSON 书源（自动转换），内容会出现在这里。',
                   textAlign: TextAlign.center,
                 ),
                 const SizedBox(height: 20),
                 FilledButton.icon(
                   onPressed: _openImport,
                   icon: const Icon(Icons.file_open_outlined),
-                  label: const Text('导入 .js 扩展'),
+                  label: const Text('导入扩展'),
                 ),
               ],
             ),
@@ -2144,6 +2144,7 @@ class _ExtensionImportPageState extends State<ExtensionImportPage> {
     final lower = file.name.toLowerCase();
     if (!lower.endsWith('.js') &&
         !lower.endsWith('.mjs') &&
+        !lower.endsWith('.json') &&
         !lower.endsWith('.txt')) {
       if (!mounted) return;
       setState(() {
@@ -2152,7 +2153,7 @@ class _ExtensionImportPageState extends State<ExtensionImportPage> {
           (
             label: file.name,
             extension: null,
-            error: '请选择 .js 扩展文件（${file.name} 不是）',
+            error: '请选择 .js 扩展或阅读 .json 书源文件（${file.name} 不是）',
             pending: false,
           ),
         ];
@@ -2271,7 +2272,7 @@ class _ExtensionImportPageState extends State<ExtensionImportPage> {
         if (!didPop) _leave();
       },
       child: MoliFloatingScaffold(
-        title: '导入 JS 扩展',
+        title: '导入扩展',
         onBack: _leave,
         body: ListView(
           padding: EdgeInsets.fromLTRB(
@@ -2284,8 +2285,8 @@ class _ExtensionImportPageState extends State<ExtensionImportPage> {
             Card(
               child: ListTile(
                 leading: const Icon(Icons.file_open_outlined),
-                title: const Text('从文件导入 .js'),
-                subtitle: const Text('选择扩展文件'),
+                title: const Text('从文件导入 .js / .json'),
+                subtitle: const Text('JS 扩展或阅读 JSON 书源（自动转换）'),
                 trailing: _busy && _busySource == 'file'
                     ? const SizedBox(
                         width: 20,
@@ -2310,7 +2311,7 @@ class _ExtensionImportPageState extends State<ExtensionImportPage> {
               maxLines: null,
               scrollPhysics: const NeverScrollableScrollPhysics(),
               decoration: const InputDecoration(
-                hintText: '每行一个链接，可导入多个\nhttps://…/extension.js',
+                hintText: '每行一个链接，可导入多个\nhttps://…/extension.js 或书源 .json',
                 border: OutlineInputBorder(),
               ),
             ),
@@ -2336,7 +2337,7 @@ class _ExtensionImportPageState extends State<ExtensionImportPage> {
               maxLines: null,
               scrollPhysics: const NeverScrollableScrollPhysics(),
               decoration: const InputDecoration(
-                hintText: 'var config = {...}\n或每行一个链接，可导入多个',
+                hintText: 'var config = {...} 或阅读 JSON 书源\n或每行一个链接，可导入多个',
                 border: OutlineInputBorder(),
               ),
             ),
@@ -5366,11 +5367,15 @@ class _ExtensionDetailPageState extends State<ExtensionDetailPage> {
         if (_item.kind != null && _item.kind!.isNotEmpty) _item.kind!,
         ..._item.tags,
       }.toList(),
+      // 蓝色标签只留最新章节（完整章节信息）· 共 N 章，
+      // 字数/评分不进蓝色标签（batch148）；扩展没给最新
+      // 章时用已加载目录的最后一章补，目录还没拉完时
+      // 章数标「已加载」不冒充总数。
       metaItems: [
-        if (_item.wordCount != null)
-          '${(_item.wordCount! / 10000).toStringAsFixed(1)}万字',
-        if (_item.score != null) '${_item.score}分',
-        if (_item.latest != null) '最新：${_item.latest}',
+        if (_item.latest != null)
+          '最新：${_item.latest}'
+        else if (_chapters.any((c) => !c.isVolume))
+          '最新：${_chapters.lastWhere((c) => !c.isVolume).title}',
         if (_chapters.isNotEmpty)
           _loadingChapters
               ? '已加载 ${_chapters.where((c) => !c.isVolume).length} 章'

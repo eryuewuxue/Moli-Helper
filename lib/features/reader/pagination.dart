@@ -835,12 +835,14 @@ class ReaderStyles {
         math.max(painter.height, linesHeight) +
         settings.effectiveTitleMarginBottom;
     painter.dispose();
-    // Baseline grid (1.0.32): the title block occupies whole
-    // grid lines so the first body line starts on the grid and
-    // the chapter's first full page ends on the same bottom
-    // edge as every other full page. The painter top-aligns
-    // inside the reserve; slack stays below the rule.
-    return gridCeil(height);
+    // Exact reserve (batch146): gridCeil here padded the title
+    // block up to a whole number of lines and dumped the slack
+    // (up to a full line, 33dp at defaults) below the accent
+    // rule — a chapter opening with an image showed that as a
+    // big blank above the picture. The first body text still
+    // lands on the baseline grid: the phase snap in the text
+    // path adjusts its leading gap to the nearest grid line.
+    return height;
   }
 
   /// Volume title page type: clearly larger than the chapter title.
@@ -3364,10 +3366,7 @@ bool chapterNeedsTitleBlock(List<ContentBlock> blocks, String? title) {
 bool _sameChapterTitle(String a, String b) {
   String norm(String v) => v
       .replaceAll(RegExp(r'[\s\u200b：:·・\-—_]'), '')
-      .replaceFirst(
-        RegExp(r'^第[0-9一二三四五六七八九十百千零两]+[章节卷回]'),
-        '',
-      );
+      .replaceFirst(RegExp(r'^第[0-9一二三四五六七八九十百千零两]+[章节卷回]'), '');
   final na = norm(a);
   final nb = norm(b);
   return na.isNotEmpty && na == nb;
@@ -5219,15 +5218,34 @@ Iterable<({List<ReaderPage> pages, bool isFinal})?> _paginateBlocksSteps({
           if (protrusion > gap) gap = protrusion;
         }
       }
-      if (gridBlock && !flowEmpty() && offset == 0) {
-        // Baseline-grid phase pad (1.0.34): after an atomic
-        // block (image/table/box/float) whose height is not a
-        // whole number of lines, plain flow resumes on the
-        // next grid line — the fractional remainder stays
-        // above this paragraph, never shifting the page tail.
+      if (gridBlock && offset == 0 && (!flowEmpty() || used > 0)) {
+        // Baseline-grid phase snap (1.0.34, nearest batch146):
+        // after an atomic block (image/table/box/float) or the
+        // exact-height chapter title reserve, plain flow resumes
+        // on a grid line so the page tail keeps the shared bottom
+        // edge. Snap to the NEAREST line instead of always
+        // padding up: padding up stacked up to a full extra line
+        // on top of the declared margin (image caption sat 67dp
+        // below the picture for a 28.5dp declared margin). The
+        // declared gap may shrink to half at most; below that
+        // (or for exact negative margins) keep padding up. After
+        // the title reserve the snap may eat into the title's
+        // own bottom margin, which is inside `used`.
         final unit = styles.lineUnit;
         final phase = (used + gap) % unit;
-        if (phase > 0.5 && phase < unit - 0.5) gap += unit - phase;
+        if (phase > 0.5 && phase < unit - 0.5) {
+          final snappedGap = (used + gap) - phase - used;
+          final afterTitle = flowEmpty() && used > 0;
+          if (gap >= 0 &&
+              (snappedGap >= gap * 0.5 ||
+                  (afterTitle &&
+                      snappedGap >=
+                          -styles.settings.effectiveTitleMarginBottom * 0.6))) {
+            gap = snappedGap;
+          } else {
+            gap += unit - phase;
+          }
+        }
       }
       // The engine quantizes line boxes to whole dp (1.0.32):
       // compare against the rounded line height, or a grid

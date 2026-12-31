@@ -1165,8 +1165,11 @@ class LibraryRepository {
             .get();
     final counterRows =
         await (db.select(db.appSettings)..where(
-              (t) =>
-                  t.key.isIn(['stats_total_seconds', 'stats_finished_books']),
+              (t) => t.key.isIn([
+                statsTotalSecondsKey,
+                for (final type in statsContentTypes)
+                  statsFinishedCountKey(type),
+              ]),
             ))
             .get();
     final counters = {for (final row in counterRows) row.key: row.value};
@@ -1204,16 +1207,64 @@ class LibraryRepository {
       db.bookmarks,
     )..addColumns([bookmarkCount])).getSingle();
 
-    final storedTotal = parseStatsCounter(counters['stats_total_seconds']);
+    // batch144: every browsed record counts, not only 我的宝藏
+    // members — preview records (onShelf=false) included. Type
+    // comes from the local format or the settled ext_type marker;
+    // finished counts take the larger of the once-only counter
+    // and the finished progress still on record, so works
+    // finished before the counters existed count immediately.
+    final allBooks = await db.select(db.books).get();
+    final allProgress = await db.select(db.readingProgresses).get();
+    final finishedIds = {
+      for (final row in allProgress)
+        if (row.finished) row.bookId,
+    };
+    final typeRows = await (db.select(
+      db.appSettings,
+    )..where((t) => t.key.like('ext\\_type:%', escapeChar: r'\'))).get();
+    final extTypes = {
+      for (final row in typeRows)
+        row.key.substring('ext_type:'.length): row.value,
+    };
+    final books = <String, StatsBook>{};
+    final derivedFinished = {for (final type in statsContentTypes) type: 0};
+    for (final book in allBooks) {
+      final type = book.format == 'extension'
+          ? normalizeStatsContentType(extTypes[book.id])
+          : statsContentTypeForFormat(book.format);
+      final finished = finishedIds.contains(book.id);
+      books[book.id] = StatsBook(
+        id: book.id,
+        title: book.title,
+        author: book.author,
+        coverAssetId: book.coverAssetId,
+        type: type,
+        finished: finished,
+      );
+      if (finished && type != null) {
+        derivedFinished[type] = derivedFinished[type]! + 1;
+      }
+    }
+    int finishedFor(String type) {
+      final counted = parseStatsCounter(counters[statsFinishedCountKey(type)]);
+      final derived = derivedFinished[type] ?? 0;
+      return counted > derived ? counted : derived;
+    }
+
+    final storedTotal = parseStatsCounter(counters[statsTotalSecondsKey]);
     final knownTotal = statsDaySecondsTotal(byDay);
     return ReadingStatsSnapshot(
       byDay: byDay,
       totalSeconds: storedTotal > knownTotal ? storedTotal : knownTotal,
-      finishedBooks: parseStatsCounter(counters['stats_finished_books']),
+      finishedBooks: finishedFor('book'),
+      finishedComics: finishedFor('comic'),
+      finishedAudios: finishedFor('audio'),
+      finishedVideos: finishedFor('video'),
       highlightCount: highlightRow.read(highlightCount) ?? 0,
       noteCount: noteRow.read(noteCount) ?? 0,
       bookmarkCount: bookmarkRow.read(bookmarkCount) ?? 0,
       byBook: byBook,
+      books: books,
     );
   }
 

@@ -74,7 +74,7 @@ class _BookDuration {
     this.coverBytes,
   });
 
-  final Book book;
+  final StatsBook book;
   final int seconds;
   final Uint8List? coverBytes;
 }
@@ -111,6 +111,7 @@ class _StatsScreenState extends State<StatsScreen> with WidgetsBindingObserver {
   int _loadGeneration = 0;
 
   _StatsTab _tab = _StatsTab.overview;
+  String? _durationType;
   _TrendMode _trendMode = _TrendMode.week;
   int? _selectedBar;
 
@@ -178,8 +179,8 @@ class _StatsScreenState extends State<StatsScreen> with WidgetsBindingObserver {
     ReadingStatsSnapshot snapshot,
   ) async {
     if (snapshot.byBook.isEmpty) return const [];
-    final shelf = await widget.repository.listShelf();
-    final byId = {for (final item in shelf) item.book.id: item.book};
+    // batch144: every browsed record, not only 我的宝藏 members.
+    final byId = snapshot.books;
     final entries =
         snapshot.byBook.entries
             .where((entry) => entry.value > 0 && byId.containsKey(entry.key))
@@ -351,17 +352,37 @@ class _StatsScreenState extends State<StatsScreen> with WidgetsBindingObserver {
           children: [
             Expanded(
               child: _OverviewCard(
-                icon: Icons.schedule_rounded,
-                label: '累计阅读',
-                value: formatReadingDuration(snapshot.totalSeconds),
+                icon: Icons.menu_book_rounded,
+                label: '读完书籍',
+                value: '${snapshot.finishedBooks} 本',
               ),
             ),
             const SizedBox(width: MoliSpace.md),
             Expanded(
               child: _OverviewCard(
-                icon: Icons.menu_book_rounded,
-                label: '读完书籍',
-                value: '${snapshot.finishedBooks} 本',
+                icon: Icons.photo_library_rounded,
+                label: '追完漫画',
+                value: '${snapshot.finishedComics} 部',
+              ),
+            ),
+          ],
+        ),
+        const SizedBox(height: MoliSpace.md),
+        Row(
+          children: [
+            Expanded(
+              child: _OverviewCard(
+                icon: Icons.headphones_rounded,
+                label: '听完音频',
+                value: '${snapshot.finishedAudios} 部',
+              ),
+            ),
+            const SizedBox(width: MoliSpace.md),
+            Expanded(
+              child: _OverviewCard(
+                icon: Icons.play_circle_rounded,
+                label: '看完视频',
+                value: '${snapshot.finishedVideos} 部',
               ),
             ),
           ],
@@ -502,64 +523,90 @@ class _StatsScreenState extends State<StatsScreen> with WidgetsBindingObserver {
 
   Widget _durationTab(BuildContext context, ReadingStatsSnapshot snapshot) {
     final scheme = Theme.of(context).colorScheme;
-    if (_bookDurations.isEmpty) {
-      return _Card(
-        child: Padding(
-          padding: const EdgeInsets.symmetric(vertical: MoliSpace.lg),
+    // batch144: fixed categories 全部 / 小说 / 漫画 / 音频 / 视频;
+    // unsettled-type items only appear under 全部.
+    final items = [
+      for (final item in _bookDurations)
+        if (_durationType == null || item.book.type == _durationType) item,
+    ];
+    final categoryRow = _DurationCategoryRow(
+      selected: _durationType,
+      onChanged: (type) => setState(() => _durationType = type),
+    );
+    if (items.isEmpty) {
+      return Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          categoryRow,
+          const SizedBox(height: MoliSpace.md),
+          _Card(
+            child: Padding(
+              padding: const EdgeInsets.symmetric(vertical: MoliSpace.lg),
+              child: Column(
+                children: [
+                  Icon(
+                    Icons.hourglass_empty_rounded,
+                    size: 36,
+                    color: scheme.primary,
+                  ),
+                  const SizedBox(height: MoliSpace.md),
+                  Text(
+                    '还没有浏览时长',
+                    style: MoliType.serif(
+                      fontSize: 17,
+                      fontWeight: FontWeight.w700,
+                      color: scheme.onSurface,
+                    ),
+                  ),
+                  const SizedBox(height: MoliSpace.sm),
+                  Text(
+                    '打开小说、漫画，或播放音频、视频，这里会按时长列出。',
+                    textAlign: TextAlign.center,
+                    style: MoliType.sans(
+                      fontSize: 13,
+                      height: 1.6,
+                      color: scheme.onSurfaceVariant,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ],
+      );
+    }
+    final total = items.fold(0, (sum, item) => sum + item.seconds);
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        categoryRow,
+        const SizedBox(height: MoliSpace.md),
+        _Card(
+          padding: const EdgeInsets.symmetric(
+            horizontal: MoliSpace.lg,
+            vertical: MoliSpace.sm,
+          ),
           child: Column(
             children: [
-              Icon(
-                Icons.hourglass_empty_rounded,
-                size: 36,
-                color: scheme.primary,
-              ),
-              const SizedBox(height: MoliSpace.md),
-              Text(
-                '还没有单书阅读时长',
-                style: MoliType.serif(
-                  fontSize: 17,
-                  fontWeight: FontWeight.w700,
-                  color: scheme.onSurface,
+              for (var i = 0; i < items.length; i++) ...[
+                if (i > 0)
+                  Divider(
+                    height: 1,
+                    thickness: 0.8,
+                    color: scheme.outlineVariant,
+                  ),
+                _BookDurationRow(
+                  item: items[i],
+                  totalSeconds: total,
+                  onTap: widget.onOpenBook == null
+                      ? null
+                      : () => widget.onOpenBook!(items[i].book.id),
                 ),
-              ),
-              const SizedBox(height: MoliSpace.sm),
-              Text(
-                '打开一本书读一会儿，这里会按时长列出你读过的书。',
-                textAlign: TextAlign.center,
-                style: MoliType.sans(
-                  fontSize: 13,
-                  height: 1.6,
-                  color: scheme.onSurfaceVariant,
-                ),
-              ),
+              ],
             ],
           ),
         ),
-      );
-    }
-    final total = snapshot.totalSeconds > 0
-        ? snapshot.totalSeconds
-        : _bookDurations.fold(0, (sum, item) => sum + item.seconds);
-    return _Card(
-      padding: const EdgeInsets.symmetric(
-        horizontal: MoliSpace.lg,
-        vertical: MoliSpace.sm,
-      ),
-      child: Column(
-        children: [
-          for (var i = 0; i < _bookDurations.length; i++) ...[
-            if (i > 0)
-              Divider(height: 1, thickness: 0.8, color: scheme.outlineVariant),
-            _BookDurationRow(
-              item: _bookDurations[i],
-              totalSeconds: total,
-              onTap: widget.onOpenBook == null
-                  ? null
-                  : () => widget.onOpenBook!(_bookDurations[i].book.id),
-            ),
-          ],
-        ],
-      ),
+      ],
     );
   }
 
@@ -693,7 +740,7 @@ class _LevelCard extends StatelessWidget {
             children: [
               Flexible(
                 child: Text(
-                  'Lv.$level / $statsMaxLevel',
+                  '累计浏览 ${formatReadingDuration(totalSeconds)}',
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
                   style: MoliType.sans(
@@ -728,6 +775,73 @@ class _LevelCard extends StatelessWidget {
           ),
         ],
       ),
+    );
+  }
+}
+
+/// 时长页固定分类行（batch144）：全部 / 小说 / 漫画 / 音频 / 视频
+/// 五等分，与页签同形。
+class _DurationCategoryRow extends StatelessWidget {
+  const _DurationCategoryRow({required this.selected, required this.onChanged});
+
+  final String? selected;
+  final ValueChanged<String?> onChanged;
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    const categories = <(String?, String)>[
+      (null, '全部'),
+      ('book', '小说'),
+      ('comic', '漫画'),
+      ('audio', '音频'),
+      ('video', '视频'),
+    ];
+    return Row(
+      children: [
+        for (final (index, category) in categories.indexed) ...[
+          if (index > 0) const SizedBox(width: MoliSpace.sm),
+          Expanded(
+            child: Semantics(
+              button: true,
+              selected: selected == category.$1,
+              label: category.$2,
+              child: ExcludeSemantics(
+                child: Material(
+                  color: selected == category.$1
+                      ? scheme.primary
+                      : (isDark
+                            ? scheme.surfaceContainerHigh
+                            : const Color(0xFFDCE7F5)),
+                  borderRadius: BorderRadius.circular(999),
+                  child: InkWell(
+                    key: ValueKey('stats-duration-${category.$1 ?? 'all'}'),
+                    borderRadius: BorderRadius.circular(999),
+                    onTap: () => onChanged(category.$1),
+                    child: Container(
+                      constraints: const BoxConstraints(
+                        minHeight: MoliSpace.touchTarget,
+                      ),
+                      alignment: Alignment.center,
+                      child: Text(
+                        category.$2,
+                        style: MoliType.sans(
+                          fontSize: 15,
+                          fontWeight: FontWeight.w700,
+                          color: selected == category.$1
+                              ? scheme.onPrimary
+                              : scheme.onSurfaceVariant,
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ],
+      ],
     );
   }
 }
@@ -958,7 +1072,7 @@ class _BookDurationRow extends StatelessWidget {
       button: onTap != null,
       label:
           '${item.book.title}，${item.book.author}，'
-          '阅读${formatReadingDuration(item.seconds)}，占总时长$percent%'
+          '浏览${formatReadingDuration(item.seconds)}，占该分类时长$percent%'
           '${onTap != null ? '，点按打开阅读' : ''}',
       onTap: onTap,
       child: ExcludeSemantics(
@@ -1112,7 +1226,7 @@ class _HeatmapCardState extends State<_HeatmapCard> {
     final selected = _selectedDay;
     final String selectedText;
     if (selected == null) {
-      selectedText = '点按格子，查看某一天的阅读时长';
+      selectedText = '点按格子，查看某一天的浏览时长';
     } else {
       final seconds = snapshot.byDay[selected] ?? 0;
       final isToday = selected == todayDate;

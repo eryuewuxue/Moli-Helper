@@ -17,6 +17,7 @@ import 'extension_html_content.dart';
 import 'extension_http.dart';
 import 'extension_models.dart';
 import 'extension_runtime.dart';
+import 'legado_convert.dart';
 import 'paragraph_comments.dart';
 import 'system_proxy.dart';
 
@@ -448,7 +449,12 @@ class ExtensionStore {
     if (script.length > 2 * 1024 * 1024) {
       throw const FormatException('扩展脚本超过 2MB 上限');
     }
-    _rejectLegadoAggregateJson(script);
+    // 阅读 JSON 书源自动转 JS 扩展（单源/多源聚合），
+    // 发现与登录面板按原源布局；非阅读 JSON 原样处理。
+    script = tryConvertLegadoJson(script) ?? script;
+    if (script.length > 2 * 1024 * 1024) {
+      throw const FormatException('扩展脚本超过 2MB 上限');
+    }
     var config = await ExtensionRuntime.extractConfig(script);
     if (!const {
       'book',
@@ -1157,35 +1163,6 @@ class ExtensionStore {
       );
     }
     return items;
-  }
-
-  /// Legado 聚合书源 JSON 数组识别：茉莉不跑 Legado 规则引擎，
-  /// 明确报错并指引聚合 JS 契约（config.sources），不静默拆分
-  /// 也不把 JSON 当 JS 解析出看不懂的语法错误。
-  static void _rejectLegadoAggregateJson(String script) {
-    final text = script.trim();
-    if (!text.startsWith('[') && !text.startsWith('{')) return;
-    Object? decoded;
-    try {
-      decoded = jsonDecode(text);
-    } catch (_) {
-      return;
-    }
-    final list = decoded is List ? decoded : [decoded];
-    final legado = list.where(
-      (e) =>
-          e is Map &&
-          (e.containsKey('bookSourceName') ||
-              e.containsKey('bookSourceUrl') ||
-              e.containsKey('ruleSearch')),
-    );
-    if (legado.isNotEmpty) {
-      throw FormatException(
-        '这是 Legado 聚合书源 JSON（${legado.length} 个源），茉莉不直接运行 '
-        'Legado 规则。请转成一个聚合 JS 扩展：config.type 写 aggregate、'
-        'config.sources 声明各子源，软件负责子源切换与聚合搜索，不用拆开导入。',
-      );
-    }
   }
 
   // ---- 聚合子源选择 ----

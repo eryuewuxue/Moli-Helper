@@ -27,6 +27,7 @@ import '../library/book_detail_opener.dart';
 import 'change_source.dart';
 import 'contents_sheet.dart';
 import 'cover_artwork.dart';
+import 'stats_banking.dart';
 import 'tts_engine.dart';
 
 /// 倍速完整显示：1.0× / 1.25× / 0.5×，不截断不带多余标点。
@@ -306,6 +307,17 @@ class AudioPlayerController extends ChangeNotifier with WidgetsBindingObserver {
     );
   }
 
+  /// 浏览时长记账（batch144）：实际播放时计入（含后台），
+  /// 暂停/完成/停止不计。
+  final _statsBanker = StatsTimeBanker();
+
+  void _syncStatsCounting() {
+    final b = book;
+    final repo = repository;
+    if (b != null && repo != null) _statsBanker.bind(repo, b.id);
+    _statsBanker.setCounting(state == 'playing' && b != null);
+  }
+
   bool get isActive => book != null && state != 'idle';
   bool get isPlaying => state == 'playing';
   ChapterMeta? get meta =>
@@ -322,6 +334,7 @@ class AudioPlayerController extends ChangeNotifier with WidgetsBindingObserver {
     final sameBook = this.book?.id == book.id;
     this.book = book;
     this.repository = repository;
+    _statsBanker.bind(repository, book.id);
     // 目录/进度/三项设置并行（batch143），touch 不挡播放。
     final metasFuture = debugMetas != null
         ? Future.value(debugMetas)
@@ -436,7 +449,7 @@ class AudioPlayerController extends ChangeNotifier with WidgetsBindingObserver {
       }
       if (generation != _loadGeneration) return;
       // 封面不挡出声（batch143）：先下达 play，封面后台
-      // 到达后经 updateCover 补上岛图。
+      // 到达后经 snapshot/通知刷新补上岛图。
       unawaited(() async {
         final cover =
             await loadBookCoverBytes(repository!, book!) ??
@@ -564,6 +577,7 @@ class AudioPlayerController extends ChangeNotifier with WidgetsBindingObserver {
         error = '${snap['error'] ?? '播放失败'}';
       }
       state = newState;
+      _syncStatsCounting();
       if (state == 'playing') _miniPlayerSuppressed = false;
       if (state == 'completed') {
         await _onChapterCompleted();
@@ -676,6 +690,7 @@ class AudioPlayerController extends ChangeNotifier with WidgetsBindingObserver {
       await _channel.invokeMethod<void>('pause');
     } on MissingPluginException {}
     state = 'paused';
+    _syncStatsCounting();
     await saveProgress();
     notifyListeners();
   }
@@ -698,6 +713,7 @@ class AudioPlayerController extends ChangeNotifier with WidgetsBindingObserver {
       await _channel.invokeMethod<void>('resume');
     } on MissingPluginException {}
     state = 'playing';
+    _syncStatsCounting();
     notifyListeners();
   }
 
@@ -788,6 +804,7 @@ class AudioPlayerController extends ChangeNotifier with WidgetsBindingObserver {
       await _channel.invokeMethod<void>('stop');
     } on MissingPluginException {}
     state = 'idle';
+    _syncStatsCounting();
     _miniPlayerSuppressed = false;
     book = null;
     content = null;
@@ -813,6 +830,9 @@ class AudioPlayerController extends ChangeNotifier with WidgetsBindingObserver {
       percent: percent.clamp(0.0, 1.0),
       finished: finishedChapter && _nextPlayable(chapter + 1, 1) == null,
     );
+    if (finishedChapter && _nextPlayable(chapter + 1, 1) == null) {
+      claimFinishedWork(repo, 'audio', b.id);
+    }
   }
 }
 
