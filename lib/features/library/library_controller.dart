@@ -508,9 +508,15 @@ class LibraryController extends ChangeNotifier {
   }
 
   int _compareRecent(BookShelfItem a, BookShelfItem b) {
-    final aOpened = a.book.lastOpenedAt ?? -1;
-    final bOpened = b.book.lastOpenedAt ?? -1;
-    if (aOpened != bOpened) return bOpened.compareTo(aOpened);
+    // 最近活动 = 打开与加入取较新者：刚导入未打开的内容
+    // 也排最前，不被打开过的旧内容压到最后（batch151）。
+    int activity(BookShelfItem item) {
+      final opened = item.book.lastOpenedAt ?? 0;
+      return opened > item.book.addedAt ? opened : item.book.addedAt;
+    }
+
+    final byActivity = activity(b).compareTo(activity(a));
+    if (byActivity != 0) return byActivity;
     return b.book.addedAt.compareTo(a.book.addedAt);
   }
 

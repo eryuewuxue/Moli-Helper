@@ -176,6 +176,8 @@ class AudioPlayerController extends ChangeNotifier with WidgetsBindingObserver {
 
   @override
   void dispose() {
+    _poller?.cancel();
+    _sleepTimer?.cancel();
     progressNotifier.dispose();
     subtitleNotifier.dispose();
     playbackNotifier.dispose();
@@ -237,7 +239,22 @@ class AudioPlayerController extends ChangeNotifier with WidgetsBindingObserver {
   int _loadGeneration = 0;
   Timer? _sleepTimer;
   int _saveTick = 0;
+
+  /// 自动重试预算（batch150）：取址挂死/原生 preparing 停滞/
+  /// 原生 error 共用，手动切章与真正播起来才清零。旧实现
+  /// loadChapter 下达 play 即清零，error→重试→error 无限
+  /// 循环，退出重进也一直转圈。
   int _retryCount = 0;
+  DateTime? _loadStartedAt;
+  DateTime? _preparingSince;
+
+  /// 取址阶段挂死上限与原生 preparing 停滞上限（同视频
+  /// 首帧看门狗口径）：超限先强制重取新地址重试，预算
+  /// 用完明确报错给重试按钮，不无限转圈。
+  @visibleForTesting
+  static Duration fetchStuckTimeout = const Duration(seconds: 60);
+  @visibleForTesting
+  static Duration preparingTimeout = const Duration(seconds: 15);
   bool _advancing = false;
   AudioContent? _nextContent;
   int? _nextContentChapter;
@@ -349,6 +366,21 @@ class AudioPlayerController extends ChangeNotifier with WidgetsBindingObserver {
     final speedFuture = repository.getSetting('audio_speed:${book.id}');
     metas = await metasFuture;
     if (sameBook && initialChapter == null && isActive) {
+      // 退出重进自愈（batch150）：进程未被杀时控制器还是
+      // 旧状态，卡在取址/preparing/error 不能原样返回
+      // 一直转圈——服务丢失、出错、取址超限都强制重取
+      // 新地址重载本章；正常播放/暂停只恢复轮询同步。
+      final fetchStuck =
+          loading &&
+          _loadStartedAt != null &&
+          DateTime.now().difference(_loadStartedAt!) > fetchStuckTimeout;
+      if (_serviceLost || state == 'error' || fetchStuck) {
+        _serviceLost = false;
+        await loadChapter(chapter, position: position, forceRefresh: true);
+        return;
+      }
+      _startPoller();
+      unawaited(_poll());
       notifyListeners();
       return;
     }
@@ -390,6 +422,7 @@ class AudioPlayerController extends ChangeNotifier with WidgetsBindingObserver {
     bool autoplay = true,
     bool forceRefresh = false,
     AudioContent? debugContent,
+    bool autoRetry = false,
   }) async {
     if (metas.isEmpty) {
       error = '这本音频暂无目录';
@@ -398,6 +431,12 @@ class AudioPlayerController extends ChangeNotifier with WidgetsBindingObserver {
       return;
     }
     final generation = ++_loadGeneration;
+    if (!autoRetry) _retryCount = 0;
+    _loadStartedAt = DateTime.now();
+    _preparingSince = null;
+    // 轮询从取址阶段就启动：取址挂死由轮询看门狗发现，
+    // 不等 play 下达才开始看（batch150）。
+    _startPoller();
     chapter = index.clamp(0, metas.length - 1);
     _miniPlayerSuppressed = false;
     _outroSkippedChapter = -1;
@@ -462,6 +501,7 @@ class AudioPlayerController extends ChangeNotifier with WidgetsBindingObserver {
               .catchError((_) {});
         }
       }());
+      _preparingSince = DateTime.now();
       await _channel.invokeMethod<void>('play', {
         'url': audio.url,
         'file': filePath,
@@ -472,7 +512,6 @@ class AudioPlayerController extends ChangeNotifier with WidgetsBindingObserver {
         'positionMs': position.inMilliseconds,
         'speed': speed,
       });
-      _retryCount = 0;
       if (!autoplay) {
         await _channel.invokeMethod<void>('pause');
         state = 'paused';
@@ -480,7 +519,9 @@ class AudioPlayerController extends ChangeNotifier with WidgetsBindingObserver {
       _startPoller();
     } on MissingPluginException {
       if (generation != _loadGeneration) return;
-      // 测试/无原生通道：保留内容供截图与交互验证。
+      // 测试/无原生通道：保留内容供截图与交互验证，
+      // 轮询无原生可同步直接停（batch150 轮询提前启动）。
+      _poller?.cancel();
       state = 'paused';
       content = resolved ?? debugContent ?? content;
       if (content?.duration != null) duration = content!.duration!;
@@ -525,10 +566,38 @@ class AudioPlayerController extends ChangeNotifier with WidgetsBindingObserver {
     });
   }
 
+  /// 加载停滞处理（batch150）：预算内强制重取新地址重试
+  /// （缓存地址过期是 preparing 停滞主因），预算用完明确
+  /// 报错停转圈，用户可点重试/换集。
+  Future<void> _handleLoadStuck(String reason) async {
+    if (_retryCount < 2) {
+      _retryCount++;
+      await loadChapter(
+        chapter,
+        position: position,
+        forceRefresh: true,
+        autoRetry: true,
+      );
+      return;
+    }
+    loading = false;
+    state = 'error';
+    error = reason;
+    _preparingSince = null;
+    notifyListeners();
+  }
+
   Future<void> _poll() async {
     // 切集加载期原生仍是旧集：整轮丢弃（pendingChapterDelta
     // 不消费、加载完下一轮再处理），旧进度不闪回新集。
-    if (loading) return;
+    // 但取址挂死要在这里发现：超限走停滞处理，不无限转圈。
+    if (loading) {
+      if (_loadStartedAt != null &&
+          DateTime.now().difference(_loadStartedAt!) > fetchStuckTimeout) {
+        await _handleLoadStuck('音频地址加载超时，可重试或换一集');
+      }
+      return;
+    }
     final generation = _loadGeneration;
     try {
       final snap = await _channel.invokeMapMethod<String, dynamic>('snapshot');
@@ -542,6 +611,10 @@ class AudioPlayerController extends ChangeNotifier with WidgetsBindingObserver {
         return;
       }
       final newState = '${snap['state'] ?? state}';
+      // 本次加载已终局报错：原生那台停滞的 preparing 快照
+      // 不得把状态冲回转圈（batch150），等用户重试/重进
+      // 发起新加载；原生真播起来（岛上播放）仍放行同步。
+      if (state == 'error' && newState == 'preparing') return;
       final prevState = state;
       final prevError = error;
       final prevMiniHidden = miniPlayerHidden;
@@ -550,15 +623,19 @@ class AudioPlayerController extends ChangeNotifier with WidgetsBindingObserver {
       // 标记丢失，恢复播放按记录位置重载本章。
       if (newState == 'idle' &&
           snapPosMs == 0 &&
-          position > Duration.zero &&
-          (state == 'playing' || state == 'paused')) {
+          (state == 'playing' || state == 'paused' || state == 'preparing')) {
+        // preparing 期间服务被杀同样算丢失（batch150）：
+        // 旧逻辑只认 playing/paused，preparing 丢失后状态
+        // 被冲成 idle、位置清零，点播放也起不来。
         _serviceLost = true;
         state = 'paused';
+        _preparingSince = null;
         notifyListeners();
         return;
       }
-      // preparing 阶段位置未就绪（0）不回退已记录位置。
-      if (!(newState == 'preparing' && snapPosMs == 0)) {
+      // preparing/idle 阶段位置未就绪（0）不回退已记录位置。
+      if (!((newState == 'preparing' || newState == 'idle') &&
+          snapPosMs == 0)) {
         position = Duration(milliseconds: snapPosMs);
       }
       final durMs = (snap['durationMs'] as num?)?.toInt() ?? 0;
@@ -567,18 +644,39 @@ class AudioPlayerController extends ChangeNotifier with WidgetsBindingObserver {
           ((snap['bufferedPercent'] as num?)?.toDouble() ?? 0).clamp(0, 100) /
           100;
       if (newState == 'error' && state != 'error') {
-        // 地址过期/403：重调 getContent 换地址续播（限 2 次）。
+        // 地址过期/403：强制重取新地址续播（限 2 次；
+        // 旧逻辑不 forceRefresh 会拿同一过期缓存地址
+        // 反复重试，且预算被 loadChapter 清零无限循环）。
         if (_retryCount < 2) {
           _retryCount++;
           final at = position;
-          await loadChapter(chapter, position: at);
+          await loadChapter(
+            chapter,
+            position: at,
+            forceRefresh: true,
+            autoRetry: true,
+          );
           return;
         }
         error = '${snap['error'] ?? '播放失败'}';
       }
       state = newState;
       _syncStatsCounting();
-      if (state == 'playing') _miniPlayerSuppressed = false;
+      if (state == 'playing') {
+        _miniPlayerSuppressed = false;
+        _retryCount = 0;
+        _preparingSince = null;
+      }
+      // 原生 preparing 停滞看门狗（batch150，同视频首帧）：
+      // MediaPlayer prepareAsync 无超时，地址过期/网络停滞
+      // 时永远 preparing 转圈。超限强制换地址重试，预算
+      // 用完明确报错。后台冻结回来由轮询补判，不靠定时器。
+      if (state == 'preparing' &&
+          _preparingSince != null &&
+          DateTime.now().difference(_preparingSince!) > preparingTimeout) {
+        await _handleLoadStuck('音频加载超时，地址可能已过期，可重试');
+        return;
+      }
       if (state == 'completed') {
         await _onChapterCompleted();
         return;
@@ -806,6 +904,10 @@ class AudioPlayerController extends ChangeNotifier with WidgetsBindingObserver {
     state = 'idle';
     _syncStatsCounting();
     _miniPlayerSuppressed = false;
+    _retryCount = 0;
+    _loadStartedAt = null;
+    _preparingSince = null;
+    _serviceLost = false;
     book = null;
     content = null;
     notifyListeners();

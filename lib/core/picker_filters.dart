@@ -65,8 +65,8 @@ const backupPickerGroup = XTypeGroup(
 );
 
 const extensionPickerGroup = XTypeGroup(
-  label: '扩展 / 阅读书源',
-  extensions: ['js', 'mjs', 'json', 'txt'],
+  label: 'JS 扩展',
+  extensions: ['js', 'mjs', 'txt'],
   mimeTypes: [pickerMimeAll],
 );
 

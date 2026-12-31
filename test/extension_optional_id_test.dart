@@ -134,7 +134,7 @@ void main() {
     await tester.tap(find.text('+'));
     await tester.pumpAndSettle();
     expect(find.text('导入本地文件'), findsOneWidget);
-    expect(find.text('导入扩展'), findsOneWidget);
+    expect(find.text('导入 JS 扩展'), findsOneWidget);
     expect(find.text('新建 JS 扩展'), findsNothing);
     Future<void> shot(String name) async {
       final boundary = tester.renderObject<RenderRepaintBoundary>(

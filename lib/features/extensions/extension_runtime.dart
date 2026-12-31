@@ -844,7 +844,6 @@ class ExtensionRuntime {
             : Uint8List.fromList(response.bodyBytes),
       ]),
       'wantBytes': options['wantBytes'] == true,
-      'charset': options['charset'],
       'url': r.finalUrl.toString(),
       'redirected': response.redirected,
     };

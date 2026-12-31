@@ -17,7 +17,6 @@ import 'extension_html_content.dart';
 import 'extension_http.dart';
 import 'extension_models.dart';
 import 'extension_runtime.dart';
-import 'legado_convert.dart';
 import 'paragraph_comments.dart';
 import 'system_proxy.dart';
 
@@ -119,13 +118,21 @@ class ExtensionStore {
 
   /// 同集并发取址去重（batch98）：预取与点播同时触发只发
   /// 一次扩展请求，后到者等同一 Future，不重复签名/取流。
-  static final _videoInFlight = <String, Future<VideoContent>>{};
+  static final _videoInFlight =
+      <String, ({Future<VideoContent> future, DateTime startedAt})>{};
+
+  /// in-flight 取址挂死上限（batch150）：底层扩展调用若
+  /// 长时间不返回，旧实现把同一挂死 Future 缓存给每次
+  /// 重进，退出再进也一直加载。超限视为挂死，重新发起
+  /// 取址替换之；旧调用晚到不覆盖新结果。
+  static const inFlightStaleAfter = Duration(seconds: 60);
 
   /// 音频地址/容器类型会话缓存（batch143）：宝藏返回重进
   /// 不再查库扫目录+解码 payload、不再查类型小键；与视频
   /// 同口径静态共享，过期/强制刷新照常重取。
   static final _audioMemCache = <String, AudioContent>{};
-  static final _audioInFlight = <String, Future<AudioContent>>{};
+  static final _audioInFlight =
+      <String, ({Future<AudioContent> future, DateTime startedAt})>{};
   static final _bookTypeMemCache = <String, String>{};
 
   static void debugClearVideoMemCache() {
@@ -134,6 +141,34 @@ class ExtensionStore {
     _audioMemCache.clear();
     _audioInFlight.clear();
     _bookTypeMemCache.clear();
+  }
+
+  /// 测试注入：塞一个已挂死（startedAt 在过去）的 in-flight
+  /// 取址，验证重进不再等它（batch150）。
+  static void debugSeedStaleAudioInFlight(
+    String bookId,
+    String chapterId,
+    Future<AudioContent> future,
+  ) {
+    _audioInFlight['$bookId|$chapterId'] = (
+      future: future,
+      startedAt: DateTime.now().subtract(
+        inFlightStaleAfter + const Duration(seconds: 1),
+      ),
+    );
+  }
+
+  static void debugSeedStaleVideoInFlight(
+    String bookId,
+    String chapterId,
+    Future<VideoContent> future,
+  ) {
+    _videoInFlight['$bookId|$chapterId'] = (
+      future: future,
+      startedAt: DateTime.now().subtract(
+        inFlightStaleAfter + const Duration(seconds: 1),
+      ),
+    );
   }
 
   /// 同步读会话内已定型的容器类型（batch143）：命中时
@@ -449,12 +484,7 @@ class ExtensionStore {
     if (script.length > 2 * 1024 * 1024) {
       throw const FormatException('扩展脚本超过 2MB 上限');
     }
-    // 阅读 JSON 书源自动转 JS 扩展（单源/多源聚合），
-    // 发现与登录面板按原源布局；非阅读 JSON 原样处理。
-    script = tryConvertLegadoJson(script) ?? script;
-    if (script.length > 2 * 1024 * 1024) {
-      throw const FormatException('扩展脚本超过 2MB 上限');
-    }
+    _rejectLegadoAggregateJson(script);
     var config = await ExtensionRuntime.extractConfig(script);
     if (!const {
       'book',
@@ -487,8 +517,9 @@ class ExtensionStore {
       enabled: old?.enabled ?? true,
       installedAt: old?.installedAt ?? DateTime.now().millisecondsSinceEpoch,
     );
+    // 新导入扩展排最前（刚导入的文件在前面）；覆盖更新保位。
     final next = oldIndex < 0
-        ? [...items, installed]
+        ? [installed, ...items]
         : [
             for (var i = 0; i < items.length; i++)
               i == oldIndex ? installed : items[i],
@@ -1163,6 +1194,35 @@ class ExtensionStore {
       );
     }
     return items;
+  }
+
+  /// Legado 聚合书源 JSON 数组识别：茉莉不跑 Legado 规则引擎，
+  /// 明确报错并指引聚合 JS 契约（config.sources），不静默拆分
+  /// 也不把 JSON 当 JS 解析出看不懂的语法错误。
+  static void _rejectLegadoAggregateJson(String script) {
+    final text = script.trim();
+    if (!text.startsWith('[') && !text.startsWith('{')) return;
+    Object? decoded;
+    try {
+      decoded = jsonDecode(text);
+    } catch (_) {
+      return;
+    }
+    final list = decoded is List ? decoded : [decoded];
+    final legado = list.where(
+      (e) =>
+          e is Map &&
+          (e.containsKey('bookSourceName') ||
+              e.containsKey('bookSourceUrl') ||
+              e.containsKey('ruleSearch')),
+    );
+    if (legado.isNotEmpty) {
+      throw FormatException(
+        '这是 Legado 聚合书源 JSON（${legado.length} 个源），茉莉不直接运行 '
+        'Legado 规则。请转成一个聚合 JS 扩展：config.type 写 aggregate、'
+        'config.sources 声明各子源，软件负责子源切换与聚合搜索，不用拆开导入。',
+      );
+    }
   }
 
   // ---- 聚合子源选择 ----
@@ -2307,7 +2367,8 @@ class ExtensionStore {
     final shelfChanged = previousMarker != (onShelf ? '1' : '0');
     final fingerprint = tocFingerprint(chapters);
     final storedFingerprint = await repository.getSetting(tocKey(bookId));
-    final bookExists = await repository.getBook(bookId) != null;
+    final existingBook = await repository.getBook(bookId);
+    final bookExists = existingBook != null;
     final db = repository.db;
     final now = DateTime.now().millisecondsSinceEpoch;
     var chaptersUnchanged = bookExists && storedFingerprint == fingerprint;
@@ -2322,7 +2383,12 @@ class ExtensionStore {
               format: 'extension',
               fileName: '${ext.config.name} · ${item.title}',
               totalWords: Value(item.wordCount ?? 0),
-              addedAt: now,
+              // 加入时间只在新建或预览转入宝藏时刷新；普通详情/
+              // 目录刷新不改，避免旧书无故跳到宝藏最前。
+              addedAt:
+                  (existingBook == null || (onShelf && previousMarker != '1'))
+                  ? now
+                  : existingBook.addedAt,
             ),
           );
       // 目录未变（打开阅读器/目录的常态）跳过全量删+插：数千章
@@ -3254,25 +3320,38 @@ class ExtensionStore {
       final mem = _audioMemCache[key];
       if (mem != null && !mem.cacheExpired) return Future.value(mem);
       final flying = _audioInFlight[key];
-      if (flying != null) return flying;
+      if (flying != null &&
+          DateTime.now().difference(flying.startedAt) <= inFlightStaleAfter) {
+        return flying.future;
+      }
+      // 挂死的旧取址不再复用（batch150）：落到下面重新发起。
     }
     final future = _fetchChapterAudioInner(
       bookId,
       chapterId,
       forceRefresh: forceRefresh,
     );
-    if (!forceRefresh) _audioInFlight[key] = future;
+    if (!forceRefresh) {
+      _audioInFlight[key] = (future: future, startedAt: DateTime.now());
+    }
     unawaited(
       future.then(
         (audio) {
-          _audioInFlight.remove(key);
-          _audioMemCache[key] = audio;
-          while (_audioMemCache.length > 64) {
-            _audioMemCache.remove(_audioMemCache.keys.first);
+          // 旧挂死调用晚到不覆盖已替换的新取址结果；
+          // forceRefresh 的新地址照常进会话缓存。
+          final wasCurrent = identical(_audioInFlight[key]?.future, future);
+          if (wasCurrent) _audioInFlight.remove(key);
+          if (forceRefresh || wasCurrent) {
+            _audioMemCache[key] = audio;
+            while (_audioMemCache.length > 64) {
+              _audioMemCache.remove(_audioMemCache.keys.first);
+            }
           }
         },
         onError: (_) {
-          _audioInFlight.remove(key);
+          if (identical(_audioInFlight[key]?.future, future)) {
+            _audioInFlight.remove(key);
+          }
         },
       ),
     );
@@ -3329,7 +3408,11 @@ class ExtensionStore {
       final mem = _videoMemCache[key];
       if (mem != null && !mem.cacheExpired) return Future.value(mem);
       final flying = _videoInFlight[key];
-      if (flying != null) return flying;
+      if (flying != null &&
+          DateTime.now().difference(flying.startedAt) <= inFlightStaleAfter) {
+        return flying.future;
+      }
+      // 挂死的旧取址不再复用（batch150，同音频）。
     }
     final future = _fetchChapterVideoInner(
       bookId,
@@ -3337,19 +3420,24 @@ class ExtensionStore {
       forceRefresh: forceRefresh,
     );
     if (!forceRefresh) {
-      _videoInFlight[key] = future;
+      _videoInFlight[key] = (future: future, startedAt: DateTime.now());
       unawaited(
         future.then(
           (video) {
-            _videoInFlight.remove(key);
-            // 内存缓存上限 64 集，超限淘汰最早写入。
-            _videoMemCache[key] = video;
-            while (_videoMemCache.length > 64) {
-              _videoMemCache.remove(_videoMemCache.keys.first);
+            final wasCurrent = identical(_videoInFlight[key]?.future, future);
+            if (wasCurrent) {
+              _videoInFlight.remove(key);
+              // 内存缓存上限 64 集，超限淘汰最早写入。
+              _videoMemCache[key] = video;
+              while (_videoMemCache.length > 64) {
+                _videoMemCache.remove(_videoMemCache.keys.first);
+              }
             }
           },
           onError: (_) {
-            _videoInFlight.remove(key);
+            if (identical(_videoInFlight[key]?.future, future)) {
+              _videoInFlight.remove(key);
+            }
           },
         ),
       );

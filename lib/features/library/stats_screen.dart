@@ -736,37 +736,42 @@ class _LevelCard extends StatelessWidget {
             ),
           ),
           const SizedBox(height: MoliSpace.md),
+          // 累计浏览完整显示不省略（batch149）：右侧距下一级按
+          // 自然宽占位（上限封顶防大字号挤没左侧），左侧拿
+          // 剩余宽度，长时长只等比缩小字号，永不出现省略号。
           Row(
             children: [
-              Flexible(
-                child: Text(
-                  '累计浏览 ${formatReadingDuration(totalSeconds)}',
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: MoliType.sans(
-                    fontSize: 14,
-                    fontWeight: FontWeight.w600,
-                    color: scheme.onSurfaceVariant,
+              Expanded(
+                child: FittedBox(
+                  fit: BoxFit.scaleDown,
+                  alignment: Alignment.centerLeft,
+                  child: Text(
+                    '累计浏览 ${formatReadingDuration(totalSeconds)}',
+                    maxLines: 1,
+                    softWrap: false,
+                    style: MoliType.sans(
+                      fontSize: 14,
+                      fontWeight: FontWeight.w600,
+                      color: scheme.onSurfaceVariant,
+                    ),
                   ),
                 ),
               ),
               const SizedBox(width: MoliSpace.md),
-              Expanded(
-                child: SizedBox(
-                  width: double.infinity,
-                  child: FittedBox(
-                    fit: BoxFit.scaleDown,
-                    alignment: Alignment.centerRight,
-                    child: Text(
-                      toNext <= 0
-                          ? '已满级'
-                          : '距下一级 ${formatReadingDuration(toNext)}',
-                      maxLines: 1,
-                      softWrap: false,
-                      style: MoliType.sans(
-                        fontSize: 14,
-                        color: scheme.onSurfaceVariant,
-                      ),
+              ConstrainedBox(
+                constraints: const BoxConstraints(maxWidth: 180),
+                child: FittedBox(
+                  fit: BoxFit.scaleDown,
+                  alignment: Alignment.centerRight,
+                  child: Text(
+                    toNext <= 0
+                        ? '已满级'
+                        : '距下一级 ${formatReadingDuration(toNext)}',
+                    maxLines: 1,
+                    softWrap: false,
+                    style: MoliType.sans(
+                      fontSize: 14,
+                      color: scheme.onSurfaceVariant,
                     ),
                   ),
                 ),

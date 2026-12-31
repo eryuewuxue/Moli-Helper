@@ -156,16 +156,23 @@ void main() {
     expect(await store.bookType(unknownBookId), 'video');
   });
 
-  test('Legado 聚合 JSON 导入自动转聚合 JS 扩展', () async {
+  test('Legado 聚合 JSON 导入明确报错指引聚合 JS', () async {
     final db = AppDatabase(NativeDatabase.memory());
     addTearDown(db.close);
     final store = ExtensionStore(LibraryRepository(db));
-    final ext = await store.importScript(
-      '[{"bookSourceName":"甲","bookSourceUrl":"https://a.example.com"},'
-      '{"bookSourceName":"乙","bookSourceUrl":"https://b.example.com"}]',
+    await expectLater(
+      store.importScript(
+        '[{"bookSourceName":"甲","bookSourceUrl":"https://a.example.com"},'
+        '{"bookSourceName":"乙","bookSourceUrl":"https://b.example.com"}]',
+      ),
+      throwsA(
+        isA<FormatException>().having(
+          (e) => e.message,
+          'message',
+          contains('config.sources'),
+        ),
+      ),
     );
-    expect(ext.config.type, 'aggregate');
-    expect(ext.config.sources.map((s) => s.name), ['甲', '乙']);
   });
 
   testWidgets('扩展首页子源切换行截图', (tester) async {

@@ -291,9 +291,15 @@ class LibraryRepository {
         .map((b) => BookShelfItem(book: b, progress: byBook[b.id]))
         .toList();
     items.sort((a, b) {
-      final aLast = a.book.lastOpenedAt ?? -1;
-      final bLast = b.book.lastOpenedAt ?? -1;
-      if (aLast != bLast) return bLast.compareTo(aLast);
+      // 与宝藏「最近阅读」同口径：加入时间也算最近活动，
+      // 刚导入未打开的内容排最前。
+      int activity(BookShelfItem item) {
+        final opened = item.book.lastOpenedAt ?? 0;
+        return opened > item.book.addedAt ? opened : item.book.addedAt;
+      }
+
+      final byActivity = activity(b).compareTo(activity(a));
+      if (byActivity != 0) return byActivity;
       return b.book.addedAt.compareTo(a.book.addedAt);
     });
     return items;

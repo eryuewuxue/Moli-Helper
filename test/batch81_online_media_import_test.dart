@@ -201,7 +201,7 @@ void main() {
     }
     expect(find.text('导入本地文件'), findsOneWidget);
     expect(find.text('导入在线音视频'), findsOneWidget);
-    expect(find.text('导入扩展'), findsOneWidget);
+    expect(find.text('导入 JS 扩展'), findsOneWidget);
     await tester.tap(find.text('导入在线音视频'));
     for (var i = 0; i < 10; i++) {
       await tester.pump(const Duration(milliseconds: 80));

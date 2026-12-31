@@ -109,7 +109,7 @@ void main() {
     expect(list.map((e) => e.enabled), [false, true, false]);
     await store.setEnabledMany({'com.demo.a'}, true);
     list = await store.list();
-    expect(list.map((e) => e.enabled), [true, true, false]);
+    expect(list.map((e) => e.enabled), [false, true, true]); // 新导入在前：丙乙甲
     await store.removeMany({'com.demo.b', 'com.demo.c'});
     list = await store.list();
     expect(list.map((e) => e.config.id), ['com.demo.a']);

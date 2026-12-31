@@ -469,6 +469,8 @@ class _ShelfGroupsPageState extends State<ShelfGroupsPage> {
               buildDefaultDragHandles: false,
               itemCount: entries.length,
               onReorderItem: controller.reorderGroupRow,
+              // Lifted row floats like the extension list's.
+              proxyDecorator: moliGroupDragProxy(context),
               itemBuilder: (context, index) {
                 final entry = entries[index];
                 final groupId = entry.fixed ? null : entry.key.substring(7);

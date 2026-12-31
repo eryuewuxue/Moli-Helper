@@ -68,7 +68,7 @@ Future<bool> showMoliImportDrawer(
         ),
         MoliMenuItem(
           icon: Icons.extension_outlined,
-          label: '导入扩展 / 阅读书源',
+          label: '导入 JS 扩展',
           onTap: () => Navigator.pop(ctx, 'extension'),
         ),
       ],
@@ -872,14 +872,14 @@ class _ExtensionDiscoverPageState extends State<ExtensionDiscoverPage> {
                 ),
                 const SizedBox(height: 8),
                 const Text(
-                  '导入 JS 扩展或阅读 JSON 书源（自动转换），内容会出现在这里。',
+                  '导入一个纯 JS 扩展文件，书籍内容会出现在这里。',
                   textAlign: TextAlign.center,
                 ),
                 const SizedBox(height: 20),
                 FilledButton.icon(
                   onPressed: _openImport,
                   icon: const Icon(Icons.file_open_outlined),
-                  label: const Text('导入扩展'),
+                  label: const Text('导入 .js 扩展'),
                 ),
               ],
             ),
@@ -1367,6 +1367,8 @@ class _ExtensionGroupsPageState extends State<ExtensionGroupsPage> {
                 ),
                 buildDefaultDragHandles: false,
                 itemCount: entries.length,
+                // Lifted row floats like the extension list's.
+                proxyDecorator: moliGroupDragProxy(context),
                 onReorderItem: (oldIndex, newIndex) async {
                   final next = [..._rowOrder];
                   final moved = next.removeAt(oldIndex);
@@ -2144,7 +2146,6 @@ class _ExtensionImportPageState extends State<ExtensionImportPage> {
     final lower = file.name.toLowerCase();
     if (!lower.endsWith('.js') &&
         !lower.endsWith('.mjs') &&
-        !lower.endsWith('.json') &&
         !lower.endsWith('.txt')) {
       if (!mounted) return;
       setState(() {
@@ -2153,7 +2154,7 @@ class _ExtensionImportPageState extends State<ExtensionImportPage> {
           (
             label: file.name,
             extension: null,
-            error: '请选择 .js 扩展或阅读 .json 书源文件（${file.name} 不是）',
+            error: '请选择 .js 扩展文件（${file.name} 不是）',
             pending: false,
           ),
         ];
@@ -2272,7 +2273,7 @@ class _ExtensionImportPageState extends State<ExtensionImportPage> {
         if (!didPop) _leave();
       },
       child: MoliFloatingScaffold(
-        title: '导入扩展',
+        title: '导入 JS 扩展',
         onBack: _leave,
         body: ListView(
           padding: EdgeInsets.fromLTRB(
@@ -2285,8 +2286,8 @@ class _ExtensionImportPageState extends State<ExtensionImportPage> {
             Card(
               child: ListTile(
                 leading: const Icon(Icons.file_open_outlined),
-                title: const Text('从文件导入 .js / .json'),
-                subtitle: const Text('JS 扩展或阅读 JSON 书源（自动转换）'),
+                title: const Text('从文件导入 .js'),
+                subtitle: const Text('选择扩展文件'),
                 trailing: _busy && _busySource == 'file'
                     ? const SizedBox(
                         width: 20,
@@ -2311,7 +2312,7 @@ class _ExtensionImportPageState extends State<ExtensionImportPage> {
               maxLines: null,
               scrollPhysics: const NeverScrollableScrollPhysics(),
               decoration: const InputDecoration(
-                hintText: '每行一个链接，可导入多个\nhttps://…/extension.js 或书源 .json',
+                hintText: '每行一个链接，可导入多个\nhttps://…/extension.js',
                 border: OutlineInputBorder(),
               ),
             ),
@@ -2337,7 +2338,7 @@ class _ExtensionImportPageState extends State<ExtensionImportPage> {
               maxLines: null,
               scrollPhysics: const NeverScrollableScrollPhysics(),
               decoration: const InputDecoration(
-                hintText: 'var config = {...} 或阅读 JSON 书源\n或每行一个链接，可导入多个',
+                hintText: 'var config = {...}\n或每行一个链接，可导入多个',
                 border: OutlineInputBorder(),
               ),
             ),

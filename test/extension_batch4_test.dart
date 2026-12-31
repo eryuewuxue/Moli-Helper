@@ -243,7 +243,7 @@ void main() {
     // 悬浮代表页：导入页 + 书架搜索页。
     await tester.pumpWidget(wrap(const ExtensionImportPage(), 'imp'));
     await tester.pump(const Duration(milliseconds: 300));
-    expect(find.text('导入扩展'), findsOneWidget);
+    expect(find.text('导入 JS 扩展'), findsOneWidget);
     await _shoot(tester, 'imp', 'batch4-floating-import.png');
 
     await tester.pumpWidget(wrap(const ShelfSearchScreen(), 'shelf'));

@@ -406,11 +406,7 @@ JSON.stringify({
       r'charset=([\w-]+)',
       caseSensitive: false,
     ).firstMatch(contentType);
-    final charset =
-        ('${raw['charset'] ?? ''}'.isNotEmpty
-                ? '${raw['charset']}'
-                : (charsetMatch?.group(1) ?? 'utf-8'))
-            .toLowerCase();
+    final charset = (charsetMatch?.group(1) ?? 'utf-8').toLowerCase();
     final text = (charset.contains('gbk') || charset.contains('gb2312'))
         ? gbk.decode(bytes)
         : utf8.decode(bytes, allowMalformed: true);
@@ -503,17 +499,6 @@ JSON.stringify({
   /// Dart Timer），不往返主线程，扩展同步调用习惯不变。
   String _handleSync(String name, String arg) {
     switch (name) {
-      // 阅读规则 java.* 同步语义：HMAC/AES/DES/解压走同步宿主，
-      // 与异步 moli.crypto 同一实现（_dispatchLocal）。
-      case 'crypto.hmacMd5':
-      case 'crypto.hmacSha1':
-      case 'crypto.hmacSha256':
-      case 'crypto.aesEncrypt':
-      case 'crypto.aesDecrypt':
-      case 'crypto.desEncrypt':
-      case 'crypto.desDecrypt':
-      case 'archive.unzipText':
-        return '${_dispatchLocal(name, (jsonDecode(arg) as Map).cast<String, dynamic>())}';
       case 'log':
         _log(arg);
         return '';

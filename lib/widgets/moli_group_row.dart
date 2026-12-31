@@ -113,8 +113,28 @@ class MoliGroupRow extends StatelessWidget {
   }
 }
 
+/// Drag proxy for the groups pages, byte-for-byte the extension
+/// list's （扩展页 SliverReorderableList): the lifted row floats as
+/// an elevation-6 transparent Material with a soft shadow, other
+/// rows yield with the framework gap animation. Without it the
+/// framework proxy is the bare child — the group row dragged flat
+/// with no lift, visibly different from the extension page
+/// (batch153). Shared here so 我的分组 / 扩展分组 cannot drift
+/// from each other again.
+ReorderItemProxyDecorator moliGroupDragProxy(BuildContext context) {
+  final shadow = Theme.of(context).colorScheme.shadow;
+  return (child, index, animation) => Material(
+    elevation: 6,
+    color: Colors.transparent,
+    shadowColor: shadow.withValues(alpha: 0.25),
+    child: child,
+  );
+}
+
 /// One row in a groups page （我的分组 / 扩展分组）, identical on
 /// both pages: icon, name, count, show/hide switch, drag handle.
+/// The handle's hit area matches the extension list's exactly
+/// (padding 6×10 around the icon, batch153).
 /// The last visible entry's switch is disabled so the group row
 /// can never end up empty.
 ///
@@ -252,7 +272,11 @@ class MoliGroupListTile extends StatelessWidget {
                   index: index,
                   child: Padding(
                     key: dragKey,
-                    padding: const EdgeInsets.all(8),
+                    // Same hit area as the extension list handle.
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 6,
+                      vertical: 10,
+                    ),
                     child: Icon(
                       Icons.drag_handle_rounded,
                       color: scheme.onSurfaceVariant,
