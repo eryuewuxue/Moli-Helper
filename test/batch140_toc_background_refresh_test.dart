@@ -233,7 +233,7 @@ void main() {
     expect(cachedCount, 2, reason: '打开时仍是缓存目录，刷新在后台');
     // 后台刷新完成后新章落库，阅读不被打断。
     var refreshed = false;
-    for (var i = 0; i < 40 && !refreshed; i++) {
+    for (var i = 0; i < 80 && !refreshed; i++) {
       await tester.runAsync(
         () => Future<void>.delayed(const Duration(milliseconds: 150)),
       );

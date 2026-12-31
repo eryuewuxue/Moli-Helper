@@ -185,6 +185,24 @@ class LibraryRepository {
 
   final _bookLocks = <String, Future<void>>{};
 
+  /// 会话常驻缓存（batch143）：宝藏返回重进四容器时，目录、
+  /// 设置小键、已解码正文直接命中内存，不再查库/解码一遍
+  /// 才出画面。写路径逐处失效；目录后台刷新经
+  /// [invalidateBookSessionCache] 失效后重读。进程重启后
+  /// 由落盘缓存 + 宝藏页预热重新填充。
+  final _metasCache = <String, List<ChapterMeta>>{};
+  final _settingCache = <String, String?>{};
+  final _chapterContentCache = <String, LoadedChapterContent>{};
+
+  void invalidateBookSessionCache(String bookId) {
+    _metasCache.remove(bookId);
+    _chapterContentCache.removeWhere((k, _) => k.startsWith('$bookId|'));
+  }
+
+  @visibleForTesting
+  int get debugSessionCacheSize =>
+      _metasCache.length + _chapterContentCache.length;
+
   /// Serialises operations on one book (1.0.5, item 30 / delete-race
   /// coordination with the import domain): import, pending-backup
   /// application and deletion of the same book must not interleave,
@@ -281,7 +299,17 @@ class LibraryRepository {
     return items;
   }
 
-  Future<List<ChapterMeta>> getChapterMetas(String bookId) async {
+  Future<List<ChapterMeta>> getChapterMetas(
+    String bookId, {
+    bool forceRefresh = false,
+  }) async {
+    if (!forceRefresh) {
+      final hit = _metasCache.remove(bookId);
+      if (hit != null) {
+        _metasCache[bookId] = hit; // LRU 触碰
+        return hit;
+      }
+    }
     final query = db.selectOnly(db.chapters)
       ..addColumns([
         db.chapters.idx,
@@ -293,7 +321,7 @@ class LibraryRepository {
       ..where(db.chapters.bookId.equals(bookId))
       ..orderBy([OrderingTerm.asc(db.chapters.idx)]);
     final rows = await query.get();
-    return rows
+    final metas = rows
         .map(
           (row) => ChapterMeta(
             index: row.read(db.chapters.idx)!,
@@ -304,6 +332,11 @@ class LibraryRepository {
           ),
         )
         .toList(growable: false);
+    _metasCache[bookId] = metas;
+    while (_metasCache.length > 24) {
+      _metasCache.remove(_metasCache.keys.first);
+    }
+    return metas;
   }
 
   /// 非卷章节数（详情页展示用，免拉全部目录行）。
@@ -354,6 +387,7 @@ class LibraryRepository {
     if (changed == 0) {
       throw StateError('Chapter not found');
     }
+    invalidateBookSessionCache(bookId);
   }
 
   static List<ContentBlock> _extensionTextBlocks(String text) =>
@@ -388,6 +422,7 @@ class LibraryRepository {
     if (changed == 0) {
       throw StateError('Chapter not found');
     }
+    _chapterContentCache.removeWhere((k, _) => k.startsWith('$bookId|'));
   }
 
   /// 写扩展章节缓存（漫画图片列表 JSON 等）不清空 locator，
@@ -406,6 +441,8 @@ class LibraryRepository {
             wordCount: Value(wordCount),
           ),
         );
+    _chapterContentCache.removeWhere((k, _) => k.startsWith('$bookId|'));
+    _metasCache.remove(bookId);
   }
 
   /// 扩展书刷新正文：重新向扩展拉取本章并落库（保留 locator，
@@ -451,6 +488,29 @@ class LibraryRepository {
   /// its referenced images on demand, so opening a chapter never materialises
   /// the whole illustrated book in RAM.
   Future<LoadedChapterContent> loadChapterContent(
+    Book book,
+    Chapter chapter,
+  ) async {
+    // 会话命中直接返回已解码正文（batch143）；刷新/编辑/
+    // 清缓存写路径都会失效本缓存，不顶旧正文。
+    final key = '${book.id}|${chapter.idx}|${chapter.locator}|${chapter.kind}';
+    final hit = _chapterContentCache.remove(key);
+    if (hit != null) {
+      _chapterContentCache[key] = hit;
+      return hit;
+    }
+    final loaded = await _loadChapterContentInner(book, chapter);
+    // 只缓存真正有内容的章（卷扉空页不占位）。
+    if (loaded.blocks.isNotEmpty) {
+      _chapterContentCache[key] = loaded;
+      while (_chapterContentCache.length > 8) {
+        _chapterContentCache.remove(_chapterContentCache.keys.first);
+      }
+    }
+    return loaded;
+  }
+
+  Future<LoadedChapterContent> _loadChapterContentInner(
     Book book,
     Chapter chapter,
   ) async {
@@ -770,6 +830,9 @@ class LibraryRepository {
         if ((await getBook(id))?.format == 'extension') id,
     ];
     if (extIds.isEmpty) return 0;
+    for (final id in extIds) {
+      invalidateBookSessionCache(id);
+    }
     return (db.update(
       db.chapters,
     )..where((t) => t.bookId.isIn(extIds) & t.blocksJson.isNotValue(''))).write(
@@ -802,6 +865,8 @@ class LibraryRepository {
   }
 
   Future<void> _deleteBook(String id) async {
+    invalidateBookSessionCache(id);
+    _settingCache.removeWhere((k, _) => k.contains(id));
     final existing = await getBook(id);
     // Every cache row keyed by this book must leave with it: reading
     // time (stats_book_seconds_<id>), a prior broken marker and reader
@@ -987,11 +1052,26 @@ class LibraryRepository {
   }
 
   Future<String?> getSetting(String key) async {
+    // 大值（扩展列表/大 meta/分页缓存）不进会话缓存，防
+    // 常驻 MB 级字符串；小键（设置/类型/标记）命中零查库。
+    if (_settingCache.containsKey(key)) return _settingCache[key];
     final query = db.select(db.appSettings)..where((t) => t.key.equals(key));
-    return (await query.getSingleOrNull())?.value;
+    final value = (await query.getSingleOrNull())?.value;
+    if (value != null && value.length <= 8192) {
+      _settingCache[key] = value;
+      while (_settingCache.length > 512) {
+        _settingCache.remove(_settingCache.keys.first);
+      }
+    }
+    return value;
   }
 
   Future<void> setSetting(String key, String value) async {
+    if (value.length <= 8192) {
+      _settingCache[key] = value;
+    } else {
+      _settingCache.remove(key);
+    }
     await db
         .into(db.appSettings)
         .insertOnConflictUpdate(
@@ -1000,6 +1080,7 @@ class LibraryRepository {
   }
 
   Future<void> deleteSetting(String key) async {
+    _settingCache.remove(key);
     await (db.delete(db.appSettings)..where((t) => t.key.equals(key))).go();
   }
 
@@ -1084,8 +1165,11 @@ class LibraryRepository {
             .get();
     final counterRows =
         await (db.select(db.appSettings)..where(
-              (t) =>
-                  t.key.isIn(['stats_total_seconds', 'stats_finished_books']),
+              (t) => t.key.isIn([
+                statsTotalSecondsKey,
+                for (final type in statsContentTypes)
+                  statsFinishedCountKey(type),
+              ]),
             ))
             .get();
     final counters = {for (final row in counterRows) row.key: row.value};
@@ -1123,16 +1207,63 @@ class LibraryRepository {
       db.bookmarks,
     )..addColumns([bookmarkCount])).getSingle();
 
-    final storedTotal = parseStatsCounter(counters['stats_total_seconds']);
+    // members — preview records (onShelf=false) included. Type
+    // comes from the local format or the settled ext_type marker;
+    // finished counts take the larger of the once-only counter
+    // and the finished progress still on record, so works
+    // finished before the counters existed count immediately.
+    final allBooks = await db.select(db.books).get();
+    final allProgress = await db.select(db.readingProgresses).get();
+    final finishedIds = {
+      for (final row in allProgress)
+        if (row.finished) row.bookId,
+    };
+    final typeRows = await (db.select(
+      db.appSettings,
+    )..where((t) => t.key.like('ext\\_type:%', escapeChar: r'\'))).get();
+    final extTypes = {
+      for (final row in typeRows)
+        row.key.substring('ext_type:'.length): row.value,
+    };
+    final books = <String, StatsBook>{};
+    final derivedFinished = {for (final type in statsContentTypes) type: 0};
+    for (final book in allBooks) {
+      final type = book.format == 'extension'
+          ? normalizeStatsContentType(extTypes[book.id])
+          : statsContentTypeForFormat(book.format);
+      final finished = finishedIds.contains(book.id);
+      books[book.id] = StatsBook(
+        id: book.id,
+        title: book.title,
+        author: book.author,
+        coverAssetId: book.coverAssetId,
+        type: type,
+        finished: finished,
+      );
+      if (finished && type != null) {
+        derivedFinished[type] = derivedFinished[type]! + 1;
+      }
+    }
+    int finishedFor(String type) {
+      final counted = parseStatsCounter(counters[statsFinishedCountKey(type)]);
+      final derived = derivedFinished[type] ?? 0;
+      return counted > derived ? counted : derived;
+    }
+
+    final storedTotal = parseStatsCounter(counters[statsTotalSecondsKey]);
     final knownTotal = statsDaySecondsTotal(byDay);
     return ReadingStatsSnapshot(
       byDay: byDay,
       totalSeconds: storedTotal > knownTotal ? storedTotal : knownTotal,
-      finishedBooks: parseStatsCounter(counters['stats_finished_books']),
+      finishedBooks: finishedFor('book'),
+      finishedComics: finishedFor('comic'),
+      finishedAudios: finishedFor('audio'),
+      finishedVideos: finishedFor('video'),
       highlightCount: highlightRow.read(highlightCount) ?? 0,
       noteCount: noteRow.read(noteCount) ?? 0,
       bookmarkCount: bookmarkRow.read(bookmarkCount) ?? 0,
       byBook: byBook,
+      books: books,
     );
   }
 

@@ -42,6 +42,7 @@ class AudioPlaybackService : Service() {
         const val ACTION_PREV = "com.moli.reader.audio.PREV"
         const val ACTION_ATTACH_EXTERNAL = "com.moli.reader.audio.ATTACH_EXTERNAL"
         const val ACTION_DETACH_EXTERNAL = "com.moli.reader.audio.DETACH_EXTERNAL"
+        const val ACTION_UPDATE_COVER = "com.moli.reader.audio.UPDATE_COVER"
         const val EXTRA_URL = "url"
         const val EXTRA_FILE = "file"
         const val EXTRA_HEADERS = "headers"
@@ -195,6 +196,11 @@ class AudioPlaybackService : Service() {
             ACTION_PREV -> pendingChapterDelta -= 1
             ACTION_ATTACH_EXTERNAL -> attachExternal(intent)
             ACTION_DETACH_EXTERNAL -> detachExternal()
+            ACTION_UPDATE_COVER -> {
+                CoverArtwork.decode(intent.getByteArrayExtra(EXTRA_COVER))
+                    ?.let { artwork = it }
+                try { updateSession(); notifyUpdate() } catch (_: Exception) {}
+            }
         }
         } catch (e: Exception) {
             state = "error"

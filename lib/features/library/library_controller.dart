@@ -914,6 +914,15 @@ class LibraryController extends ChangeNotifier {
 
   Future<void> init() async {
     if (!_preloaded) await reload(showSpinner: true);
+    // 宝藏空闲预热最近一本已缓存章节（batch143）：退出软件
+    // 重进后点开直接命中会话缓存；只读落盘缓存，绝不为
+    // 预热发网络/扩展请求。
+    unawaited(
+      Future<void>.delayed(
+        const Duration(milliseconds: 600),
+        prewarmRecentCached,
+      ),
+    );
     // Bad-book reconciliation (#3) runs after the first shelf paint
     // and never blocks it: broken marks / orphan cleanup land in the
     // background, then the shelf refreshes quietly if anything
@@ -922,6 +931,48 @@ class LibraryController extends ChangeNotifier {
     if (!_reconciled) {
       _reconciled = true;
       unawaited(_reconcileInBackground());
+    }
+  }
+
+  @visibleForTesting
+  Future<void> prewarmRecentCached() async {
+    try {
+      if (_disposed || _items.isEmpty) return;
+      final item = _items.first;
+      final book = item.book;
+      final metas = await repository.getChapterMetas(book.id);
+      if (metas.isEmpty) return;
+      var idx = item.progress?.chapterIndex ?? 0;
+      while (idx < metas.length && metas[idx].kind == 'volume') {
+        idx++;
+      }
+      if (idx >= metas.length) idx = metas.length - 1;
+      if (idx < 0) idx = 0;
+      final type = book.format == 'extension'
+          ? await ExtensionStore(repository).bookType(book.id)
+          : (book.format == 'audio' ||
+                book.format == 'video' ||
+                book.format == 'comic')
+          ? book.format
+          : 'book';
+      final locator = metas[idx].locator;
+      if ((type == 'audio' || type == 'video') && locator != null) {
+        await ExtensionStore(repository)
+            .prewarmCachedChapter(book.id, locator, type);
+        return;
+      }
+      if (type == 'book') {
+        final row = await repository.getChapter(book.id, idx);
+        // 扩展小说只有正文已落盘才预热解码；未缓存不现取。
+        if (row != null &&
+            (book.format != 'extension' || row.blocksJson.isNotEmpty)) {
+          await repository.loadChapterContent(book, row);
+        }
+      }
+      // 漫画：目录已进会话缓存，图片列表/字节落盘命中；
+      // 会话内返回重进另有静态字节缓存。
+    } catch (_) {
+      // 预热失败不影响宝藏与正常打开。
     }
   }
 

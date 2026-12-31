@@ -66,6 +66,31 @@ class VideoPlayerView(
     private var currentUrl = ""
     private var cencProxy: CencDecryptProxy? = null
 
+    companion object {
+        // 会话保留播放器（batch143）：退出视频页返回宝藏再
+        // 重进同一集，MediaPlayer 暂停保留、Surface 重新挂上
+        // 直接续播，不再 setDataSource 重新缓冲。只保留一台，
+        // 播别的地址/主动 stop 时释放。
+        private var retainedPlayer: MediaPlayer? = null
+        private var retainedUrl = ""
+        private var retainedPrepared = false
+        private var retainedWidth = 0
+        private var retainedHeight = 0
+        private var retainedBuffered = 0
+        private var retainedProxy: CencDecryptProxy? = null
+
+        private fun releaseRetained() {
+            try { retainedPlayer?.setDisplay(null) } catch (_: Exception) {}
+            try { retainedPlayer?.stop() } catch (_: Exception) {}
+            try { retainedPlayer?.release() } catch (_: Exception) {}
+            retainedPlayer = null
+            retainedUrl = ""
+            retainedPrepared = false
+            retainedProxy?.stop()
+            retainedProxy = null
+        }
+    }
+
     /// 岛/通知上用户主动暂停：回前台不得自动恢复播放。
     private var pausedByExternalControl = false
 
@@ -92,6 +117,26 @@ class VideoPlayerView(
                 try { player?.setDisplay(null) } catch (_: Exception) {}
             }
         })
+        // 领养会话保留的播放器（同集重进零缓冲）。
+        if (retainedPlayer != null) {
+            player = retainedPlayer
+            currentUrl = retainedUrl
+            prepared = retainedPrepared
+            videoWidth = retainedWidth
+            videoHeight = retainedHeight
+            bufferedPercent = retainedBuffered
+            cencProxy = retainedProxy
+            firstFrame = prepared
+            buffering = false
+            retainedPlayer = null
+            retainedUrl = ""
+            retainedProxy = null
+            surfaceHolder?.let { holder ->
+                try { player?.setDisplay(holder) } catch (_: Exception) {}
+            }
+            applyFixedSurfaceSize(videoWidth, videoHeight)
+            player?.let { bindListeners(it) }
+        }
     }
 
     /// Surface 缓冲固定为视频比例（batch122）：默认缓冲
@@ -119,9 +164,29 @@ class VideoPlayerView(
         if (AudioPlaybackService.externalControl === this) {
             AudioPlaybackService.externalControl = null
         }
-        releasePlayer()
-        cencProxy?.stop()
-        cencProxy = null
+        // 暂停并保留播放器供同集重进（batch143）；已播完/
+        // 出错/未准备好则直接释放，不留僵尸会话。
+        val mp = player
+        if (mp != null && prepared && !completed && !playbackError &&
+            currentUrl.isNotEmpty()
+        ) {
+            releaseRetained()
+            try { mp.pause() } catch (_: Exception) {}
+            try { mp.setDisplay(null) } catch (_: Exception) {}
+            retainedPlayer = mp
+            retainedUrl = currentUrl
+            retainedPrepared = prepared
+            retainedWidth = videoWidth
+            retainedHeight = videoHeight
+            retainedBuffered = bufferedPercent
+            retainedProxy = cencProxy
+            player = null
+            cencProxy = null
+        } else {
+            releasePlayer()
+            cencProxy?.stop()
+            cencProxy = null
+        }
         currentUrl = ""
     }
 
@@ -134,33 +199,7 @@ class VideoPlayerView(
         player = null
     }
 
-    private fun startPlayer(url: String, headers: Map<String, String>) {
-        releasePlayer()
-        completed = false
-        prepared = false
-        bufferedPercent = 0
-        playbackError = false
-        buffering = true
-        firstFrame = false
-        videoWidth = 0
-        videoHeight = 0
-        pausedByExternalControl = false
-        desiredPlaying = autoplay
-        val mp = MediaPlayer()
-        player = mp
-        try {
-            mp.setWakeMode(context.applicationContext, PowerManager.PARTIAL_WAKE_LOCK)
-        } catch (_: Exception) {}
-        try { mp.setScreenOnWhilePlaying(true) } catch (_: Exception) {}
-        mp.setAudioAttributes(
-            AudioAttributes.Builder()
-                .setUsage(AudioAttributes.USAGE_MEDIA)
-                .setContentType(AudioAttributes.CONTENT_TYPE_MOVIE)
-                .build()
-        )
-        surfaceHolder?.let { holder ->
-            try { mp.setDisplay(holder) } catch (_: Exception) {}
-        }
+    private fun bindListeners(mp: MediaPlayer) {
         mp.setOnInfoListener { _, what, _ ->
             when (what) {
                 MediaPlayer.MEDIA_INFO_BUFFERING_START -> buffering = true
@@ -218,6 +257,36 @@ class VideoPlayerView(
             AudioPlaybackService.notifyExternalStateChanged()
             true
         }
+    }
+
+    private fun startPlayer(url: String, headers: Map<String, String>) {
+        releasePlayer()
+        completed = false
+        prepared = false
+        bufferedPercent = 0
+        playbackError = false
+        buffering = true
+        firstFrame = false
+        videoWidth = 0
+        videoHeight = 0
+        pausedByExternalControl = false
+        desiredPlaying = autoplay
+        val mp = MediaPlayer()
+        player = mp
+        try {
+            mp.setWakeMode(context.applicationContext, PowerManager.PARTIAL_WAKE_LOCK)
+        } catch (_: Exception) {}
+        try { mp.setScreenOnWhilePlaying(true) } catch (_: Exception) {}
+        mp.setAudioAttributes(
+            AudioAttributes.Builder()
+                .setUsage(AudioAttributes.USAGE_MEDIA)
+                .setContentType(AudioAttributes.CONTENT_TYPE_MOVIE)
+                .build()
+        )
+        surfaceHolder?.let { holder ->
+            try { mp.setDisplay(holder) } catch (_: Exception) {}
+        }
+        bindListeners(mp)
         if (headers.isEmpty()) {
             mp.setDataSource(context, Uri.parse(url))
         } else {
@@ -292,6 +361,31 @@ class VideoPlayerView(
                         (call.argument<Number>("positionMs"))?.toInt() ?: 0
                     autoplay = call.argument<Boolean>("autoplay") ?: true
                     speed = (call.argument<Number>("speed"))?.toFloat() ?: 1.0f
+                    // 同地址且播放器已准备好（保留会话重进）：
+                    // 不重新 setDataSource/缓冲，位置差大才 seek。
+                    if (url.isNotEmpty() && url == currentUrl &&
+                        player != null && prepared && !playbackError
+                    ) {
+                        desiredPlaying = autoplay
+                        pausedByExternalControl = false
+                        surfaceHolder?.let { holder ->
+                            try { player?.setDisplay(holder) } catch (_: Exception) {}
+                        }
+                        try {
+                            val cur = player?.currentPosition ?: 0
+                            if (kotlin.math.abs(cur - pendingPositionMs) > 1500) {
+                                player?.seekTo(pendingPositionMs)
+                            }
+                            player?.playbackParams =
+                                player!!.playbackParams.setSpeed(speed)
+                            if (autoplay) player?.start() else player?.pause()
+                        } catch (_: Exception) {}
+                        firstFrame = true
+                        buffering = false
+                        AudioPlaybackService.externalControl = this
+                        result.success(null)
+                        return
+                    }
                     currentUrl = url
                     cencProxy?.stop()
                     cencProxy = null
@@ -345,6 +439,7 @@ class VideoPlayerView(
                 }
                 "stop" -> {
                     currentUrl = ""
+                    releaseRetained()
                     releasePlayer()
                     cencProxy?.stop()
                     cencProxy = null

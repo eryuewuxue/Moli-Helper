@@ -112,7 +112,7 @@ void main() {
     final audio = File('lib/features/reader/audio_player_screen.dart')
         .readAsStringSync();
     expect(audio, contains("ValueKey('audio-spinner')"));
-    expect(audio, contains('secondaryTrackValue: _c.buffered'));
+    expect(audio, contains('secondaryTrackValue: snap.buffered'));
     expect(video, contains('secondaryTrackValue: _buffered'));
     expect(video, contains('_buttonSpinning'));
     final audioSvc = File(

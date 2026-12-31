@@ -433,6 +433,13 @@ class MainActivity : FlutterActivity() {
                         }
                         result.success(true)
                     }
+                    "updateCover" -> {
+                        send(AudioPlaybackService.ACTION_UPDATE_COVER) {
+                            putExtra(AudioPlaybackService.EXTRA_COVER,
+                                call.argument<ByteArray>("coverBytes"))
+                        }
+                        result.success(true)
+                    }
                     "pause" -> { send(AudioPlaybackService.ACTION_PAUSE); result.success(true) }
                     "resume" -> { send(AudioPlaybackService.ACTION_RESUME); result.success(true) }
                     "stop" -> { send(AudioPlaybackService.ACTION_STOP); result.success(true) }

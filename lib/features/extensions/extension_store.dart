@@ -120,9 +120,72 @@ class ExtensionStore {
   /// 一次扩展请求，后到者等同一 Future，不重复签名/取流。
   static final _videoInFlight = <String, Future<VideoContent>>{};
 
+  /// 音频地址/容器类型会话缓存（batch143）：宝藏返回重进
+  /// 不再查库扫目录+解码 payload、不再查类型小键；与视频
+  /// 同口径静态共享，过期/强制刷新照常重取。
+  static final _audioMemCache = <String, AudioContent>{};
+  static final _audioInFlight = <String, Future<AudioContent>>{};
+  static final _bookTypeMemCache = <String, String>{};
+
   static void debugClearVideoMemCache() {
     _videoMemCache.clear();
     _videoInFlight.clear();
+    _audioMemCache.clear();
+    _audioInFlight.clear();
+    _bookTypeMemCache.clear();
+  }
+
+  /// 同步读会话内已定型的容器类型（batch143）：命中时
+  /// ReaderContainer 首帧直接建对应容器，不先闪「正在
+  /// 打开」骨架再等查库。未命中返回 null 走异步解析。
+  static String? cachedBookType(String bookId) => _bookTypeMemCache[bookId];
+
+  static void _rememberBookType(String bookId, String type) {
+    if (type.isEmpty || type == 'aggregate') return;
+    _bookTypeMemCache[bookId] = type;
+    while (_bookTypeMemCache.length > 256) {
+      _bookTypeMemCache.remove(_bookTypeMemCache.keys.first);
+    }
+  }
+
+  /// 只预热已落盘的音/视频章节缓存进会话内存（batch143）：
+  /// 宝藏页空闲时调用，点开直接命中；没有缓存绝不发
+  /// 网络/扩展请求，不为预热打源站。
+  Future<bool> prewarmCachedChapter(
+    String bookId,
+    String chapterId,
+    String type,
+  ) async {
+    final key = '$bookId|$chapterId';
+    if (type == 'audio') {
+      final mem = _audioMemCache[key];
+      if (mem != null && !mem.cacheExpired) return true;
+      final cached = await _readChapterPayload(bookId, chapterId, 'audio:');
+      if (cached == null) return false;
+      try {
+        final audio = AudioContent.fromCacheJson(jsonDecode(cached));
+        if (audio == null || audio.cacheExpired) return false;
+        _audioMemCache[key] = audio;
+        return true;
+      } catch (_) {
+        return false;
+      }
+    }
+    if (type == 'video') {
+      final mem = _videoMemCache[key];
+      if (mem != null && !mem.cacheExpired) return true;
+      final cached = await _readChapterPayload(bookId, chapterId, 'video:');
+      if (cached == null) return false;
+      try {
+        final video = VideoContent.fromCacheJson(jsonDecode(cached));
+        if (video == null || video.cacheExpired) return false;
+        _videoMemCache[key] = video;
+        return true;
+      } catch (_) {
+        return false;
+      }
+    }
+    return false;
   }
 
   static String _storageKey(String id) => 'ext_storage:$id';
@@ -1979,6 +2042,7 @@ class ExtensionStore {
         return 'book';
       }
       await repository.setSetting(typeKey(bookId), detected);
+      _rememberBookType(bookId, detected);
       // 音视频探测结果写章节缓存，容器打开直接命中不重取。
       if (detected == 'audio') {
         final audio = parseAudioContent(value);
@@ -2009,8 +2073,13 @@ class ExtensionStore {
   /// 扩展书类型（book/comic/audio/video/aggregate）：小键优先，
   /// 旧数据解码 meta，再按 bookId 前缀匹配已装扩展；判不出按 book。
   Future<String> bookType(String bookId) async {
+    final mem = _bookTypeMemCache[bookId];
+    if (mem != null) return mem;
     final marked = await repository.getSetting(typeKey(bookId));
-    if (marked != null && marked.isNotEmpty) return marked;
+    if (marked != null && marked.isNotEmpty) {
+      _rememberBookType(bookId, marked);
+      return marked;
+    }
     try {
       final raw = await repository.getSetting(bookMetaKey(bookId));
       if (raw != null) {
@@ -2018,19 +2087,25 @@ class ExtensionStore {
         final type = meta['type']?.toString();
         if (type != null && type.isNotEmpty) {
           await repository.setSetting(typeKey(bookId), type);
+          _rememberBookType(bookId, type);
           return type;
         }
         final extId = meta['extensionId']?.toString();
         final ext = (await list())
             .where((e) => e.config.id == extId)
             .firstOrNull;
-        if (ext != null) return ext.config.type;
+        if (ext != null) {
+          _rememberBookType(bookId, ext.config.type);
+          return ext.config.type;
+        }
       }
     } catch (_) {}
     final match = (await list())
         .where((e) => bookId.startsWith('ext:${e.config.id}:'))
         .firstOrNull;
-    return match?.config.type ?? 'book';
+    final type = match?.config.type ?? 'book';
+    _rememberBookType(bookId, type);
+    return type;
   }
 
   // ---- 终端调试（全链） ----
@@ -2409,6 +2484,7 @@ class ExtensionStore {
       await repository.setSetting(tocKey(bookId), fingerprint);
     }
     await repository.setSetting(typeKey(bookId), effectiveBookType(ext, item));
+    _rememberBookType(bookId, effectiveBookType(ext, item));
     // 先建 runtime，封面失败日志才能落进扩展日志页可见的 runtime logs。
     runtimeFor(ext);
     final existingCoverId = (await repository.getBook(bookId))?.coverAssetId;
@@ -2428,6 +2504,7 @@ class ExtensionStore {
     // 本次落盘的目录来自刚拉取的 getChapters（扩展详情/
     // 手动刷新/换源/后台刷新），记冷却，进容器不重复拉。
     markTocRefreshed(bookId);
+    repository.invalidateBookSessionCache(bookId);
     return bookId;
   }
 
@@ -2666,6 +2743,9 @@ class ExtensionStore {
     await repository.deleteSetting(itemKey(bookId));
     await repository.deleteSetting(tocKey(bookId));
     await repository.deleteSetting(typeKey(bookId));
+    _bookTypeMemCache.remove(bookId);
+    _audioMemCache.removeWhere((k, _) => k.startsWith('$bookId|'));
+    _videoMemCache.removeWhere((k, _) => k.startsWith('$bookId|'));
     // deleteBook 清书籍/章节（含正文缓存）/资产（封面）/进度/
     // 书签/划线/单书设置/统计秒数/分页缓存。
     await repository.deleteBook(bookId);
@@ -3151,7 +3231,12 @@ class ExtensionStore {
   /// expiresAt 过期或 forceRefresh（刷新钮）才重拉。清理缓存/
   /// 移除书架随章节行一并清掉。
   Future<int?> _chapterIndexOf(String bookId, String chapterId) async {
-    final metas = await repository.getChapterMetas(bookId);
+    var metas = await repository.getChapterMetas(bookId);
+    for (final m in metas) {
+      if (m.locator == chapterId) return m.index;
+    }
+    // 会话目录缓存可能落后于刚落库的新章：未命中强制重读一次。
+    metas = await repository.getChapterMetas(bookId, forceRefresh: true);
     for (final m in metas) {
       if (m.locator == chapterId) return m.index;
     }
@@ -3180,8 +3265,44 @@ class ExtensionStore {
     await repository.storeExtensionChapterCache(bookId, idx, payload, 0);
   }
 
-  /// 音频容器打开章节：先命中章节缓存，未命中/过期才现取。
+  /// 音频容器打开章节：会话内存 → 章节落盘缓存 → 现取
+  /// （batch143 与视频同口径：返回重进零查库、并发去重）。
   Future<AudioContent> fetchChapterAudio(
+    String bookId,
+    String chapterId, {
+    bool forceRefresh = false,
+  }) {
+    final key = '$bookId|$chapterId';
+    if (!forceRefresh) {
+      final mem = _audioMemCache[key];
+      if (mem != null && !mem.cacheExpired) return Future.value(mem);
+      final flying = _audioInFlight[key];
+      if (flying != null) return flying;
+    }
+    final future = _fetchChapterAudioInner(
+      bookId,
+      chapterId,
+      forceRefresh: forceRefresh,
+    );
+    if (!forceRefresh) _audioInFlight[key] = future;
+    unawaited(
+      future.then(
+        (audio) {
+          _audioInFlight.remove(key);
+          _audioMemCache[key] = audio;
+          while (_audioMemCache.length > 64) {
+            _audioMemCache.remove(_audioMemCache.keys.first);
+          }
+        },
+        onError: (_) {
+          _audioInFlight.remove(key);
+        },
+      ),
+    );
+    return future;
+  }
+
+  Future<AudioContent> _fetchChapterAudioInner(
     String bookId,
     String chapterId, {
     bool forceRefresh = false,
@@ -3199,12 +3320,16 @@ class ExtensionStore {
     }
     final ctx = await _resolveChapter(bookId, chapterId);
     final audio = await getAudioContent(ctx.ext, ctx.chapter, ctx.item);
-    await _writeChapterPayload(
-      bookId,
-      chapterId,
-      'audio:${jsonEncode(audio.toCacheJson())}',
+    // 地址到手立即返回：落盘/事件转后台（同视频 batch119），
+    // 不等写库与事件 handler 才出声。
+    unawaited(
+      _writeChapterPayload(
+        bookId,
+        chapterId,
+        'audio:${jsonEncode(audio.toCacheJson())}',
+      ).catchError((_) {}),
     );
-    await runtimeFor(ctx.ext).emit('chapter.open', {
+    emitEventLater(ctx.ext, 'chapter.open', {
       'item': ctx.item.toJson(),
       'chapter': ctx.chapter.toJson(),
       'container': effectiveBookType(ctx.ext, ctx.item),

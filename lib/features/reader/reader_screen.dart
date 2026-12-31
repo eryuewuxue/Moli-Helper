@@ -3,7 +3,7 @@ import 'dart:convert';
 import 'dart:math' as math;
 import 'dart:ui' as ui;
 
-import 'package:flutter/foundation.dart' show listEquals;
+import 'package:flutter/foundation.dart' show compute, listEquals;
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 
@@ -882,7 +882,10 @@ class _ReaderScreenState extends State<ReaderScreen>
       return;
     }
     unawaited(() async {
-      final fresh = await widget.repository.getChapterMetas(widget.book.id);
+      final fresh = await widget.repository.getChapterMetas(
+        widget.book.id,
+        forceRefresh: true,
+      );
       if (!mounted) return;
       if (ExtensionStore.tocExtendsSession(_metas, fresh) &&
           fresh.length != _metas.length) {
@@ -1437,6 +1440,10 @@ class _ReaderScreenState extends State<ReaderScreen>
   /// Entries read back from settings are checked against their chapter on
   /// first use. Entries computed in this session never enter this set.
   static final Set<String> _unverifiedPaginationSignatures = <String>{};
+
+  /// 持久分页缓存本会话只解码一次（batch143）：返回重进
+  /// 直接用静态缓存，不再整包 jsonDecode 挡首帧。
+  static bool _persistedPaginationLoaded = false;
   PageController _pageController = PageController();
 
   // --- Vertical long scroll (1.0.21) -------------------------------------
@@ -4336,10 +4343,15 @@ class _ReaderScreenState extends State<ReaderScreen>
   }
 
   Future<void> _loadPersistedPaginationCache() async {
+    if (_persistedPaginationLoaded) return;
+    _persistedPaginationLoaded = true;
     try {
       final raw = await widget.repository.getSetting(_paginationCacheKey);
       if (raw == null || raw.isEmpty) return;
-      final decoded = jsonDecode(raw);
+      // 大 JSON 解码放后台 isolate，不冻进场转场帧。
+      final decoded = raw.length > 65536
+          ? await compute(jsonDecode, raw)
+          : jsonDecode(raw);
       if (decoded is! Map) return;
       for (final entry in decoded.entries) {
         final signature = entry.key.toString();

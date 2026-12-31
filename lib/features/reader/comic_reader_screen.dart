@@ -219,6 +219,54 @@ class ReaderContainer extends StatefulWidget {
   State<ReaderContainer> createState() => _ReaderContainerState();
 }
 
+Widget? _cachedReaderForBook({
+  required Book book,
+  required LibraryRepository repository,
+  int? initialChapter,
+  int? initialBlock,
+  int? initialOffset,
+  Future<String?> Function()? onReselectSource,
+}) {
+  final type = book.format == 'extension'
+      ? ExtensionStore.cachedBookType(book.id)
+      : (book.format == 'audio' ||
+            book.format == 'video' ||
+            book.format == 'comic')
+      ? book.format
+      : 'book';
+  if (type == null) return null;
+  return switch (type) {
+    'video' => VideoPlayerScreen(
+      book: book,
+      repository: repository,
+      initialChapter: initialChapter,
+      initialOffsetMs: initialChapter == null ? null : initialOffset,
+      initialLandscape: false,
+    ),
+    'audio' => AudioPlayerScreen(
+      book: book,
+      repository: repository,
+      initialChapter: initialChapter,
+      initialOffsetMs: initialChapter == null ? null : initialOffset,
+    ),
+    'comic' => ComicReaderScreen(
+      book: book,
+      repository: repository,
+      initialChapter: initialChapter,
+      initialPage: initialBlock,
+      initialOffset: initialOffset,
+    ),
+    _ => ReaderScreen(
+      book: book,
+      repository: repository,
+      initialChapter: initialChapter,
+      initialBlock: initialBlock,
+      initialOffset: initialOffset,
+      onReselectSource: onReselectSource,
+    ),
+  };
+}
+
 class _ReaderContainerState extends State<ReaderContainer> {
   Widget? _reader;
   Object? _error;
@@ -229,11 +277,11 @@ class _ReaderContainerState extends State<ReaderContainer> {
     super.initState();
     // 直接进容器后台自动刷新目录（batch140）：缓存目录先行、
     // 打开不等网络；新章落库后各容器经广播原位扩目录。
-    // 延后 1.2 秒触发：同一扩展 JS 串行执行，先让首章
-    // 正文/播放地址请求排在前面，刷新不抢打开速度。
+    // 延后 3 秒触发（batch143）：先让用户直接享受已缓存
+    // 内容，目录刷新不与打开/首屏抢扩展 JS 与网络。
     // 从扩展详情进来刚拉过目录时冷却内不重复拉。
     if (widget.book.format == 'extension') {
-      _tocRefreshTimer = Timer(const Duration(milliseconds: 1200), () {
+      _tocRefreshTimer = Timer(const Duration(seconds: 3), () {
         if (!mounted) return;
         unawaited(
           ExtensionStore(widget.repository)
@@ -241,7 +289,16 @@ class _ReaderContainerState extends State<ReaderContainer> {
         );
       });
     }
-    _resolve();
+    // 类型会话命中首帧直建容器（batch143），不闪打开骨架。
+    _reader = _cachedReaderForBook(
+      book: widget.book,
+      repository: widget.repository,
+      initialChapter: widget.initialChapter,
+      initialBlock: widget.initialBlock,
+      initialOffset: widget.initialOffset,
+      onReselectSource: widget.onReselectSource,
+    );
+    if (_reader == null) _resolve();
   }
 
   @override
@@ -398,6 +455,8 @@ class _ComicReaderScreenState extends State<ComicReaderScreen>
   /// 本页是否持有图片缓存提升（dispose 时配对释放，
   /// 防重复 dispose 多减引用计数）。
   bool _imageCacheBoostHeld = false;
+
+  bool _finishedClaimed = false;
   List<ChapterMeta> _metas = const [];
 
   /// 目录后台刷新（batch140）：新章追加时原位扩目录，
@@ -410,7 +469,10 @@ class _ComicReaderScreenState extends State<ComicReaderScreen>
       return;
     }
     unawaited(() async {
-      final fresh = await widget.repository.getChapterMetas(widget.book.id);
+      final fresh = await widget.repository.getChapterMetas(
+        widget.book.id,
+        forceRefresh: true,
+      );
       if (!mounted) return;
       if (ExtensionStore.tocExtendsSession(_metas, fresh) &&
           fresh.length != _metas.length) {
@@ -477,10 +539,12 @@ class _ComicReaderScreenState extends State<ComicReaderScreen>
   final _scrollController = ScrollController();
   PageController? _pageController;
 
-  /// 字节/解码图缓存（LRU 上限，防整章字节常驻内存）。
-  final Map<String, Future<Uint8List>> _bytesCache = {};
-  final Map<String, ImageProvider> _providerCache = {};
-  static const _cacheCap = 32;
+  /// 字节/解码图会话缓存（batch143）：退出漫画再重进，
+  /// 已看页字节与 provider 身份常驻，直接出图不重读盘/
+  /// 重解码；LRU 上限防整章常驻。手动刷新本章会清。
+  static final Map<String, Future<Uint8List>> _bytesCache = {};
+  static final Map<String, ImageProvider> _providerCache = {};
+  static const _cacheCap = 48;
 
   /// 取图并发上限 2 + 按离当前页距离优先：旧逻辑 cacheExtent
   /// 预构建触发五六张图同时经 QuickJS fetch→base64 拼串→
@@ -500,7 +564,7 @@ class _ComicReaderScreenState extends State<ComicReaderScreen>
   double _lastScrollPixels = -1;
 
   /// 文件头解析出的真实宽高比：占位预留高度、长图限解码宽。
-  final Map<String, double> _aspectCache = {};
+  static final Map<String, double> _aspectCache = {};
   double? _typicalAspectCache;
   final Set<String> _prefetched = {};
   Timer? _prefetchTimer;
@@ -751,21 +815,23 @@ class _ComicReaderScreenState extends State<ComicReaderScreen>
   }
 
   Future<void> _init() async {
-    final mode = await widget.repository.getSetting(
+    // 五路查库并行（batch143）：旧串行 await 每多一轮就晚
+    // 一帧出图；touchBook 不挡打开。
+    final modeFuture = widget.repository.getSetting(
       ComicReaderScreen.modeSettingKey,
     );
+    final settingsFuture = widget.repository.getSetting('reader_settings');
+    final menuFuture = widget.repository.getSetting(readerMenuPrefsKey);
+    final metasFuture = widget.repository.getChapterMetas(widget.book.id);
+    final progressFuture = widget.repository.getProgress(widget.book.id);
+    final mode = await modeFuture;
     if (mode == 'page' || mode == 'scroll') _mode = mode!;
-    _readerSettings = ReaderSettings.decode(
-      await widget.repository.getSetting('reader_settings'),
-    );
-    _menuPrefs = ReaderMenuPrefs.decode(
-      await widget.repository.getSetting(readerMenuPrefsKey),
-    );
+    _readerSettings = ReaderSettings.decode(await settingsFuture);
+    _menuPrefs = ReaderMenuPrefs.decode(await menuFuture);
     _pushBrightness();
-    _metas = await widget.repository.getChapterMetas(widget.book.id);
-    final progress = await widget.repository.getProgress(widget.book.id);
+    _metas = await metasFuture;
+    final progress = await progressFuture;
     var chapter = widget.initialChapter ?? progress?.chapterIndex ?? 0;
-    // 跳过卷标题落到最近的正文章。
     while (chapter < _metas.length && _metas[chapter].kind == 'volume') {
       chapter++;
     }
@@ -781,7 +847,7 @@ class _ComicReaderScreenState extends State<ComicReaderScreen>
                         : 0)) /
                 1000)
             .clamp(0.0, 1.0);
-    await widget.repository.touchBook(widget.book.id);
+    unawaited(widget.repository.touchBook(widget.book.id));
     await _loadChapter(chapter, page: page);
   }
 
@@ -1084,6 +1150,10 @@ class _ComicReaderScreenState extends State<ComicReaderScreen>
     final fraction = total == 0
         ? 0.0
         : (done + (_page + 1) / _images.length) / total;
+    if (fraction >= 0.999 && !_finishedClaimed) {
+      _finishedClaimed = true;
+      claimFinishedWork(widget.repository, 'comic', widget.book.id);
+    }
     unawaited(
       widget.repository
           .saveProgress(

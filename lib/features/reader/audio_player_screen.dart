@@ -306,6 +306,12 @@ class AudioPlayerController extends ChangeNotifier with WidgetsBindingObserver {
     );
   }
 
+  /// 暂停/完成/停止不计。
+
+    final b = book;
+    final repo = repository;
+  }
+
   bool get isActive => book != null && state != 'idle';
   bool get isPlaying => state == 'playing';
   ChapterMeta? get meta =>
@@ -322,12 +328,24 @@ class AudioPlayerController extends ChangeNotifier with WidgetsBindingObserver {
     final sameBook = this.book?.id == book.id;
     this.book = book;
     this.repository = repository;
-    metas = debugMetas ?? await repository.getChapterMetas(book.id);
+    // 目录/进度/三项设置并行（batch143），touch 不挡播放。
+    final metasFuture = debugMetas != null
+        ? Future.value(debugMetas)
+        : repository.getChapterMetas(book.id);
+    final progressFuture = repository.getProgress(book.id);
+    final skipIntroFuture = repository.getSetting(
+      'audio_skip_intro:${book.id}',
+    );
+    final skipOutroFuture = repository.getSetting(
+      'audio_skip_outro:${book.id}',
+    );
+    final speedFuture = repository.getSetting('audio_speed:${book.id}');
+    metas = await metasFuture;
     if (sameBook && initialChapter == null && isActive) {
       notifyListeners();
       return;
     }
-    final progress = await repository.getProgress(book.id);
+    final progress = await progressFuture;
     var target = initialChapter ?? progress?.chapterIndex ?? 0;
     while (target < metas.length && metas[target].kind == 'volume') {
       target++;
@@ -337,22 +355,10 @@ class AudioPlayerController extends ChangeNotifier with WidgetsBindingObserver {
     final offsetMs =
         initialOffsetMs ??
         (initialChapter == null ? progress?.charOffset ?? 0 : 0);
-    skipIntroSec =
-        int.tryParse(
-          await repository.getSetting('audio_skip_intro:${book.id}') ?? '',
-        ) ??
-        0;
-    skipOutroSec =
-        int.tryParse(
-          await repository.getSetting('audio_skip_outro:${book.id}') ?? '',
-        ) ??
-        0;
-    speed =
-        double.tryParse(
-          await repository.getSetting('audio_speed:${book.id}') ?? '',
-        ) ??
-        1.0;
-    await repository.touchBook(book.id);
+    skipIntroSec = int.tryParse(await skipIntroFuture ?? '') ?? 0;
+    skipOutroSec = int.tryParse(await skipOutroFuture ?? '') ?? 0;
+    speed = double.tryParse(await speedFuture ?? '') ?? 1.0;
+    unawaited(repository.touchBook(book.id));
     await loadChapter(
       target,
       position: Duration(milliseconds: offsetMs),
@@ -434,18 +440,28 @@ class AudioPlayerController extends ChangeNotifier with WidgetsBindingObserver {
         await file.writeAsBytes(base64Decode(audio.dataBase64!), flush: true);
         filePath = file.path;
       }
-      // 岛/通知封面：书籍封面优先，章节封面地址兜底。
-      final cover =
-          await loadBookCoverBytes(repository!, book!) ??
-          await downloadCoverBytes(audio.cover, headers: audio.headers);
       if (generation != _loadGeneration) return;
+      // 封面不挡出声（batch143）：先下达 play，封面后台
+      // 到达后经 snapshot/通知刷新补上岛图。
+      unawaited(() async {
+        final cover =
+            await loadBookCoverBytes(repository!, book!) ??
+            await downloadCoverBytes(audio.cover, headers: audio.headers);
+        if (cover != null && generation == _loadGeneration) {
+          await _channel
+              .invokeMethod<void>('updateCover', {
+                'coverBytes': await artworkBytes(cover),
+              })
+              .catchError((_) {});
+        }
+      }());
       await _channel.invokeMethod<void>('play', {
         'url': audio.url,
         'file': filePath,
         'headers': audio.headers,
         'title': audio.title ?? meta?.title ?? '',
         'bookTitle': book!.title,
-        'coverBytes': await artworkBytes(cover),
+        'coverBytes': null,
         'positionMs': position.inMilliseconds,
         'speed': speed,
       });
@@ -803,6 +819,9 @@ class AudioPlayerController extends ChangeNotifier with WidgetsBindingObserver {
       percent: percent.clamp(0.0, 1.0),
       finished: finishedChapter && _nextPlayable(chapter + 1, 1) == null,
     );
+    if (finishedChapter && _nextPlayable(chapter + 1, 1) == null) {
+      claimFinishedWork(repo, 'audio', b.id);
+    }
   }
 }
 
@@ -851,7 +870,10 @@ class _AudioPlayerScreenState extends State<AudioPlayerScreen> {
       return;
     }
     unawaited(() async {
-      final fresh = await widget.repository.getChapterMetas(widget.book.id);
+      final fresh = await widget.repository.getChapterMetas(
+        widget.book.id,
+        forceRefresh: true,
+      );
       if (!mounted || _c.book?.id != widget.book.id) return;
       if (ExtensionStore.tocExtendsSession(_c.metas, fresh) &&
           fresh.length != _c.metas.length) {

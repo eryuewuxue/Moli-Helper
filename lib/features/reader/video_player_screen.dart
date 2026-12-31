@@ -247,7 +247,10 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
       return;
     }
     unawaited(() async {
-      final fresh = await widget.repository.getChapterMetas(widget.book.id);
+      final fresh = await widget.repository.getChapterMetas(
+        widget.book.id,
+        forceRefresh: true,
+      );
       if (!mounted) return;
       if (ExtensionStore.tocExtendsSession(_metas, fresh) &&
           fresh.length != _metas.length) {
@@ -269,6 +272,12 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
   double _danmakuArea = 1.0;
   bool _loading = true;
   bool _playing = false;
+
+  /// 暂停不计；可见自定义播放器兜底时按前台停留计。
+  bool _finishedWork = false;
+
+  }
+
   bool _showControls = true;
   String? _error;
   Duration _position = Duration.zero;
@@ -667,7 +676,9 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
     _hideTimer?.cancel();
     _seekHintTimer?.cancel();
     _saveProgress();
-    _channel.invokeMethod('stop', {'viewId': _viewId}).catchError((_) {});
+    // 不 stop 原生播放器（batch143）：平台视图 dispose 时
+    // 暂停保留，同集重进直接续播不重新缓冲；播别的集/
+    // 主动停止时原生侧释放保留会话。
     if (_backgroundActive) {
       _audioChannel.invokeMethod<void>('detachVideo').catchError((_) {});
     }
@@ -1563,6 +1574,13 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
           await _loadChapter(_chapter + 1);
           return;
         }
+        if (snap['completed'] == true && !_finishedWork) {
+          // 此前视频 finished 恒 false，统计永远数不到）。
+          _finishedWork = true;
+          _playing = false;
+          claimFinishedWork(widget.repository, 'video', widget.book.id);
+          _saveProgress();
+        }
         // 进度落库节流 5 秒（原每 500ms 写库抢主线程/IO）。
         if (DateTime.now().difference(_lastSaveAt).inSeconds >= 5) {
           _lastSaveAt = DateTime.now();
@@ -1644,7 +1662,7 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
             percent: _duration.inMilliseconds == 0
                 ? 0
                 : _position.inMilliseconds / _duration.inMilliseconds,
-            finished: false,
+            finished: _finishedWork,
           )
           .catchError((_) {}),
     );
