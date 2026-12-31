@@ -212,6 +212,25 @@ class _BookDetailScreenState extends State<BookDetailScreen> {
   InstalledExtension? _extInstalled;
   List<ExtensionButton> _extButtons = const [];
 
+  /// 目录后台刷新广播监听（batch140）：刷新落库后原位重载
+  /// 章数/最新章/简介，不退出重进。
+  ExtensionStore? _tocStore;
+
+  void _onTocUpdated() {
+    final update = _tocStore?.tocUpdates.value;
+    if (!mounted || update == null || update.bookId != widget.bookId) {
+      return;
+    }
+    unawaited(() async {
+      try {
+        await context.read<LibraryController>().reload();
+      } catch (_) {}
+      if (!mounted) return;
+      await _loadExtensionMeta();
+      await _loadStats();
+    }());
+  }
+
   @override
   void initState() {
     super.initState();
@@ -220,6 +239,12 @@ class _BookDetailScreenState extends State<BookDetailScreen> {
       unawaited(_loadStats());
       unawaited(_loadExtensionMeta());
     });
+  }
+
+  @override
+  void dispose() {
+    _tocStore?.tocUpdates.removeListener(_onTocUpdated);
+    super.dispose();
   }
 
   /// 加载扩展书元数据与已安装扩展。任何一步失败都降级为
@@ -302,6 +327,17 @@ class _BookDetailScreenState extends State<BookDetailScreen> {
       _extInstalled = installed;
       _extButtons = buttons;
     });
+    // 宝藏详情后台自动刷新目录（batch140）：缓存先行显示、
+    // 打开不等网络，新章落库后经广播原位更新；失败保留
+    // 旧目录不报错。冷却/去重在 ExtensionStore 内。
+    if (store != null && installed != null && extItem != null) {
+      if (!identical(_tocStore, store)) {
+        _tocStore?.tocUpdates.removeListener(_onTocUpdated);
+        _tocStore = store;
+        store.tocUpdates.addListener(_onTocUpdated);
+      }
+      unawaited(store.refreshBookTocInBackground(widget.bookId));
+    }
   }
 
   Future<void> _loadStats() async {

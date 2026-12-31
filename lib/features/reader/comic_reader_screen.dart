@@ -221,11 +221,32 @@ class ReaderContainer extends StatefulWidget {
 class _ReaderContainerState extends State<ReaderContainer> {
   Widget? _reader;
   Object? _error;
+  Timer? _tocRefreshTimer;
 
   @override
   void initState() {
     super.initState();
+    // 直接进容器后台自动刷新目录（batch140）：缓存目录先行、
+    // 打开不等网络；新章落库后各容器经广播原位扩目录。
+    // 延后 1.2 秒触发：同一扩展 JS 串行执行，先让首章
+    // 正文/播放地址请求排在前面，刷新不抢打开速度。
+    // 从扩展详情进来刚拉过目录时冷却内不重复拉。
+    if (widget.book.format == 'extension') {
+      _tocRefreshTimer = Timer(const Duration(milliseconds: 1200), () {
+        if (!mounted) return;
+        unawaited(
+          ExtensionStore(widget.repository)
+              .refreshBookTocInBackground(widget.book.id),
+        );
+      });
+    }
     _resolve();
+  }
+
+  @override
+  void dispose() {
+    _tocRefreshTimer?.cancel();
+    super.dispose();
   }
 
   Future<void> _resolve() async {
@@ -377,6 +398,25 @@ class _ComicReaderScreenState extends State<ComicReaderScreen>
   /// 防重复 dispose 多减引用计数）。
   bool _imageCacheBoostHeld = false;
   List<ChapterMeta> _metas = const [];
+
+  /// 目录后台刷新（batch140）：新章追加时原位扩目录，
+  /// 条漫拼接下标不变，当前章图片不动。
+  late final ExtensionStore _tocStore = ExtensionStore(widget.repository);
+
+  void _onTocUpdated() {
+    final update = _tocStore.tocUpdates.value;
+    if (!mounted || update == null || update.bookId != widget.book.id) {
+      return;
+    }
+    unawaited(() async {
+      final fresh = await widget.repository.getChapterMetas(widget.book.id);
+      if (!mounted) return;
+      if (ExtensionStore.tocExtendsSession(_metas, fresh) &&
+          fresh.length != _metas.length) {
+        setState(() => _metas = fresh);
+      }
+    }());
+  }
 
   /// 当前章 notifier：条漫拼接滚动跨章时章节胶囊/控件随之
   /// 更新，不重建图片层。
@@ -640,6 +680,9 @@ class _ComicReaderScreenState extends State<ComicReaderScreen>
     });
     _applySystemBars();
     WidgetsBinding.instance.addObserver(this);
+    if (widget.book.format == 'extension') {
+      _tocStore.tocUpdates.addListener(_onTocUpdated);
+    }
     WidgetsBinding.instance.addPostFrameCallback((_) => _init());
   }
 
@@ -661,6 +704,7 @@ class _ComicReaderScreenState extends State<ComicReaderScreen>
 
   @override
   void dispose() {
+    _tocStore.tocUpdates.removeListener(_onTocUpdated);
     if (_imageCacheBoostHeld) {
       _imageCacheBoostHeld = false;
       ComicImageCacheBoost.release();

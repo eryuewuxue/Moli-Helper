@@ -841,9 +841,32 @@ class _AudioPlayerScreenState extends State<AudioPlayerScreen> {
   AudioPlayerController get _c =>
       widget.controller ?? AudioPlayerController.instance;
 
+  /// 目录后台刷新（batch140）：新集追加时原位扩目录，
+  /// 正在播放的集与进度不动。
+  late final ExtensionStore _tocStore = ExtensionStore(widget.repository);
+
+  void _onTocUpdated() {
+    final update = _tocStore.tocUpdates.value;
+    if (!mounted || update == null || update.bookId != widget.book.id) {
+      return;
+    }
+    unawaited(() async {
+      final fresh = await widget.repository.getChapterMetas(widget.book.id);
+      if (!mounted || _c.book?.id != widget.book.id) return;
+      if (ExtensionStore.tocExtendsSession(_c.metas, fresh) &&
+          fresh.length != _c.metas.length) {
+        _c.metas = fresh;
+        _c.notifyListeners();
+      }
+    }());
+  }
+
   @override
   void initState() {
     super.initState();
+    if (widget.book.format == 'extension') {
+      _tocStore.tocUpdates.addListener(_onTocUpdated);
+    }
     _loadCover();
     WidgetsBinding.instance.addPostFrameCallback((_) {
       _c.open(
@@ -941,6 +964,7 @@ class _AudioPlayerScreenState extends State<AudioPlayerScreen> {
 
   @override
   void dispose() {
+    _tocStore.tocUpdates.removeListener(_onTocUpdated);
     unawaited(_c.saveProgress());
     super.dispose();
   }

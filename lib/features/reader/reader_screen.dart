@@ -872,6 +872,25 @@ class _ReaderScreenState extends State<ReaderScreen>
   List<ChapterMeta> _metas = const [];
   Chapter? _chapter;
 
+  /// 目录后台刷新（batch140）：新章追加时原位扩目录，
+  /// 当前章/页不动，翻到末章后新章直接可进。
+  late final ExtensionStore _tocStore = ExtensionStore(widget.repository);
+
+  void _onTocUpdated() {
+    final update = _tocStore.tocUpdates.value;
+    if (!mounted || update == null || update.bookId != widget.book.id) {
+      return;
+    }
+    unawaited(() async {
+      final fresh = await widget.repository.getChapterMetas(widget.book.id);
+      if (!mounted) return;
+      if (ExtensionStore.tocExtendsSession(_metas, fresh) &&
+          fresh.length != _metas.length) {
+        setState(() => _metas = fresh);
+      }
+    }());
+  }
+
   Future<Chapter?> _chapterRowFor(int index) =>
       widget.repository.getChapter(widget.book.id, index);
 
@@ -1698,6 +1717,9 @@ class _ReaderScreenState extends State<ReaderScreen>
     _boundaryDispPx.addListener(_noteBoundaryMotion);
     _readerChannel.setMethodCallHandler(_onReaderChannelCall);
     _syncInfoClock(refreshNow: true);
+    if (widget.book.format == 'extension') {
+      _tocStore.tocUpdates.addListener(_onTocUpdated);
+    }
     _bootstrap();
   }
 
@@ -3183,6 +3205,7 @@ class _ReaderScreenState extends State<ReaderScreen>
   @override
   void dispose() {
     _disposed = true;
+    _tocStore.tocUpdates.removeListener(_onTocUpdated);
     WidgetsBinding.instance.removeObserver(this);
     _persistTimer?.cancel();
     _settingsSaveTimer?.cancel();

@@ -236,6 +236,26 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
   int _myGen = 0;
   List<ChapterMeta> _metas = const [];
   int _chapter = 0;
+
+  /// 目录后台刷新（batch140）：新集追加时原位扩选集，
+  /// 正在播放的集与进度不动。
+  late final ExtensionStore _tocStore = ExtensionStore(widget.repository);
+
+  void _onTocUpdated() {
+    final update = _tocStore.tocUpdates.value;
+    if (!mounted || update == null || update.bookId != widget.book.id) {
+      return;
+    }
+    unawaited(() async {
+      final fresh = await widget.repository.getChapterMetas(widget.book.id);
+      if (!mounted) return;
+      if (ExtensionStore.tocExtendsSession(_metas, fresh) &&
+          fresh.length != _metas.length) {
+        setState(() => _metas = fresh);
+      }
+    }());
+  }
+
   VideoContent? _content;
   List<AudioLyricLine> _subtitles = const [];
 
@@ -613,6 +633,9 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
         : null;
     _posterVisible = widget.debugContent == null;
     _armLoadingSpinner();
+    if (widget.book.format == 'extension') {
+      _tocStore.tocUpdates.addListener(_onTocUpdated);
+    }
     // 查库/章节缓存/嗅探立即开始与入场转场并行（退出重进
     // 不再白等转场+串行查库）；只有建平台视图压到转场后
     // （_loadChapter 内 await _entranceDone 再赋值 _content），
@@ -627,6 +650,7 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
 
   @override
   void dispose() {
+    _tocStore.tocUpdates.removeListener(_onTocUpdated);
     WidgetsBinding.instance.removeObserver(this);
     _loadGen++;
     _poller?.cancel();

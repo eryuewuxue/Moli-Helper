@@ -4,7 +4,8 @@ import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:drift/drift.dart' show OrderingTerm, Value;
-import 'package:flutter/foundation.dart' show ValueNotifier, compute;
+import 'package:flutter/foundation.dart'
+    show ValueNotifier, compute, visibleForTesting;
 import 'package:path_provider/path_provider.dart';
 
 import '../../core/content_block.dart';
@@ -53,6 +54,31 @@ class _SharedExtensionList {
   Map<String, String>? groupMembersCache;
   (List<String>, Set<String>)? groupRowCache;
   final ValueNotifier<int> revision = ValueNotifier<int>(0);
+
+  /// 目录后台刷新（batch140）：同书在飞去重、上次尝试时刻
+  /// （冷却防反复进出打源站）、刷新成功广播。按 repository
+  /// 共享，详情/阅读器各建一份 store 也只发一次请求。
+  final Map<String, Future<bool>> tocRefreshInFlight = {};
+  final Map<String, DateTime> tocRefreshLastAttempt = {};
+  final ValueNotifier<ExtensionTocUpdate?> tocUpdates =
+      ValueNotifier<ExtensionTocUpdate?>(null);
+  int tocUpdateSerial = 0;
+}
+
+/// 一次目录后台刷新成功落库的广播（batch140）：详情页与
+/// 四容器监听后原位换新目录，不退出重进。
+class ExtensionTocUpdate {
+  const ExtensionTocUpdate({
+    required this.bookId,
+    required this.chapterCount,
+    required this.serial,
+  });
+
+  final String bookId;
+
+  /// 刷新后目录总行数（含卷行）。
+  final int chapterCount;
+  final int serial;
 }
 
 class ExtensionStore {
@@ -172,6 +198,145 @@ class ExtensionStore {
   /// 列表（不等从导入页返回、不用重启），从「我的」页 + 或
   /// 第三方打开导入也一样。
   ValueNotifier<int> get listRevision => _listState.revision;
+
+  /// 目录后台刷新成功广播（batch140）。
+  ValueNotifier<ExtensionTocUpdate?> get tocUpdates => _listState.tocUpdates;
+
+  /// 同一本书两次目录后台刷新之间的冷却：进详情又马上进
+  /// 阅读器只发一次；刚手动刷新/刚从扩展详情拉过目录
+  /// （_upsertBook 落盘即记）也不重复打源站。进程内记忆，
+  /// 重启后首次进入照常刷新。
+  static const tocRefreshCooldown = Duration(seconds: 60);
+
+  /// 记一次目录已刷新（手动刷新、扩展详情拉目录落盘等
+  /// 路径经 _upsertBook 自动记；此处供显式调用）。
+  void markTocRefreshed(String bookId) {
+    _listState.tocRefreshLastAttempt[bookId] = DateTime.now();
+  }
+
+  /// 测试注入：清目录刷新冷却/在飞状态（模拟重启后首次进入）。
+  @visibleForTesting
+  void debugClearTocRefreshState() {
+    _listState.tocRefreshInFlight.clear();
+    _listState.tocRefreshLastAttempt.clear();
+  }
+
+  /// 后台自动刷新一本扩展书的详情与目录（batch140）：宝藏
+  /// 详情与直接进容器时触发，缓存目录先行显示、打开不
+  /// 等待；拉到新目录后落库并广播 [tocUpdates]，已打开的
+  /// 详情/容器原位换上。失败/目录为空/扩展已卸载一律保留
+  /// 旧目录、不抛错、不打扰阅读，只记扩展日志。同书并发
+  /// 只发一次，冷却期内不重复发。返回是否真的刷新落库。
+  Future<bool> refreshBookTocInBackground(String bookId, {bool force = false}) {
+    final inFlight = _listState.tocRefreshInFlight[bookId];
+    if (inFlight != null) return inFlight;
+    if (!force) {
+      final last = _listState.tocRefreshLastAttempt[bookId];
+      if (last != null &&
+          DateTime.now().difference(last) < tocRefreshCooldown) {
+        return Future.value(false);
+      }
+    }
+    _listState.tocRefreshLastAttempt[bookId] = DateTime.now();
+    final future = _refreshBookToc(bookId);
+    _listState.tocRefreshInFlight[bookId] = future;
+    future.whenComplete(() {
+      if (identical(_listState.tocRefreshInFlight[bookId], future)) {
+        _listState.tocRefreshInFlight.remove(bookId);
+      }
+    }).ignore();
+    return future;
+  }
+
+  Future<bool> _refreshBookToc(String bookId) async {
+    String? extensionId;
+    try {
+      final book = await repository.getBook(bookId);
+      if (book == null || book.format != 'extension') return false;
+      final installed = await list();
+      // bookId = ext:<extensionId>:<itemId>，按已装扩展前缀
+      // 匹配（取最长 id，防 id 互为前缀串话）。
+      InstalledExtension? ext;
+      for (final e in installed) {
+        if (bookId.startsWith('ext:${e.config.id}:') &&
+            (ext == null || e.config.id.length > ext.config.id.length)) {
+          ext = e;
+        }
+      }
+      if (ext == null) return false;
+      extensionId = ext.config.id;
+      var item = await _storedItem(bookId);
+      item ??= ExtensionItem(
+        id: bookId.substring('ext:${ext.config.id}:'.length),
+        title: book.title,
+        author: book.author,
+      );
+      // 详情补全失败不挡目录：拿旧 item 照样拉目录。
+      var detail = item;
+      try {
+        detail = await getDetail(ext, item);
+      } catch (e) {
+        _log(ext.config.id, '目录后台刷新：详情补全失败，用旧信息拉目录：$e');
+      }
+      final chapters = await getChaptersLazy(ext, detail);
+      if (chapters.isEmpty) {
+        _log(ext.config.id, '目录后台刷新：《${book.title}》目录为空，保留旧目录');
+        return false;
+      }
+      // 刷新期间书被移除：不复活已删记录。
+      final still = await repository.getBook(bookId);
+      if (still == null || still.format != 'extension') return false;
+      // ensurePreviewBook 保持原入架状态；进度/书签/划线/
+      // 已缓存正文按 locator 对齐保留（_upsertBook 既有逻辑）。
+      await ensurePreviewBook(ext, detail, chapters);
+      _listState.tocUpdates.value = ExtensionTocUpdate(
+        bookId: bookId,
+        chapterCount: chapters.length,
+        serial: ++_listState.tocUpdateSerial,
+      );
+      return true;
+    } catch (e) {
+      _log(extensionId ?? 'extension-store', '目录后台刷新失败，保留旧目录：$e');
+      return false;
+    }
+  }
+
+  /// 读已落盘的扩展条目：小 item 键优先，旧数据回退大 meta。
+  Future<ExtensionItem?> _storedItem(String bookId) async {
+    try {
+      final rawItem = await repository.getSetting(itemKey(bookId));
+      if (rawItem != null && rawItem.isNotEmpty) {
+        final item = ExtensionItem.tryFromJson(jsonDecode(rawItem));
+        if (item != null) return item;
+      }
+      final raw = await repository.getSetting(bookMetaKey(bookId));
+      if (raw != null && raw.isNotEmpty) {
+        final meta = (jsonDecode(raw) as Map).cast<String, dynamic>();
+        return ExtensionItem.tryFromJson(meta['item']);
+      }
+    } catch (_) {}
+    return null;
+  }
+
+  /// 会话内目录能否原位换成刷新后的目录（batch140）：新
+  /// 目录是旧目录的延伸（旧行 locator/卷章类型逐行不变、
+  /// 只在尾部追加新章，标题可更新）时，各容器下标全部
+  /// 不变，可直接替换不打断阅读/播放；目录重构（删章/
+  /// 换序/换 locator）不在会话内硬换，下次进入用新目录，
+  /// 当前进度不受影响。
+  static bool tocExtendsSession(
+    List<ChapterMeta> session,
+    List<ChapterMeta> fresh,
+  ) {
+    if (session.isEmpty || fresh.length < session.length) return false;
+    for (var i = 0; i < session.length; i++) {
+      if (session[i].locator != fresh[i].locator ||
+          session[i].kind != fresh[i].kind) {
+        return false;
+      }
+    }
+    return true;
+  }
 
   /// 已解析扩展列表缓存：extensions_v1 含全部脚本（可达 MB
   /// 级），旧逻辑每拉一页漫画图都整包 jsonDecode 一次在
@@ -2235,6 +2400,9 @@ class ExtensionStore {
     if (onShelf && shelfChanged) {
       await runtimeFor(ext).emit('shelf.add', {'item': item.toJson()});
     }
+    // 本次落盘的目录来自刚拉取的 getChapters（扩展详情/
+    // 手动刷新/换源/后台刷新），记冷却，进容器不重复拉。
+    markTocRefreshed(bookId);
     return bookId;
   }
 
