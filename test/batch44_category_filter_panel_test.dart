@@ -83,13 +83,28 @@ async function getContent(chapter, item) { return ""; }
 class _FakeImportStore extends ExtensionStore {
   _FakeImportStore(super.repository);
   @override
-  Future<List<({String url, InstalledExtension? extension, Object? error})>>
+  Future<
+    List<
+      ({
+        String url,
+        InstalledExtension? extension,
+        List<InstalledExtension> extensions,
+        Object? error,
+      })
+    >
+  >
   importFromUrls(
     List<String> urls, {
-    Future<InstalledExtension> Function(String url)? importer,
+    Future<List<InstalledExtension>> Function(String url)? importer,
     void Function(
       int index,
-      ({String url, InstalledExtension? extension, Object? error}) result,
+      ({
+        String url,
+        InstalledExtension? extension,
+        List<InstalledExtension> extensions,
+        Object? error,
+      })
+      result,
     )?
     onResult,
   }) => super.importFromUrls(
@@ -103,7 +118,9 @@ class _FakeImportStore extends ExtensionStore {
             throw const FormatException('下载扩展失败：HTTP 404');
           }
           final name = url.split('/').last.replaceAll('.js', '');
-          return importScript(_miniScript('com.demo.$name', name, '1.0.0'));
+          return [
+            await importScript(_miniScript('com.demo.$name', name, '1.0.0')),
+          ];
         },
   );
 }
@@ -313,9 +330,11 @@ void main() {
           throw const FormatException('下载扩展失败：HTTP 404');
         }
         final name = url.split('/').last.replaceAll('.js', '');
-        return store.importScript(
-          _miniScript('com.demo.$name', name.toUpperCase(), '2.0.0'),
-        );
+        return [
+          await store.importScript(
+            _miniScript('com.demo.$name', name.toUpperCase(), '2.0.0'),
+          ),
+        ];
       },
     );
     expect(results.map((r) => r.extension?.config.id), [
@@ -325,13 +344,15 @@ void main() {
     ]);
     expect(results[1].error, isNotNull);
     final items = await store.list();
+    // 新导入排最前（batch151），覆盖保位：z 新导入居首，x/y 原位。
     expect(items.map((e) => e.config.id), [
-      'com.demo.x',
-      'com.demo.y',
       'com.demo.z',
+      'com.demo.y',
+      'com.demo.x',
     ]);
-    expect(items.first.enabled, false);
-    expect(items.first.config.version, '2.0.0');
+    final x = items.firstWhere((e) => e.config.id == 'com.demo.x');
+    expect(x.enabled, false);
+    expect(x.config.version, '2.0.0');
     // 链接拆分/粘贴识别。
     expect(
       ExtensionStore.parseImportLinks(' https://a/1.js \n\nhttps://a/2.js '),
@@ -413,7 +434,7 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('打开导入'), findsOneWidget);
     final items = await fakeStore.list();
-    expect(items.map((e) => e.config.id), ['com.demo.alpha', 'com.demo.beta']);
+    expect(items.map((e) => e.config.id), ['com.demo.beta', 'com.demo.alpha']);
 
     // 粘贴代码单导入：原位成功，不自动返回。
     await tester.tap(find.text('打开导入'));

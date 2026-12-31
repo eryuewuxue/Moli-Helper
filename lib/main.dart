@@ -79,6 +79,18 @@ Future<void> main() async {
   } catch (error) {
     debugPrint('[startup] shelf preload deferred: $error');
   }
+  // 每日清理不在宝藏的预览缓存与进度（batch166）：冷启动
+  // 后台跑、每天最多一次，不挡首帧；只清标记与元数据双
+  // 确认 onShelf=false 的扩展预览记录，宝藏与本地书不动
+  // （防误判口径见 ExtensionStore.cleanupPreviewCacheDaily）。
+  // 放在预热之后：listShelf 已为旧数据回填标记，旧预览
+  // 记录也能被识别；此时尚无书籍打开，不会删到正在看的。
+  unawaited(
+    extensionStore.cleanupPreviewCacheDaily().catchError((Object error) {
+      debugPrint('[startup] preview cleanup deferred: $error');
+      return 0;
+    }),
+  );
   // Cold-start predictive back (1.0.21): after cold start
   // only the reader previewed; detail/drawer got preview
   // only after entering+leaving the reader once. 1.0.18

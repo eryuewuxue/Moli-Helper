@@ -239,7 +239,7 @@ void main() {
     final entry = find.byKey(const ValueKey('settings-export-targets'));
     await tester.ensureVisible(entry);
     await tester.pump(const Duration(milliseconds: 200));
-    expect(find.text('导出直链'), findsOneWidget);
+    expect(find.text('直链规则'), findsOneWidget);
     await tester.tap(entry);
     for (var i = 0; i < 20; i++) {
       await tester.runAsync(

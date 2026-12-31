@@ -12,6 +12,7 @@ import '../browser/browser_screen.dart';
 import '../extensions/extension_screens.dart'
     show ExportTargetsPage, ExtensionManagePage;
 import '../extensions/extension_store.dart' show ExtensionStore;
+import '../reader/dictionary_rule.dart' show DictionaryRulesPage;
 import 'backup_actions.dart';
 import 'import_dir.dart';
 import 'highlights_screen.dart';
@@ -331,12 +332,26 @@ class _SettingsScreenState extends State<SettingsScreen> {
                         key: const ValueKey('settings-export-targets'),
                         showChevron: true,
                         icon: Icons.link_rounded,
-                        title: '导出直链',
+                        title: '直链规则',
                         subtitle: '导出为网络链接时上传到的地方',
                         onTap: () => Navigator.of(context).push(
                           MoliPageRoute<void>(
                             builder: (_) => ExportTargetsPage(
                               store: ExtensionStore(widget.repository),
+                            ),
+                          ),
+                        ),
+                      ),
+                      MoliActionRow(
+                        key: const ValueKey('settings-dictionary-rules'),
+                        showChevron: true,
+                        icon: Icons.menu_book_outlined,
+                        title: '字典规则',
+                        subtitle: '阅读器选区查词，默认必应词典',
+                        onTap: () => Navigator.of(context).push(
+                          MoliPageRoute<void>(
+                            builder: (_) => DictionaryRulesPage(
+                              repository: widget.repository,
                             ),
                           ),
                         ),

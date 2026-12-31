@@ -588,10 +588,16 @@ class ExtensionStore {
 
   /// 导入脚本：沙盒校验 config 与函数表，同 id 视为覆盖更新，
   /// 在扩展列表保持原位置不换位，启停状态与安装时间保留。
-  Future<InstalledExtension> importScript(String script) =>
-      _serializedMutation(() => _importScriptLocked(script));
+  Future<InstalledExtension> importScript(String script) async =>
+      (await importScriptAll(script)).first;
 
-  Future<InstalledExtension> _importScriptLocked(String script) async {
+  /// 导入并返回全部装好的扩展：合集链接/文件含多个时逐个
+  /// 返回，导入页据此逐条显示（batch165：此前只回第一个，
+  /// 界面显示「成功 1/1」像只导入了一个）。
+  Future<List<InstalledExtension>> importScriptAll(String script) =>
+      _serializedMutation(() => _importScriptAllLocked(script));
+
+  Future<List<InstalledExtension>> _importScriptAllLocked(String script) async {
     if (script.trim().isEmpty) {
       throw const FormatException('扩展脚本为空');
     }
@@ -599,12 +605,15 @@ class ExtensionStore {
     // 逆序导入保住合集内原顺序。单个脚本仍受下方 2MB 上限。
     final bundle = decodeExtensionBundle(script);
     if (bundle != null) {
-      InstalledExtension? first;
+      final installedByIndex = List<InstalledExtension?>.filled(
+        bundle.length,
+        null,
+      );
       for (var i = bundle.length - 1; i >= 0; i--) {
-        final installed = await _importScriptLocked(bundle[i]);
-        if (i == 0) first = installed;
+        final installed = await _importScriptAllLocked(bundle[i]);
+        installedByIndex[i] = installed.first;
       }
-      return first!;
+      return [for (final e in installedByIndex) e!];
     }
     if (script.length > 2 * 1024 * 1024) {
       throw const FormatException('扩展脚本超过 2MB 上限');
@@ -658,7 +667,7 @@ class ExtensionStore {
       // （进度/书签/划线保留），新版图片/样式立即生效。
       await _clearChapterCacheAfterInstall(config.id);
     }
-    return installed;
+    return [installed];
   }
 
   /// 与扩展请求一致的 GET 通道：原生 OkHttp 优先（TLS 指纹）、
@@ -690,7 +699,11 @@ class ExtensionStore {
     }
   }
 
-  Future<InstalledExtension> importFromUrl(String url) async {
+  Future<InstalledExtension> importFromUrl(String url) async =>
+      (await importFromUrlAll(url)).first;
+
+  /// 从链接导入并返回全部（合集链接含多个扩展时逐个返回）。
+  Future<List<InstalledExtension>> importFromUrlAll(String url) async {
     final uri = Uri.tryParse(url.trim());
     if (uri == null || (uri.scheme != 'http' && uri.scheme != 'https')) {
       throw FormatException('链接不是 http/https 地址：$url');
@@ -699,7 +712,7 @@ class ExtensionStore {
     if (response.status != 200) {
       throw FormatException('下载扩展失败：HTTP ${response.status}（$url）');
     }
-    return importScript(utf8.decode(response.bodyBytes));
+    return importScriptAll(utf8.decode(response.bodyBytes));
   }
 
   /// 多行链接拆分：每行一个链接，空行忽略。
@@ -718,26 +731,59 @@ class ExtensionStore {
 
   /// 依次导入多个链接：一个失败不阻断后面的，逐个返回
   /// 成功扩展或失败原因供报告；同 id 覆盖保位（见 importScript）。
-  Future<List<({String url, InstalledExtension? extension, Object? error})>>
+  Future<
+    List<
+      ({
+        String url,
+        InstalledExtension? extension,
+        List<InstalledExtension> extensions,
+        Object? error,
+      })
+    >
+  >
   importFromUrls(
     List<String> urls, {
-    Future<InstalledExtension> Function(String url)? importer,
+    Future<List<InstalledExtension>> Function(String url)? importer,
     void Function(
       int index,
-      ({String url, InstalledExtension? extension, Object? error}) result,
+      ({
+        String url,
+        InstalledExtension? extension,
+        List<InstalledExtension> extensions,
+        Object? error,
+      })
+      result,
     )?
     onResult,
   }) async {
     final results =
-        <({String url, InstalledExtension? extension, Object? error})>[];
+        <
+          ({
+            String url,
+            InstalledExtension? extension,
+            List<InstalledExtension> extensions,
+            Object? error,
+          })
+        >[];
     for (var i = 0; i < urls.length; i++) {
       final url = urls[i];
-      ({String url, InstalledExtension? extension, Object? error}) result;
+      ({
+        String url,
+        InstalledExtension? extension,
+        List<InstalledExtension> extensions,
+        Object? error,
+      })
+      result;
       try {
-        final ext = await (importer ?? importFromUrl)(url);
-        result = (url: url, extension: ext, error: null);
+        final exts = await (importer ?? importFromUrlAll)(url);
+        result = (
+          url: url,
+          extension: exts.isEmpty ? null : exts.first,
+          extensions: exts,
+          error: null,
+        );
       } catch (e) {
-        result = (url: url, extension: null, error: e);
+        result = (url: url, extension: null, extensions: const [], error: e);
       }
       results.add(result);
       onResult?.call(i, result);
@@ -3115,6 +3161,69 @@ class ExtensionStore {
     final bookId = shelfBookId(extensionId, itemId);
     final book = await repository.getBook(bookId);
     if (book != null && book.format != 'extension') return;
+    await _deleteExtensionBookRecord(bookId);
+  }
+
+  /// 每日清理不在宝藏的预览缓存与进度（batch166，用户
+  /// 2026-12-31 定版）：冷启动时后台调用，每天最多跑一次
+  /// （以本地日期记账）。防误判硬口径——三重确认全满足才删：
+  /// ①format='extension'（本地书绝不动）；②小标记键
+  /// `ext_shelf:<id>` 明确为 '0'；③ext_book 元数据 onShelf
+  /// 明确为 false。宝藏内（标记 '1'）、旧数据无标记/无
+  /// onShelf 字段、元数据损坏或缺失，一律按宝藏处理不清。
+  /// 删除走与移除宝藏同一整本路径（目录/正文缓存/进度/
+  /// 书签/划线/封面/元数据全清），再进从头开始。
+  /// 返回本次实际清理的本数；当天已清理过返回 0。
+  Future<int> cleanupPreviewCacheDaily({DateTime? now}) async {
+    final today = now ?? DateTime.now();
+    final dayKey =
+        '${today.year.toString().padLeft(4, '0')}-'
+        '${today.month.toString().padLeft(2, '0')}-'
+        '${today.day.toString().padLeft(2, '0')}';
+    if (await repository.getSetting(previewCleanupDayKey) == dayKey) {
+      return 0;
+    }
+    final db = repository.db;
+    final extBooks = await (db.select(
+      db.books,
+    )..where((t) => t.format.equals('extension'))).get();
+    var cleaned = 0;
+    for (final book in extBooks) {
+      // ②标记必须明确为 '0'：无标记（旧数据）或 '1'（宝藏）跳过。
+      final marker = await repository.getSetting(shelfMarkerKey(book.id));
+      if (marker != '0') continue;
+      // ③元数据必须明确 onShelf=false：缺失/损坏/无字段跳过。
+      var explicitPreview = false;
+      try {
+        final raw = await repository.getSetting(bookMetaKey(book.id));
+        if (raw != null) {
+          final meta = (jsonDecode(raw) as Map).cast<String, dynamic>();
+          explicitPreview = meta['onShelf'] == false;
+        }
+      } catch (_) {
+        explicitPreview = false;
+      }
+      if (!explicitPreview) continue;
+      // 删前复核：期间用户可能刚把它加入宝藏（标记已翻 '1'），
+      // 复核不过就跳过，绝不误删刚入架的书。
+      if (await repository.getSetting(shelfMarkerKey(book.id)) != '0') {
+        continue;
+      }
+      await _deleteExtensionBookRecord(book.id);
+      cleaned++;
+    }
+    // 全部跑完才记账：中途失败下次启动重试，不漏清。
+    await repository.setSetting(previewCleanupDayKey, dayKey);
+    if (cleaned > 0) {
+      _log('extension-store', '每日清理不在宝藏的预览缓存：$cleaned 本');
+    }
+    return cleaned;
+  }
+
+  static const previewCleanupDayKey = 'preview_cleanup_last_day_v1';
+
+  /// 整本删除扩展书记录（移除宝藏与每日预览清理共用）。
+  Future<void> _deleteExtensionBookRecord(String bookId) async {
     // 编辑原文快照 chapter_original:<bookId>:<idx> 逐章多键，
     // 按前缀过滤删除（bookId 含 _ 等 LIKE 通配符，不用 LIKE 匹配）。
     final db = repository.db;

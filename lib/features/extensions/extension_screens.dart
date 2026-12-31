@@ -1436,7 +1436,7 @@ class _ExtensionGroupsPageState extends State<ExtensionGroupsPage> {
   }
 }
 
-/// 导出直链管理（batch163，设置入口）：默认知秋网盘一条，
+/// 直链规则管理（batch163，设置入口）：默认知秋网盘一条，
 /// 可删除、可添加。规则简单版：名称、上传地址、文件字段名、
 /// 返回取链接方式（JSON data 拼下载前缀 / 纯文本链接）、下载
 /// 前缀。导出为网络链接时可选直链。
@@ -1478,7 +1478,7 @@ class _ExportTargetsPageState extends State<ExportTargetsPage> {
     final confirmed = await showMoliDialog<bool>(
       context: context,
       builder: (ctx) => AlertDialog(
-        title: const Text('删除导出直链'),
+        title: const Text('删除直链规则'),
         content: Text('删除「${target.name}」？'),
         actions: [
           TextButton(
@@ -1500,54 +1500,131 @@ class _ExportTargetsPageState extends State<ExportTargetsPage> {
     }
   }
 
-  Future<void> _add() async {
-    final name = TextEditingController();
-    final uploadUrl = TextEditingController();
-    final fileField = TextEditingController(text: 'file');
-    final downloadPrefix = TextEditingController();
-    var linkMode = 'jsonData';
-    final added = await showMoliDialog<bool>(
+  /// 右上角竖三点抽屉（batch167 定版）：网络导入 / 新建
+  /// 导入 / 本地导入，三方式都认 JS 规则。
+  Future<void> _showImportMenu() async {
+    final action = await showMoliSheet<String>(
+      context: context,
+      builder: (sheetContext) => MoliMenuSheet(
+        title: '导入直链规则',
+        items: [
+          MoliMenuItem(
+            key: const ValueKey('export-target-network-import'),
+            icon: Icons.cloud_download_rounded,
+            label: '网络导入',
+            onTap: () => Navigator.pop(sheetContext, 'network'),
+          ),
+          MoliMenuItem(
+            key: const ValueKey('export-target-new-import'),
+            icon: Icons.add_rounded,
+            label: '新建导入',
+            onTap: () => Navigator.pop(sheetContext, 'new'),
+          ),
+          MoliMenuItem(
+            key: const ValueKey('export-target-local-import'),
+            icon: Icons.folder_open_rounded,
+            label: '本地导入',
+            onTap: () => Navigator.pop(sheetContext, 'local'),
+          ),
+        ],
+      ),
+    );
+    if (!mounted || action == null) return;
+    switch (action) {
+      case 'network':
+        await _networkImport();
+      case 'new':
+        await _newImport();
+      case 'local':
+        await _localImport();
+    }
+  }
+
+  Future<void> _addImported(ExportTarget target) async {
+    await _save([..._targets, target]);
+    if (mounted) showMoliSnackBar(context, '已添加：${target.name}');
+  }
+
+  Future<void> _addAny(String raw) =>
+      _addImported(parseExportTargetImport(raw));
+
+  Future<void> _networkImport() async {
+    final controller = TextEditingController();
+    final confirmed = await showMoliDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('网络导入'),
+        content: TextField(
+          key: const ValueKey('export-target-network-field'),
+          controller: controller,
+          decoration: const InputDecoration(
+            hintText: '粘贴 JS 规则链接',
+            border: OutlineInputBorder(),
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            key: const ValueKey('export-target-network-confirm'),
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text('导入'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true) return;
+    try {
+      await _addAny(await fetchRuleText(controller.text));
+    } on FormatException catch (e) {
+      if (mounted) showMoliSnackBar(context, '导入失败：${e.message}');
+    }
+  }
+
+  /// 新建导入：直接粘贴 JS/JSON 或只填上传地址，自动识别
+  /// 填入预览（名称/上传地址/下载前缀），确认添加。
+  Future<void> _newImport() async {
+    final controller = TextEditingController();
+    ExportTarget? recognized;
+    final confirmed = await showMoliDialog<bool>(
       context: context,
       builder: (ctx) => StatefulBuilder(
         builder: (ctx, setDialogState) => AlertDialog(
-          title: const Text('添加导出直链'),
-          content: SingleChildScrollView(
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                TextField(
-                  key: const ValueKey('export-target-name'),
-                  controller: name,
-                  decoration: const InputDecoration(labelText: '名称'),
+          title: const Text('新建导入'),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              TextField(
+                key: const ValueKey('export-target-import-json-field'),
+                controller: controller,
+                minLines: 3,
+                maxLines: 12,
+                onChanged: (value) {
+                  try {
+                    recognized = parseExportTargetImport(value);
+                  } catch (_) {
+                    recognized = null;
+                  }
+                  setDialogState(() {});
+                },
+                decoration: const InputDecoration(
+                  hintText: '粘贴 JS/JSON，或只填上传地址',
+                  border: OutlineInputBorder(),
                 ),
-                TextField(
-                  key: const ValueKey('export-target-upload-url'),
-                  controller: uploadUrl,
-                  decoration: const InputDecoration(labelText: '上传地址'),
+              ),
+              if (recognized != null) ...[
+                const SizedBox(height: 10),
+                Text(
+                  '名称：${recognized!.name}\n'
+                  '上传：${recognized!.uploadUrl}'
+                  '${recognized!.downloadPrefix.isEmpty ? '' : '\n下载前缀：${recognized!.downloadPrefix}'}',
+                  key: const ValueKey('export-target-recognized'),
                 ),
-                TextField(
-                  key: const ValueKey('export-target-file-field'),
-                  controller: fileField,
-                  decoration: const InputDecoration(labelText: '文件字段名'),
-                ),
-                const SizedBox(height: 12),
-                SegmentedButton<String>(
-                  segments: const [
-                    ButtonSegment(value: 'jsonData', label: Text('JSON data')),
-                    ButtonSegment(value: 'plainUrl', label: Text('纯文本链接')),
-                  ],
-                  selected: {linkMode},
-                  onSelectionChanged: (v) =>
-                      setDialogState(() => linkMode = v.single),
-                ),
-                if (linkMode == 'jsonData')
-                  TextField(
-                    key: const ValueKey('export-target-download-prefix'),
-                    controller: downloadPrefix,
-                    decoration: const InputDecoration(labelText: '下载前缀'),
-                  ),
               ],
-            ),
+            ],
           ),
           actions: [
             TextButton(
@@ -1555,7 +1632,7 @@ class _ExportTargetsPageState extends State<ExportTargetsPage> {
               child: const Text('取消'),
             ),
             FilledButton(
-              key: const ValueKey('export-target-add-confirm'),
+              key: const ValueKey('export-target-import-json-confirm'),
               onPressed: () => Navigator.pop(ctx, true),
               child: const Text('添加'),
             ),
@@ -1563,45 +1640,114 @@ class _ExportTargetsPageState extends State<ExportTargetsPage> {
         ),
       ),
     );
-    if (added != true) return;
-    final targetName = name.text.trim();
-    final url = uploadUrl.text.trim();
-    if (targetName.isEmpty || url.isEmpty) {
-      if (mounted) showMoliSnackBar(context, '名称和上传地址不能为空');
+    if (confirmed != true) return;
+    try {
+      await _addImported(
+        recognized ?? parseExportTargetImport(controller.text),
+      );
+    } on FormatException catch (e) {
+      if (mounted) showMoliSnackBar(context, '添加失败：${e.message}');
+    }
+  }
+
+  Future<void> _localImport() async {
+    final file = await openFile(
+      acceptedTypeGroups: const [extensionPickerGroup],
+    );
+    if (file == null) return;
+    try {
+      await _addImported(parseExportTargetImport(await file.readAsString()));
+    } on FormatException catch (e) {
+      if (mounted) showMoliSnackBar(context, '导入失败：${e.message}');
+    }
+  }
+
+  /// 长按导出：网络链接（用这条直链上传自己的 JS 规则）/
+  /// 本地文件。
+  Future<void> _exportTarget(ExportTarget target) async {
+    final action = await showMoliSheet<String>(
+      context: context,
+      builder: (sheetContext) => MoliMenuSheet(
+        title: target.name,
+        items: [
+          MoliMenuItem(
+            key: const ValueKey('export-target-export-link'),
+            icon: Icons.link_rounded,
+            label: '导出网络链接',
+            onTap: () => Navigator.pop(sheetContext, 'link'),
+          ),
+          MoliMenuItem(
+            key: const ValueKey('export-target-export-file'),
+            icon: Icons.javascript_rounded,
+            label: '导出本地文件',
+            onTap: () => Navigator.pop(sheetContext, 'file'),
+          ),
+        ],
+      ),
+    );
+    if (!mounted || action == null) return;
+    if (action == 'file') {
+      final message = await saveTextFile(
+        context,
+        fileName: 'export-target.js',
+        text: target.toJsRule(),
+        mimeType: 'text/javascript',
+      );
+      if (mounted && message != null) showMoliSnackBar(context, message);
       return;
     }
-    await _save([
-      ..._targets,
-      ExportTarget(
-        id: 'target-${DateTime.now().microsecondsSinceEpoch}',
-        name: targetName,
-        uploadUrl: url,
-        fileField: fileField.text.trim().isEmpty
-            ? 'file'
-            : fileField.text.trim(),
-        linkMode: linkMode,
-        downloadPrefix: downloadPrefix.text.trim(),
-      ),
-    ]);
+    try {
+      final link = await uploadExtensionExport(
+        ExtensionExportPayload(
+          fileName: 'export-target.js',
+          script: target.toJsRule(),
+          count: 1,
+        ),
+        target: target,
+      );
+      if (!mounted) return;
+      await showMoliDialog<void>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          title: const Text('导出网络链接'),
+          content: SelectableText(link),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx),
+              child: const Text('关闭'),
+            ),
+            FilledButton(
+              onPressed: () async {
+                await Clipboard.setData(ClipboardData(text: link));
+                if (ctx.mounted) Navigator.pop(ctx);
+              },
+              child: const Text('复制链接'),
+            ),
+          ],
+        ),
+      );
+    } catch (e) {
+      if (mounted) showMoliSnackBar(context, '导出失败：$e');
+    }
   }
 
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
     return MoliFloatingScaffold(
-      title: '导出直链',
+      title: '直链规则',
       trailing: [
         MoliFloatingButton(
-          key: const ValueKey('export-target-add'),
-          icon: Icons.add_rounded,
-          tooltip: '添加导出直链',
-          onPressed: _add,
+          key: const ValueKey('export-target-more'),
+          icon: Icons.more_vert_rounded,
+          tooltip: '导入直链规则',
+          onPressed: _showImportMenu,
         ),
       ],
       body: _loading
           ? const Center(child: MoliSpinner())
           : _targets.isEmpty
-          ? const Center(child: Text('还没有导出直链，点右上角 + 添加'))
+          ? const Center(child: Text('还没有直链规则，点右上角 ⋮ 导入'))
           : ListView.separated(
               padding: EdgeInsets.fromLTRB(
                 18,
@@ -1613,47 +1759,63 @@ class _ExportTargetsPageState extends State<ExportTargetsPage> {
               separatorBuilder: (_, _) => const SizedBox(height: 10),
               itemBuilder: (context, index) {
                 final target = _targets[index];
-                return Container(
-                  key: ValueKey('export-target-${target.id}'),
-                  padding: const EdgeInsets.fromLTRB(16, 12, 8, 12),
-                  decoration: BoxDecoration(
-                    color: scheme.surfaceContainerHighest.withValues(
-                      alpha: 0.55,
+                return GestureDetector(
+                  onLongPress: () => _exportTarget(target),
+                  child: Container(
+                    key: ValueKey('export-target-${target.id}'),
+                    padding: const EdgeInsets.fromLTRB(16, 12, 8, 12),
+                    decoration: BoxDecoration(
+                      color: scheme.surfaceContainerHighest.withValues(
+                        alpha: 0.55,
+                      ),
+                      borderRadius: BorderRadius.circular(18),
                     ),
-                    borderRadius: BorderRadius.circular(18),
-                  ),
-                  child: Row(
-                    children: [
-                      Expanded(
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            Text(
-                              target.name,
-                              style: MoliType.sans(
-                                fontSize: 15,
-                                fontWeight: FontWeight.w700,
-                                color: scheme.onSurface,
+                    child: Row(
+                      children: [
+                        Expanded(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Text(
+                                target.name,
+                                style: MoliType.sans(
+                                  fontSize: 15,
+                                  fontWeight: FontWeight.w700,
+                                  color: scheme.onSurface,
+                                ),
                               ),
-                            ),
-                            const SizedBox(height: 3),
-                            Text(
-                              target.uploadUrl,
-                              style: MoliType.sans(
-                                fontSize: 12,
-                                color: scheme.onSurfaceVariant,
+                              const SizedBox(height: 3),
+                              Text(
+                                target.uploadUrl,
+                                style: MoliType.sans(
+                                  fontSize: 12,
+                                  color: scheme.onSurfaceVariant,
+                                ),
                               ),
-                            ),
-                          ],
+                            ],
+                          ),
                         ),
-                      ),
-                      IconButton(
-                        key: ValueKey('export-target-delete-${target.id}'),
-                        tooltip: '删除',
-                        icon: const Icon(Icons.delete_outline_rounded),
-                        onPressed: () => _delete(target),
-                      ),
-                    ],
+                        IconButton(
+                          key: ValueKey('export-target-copy-${target.id}'),
+                          tooltip: '复制 JS 规则',
+                          icon: const Icon(Icons.content_copy_rounded),
+                          onPressed: () async {
+                            await Clipboard.setData(
+                              ClipboardData(text: target.toJsRule()),
+                            );
+                            if (context.mounted) {
+                              showMoliSnackBar(context, '已复制 JS 规则');
+                            }
+                          },
+                        ),
+                        IconButton(
+                          key: ValueKey('export-target-delete-${target.id}'),
+                          tooltip: '删除',
+                          icon: const Icon(Icons.delete_outline_rounded),
+                          onPressed: () => _delete(target),
+                        ),
+                      ],
+                    ),
                   ),
                 );
               },
@@ -2037,7 +2199,7 @@ class _ExtensionManagePageState extends State<ExtensionManagePage> {
     final targets = await widget.store.exportTargets();
     if (!mounted) return;
     if (targets.isEmpty) {
-      showMoliSnackBar(context, '没有导出直链，请先在设置「导出直链」里添加');
+      showMoliSnackBar(context, '没有直链规则，请先在设置「直链规则」里添加');
       return;
     }
     ExportTarget? target = targets.length == 1 ? targets.single : null;
@@ -2685,21 +2847,33 @@ class _ExtensionImportPageState extends State<ExtensionImportPage> {
   }
 
   void _finishOne(int index, InstalledExtension? extension, Object? error) {
+    _finishMany(index, extension == null ? const [] : [extension], error);
+  }
+
+  /// 一条来源装好多个扩展（合集链接/文件）时展开成逐条结果，
+  /// 计数按扩展个数走，不再显示「成功 1/1」像只导入一个
+  /// （batch165）。
+  void _finishMany(
+    int index,
+    List<InstalledExtension> extensions,
+    Object? error,
+  ) {
     if (!mounted) return;
     setState(() {
+      final label = _results[index].label;
       _results = [
         for (var i = 0; i < _results.length; i++)
-          i == index
-              ? (
-                  label: _results[i].label,
-                  extension: extension,
-                  error: error,
-                  pending: false,
-                )
-              : _results[i],
+          if (i != index)
+            _results[i]
+          else if (extensions.isEmpty)
+            (label: label, extension: null, error: error, pending: false)
+          else
+            for (final ext in extensions)
+              (label: label, extension: ext, error: null, pending: false),
       ];
-      _doneCount++;
-      if (extension != null) _importedAny = true;
+      _doneCount += extensions.isEmpty ? 1 : extensions.length;
+      _totalCount = _results.length;
+      if (extensions.isNotEmpty) _importedAny = true;
     });
   }
 
@@ -2716,13 +2890,13 @@ class _ExtensionImportPageState extends State<ExtensionImportPage> {
   Future<void> _doImport(
     String source,
     String label,
-    Future<InstalledExtension> Function() action,
+    Future<List<InstalledExtension>> Function() action,
   ) async {
     if (_busy) return;
     _begin(source, [label]);
     try {
-      final ext = await action();
-      _finishOne(0, ext, null);
+      final exts = await action();
+      _finishMany(0, exts, null);
     } catch (e) {
       _finishOne(0, null, e);
     } finally {
@@ -2737,16 +2911,22 @@ class _ExtensionImportPageState extends State<ExtensionImportPage> {
       await _doImport(
         source,
         urls.single,
-        () => _store.importFromUrl(urls.single),
+        () => _store.importFromUrlAll(urls.single),
       );
       return;
     }
     _begin(source, urls);
+    // 合集链接展开成多行后，后续链接的行号整体后移。
+    var rowShift = 0;
     try {
       await _store.importFromUrls(
         urls,
-        onResult: (index, result) =>
-            _finishOne(index, result.extension, result.error),
+        onResult: (index, result) {
+          _finishMany(index + rowShift, result.extensions, result.error);
+          if (result.extensions.length > 1) {
+            rowShift += result.extensions.length - 1;
+          }
+        },
       );
     } finally {
       _end();
@@ -2780,7 +2960,7 @@ class _ExtensionImportPageState extends State<ExtensionImportPage> {
       return;
     }
     final script = await file.readAsString();
-    await _doImport('file', file.name, () => _store.importScript(script));
+    await _doImport('file', file.name, () => _store.importScriptAll(script));
   }
 
   /// 确认按钮：导入中显光圈+进度且不灰（onPressed 非空保色，
@@ -2969,7 +3149,7 @@ class _ExtensionImportPageState extends State<ExtensionImportPage> {
               if (ExtensionStore.isLinkList(text)) {
                 _doImportLinks('paste', ExtensionStore.parseImportLinks(text));
               } else {
-                _doImport('paste', '粘贴代码', () => _store.importScript(text));
+                _doImport('paste', '粘贴代码', () => _store.importScriptAll(text));
               }
             }),
             _resultsSection('paste'),

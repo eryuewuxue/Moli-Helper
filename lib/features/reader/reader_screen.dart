@@ -41,6 +41,7 @@ import '../extensions/extension_store.dart';
 import '../extensions/paragraph_comments.dart';
 import '../library/book_detail_opener.dart';
 import 'change_source.dart';
+import 'dictionary_rule.dart' show showDictionarySheet;
 import '../library/highlights_screen.dart';
 import '../library/user_error.dart';
 import 'book_search_screen.dart';
@@ -8273,65 +8274,20 @@ class _ReaderScreenState extends State<ReaderScreen>
     }
   }
 
-  static const _dictionaryChannel = MethodChannel('com.moli.reader/dictionary');
-
-  /// Offline dictionary: asks the platform (Android ACTION_DEFINE via
-  /// the native channel; other platforms report unavailable). Never
-  /// touches the network and never fabricates a definition — when no
-  /// system dictionary answers, offers copy / in-book search instead.
+  /// 字典（batch168）：内置必应词典抽屉查词，不再跳转
+  /// 系统词典。规则在设置「字典规则」管理。
   Future<void> _defineSelection() async {
     var text = _selectionText.trim();
     if (text.isEmpty) return;
     if (!looksLikeHeadword(text)) {
-      // Long selection: look up its first word-sized chunk.
       final word = wordRangeAt(text, 0, cjkWindow: 6);
       text = text.substring(word.start, word.end);
     }
-    var handled = false;
-    try {
-      handled =
-          await _dictionaryChannel.invokeMethod<bool>('define', {
-            'text': text,
-          }) ??
-          false;
-    } on MissingPluginException {
-      handled = false;
-    } on PlatformException {
-      handled = false;
-    }
-    if (!mounted || handled) return;
-    final action = await showMoliDialog<String>(
-      context: _readerContext,
-      builder: (dialogContext) => AlertDialog(
-        title: Text('「$text」'),
-        content: const Text(
-          '这台设备上没有可用的系统词典。'
-          '你可以复制这个词，或在本书中搜索它出现的位置。',
-          style: TextStyle(height: 1.6),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.of(dialogContext).pop(),
-            child: const Text('关闭'),
-          ),
-          TextButton(
-            onPressed: () => Navigator.of(dialogContext).pop('copy'),
-            child: const Text('复制'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.of(dialogContext).pop('search'),
-            child: const Text('搜本书'),
-          ),
-        ],
-      ),
+    await showDictionarySheet(
+      _readerContext,
+      word: text,
+      repository: widget.repository,
     );
-    if (!mounted) return;
-    if (action == 'copy') {
-      await Clipboard.setData(ClipboardData(text: text)).catchError((_) {});
-      if (mounted) _toast('已复制');
-    } else if (action == 'search') {
-      await _openBookSearch(initialQuery: text);
-    }
   }
 
   Future<void> _openBookSearch({String initialQuery = ''}) async {
