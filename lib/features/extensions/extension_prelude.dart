@@ -43,6 +43,22 @@ async function __moliDispatch(name, ctx) {
   }
   return out;
 }
+// 安全格式化扩展异常：e.message/e.stack 的 getter 或 toString
+// 可能抛错，旧写法在 catch 里二次抛错变成未捕获 rejection，
+// __hostDone 永不回调/异常被误报（batch123）。
+function __moliErrText(e) {
+  var name = '', msg = '', stack = '';
+  try { name = String((e && e.name) || ''); } catch (_) {}
+  try { msg = String((e && e.message) || ''); } catch (_) {}
+  try { stack = String((e && e.stack) || ''); } catch (_) {}
+  var head = msg
+    ? (name && name !== 'Error' ? name + ': ' + msg : msg)
+    : name;
+  if (!head) {
+    try { head = String(e); } catch (_) { head = '扩展抛出了无法读取的异常'; }
+  }
+  return head + (stack && stack.indexOf(head) < 0 ? '\n' + stack : '');
+}
 function __moliCall(id, name, argsJson) {
   (async function () {
     try {
@@ -51,7 +67,7 @@ function __moliCall(id, name, argsJson) {
       var v = await fn.apply(null, JSON.parse(argsJson));
       __hostDone(id, JSON.stringify({ ok: true, value: v === undefined ? null : v }));
     } catch (e) {
-      __hostDone(id, JSON.stringify({ ok: false, error: String((e && e.message) || e) + '\n' + String((e && e.stack) || '') }));
+      __hostDone(id, JSON.stringify({ ok: false, error: __moliErrText(e) }));
     }
   })();
 }
@@ -73,7 +89,7 @@ function __moliEmit(id, name, ctxJson) {
       var v = await __moliDispatch(name, JSON.parse(ctxJson));
       __hostDone(id, JSON.stringify({ ok: true, value: v === undefined ? null : v }));
     } catch (e) {
-      __hostDone(id, JSON.stringify({ ok: false, error: String((e && e.message) || e) + '\n' + String((e && e.stack) || '') }));
+      __hostDone(id, JSON.stringify({ ok: false, error: __moliErrText(e) }));
     }
   })();
 }

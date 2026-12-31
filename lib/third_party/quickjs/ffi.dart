@@ -627,6 +627,28 @@ String jsToCString(Pointer<JSContext> ctx, Pointer<JSValue> val) {
   return str;
 }
 
+/// 清除 ctx 上挂着的待处理异常（转换失败时 QuickJS 会新设一个，
+/// 不清会毒化后续 evaluate/pending job，表现为间歇性假异常，
+/// batch123）。
+void jsClearPendingException(Pointer<JSContext> ctx) {
+  final pending = jsGetException(ctx);
+  jsFreeValue(ctx, pending);
+}
+
+/// 安全转字符串：JS_ToCString 对对象会调用用户 toString/getter，
+/// 抛错时返回 NULL 并新设待处理异常。失败返回 null 并清除该
+/// 异常，绝不把解析失败冒充成扩展错误（batch123）。
+String? jsTryToCString(Pointer<JSContext> ctx, Pointer<JSValue> val) {
+  final ptr = _jsToCString(ctx, val);
+  if (ptr.address == 0) {
+    jsClearPendingException(ctx);
+    return null;
+  }
+  final str = ptr.toDartString();
+  jsFreeCString(ctx, ptr);
+  return str;
+}
+
 /// DLLEXPORT uint32_t jsNewClass(JSContext *ctx, const char *name)
 final int Function(Pointer<JSContext> ctx, Pointer<Utf8> name)
 _jsNewClass = _qjsLib

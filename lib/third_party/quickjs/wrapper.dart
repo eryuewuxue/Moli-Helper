@@ -8,19 +8,76 @@
  */
 part of './quickjs_runtime2.dart';
 
+/// 安全读对象字符串字段：getter 抛错时清掉新设的待处理异常并
+/// 返回 null，不让毒 getter 把原始异常解析打崩（batch123）。
+String? _safeStringField(
+  Pointer<JSContext> ctx,
+  Pointer<JSValue> obj,
+  String name,
+) {
+  final prop = _jsGetPropertyValue(ctx, obj, name);
+  try {
+    if (jsIsException(prop) != 0) {
+      jsClearPendingException(ctx);
+      return null;
+    }
+    if (jsValueGetTag(prop) != JSTag.STRING) return null;
+    return jsTryToCString(ctx, prop);
+  } finally {
+    jsFreeValue(ctx, prop);
+  }
+}
+
+/// 安全把 JS Error 转 JSError：只读 name/message/stack 数据字段，
+/// 不走 JS_ToCString（它调用 Error.prototype.toString，message
+/// getter 抛错/栈溢出/OOM 时返回 NULL，旧实现就此报出
+/// 「JSValue cannot convert to string」假异常且毒化 ctx，
+/// batch123）。
+JSError _safeJSError(Pointer<JSContext> ctx, Pointer<JSValue> val) {
+  final name = _safeStringField(ctx, val, 'name');
+  final message = _safeStringField(ctx, val, 'message');
+  final stack = _safeStringField(ctx, val, 'stack');
+  final text = (message != null && message.isNotEmpty)
+      ? ((name != null && name.isNotEmpty && name != 'Error')
+            ? '$name: $message'
+            : message)
+      : ((name != null && name.isNotEmpty)
+            ? name
+            : (jsTryToCString(ctx, val) ?? 'JS 异常（无法读取错误信息）'));
+  return JSError(text, stack ?? '');
+}
+
 dynamic _parseJSException(Pointer<JSContext> ctx, [Pointer<JSValue>? perr]) {
   final e = perr ?? jsGetException(ctx);
   var err;
   try {
-    err = _jsToDart(ctx, e);
-  } catch (exception) {
-    // _jsToDart 解析异常值本身失败时直读 C 字符串兜底，保留
-    // JS 异常原文，不把解析失败冒充成扩展错误（batch117）。
-    try {
-      err = JSError(jsToCString(ctx, e));
-    } catch (_) {
-      err = JSError('JS 异常（解析失败：$exception）');
+    final tag = jsValueGetTag(e);
+    if (tag == JSTag.OBJECT && jsIsError(ctx, e) != 0) {
+      err = _safeJSError(ctx, e);
+    } else if (tag == JSTag.STRING) {
+      err = JSError(jsTryToCString(ctx, e) ?? 'JS 异常（无法读取错误信息）', '');
+    } else if (tag == JSTag.OBJECT) {
+      // 非 Error 对象：优先读 message 字段，不调用用户 toString。
+      final message = _safeStringField(ctx, e, 'message');
+      err = JSError(
+        (message != null && message.isNotEmpty)
+            ? message
+            : 'JS 异常（扩展抛出了非 Error 对象）',
+        '',
+      );
+    } else {
+      // Symbol/BigInt/undefined 等：描述类型，不冒充解析失败。
+      final dart = _jsToDart(ctx, e);
+      err = JSError(
+        dart == null
+            ? 'JS 异常（扩展抛出了 ${tag == JSTag.SYMBOL ? 'Symbol' : '空值'}）'
+            : '$dart',
+        '',
+      );
     }
+  } catch (exception) {
+    jsClearPendingException(ctx);
+    err = JSError('JS 异常（无法读取错误信息）', '');
   }
   if (perr == null) jsFreeValue(ctx, e);
   return err;
@@ -183,12 +240,7 @@ dynamic _jsToDart(Pointer<JSContext> ctx, Pointer<JSValue> val,
       if (jsIsFunction(ctx, val) != 0) {
         return _JSFunction(ctx, val);
       } else if (jsIsError(ctx, val) != 0) {
-        final err = jsToCString(ctx, val);
-        final pstack = _jsGetPropertyValue(ctx, val, 'stack');
-        final stack =
-            jsToBool(ctx, pstack) != 0 ? jsToCString(ctx, pstack) : null;
-        jsFreeValue(ctx, pstack);
-        return JSError(err, stack);
+        return _safeJSError(ctx, val);
       } else if (jsIsPromise(ctx, val) != 0) {
         final jsPromiseThen = _jsGetPropertyValue(ctx, val, 'then');
         final _JSFunction promiseThen =

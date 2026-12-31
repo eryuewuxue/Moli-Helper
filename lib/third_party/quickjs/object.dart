@@ -91,7 +91,9 @@ class JSError extends _IsolateEncodable {
       this.stack = message.stack;
     } else {
       this.message = message.toString();
-      this.stack = (stack ?? StackTrace.current).toString();
+      // 不默认填 Dart 栈：它会整段显示到扩展错误页冒充 JS 栈
+      // （batch123 截图），无 JS stack 时就只显示 message。
+      this.stack = (stack ?? '').toString();
     }
   }
 
