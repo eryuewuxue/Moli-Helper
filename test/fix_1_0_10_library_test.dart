@@ -277,7 +277,7 @@ void main() {
           )
           .opacity
           .value;
-      final shelfOpacity = fadeOf(find.text('我的书架'));
+      final shelfOpacity = fadeOf(find.text('我的宝藏'));
       final settingsOpacity = fadeOf(find.byType(SettingsScreen));
       expect(shelfOpacity, 0);
       expect(settingsOpacity, greaterThan(0));
@@ -285,14 +285,14 @@ void main() {
 
       await tester.pumpAndSettle(const Duration(milliseconds: 80));
       // Settled: shelf truly offstage, settings onstage.
-      expect(find.text('我的书架'), findsNothing);
+      expect(find.text('我的宝藏'), findsNothing);
       expect(find.text('外观'), findsOneWidget);
       expect(tester.takeException(), isNull);
 
       // And back: same timing in reverse, shelf state intact.
       await tester.tap(find.text('书架'));
       await tester.pumpAndSettle(const Duration(milliseconds: 80));
-      expect(find.text('我的书架'), findsOneWidget);
+      expect(find.text('我的宝藏'), findsOneWidget);
       expect(find.text('继续阅读  ·  CONTINUE'), findsOneWidget);
       expect(tester.takeException(), isNull);
     }, skip: true);

@@ -82,7 +82,7 @@ void main() {
       await tester.tap(find.text('试读示例《茉莉与旧书页》'));
       await settle(tester);
       expect(controller.allItems, hasLength(1));
-      expect(find.text('我的书架'), findsOneWidget);
+      expect(find.text('我的宝藏'), findsOneWidget);
       expect(find.textContaining('试读示例'), findsNothing);
       expect(tester.takeException(), isNull);
 

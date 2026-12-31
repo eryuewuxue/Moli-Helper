@@ -16,7 +16,7 @@ import 'package:moli_reader/import/import_service.dart';
 const _outDir = '/home/hatch/workspace/your_files/screenshots';
 
 void main() {
-  testWidgets('书架工具无分组管理入口', (tester) async {
+  testWidgets('我的工具含我的分组且旧分组记录清理', (tester) async {
     tester.view.physicalSize = const Size(412 * 2, 915 * 2);
     tester.view.devicePixelRatio = 2;
     addTearDown(tester.view.reset);
@@ -64,7 +64,7 @@ void main() {
                       controller: controller,
                       onDetail: (_) {},
                     ),
-                    child: const Text('打开书架工具'),
+                    child: const Text('打开我的工具'),
                   ),
                 ),
                 const Spacer(),
@@ -74,13 +74,13 @@ void main() {
         ),
       ),
     );
-    await tester.tap(find.text('打开书架工具'));
+    await tester.tap(find.text('打开我的工具'));
     await tester.pumpAndSettle();
 
-    expect(find.text('书架工具'), findsOneWidget);
-    expect(find.text('书架管理'), findsOneWidget);
-    expect(find.text('书架布局'), findsOneWidget);
-    expect(find.text('分组管理'), findsNothing);
+    expect(find.text('我的工具'), findsOneWidget);
+    expect(find.text('我的管理'), findsOneWidget);
+    expect(find.text('我的布局'), findsOneWidget);
+    expect(find.text('我的分组'), findsOneWidget);
     expect(find.textContaining('旧分组'), findsNothing);
 
     final boundary = tester.renderObject<RenderRepaintBoundary>(

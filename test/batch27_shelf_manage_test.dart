@@ -121,7 +121,7 @@ void main() {
       app(ShelfManagePage(controller: controller, onDetail: (_) {})),
     );
     await tester.pump(const Duration(milliseconds: 150));
-    expect(find.text('书架管理'), findsOneWidget);
+    expect(find.text('我的管理'), findsOneWidget);
     expect(find.text('共 3 本，点按选择'), findsOneWidget);
     await shot(tester, 'batch27-shelf-manage.png');
 
@@ -193,7 +193,7 @@ void main() {
     expect(find.text('最近阅读'), findsNothing);
     await tester.tap(find.text('打开工具'));
     await tester.pumpAndSettle();
-    await tester.tap(find.text('书架布局'));
+    await tester.tap(find.text('我的布局'));
     await tester.pumpAndSettle();
     for (final label in ['二列网格', '三列网格', '四列网格', '宽松列表', '紧凑列表']) {
       expect(find.text(label), findsOneWidget);

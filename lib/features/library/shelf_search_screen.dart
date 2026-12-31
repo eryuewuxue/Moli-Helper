@@ -965,7 +965,8 @@ class _ShelfSearchScreenState extends State<ShelfSearchScreen> {
 }
 
 /// 搜索范围抽屉：大标题 + 多选勾选（全部/书架/各扩展任意组合），
-/// 点「确定」生效。至少选一项，空选不能确定。
+/// 点「确定」生效。至少选一项，空选不能确定。「全部」是开关：
+/// 未全选时点它全选，已全选时点它全不选（再逐个勾想要的）。
 class _ScopeSheet extends StatefulWidget {
   const _ScopeSheet({required this.current, required this.extensions});
 
@@ -994,10 +995,16 @@ class _ScopeSheetState extends State<_ScopeSheet> {
 
   bool get _empty => !_shelf && _extIds.isEmpty;
 
-  void _selectAll() {
+  /// 「全部」开关：已全选点它全不选，未全选点它全选。
+  void _toggleAll() {
     setState(() {
-      _shelf = true;
-      _extIds = {for (final e in widget.extensions) e.config.id};
+      if (_allSelected) {
+        _shelf = false;
+        _extIds = {};
+      } else {
+        _shelf = true;
+        _extIds = {for (final e in widget.extensions) e.config.id};
+      }
     });
   }
 
@@ -1063,7 +1070,7 @@ class _ScopeSheetState extends State<_ScopeSheet> {
                     icon: Icons.all_inclusive_rounded,
                     label: '全部',
                     checked: _allSelected,
-                    onTap: _selectAll,
+                    onTap: _toggleAll,
                   ),
                   _tile(
                     key: const ValueKey('shelf-search-scope-shelf'),

@@ -33,9 +33,24 @@ Future<Uint8List> decodeComicBase64(String text) async {
   return compute(_decodeBase64Sync, text);
 }
 
+/// 用户自建扩展分组（batch134）：与「我的分组」同口径，始终显示、
+/// 没有显示开关，只能新建和拖动排序；扩展页按组筛选，扩展管理
+/// 里批量移动。类型分组（全部/聚合/小说/漫画/视频）是另一套，
+/// 两者交叉筛选。
+class ExtensionGroup {
+  const ExtensionGroup({required this.id, required this.name});
+
+  final String id;
+  final String name;
+
+  Map<String, String> toJson() => {'id': id, 'name': name};
+}
+
 /// 同 repository 全部 ExtensionStore 共享的列表状态（batch128）。
 class _SharedExtensionList {
   List<InstalledExtension>? cache;
+  List<ExtensionGroup>? groupsCache;
+  Map<String, String>? groupMembersCache;
   final ValueNotifier<int> revision = ValueNotifier<int>(0);
 }
 
@@ -51,6 +66,8 @@ class ExtensionStore {
   static const comicCacheCapBytes = 512 * 1024 * 1024;
 
   static const _listKey = 'extensions_v1';
+  static const groupsSettingKey = 'extension_groups_v1';
+  static const groupMembersSettingKey = 'extension_group_members_v1';
 
   /// 视频地址内存缓存（batch98）：退出重进/上下滑回切同集
   /// 不再查库+JSON 解码，进程内直接命中；过期按内容
@@ -353,6 +370,14 @@ class ExtensionStore {
       _runtimes.remove(id)?.dispose();
       await repository.deleteSetting(_storageKey(id));
     }
+    // 分组成员关系同步清理，不留指向已删扩展的记录。
+    final members = await extensionGroupIds();
+    if (members.keys.any(ids.contains)) {
+      await _saveGroupMembers({
+        for (final entry in members.entries)
+          if (!ids.contains(entry.key)) entry.key: entry.value,
+      });
+    }
   }
 
   /// 清除单个扩展的 Cookie（只清该扩展 ext_storage 里的
@@ -389,6 +414,135 @@ class ExtensionStore {
       ...byId.values,
     ];
     await _saveList(next);
+  }
+
+  // -------------------------------------------------------------------
+  // 扩展分组（batch134）：与「我的分组」同口径。分组与成员关系
+  // 持久化在 app_settings，缓存按 repository 共享（同扩展列表），
+  // 变更后 listRevision 广播，扩展页/管理页/分组页同步刷新。
+  // -------------------------------------------------------------------
+
+  static List<ExtensionGroup> _decodeGroups(String? raw) {
+    if (raw == null || raw.isEmpty) return const [];
+    try {
+      final decoded = jsonDecode(raw);
+      if (decoded is! List) return const [];
+      final seen = <String>{};
+      return [
+        for (final entry in decoded)
+          if (entry is Map &&
+              entry['id'] is String &&
+              entry['name'] is String &&
+              (entry['id'] as String).isNotEmpty &&
+              (entry['name'] as String).trim().isNotEmpty &&
+              seen.add(entry['id'] as String))
+            ExtensionGroup(
+              id: entry['id'] as String,
+              name: (entry['name'] as String).trim(),
+            ),
+      ];
+    } catch (_) {
+      return const [];
+    }
+  }
+
+  static Map<String, String> _decodeGroupMembers(String? raw) {
+    if (raw == null || raw.isEmpty) return const {};
+    try {
+      final decoded = jsonDecode(raw);
+      if (decoded is! Map) return const {};
+      return {
+        for (final entry in decoded.entries)
+          if (entry.key is String && entry.value is String)
+            entry.key as String: entry.value as String,
+      };
+    } catch (_) {
+      return const {};
+    }
+  }
+
+  Future<List<ExtensionGroup>> groups() async {
+    final cached = _listState.groupsCache;
+    if (cached != null) return List.of(cached);
+    final items = _decodeGroups(await repository.getSetting(groupsSettingKey));
+    _listState.groupsCache = items;
+    return List.of(items);
+  }
+
+  /// 扩展 id → 分组 id；不在表里的扩展未分组。
+  Future<Map<String, String>> extensionGroupIds() async {
+    final cached = _listState.groupMembersCache;
+    if (cached != null) return Map.of(cached);
+    final members = _decodeGroupMembers(
+      await repository.getSetting(groupMembersSettingKey),
+    );
+    _listState.groupMembersCache = members;
+    return Map.of(members);
+  }
+
+  Future<void> _saveGroups(List<ExtensionGroup> items) async {
+    await repository.setSetting(
+      groupsSettingKey,
+      jsonEncode([for (final e in items) e.toJson()]),
+    );
+    _listState.groupsCache = List.of(items);
+    listRevision.value++;
+  }
+
+  Future<void> _saveGroupMembers(Map<String, String> members) async {
+    await repository.setSetting(groupMembersSettingKey, jsonEncode(members));
+    _listState.groupMembersCache = Map.of(members);
+    listRevision.value++;
+  }
+
+  /// 新建分组；空名/重名返回 null（调用方明确提示，不静默失败）。
+  /// 新分组追加到末尾，拖动排序。
+  Future<ExtensionGroup?> createGroup(String name) async {
+    final trimmed = name.trim();
+    final items = await groups();
+    if (trimmed.isEmpty ||
+        items.any((e) => e.name.toLowerCase() == trimmed.toLowerCase())) {
+      return null;
+    }
+    final group = ExtensionGroup(
+      id: 'eg${DateTime.now().microsecondsSinceEpoch}',
+      name: trimmed,
+    );
+    await _saveGroups([...items, group]);
+    return group;
+  }
+
+  /// 拖动排序（onReorderItem 语义：newIndex 已按移除旧项调整）。
+  /// 分组没有显示开关，顺序是唯一排布。
+  Future<void> reorderGroup(int oldIndex, int newIndex) async {
+    final items = await groups();
+    if (oldIndex < 0 || oldIndex >= items.length) return;
+    final next = [...items];
+    final group = next.removeAt(oldIndex);
+    next.insert(newIndex.clamp(0, next.length), group);
+    await _saveGroups(next);
+  }
+
+  /// 把扩展移入 [groupId]，null 为移出分组。目标分组不存在时
+  /// 不动（防旧页面拿已删分组 id 写坏成员表）。
+  Future<void> moveExtensionsToGroup(
+    Iterable<String> extensionIds,
+    String? groupId,
+  ) async {
+    if (groupId != null && !(await groups()).any((e) => e.id == groupId)) {
+      return;
+    }
+    final next = await extensionGroupIds();
+    var changed = false;
+    for (final id in extensionIds) {
+      if (groupId == null) {
+        changed = next.remove(id) != null || changed;
+      } else if (next[id] != groupId) {
+        next[id] = groupId;
+        changed = true;
+      }
+    }
+    if (changed) await _saveGroupMembers(next);
   }
 
   /// 终端页编辑源码保存：先沙盒校验 config 与函数表，校验失败抛

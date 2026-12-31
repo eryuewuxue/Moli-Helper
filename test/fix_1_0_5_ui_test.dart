@@ -354,7 +354,7 @@ void main() {
       // awaiting it directly hangs when earlier tests ran first.
       await tester.runAsync(() => controller.importSample());
       await pumpShelf(tester, textScale: 2);
-      expect(find.text('我的书架'), findsOneWidget);
+      expect(find.text('我的宝藏'), findsOneWidget);
       expect(tester.takeException(), isNull);
 
       await pumpShelf(tester, size: const Size(844, 390), textScale: 2);

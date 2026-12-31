@@ -207,24 +207,24 @@ void main() {
     );
     await _shoot(tester, 'term', 'batch4-source-edit.png');
 
-    // 扩展页多选整组移动：选 b、c，长按拖动整组下移，顺序持久化；
-    // 底栏不再有整组上移/下移按键。
+    // 扩展管理多选整组移动：选 b、c，长按拖动整组下移，顺序
+    // 持久化；底栏不再有整组上移/下移按键。
     await tester.pumpWidget(wrap(const ExtensionDiscoverPage(), 'disc'));
     await tester.pump(const Duration(milliseconds: 400));
-    await tester.longPress(
-      find.byKey(const ValueKey('extension-card-com.demo.b')),
-    );
+    await tester.tap(find.byKey(const ValueKey('extension-tools')));
     await tester.pumpAndSettle();
-    await tester.tap(find.text('多选'));
+    await tester.tap(find.text('扩展管理'));
     await tester.pumpAndSettle();
-    await tester.tap(find.byKey(const ValueKey('extension-card-com.demo.c')));
+    await tester.tap(find.byKey(const ValueKey('extension-manage-com.demo.b')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('extension-manage-com.demo.c')));
     await tester.pumpAndSettle();
     expect(find.text('整组上移'), findsNothing);
     expect(find.text('整组下移'), findsNothing);
     await _shoot(tester, 'disc', 'batch4-multi-group-move.png');
     // 长按 b 起拖，整组（b、c）合并块跟随，拖到 d 下方松手。
     final start = tester.getCenter(
-      find.byKey(const ValueKey('extension-card-com.demo.b')),
+      find.byKey(const ValueKey('extension-manage-com.demo.b')),
     );
     final gesture = await tester.startGesture(start);
     await tester.pump(const Duration(milliseconds: 700));

@@ -708,7 +708,7 @@ class _LibraryScreenState extends State<LibraryScreen> {
                                       child: Semantics(
                                         header: true,
                                         child: Text(
-                                          '我的书架',
+                                          '我的宝藏',
                                           style: MoliType.serif(
                                             fontSize: width < 560 ? 31 : 36,
                                             fontWeight: FontWeight.w700,
@@ -720,7 +720,7 @@ class _LibraryScreenState extends State<LibraryScreen> {
                                       ),
                                     ),
                                     ShelfRoundAction(
-                                      tooltip: '书架工具',
+                                      tooltip: '我的工具',
                                       icon: Icons.widgets_rounded,
                                       onTap: () =>
                                           _openShelfTools(context, controller),
@@ -783,6 +783,9 @@ class _LibraryScreenState extends State<LibraryScreen> {
                                       _searchController.clear();
                                       controller.setQuery('');
                                       controller.setFilter(ShelfFilter.all);
+                                      controller.setContentFilter(
+                                        ShelfContentFilter.all,
+                                      );
                                     },
                                   ),
                                 )

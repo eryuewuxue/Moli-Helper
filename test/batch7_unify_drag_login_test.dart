@@ -126,7 +126,7 @@ void main() {
     expect(insertSelectedGroup(['a', 'b'], {'a', 'b'}, 0, 1), ['a', 'b']);
   });
 
-  testWidgets('多选钮随滚 + 登录块在分类右边 + 同书两详情一致 + 阅读器网址', (tester) async {
+  testWidgets('扩展工具钮随滚 + 登录块在分类右边 + 同书两详情一致 + 阅读器网址', (tester) async {
     setSize(tester);
     late InstalledExtension ext;
     late InstalledExtension loginExt;
@@ -140,10 +140,10 @@ void main() {
       }
     });
 
-    // ---- 扩展页多选钮：ShelfRoundAction 42dp，随页面滚动移动 ----
+    // ---- 扩展工具钮：ShelfRoundAction 42dp，随页面滚动移动 ----
     await tester.pumpWidget(wrap(const ExtensionDiscoverPage()));
     await tester.pump(const Duration(milliseconds: 400));
-    final multi = find.byKey(const ValueKey('extension-multi-select'));
+    final multi = find.byKey(const ValueKey('extension-tools'));
     expect(multi, findsOneWidget);
     expect(tester.getSize(multi), const Size(42, 42));
     expect(find.byType(ShelfRoundAction), findsOneWidget);
@@ -151,7 +151,7 @@ void main() {
     await _shoot(tester, 'batch7-extension-page.png');
     await tester.drag(find.byType(CustomScrollView), const Offset(0, -300));
     await tester.pumpAndSettle();
-    final after = find.byKey(const ValueKey('extension-multi-select'));
+    final after = find.byKey(const ValueKey('extension-tools'));
     if (after.evaluate().isNotEmpty) {
       expect(tester.getTopLeft(after).dy, lessThan(beforeY - 100));
     }

@@ -198,7 +198,7 @@ void main() {
     expect(entries.single.sources.single.extension.config.id, 'com.demo.b');
   });
 
-  testWidgets('扩展页多选/拖动手柄/终端图标 + 终端调试页 + 范围多选截图', (tester) async {
+  testWidgets('扩展工具管理多选/拖动手柄/终端图标 + 终端调试页 + 范围多选截图', (tester) async {
     tester.view.physicalSize = const Size(412, 915);
     tester.view.devicePixelRatio = 1;
     addTearDown(tester.view.resetPhysicalSize);
@@ -229,14 +229,11 @@ void main() {
       ),
     );
 
-    // 扩展页：卡片终端图标 + 拖动手柄 + 右上多选。
+    // 扩展页：卡片终端图标 + 拖动手柄 + 左上扩展工具。
     await tester.pumpWidget(wrap(const ExtensionDiscoverPage(), 'disc'));
     await tester.pump(const Duration(milliseconds: 400));
-    // 多选入口右上常驻可见（batch6 恢复），长按菜单也可进入。
-    expect(
-      find.byKey(const ValueKey('extension-multi-select')),
-      findsOneWidget,
-    );
+    // 扩展工具左上常驻可见，图标同我的工具。
+    expect(find.byKey(const ValueKey('extension-tools')), findsOneWidget);
     expect(
       find.byKey(const ValueKey('extension-terminal-com.demo.a')),
       findsOneWidget,
@@ -283,54 +280,41 @@ void main() {
     );
     expect(order!.first, isNot('com.demo.a'));
 
-    // 多选：长按卡片菜单进入，底部悬浮栏四动作 + 选择全部 + 返回退出。
-    await tester.longPress(
-      find.byKey(const ValueKey('extension-card-com.demo.a')),
-    );
+    // 扩展管理：扩展工具抽屉进新页面多选，底部悬浮栏动作 +
+    // 选择全部；停用后回扩展页开关全关。
+    await tester.tap(find.byKey(const ValueKey('extension-tools')));
     await tester.pumpAndSettle();
-    await tester.tap(find.text('多选'));
+    await tester.tap(find.text('扩展管理'));
     await tester.pumpAndSettle();
     expect(
       find.byKey(const ValueKey('extension-selection-bar')),
       findsOneWidget,
     );
     expect(find.text('选择全部'), findsOneWidget);
+    expect(find.text('移动分组'), findsOneWidget);
     expect(find.text('删除'), findsOneWidget);
     expect(find.text('启用'), findsOneWidget);
     expect(find.text('停用'), findsOneWidget);
-    await tester.tap(find.byKey(const ValueKey('extension-card-com.demo.b')));
+    await tester.tap(find.byKey(const ValueKey('extension-manage-com.demo.a')));
     await tester.pumpAndSettle();
-    expect(find.text('已选 2 个'), findsOneWidget);
+    await tester.tap(find.byKey(const ValueKey('extension-manage-com.demo.b')));
+    await tester.pumpAndSettle();
+    expect(find.text('已选 2 / 3 个'), findsOneWidget);
     await _shoot(tester, 'disc', 'batch3-extension-multi.png');
     await tester.tap(find.byKey(const ValueKey('extension-multi-select-all')));
     await tester.pumpAndSettle();
-    expect(find.text('已选 3 个'), findsOneWidget);
-    // 停用所选后退出多选；列表只显示图标与名字（无类型/版本/
-    // 描述/已停用信息行），启停状态由开关呈现，三张卡开关全关。
+    expect(find.text('已选 3 / 3 个'), findsOneWidget);
     await tester.tap(find.byKey(const ValueKey('extension-multi-disable')));
     await tester.pumpAndSettle();
-    expect(find.byKey(const ValueKey('extension-selection-bar')), findsNothing);
-    expect(find.textContaining('已停用'), findsNothing);
+    expect(find.text('共 3 个扩展，点按选择'), findsOneWidget);
+    await tester.tap(find.byTooltip('返回'));
+    await tester.pumpAndSettle();
+    expect(find.text('我的扩展'), findsOneWidget);
     expect(find.textContaining('演示扩展'), findsNothing);
     expect(find.textContaining('v1.0.0'), findsNothing);
     final switches = tester.widgetList<Switch>(find.byType(Switch)).toList();
     expect(switches, hasLength(3));
     expect(switches.every((s) => !s.value), isTrue);
-    // 重新多选 + 返回键退出多选（不退出页面）。
-    await tester.longPress(
-      find.byKey(const ValueKey('extension-card-com.demo.a')),
-    );
-    await tester.pumpAndSettle();
-    await tester.tap(find.text('多选'));
-    await tester.pumpAndSettle();
-    expect(
-      find.byKey(const ValueKey('extension-selection-bar')),
-      findsOneWidget,
-    );
-    await tester.binding.handlePopRoute();
-    await tester.pumpAndSettle();
-    expect(find.byKey(const ValueKey('extension-selection-bar')), findsNothing);
-    expect(find.text('我的扩展'), findsOneWidget);
 
     // 终端入口页：调试与编辑分开两个二级页。先进调试页跑全链。
     await tester.pumpWidget(

@@ -15,26 +15,52 @@ import '../../data/storage_migration.dart';
 import '../../core/image_format_support.dart';
 import '../../import/import_service.dart';
 import '../../import/parsed_book.dart';
+import '../extensions/extension_models.dart';
 import '../extensions/extension_store.dart';
 import '../reader/reader_screen.dart';
 import 'book_file_picker.dart';
 import 'user_error.dart';
 
-enum ShelfFilter { all, reading, unread, finished }
+/// Completion filter (batch132): 未完成 includes never-opened and
+/// in-progress items; there is no separate 在读/未读 split.
+enum ShelfFilter { all, unfinished, finished }
 
 extension ShelfFilterLabel on ShelfFilter {
-  String get label {
-    switch (this) {
-      case ShelfFilter.all:
-        return '全部';
-      case ShelfFilter.reading:
-        return '在读';
-      case ShelfFilter.unread:
-        return '未读';
-      case ShelfFilter.finished:
-        return '读完';
-    }
-  }
+  String get label => switch (this) {
+    ShelfFilter.all => '全部',
+    ShelfFilter.unfinished => '未完成',
+    ShelfFilter.finished => '已完成',
+  };
+}
+
+/// Content filter (batch132), by what the item itself is — local
+/// file kind, or the extension item's settled container type —
+/// never by which extension it came from.
+enum ShelfContentFilter { all, book, comic, audio, video }
+
+extension ShelfContentFilterLabel on ShelfContentFilter {
+  String get label => switch (this) {
+    ShelfContentFilter.all => '全部',
+    ShelfContentFilter.book => '小说',
+    ShelfContentFilter.comic => '漫画',
+    ShelfContentFilter.audio => '音频',
+    ShelfContentFilter.video => '视频',
+  };
+
+  /// Stored content-type key (`book`/`comic`/`audio`/`video`).
+  String? get typeKey => this == ShelfContentFilter.all ? null : name;
+}
+
+/// A user-created treasure group (batch133). Groups are always
+/// shown (there is deliberately no show/hide switch); only their
+/// order can be changed by dragging.
+class ShelfGroup {
+  const ShelfGroup({required this.id, required this.name});
+
+  final String id;
+  final String name;
+
+  Map<String, String> toJson() => {'id': id, 'name': name};
 }
 
 /// Shelf ordering (1.0.9). Persisted in app_settings so the choice
@@ -90,11 +116,21 @@ class LibraryController extends ChangeNotifier {
   String? _loadError;
   String _query = '';
   ShelfFilter _filter = ShelfFilter.all;
+  ShelfContentFilter _contentFilter = ShelfContentFilter.all;
+
+  /// Settled content type per extension book id, loaded after each
+  /// reload (local items resolve synchronously from their format).
+  /// Unresolved aggregate items stay absent: they show under 全部
+  /// only, until opening them settles the type by content.
+  Map<String, String> _extensionContentTypes = const {};
   ShelfSort _sort = ShelfSort.recent;
   ShelfLayout _layout = ShelfLayout.grid;
   bool _showTitle = true;
   bool _showAuthor = true;
   Set<String> _pinnedIds = {};
+  List<ShelfGroup> _groups = const [];
+  Map<String, String> _bookGroupIds = const {};
+  String? _selectedGroupId;
   bool _prefsLoaded = false;
   String? _continueChapterTitle;
   String? _continueChapterBookId;
@@ -105,10 +141,12 @@ class LibraryController extends ChangeNotifier {
   // caching every keystroke and scroll rebuild re-filtered the whole shelf.
   List<BookShelfItem>? _visibleCache;
   Map<ShelfFilter, int>? _countCache;
+  Map<ShelfContentFilter, int>? _contentCountCache;
 
   void _invalidateDerived() {
     _visibleCache = null;
     _countCache = null;
+    _contentCountCache = null;
   }
 
   /// Upper bound on the total size of the in-memory cover cache.
@@ -200,11 +238,25 @@ class LibraryController extends ChangeNotifier {
   String? get loadError => _loadError;
   String get query => _query;
   ShelfFilter get filter => _filter;
+  ShelfContentFilter get contentFilter => _contentFilter;
   ShelfSort get sort => _sort;
   ShelfLayout get layout => _layout;
   bool get showTitle => _showTitle;
   bool get showAuthor => _showAuthor;
   bool isPinned(String bookId) => _pinnedIds.contains(bookId);
+  List<ShelfGroup> get groups => List.unmodifiable(_groups);
+  String? get selectedGroupId => _selectedGroupId;
+  ShelfGroup? groupForBook(String bookId) {
+    final id = _bookGroupIds[bookId];
+    if (id == null) return null;
+    for (final group in _groups) {
+      if (group.id == id) return group;
+    }
+    return null;
+  }
+
+  int groupCount(String groupId) =>
+      _items.where((e) => _bookGroupIds[e.book.id] == groupId).length;
 
   /// Chapter the continue-reading card resumes in, loaded lazily
   /// after each reload (null until known / when nothing is reading).
@@ -248,11 +300,101 @@ class LibraryController extends ChangeNotifier {
   int countFor(ShelfFilter filter) {
     final cache = _countCache ??= {
       ShelfFilter.all: _items.length,
-      ShelfFilter.reading: _items.where((e) => e.isReading).length,
-      ShelfFilter.unread: _items.where((e) => e.isUnread).length,
+      ShelfFilter.unfinished: _items.where((e) => !e.isFinished).length,
       ShelfFilter.finished: _items.where((e) => e.isFinished).length,
     };
     return cache[filter] ?? 0;
+  }
+
+  int contentCountFor(ShelfContentFilter filter) {
+    final cache = _contentCountCache ??= {
+      for (final value in ShelfContentFilter.values)
+        value: value == ShelfContentFilter.all
+            ? _items.length
+            : _items.where((e) => contentTypeOf(e) == value.typeKey).length,
+    };
+    return cache[filter] ?? 0;
+  }
+
+  /// The item's own content type: local items from their stored
+  /// format, extension items from the type settled when shelved
+  /// (or by content probing). Null = not settled yet.
+  String? contentTypeOf(BookShelfItem item) {
+    final format = item.book.format.toLowerCase();
+    if (format == 'extension') return _extensionContentTypes[item.book.id];
+    return switch (format) {
+      'txt' ||
+      'epub' ||
+      'markdown' ||
+      'md' ||
+      'mobi' ||
+      'azw3' ||
+      'book' => 'book',
+      'comic' ||
+      'cbz' ||
+      'zip' ||
+      'jpg' ||
+      'jpeg' ||
+      'png' ||
+      'webp' ||
+      'gif' ||
+      'bmp' ||
+      'avif' => 'comic',
+      'audio' ||
+      'mp3' ||
+      'm4a' ||
+      'm4b' ||
+      'aac' ||
+      'ogg' ||
+      'opus' ||
+      'flac' ||
+      'wav' ||
+      'amr' => 'audio',
+      'video' ||
+      'mp4' ||
+      'm4v' ||
+      'webm' ||
+      'mkv' ||
+      'mov' ||
+      'ts' ||
+      '3gp' ||
+      'm3u8' => 'video',
+      _ => null,
+    };
+  }
+
+  /// Fill [_extensionContentTypes] for the current shelf. Runs
+  /// after the shelf paints; counts/filtering update in place.
+  Future<void> _loadExtensionContentTypes(int generation) async {
+    final ids = [
+      for (final item in _items)
+        if (item.book.format == 'extension') item.book.id,
+    ];
+    if (ids.isEmpty) {
+      if (_extensionContentTypes.isNotEmpty && _isCurrent(generation)) {
+        _extensionContentTypes = const {};
+        _invalidateDerived();
+        notifyListeners();
+      }
+      return;
+    }
+    try {
+      final store = ExtensionStore(repository);
+      final types = await Future.wait([
+        for (final id in ids) store.bookType(id),
+      ]);
+      if (!_isCurrent(generation)) return;
+      final next = <String, String>{
+        for (final (index, id) in ids.indexed)
+          id: ?normalizeExtensionContentType(types[index]),
+      };
+      if (mapEquals(next, _extensionContentTypes)) return;
+      _extensionContentTypes = next;
+      _invalidateDerived();
+      notifyListeners();
+    } catch (_) {
+      // Type lookup is decorative filtering; 全部 keeps working.
+    }
   }
 
   List<BookShelfItem> get visibleItems {
@@ -262,11 +404,18 @@ class LibraryController extends ChangeNotifier {
     final filtered = _items.where((item) {
       final matchesFilter = switch (_filter) {
         ShelfFilter.all => true,
-        ShelfFilter.reading => item.isReading,
-        ShelfFilter.unread => item.isUnread,
+        ShelfFilter.unfinished => !item.isFinished,
         ShelfFilter.finished => item.isFinished,
       };
       if (!matchesFilter) return false;
+      if (_contentFilter != ShelfContentFilter.all &&
+          contentTypeOf(item) != _contentFilter.typeKey) {
+        return false;
+      }
+      if (_selectedGroupId != null &&
+          _bookGroupIds[item.book.id] != _selectedGroupId) {
+        return false;
+      }
       if (q.isEmpty) return true;
       return item.book.title.toLowerCase().contains(q) ||
           item.book.author.toLowerCase().contains(q);
@@ -326,8 +475,10 @@ class LibraryController extends ChangeNotifier {
   static const _showTitleSettingKey = 'shelf_show_title_v1';
   static const _showAuthorSettingKey = 'shelf_show_author_v1';
   static const _pinnedSettingKey = 'shelf_pinned_ids_v1';
-  static const _groupsSettingKey = 'shelf_groups_v1';
-  static const _bookGroupsSettingKey = 'shelf_book_groups_v1';
+  static const _legacyGroupsSettingKey = 'shelf_groups_v1';
+  static const _legacyBookGroupsSettingKey = 'shelf_book_groups_v1';
+  static const groupsSettingKey = 'treasure_groups_v1';
+  static const bookGroupsSettingKey = 'treasure_book_groups_v1';
 
   Future<void> _loadShelfPrefs() async {
     if (_prefsLoaded) return;
@@ -340,6 +491,8 @@ class LibraryController extends ChangeNotifier {
         repository.getSetting(_showTitleSettingKey),
         repository.getSetting(_showAuthorSettingKey),
         repository.getSetting(_pinnedSettingKey),
+        repository.getSetting(groupsSettingKey),
+        repository.getSetting(bookGroupsSettingKey),
       ]);
       _sort = ShelfSort.values.firstWhere(
         (e) => e.name == values[0],
@@ -361,11 +514,17 @@ class LibraryController extends ChangeNotifier {
           };
         }
       }
-      // Shelf groups were removed: purge legacy group records,
-      // books themselves are untouched.
-      unawaited(repository.deleteSetting(_groupsSettingKey).catchError((_) {}));
+      _groups = _decodeGroups(values[5]);
+      _bookGroupIds = _decodeBookGroups(values[6]);
+      // Old shelf-group records stay purged; batch133 groups use
+      // new keys so a legacy backup cannot resurrect stale data.
       unawaited(
-        repository.deleteSetting(_bookGroupsSettingKey).catchError((_) {}),
+        repository.deleteSetting(_legacyGroupsSettingKey).catchError((_) {}),
+      );
+      unawaited(
+        repository
+            .deleteSetting(_legacyBookGroupsSettingKey)
+            .catchError((_) {}),
       );
       _invalidateDerived();
     } catch (_) {
@@ -411,6 +570,112 @@ class LibraryController extends ChangeNotifier {
     _invalidateDerived();
     notifyListeners();
     _persistSetting(_pinnedSettingKey, jsonEncode(_pinnedIds.toList()));
+  }
+
+  static List<ShelfGroup> _decodeGroups(String? raw) {
+    if (raw == null || raw.isEmpty) return const [];
+    try {
+      final decoded = jsonDecode(raw);
+      if (decoded is! List) return const [];
+      final seen = <String>{};
+      return [
+        for (final entry in decoded)
+          if (entry is Map &&
+              entry['id'] is String &&
+              entry['name'] is String &&
+              (entry['id'] as String).isNotEmpty &&
+              (entry['name'] as String).trim().isNotEmpty &&
+              seen.add(entry['id'] as String))
+            ShelfGroup(
+              id: entry['id'] as String,
+              name: (entry['name'] as String).trim(),
+            ),
+      ];
+    } catch (_) {
+      return const [];
+    }
+  }
+
+  static Map<String, String> _decodeBookGroups(String? raw) {
+    if (raw == null || raw.isEmpty) return const {};
+    try {
+      final decoded = jsonDecode(raw);
+      if (decoded is! Map) return const {};
+      return {
+        for (final entry in decoded.entries)
+          if (entry.key is String && entry.value is String)
+            entry.key as String: entry.value as String,
+      };
+    } catch (_) {
+      return const {};
+    }
+  }
+
+  void _persistGroups() {
+    _persistSetting(
+      groupsSettingKey,
+      jsonEncode([for (final group in _groups) group.toJson()]),
+    );
+  }
+
+  void _persistBookGroups() {
+    _persistSetting(bookGroupsSettingKey, jsonEncode(_bookGroupIds));
+  }
+
+  /// Creates a group and returns it, or null for a blank/duplicate
+  /// name. New groups append to the end; drag to reorder.
+  ShelfGroup? createGroup(String name) {
+    final trimmed = name.trim();
+    if (trimmed.isEmpty ||
+        _groups.any((e) => e.name.toLowerCase() == trimmed.toLowerCase())) {
+      return null;
+    }
+    final group = ShelfGroup(
+      id: 'g${DateTime.now().microsecondsSinceEpoch}',
+      name: trimmed,
+    );
+    _groups = [..._groups, group];
+    notifyListeners();
+    _persistGroups();
+    return group;
+  }
+
+  /// Reorders groups (onReorderItem semantics: [newIndex] is
+  /// already adjusted for the removed item). Groups have no
+  /// visibility switch, so order is the only arrangement.
+  void reorderGroup(int oldIndex, int newIndex) {
+    if (oldIndex < 0 || oldIndex >= _groups.length) return;
+    final next = [..._groups];
+    final group = next.removeAt(oldIndex);
+    next.insert(newIndex.clamp(0, next.length), group);
+    _groups = next;
+    notifyListeners();
+    _persistGroups();
+  }
+
+  void setSelectedGroup(String? groupId) {
+    if (_selectedGroupId == groupId) return;
+    _selectedGroupId = groupId;
+    _invalidateDerived();
+    notifyListeners();
+  }
+
+  /// Moves books into [groupId], or out of any group when null.
+  void moveBooksToGroup(Iterable<String> bookIds, String? groupId) {
+    if (groupId != null && !_groups.any((e) => e.id == groupId)) return;
+    final next = {..._bookGroupIds};
+    for (final id in bookIds) {
+      if (groupId == null) {
+        next.remove(id);
+      } else {
+        next[id] = groupId;
+      }
+    }
+    if (mapEquals(next, _bookGroupIds)) return;
+    _bookGroupIds = next;
+    _invalidateDerived();
+    notifyListeners();
+    _persistBookGroups();
   }
 
   /// Loads the continue card's chapter title in the background;
@@ -540,6 +805,7 @@ class LibraryController extends ChangeNotifier {
       return;
     }
     unawaited(_loadContinueChapter());
+    unawaited(_loadExtensionContentTypes(generation));
     await _loadMissingCovers(generation, limit: coverLimit);
   }
 
@@ -568,6 +834,13 @@ class LibraryController extends ChangeNotifier {
   void setFilter(ShelfFilter value) {
     if (_filter == value) return;
     _filter = value;
+    _invalidateDerived();
+    notifyListeners();
+  }
+
+  void setContentFilter(ShelfContentFilter value) {
+    if (_contentFilter == value) return;
+    _contentFilter = value;
     _invalidateDerived();
     notifyListeners();
   }
@@ -997,6 +1270,10 @@ class LibraryController extends ChangeNotifier {
     if (_pinnedIds.remove(bookId)) {
       _persistSetting(_pinnedSettingKey, jsonEncode(_pinnedIds.toList()));
     }
+    if (_bookGroupIds.containsKey(bookId)) {
+      _bookGroupIds = {..._bookGroupIds}..remove(bookId);
+      _persistBookGroups();
+    }
   }
 
   Future<void> deleteBook(String bookId) async {
@@ -1041,7 +1318,7 @@ class LibraryController extends ChangeNotifier {
     await reload();
   }
 
-  /// 批量删除（书架管理多选）：逐本走同一安全删除路径，最后只
+  /// 批量删除（我的管理多选）：逐本走同一安全删除路径，最后只
   /// reload 一次。扩展书整本删缓存与记录，本地书删整本。
   Future<void> deleteBooks(List<String> bookIds) async {
     final store = ExtensionStore(repository);
@@ -1078,7 +1355,7 @@ class LibraryController extends ChangeNotifier {
     await reload();
   }
 
-  /// 清理缓存（书架管理多选）：扩展书清正文缓存，保留书架与
+  /// 清理缓存（我的管理多选）：扩展书清正文缓存，保留书架与
   /// 进度；本地书无正文缓存。返回清掉的章节数。
   Future<int> clearBookCache(List<String> bookIds) async {
     final cleared = await repository.clearExtensionChapterCache(bookIds);

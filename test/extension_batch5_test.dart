@@ -105,14 +105,11 @@ void main() {
       latest: '第3000章',
     );
 
-    // 扩展页：多选入口右上常驻（batch6 恢复）。
+    // 扩展页：扩展工具左上常驻（batch134）。
     await tester.pumpWidget(wrap(const ExtensionDiscoverPage()));
     await tester.pump(const Duration(milliseconds: 300));
-    expect(
-      find.byKey(const ValueKey('extension-multi-select')),
-      findsOneWidget,
-    );
-    expect(find.byKey(const ValueKey('extension-multi-cancel')), findsNothing);
+    expect(find.byKey(const ValueKey('extension-tools')), findsOneWidget);
+    expect(find.byKey(const ValueKey('extension-multi-select')), findsNothing);
 
     // 扩展首页：搜索右上圆钮，无输入框行。
     await tester.pumpWidget(wrap(ExtensionHomePage(extension: ext)));

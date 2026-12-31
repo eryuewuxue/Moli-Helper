@@ -305,7 +305,7 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
-  testWidgets('扩展页右上多选入口可见 + 底栏动作', (tester) async {
+  testWidgets('扩展页左上扩展工具入口可见 + 管理页底栏动作', (tester) async {
     setSize(tester);
     await tester.runAsync(() async {
       await store.importScript(_script('com.demo.a', '大书城'));
@@ -314,34 +314,31 @@ void main() {
     });
     await tester.pumpWidget(wrap(const ExtensionDiscoverPage()));
     await tester.pump(const Duration(milliseconds: 400));
-    // 入口常驻可见，图标与划线/书签合集页多选按钮一致。
-    final entry = find.byKey(const ValueKey('extension-multi-select'));
+    // 入口常驻可见，图标与我的工具一致。
+    final entry = find.byKey(const ValueKey('extension-tools'));
     expect(entry, findsOneWidget);
     expect(
-      find.descendant(
-        of: entry,
-        matching: find.byIcon(Icons.checklist_rounded),
-      ),
+      find.descendant(of: entry, matching: find.byIcon(Icons.widgets_rounded)),
       findsOneWidget,
     );
     await _shoot(tester, 'batch6-extension-multiselect-entry.png');
 
     await tester.tap(entry);
     await tester.pumpAndSettle();
+    expect(find.text('扩展管理'), findsOneWidget);
+    expect(find.text('扩展分组'), findsOneWidget);
+    await tester.tap(find.text('扩展管理'));
+    await tester.pumpAndSettle();
     expect(
       find.byKey(const ValueKey('extension-selection-bar')),
       findsOneWidget,
     );
-    expect(
-      find.byKey(const ValueKey('extension-multi-cancel')),
-      findsOneWidget,
-    );
-    await tester.tap(find.byKey(const ValueKey('extension-card-com.demo.a')));
+    await tester.tap(find.byKey(const ValueKey('extension-manage-com.demo.a')));
     await tester.pumpAndSettle();
-    await tester.tap(find.byKey(const ValueKey('extension-card-com.demo.b')));
+    await tester.tap(find.byKey(const ValueKey('extension-manage-com.demo.b')));
     await tester.pumpAndSettle();
-    expect(find.text('已选 2 个'), findsOneWidget);
-    for (final label in ['选择全部', '删除', '启用', '停用']) {
+    expect(find.text('已选 2 / 3 个'), findsOneWidget);
+    for (final label in ['选择全部', '移动分组', '删除', '启用', '停用']) {
       expect(find.text(label), findsOneWidget, reason: label);
     }
     expect(find.text('整组上移'), findsNothing);

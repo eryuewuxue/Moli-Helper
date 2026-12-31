@@ -9,6 +9,7 @@ import '../../widgets/edge_blur_band.dart';
 import '../../widgets/floating_button.dart';
 import '../../widgets/moli_page_route.dart';
 import '../../widgets/moli_snackbar.dart';
+import '../../widgets/moli_spinner.dart';
 import 'browser_url.dart';
 
 /// 内置浏览器：微软 Edge 形态——必应搜索首页落地，地址栏输入网址
@@ -47,6 +48,12 @@ class _BrowserScreenState extends State<BrowserScreen> {
   final _progress = ValueNotifier<int>(0);
   bool _navRefreshing = false;
   bool _navRefreshPending = false;
+  Timer? _navRefreshTimer;
+
+  /// 平台视图延后到入场转场播完才挂载（batch131）：混合合成的
+  /// WebView 在转场期逐帧改尺寸/位置是进浏览器掉帧主因，
+  /// 转场期只出顶栏+骨架光圈，落位后一次挂载再发首个请求。
+  bool _webViewReady = false;
   bool _backgroundSet = false;
   bool _canGoBack = false;
   bool _canGoForward = false;
@@ -73,14 +80,18 @@ class _BrowserScreenState extends State<BrowserScreen> {
       ..setNavigationDelegate(
         NavigationDelegate(
           onProgress: (progress) {
-            if (_progress.value != progress) _progress.value = progress;
+            // 进度量化到 5% 步进：细线肉眼无差，加载期少重绘。
+            final stepped = progress >= 100 ? 100 : (progress ~/ 5) * 5;
+            if (_progress.value != stepped) _progress.value = stepped;
           },
           onPageStarted: (url) {
             if (!mounted) return;
-            setState(() {
-              _loadError = null;
-              _currentUrl = url;
-            });
+            if (_loadError != null || _currentUrl != url) {
+              setState(() {
+                _loadError = null;
+                _currentUrl = url;
+              });
+            }
             _syncAddress(url);
           },
           onPageFinished: (url) {
@@ -96,7 +107,7 @@ class _BrowserScreenState extends State<BrowserScreen> {
             // SPA 高频 urlChange：同址不重建整页。
             if (_currentUrl != url) setState(() => _currentUrl = url);
             _syncAddress(url);
-            unawaited(_refreshNavState());
+            _scheduleNavRefresh();
           },
           onWebResourceError: (error) {
             if (!mounted || error.isForMainFrame == false) return;
@@ -169,11 +180,17 @@ class _BrowserScreenState extends State<BrowserScreen> {
     }
     if (!mounted) return;
     await waitForRouteTransition(context);
-    if (mounted) await _controller.loadRequest(initial);
+    if (!mounted) return;
+    setState(() => _webViewReady = true);
+    // 平台视图先落位一帧再发请求，创建与首屏渲染不叠同一帧。
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) unawaited(_controller.loadRequest(initial));
+    });
   }
 
   @override
   void dispose() {
+    _navRefreshTimer?.cancel();
     _progress.dispose();
     _addressFocus.removeListener(_onAddressFocusChanged);
     _addressFocus.dispose();
@@ -191,7 +208,17 @@ class _BrowserScreenState extends State<BrowserScreen> {
     } else {
       _syncAddress(_currentUrl, force: true);
     }
-    if (mounted) setState(() {});
+    // 不 setState 整页：顶栏用 ListenableBuilder 听焦点/文本，
+    // 聚焦只重建顶栏，平台视图与模糊带不参与。
+  }
+
+  /// SPA 高频 urlChange 时导航状态去抖 250ms 再同步，
+  /// 避免三次通道往返连发抢帧；页面完成时仍立即同步。
+  void _scheduleNavRefresh() {
+    _navRefreshTimer?.cancel();
+    _navRefreshTimer = Timer(const Duration(milliseconds: 250), () {
+      if (mounted) unawaited(_refreshNavState());
+    });
   }
 
   /// 地址栏未聚焦时跟随当前 URL；聚焦编辑中不打断用户输入。
@@ -216,9 +243,14 @@ class _BrowserScreenState extends State<BrowserScreen> {
     try {
       do {
         _navRefreshPending = false;
-        final back = await _controller.canGoBack();
-        final forward = await _controller.canGoForward();
-        final title = await _controller.getTitle();
+        final results = await Future.wait<Object?>([
+          _controller.canGoBack(),
+          _controller.canGoForward(),
+          _controller.getTitle(),
+        ]);
+        final back = results[0] as bool;
+        final forward = results[1] as bool;
+        final title = results[2] as String?;
         if (!mounted) return;
         final pageTitle = (title == null || title.trim().isEmpty)
             ? null
@@ -282,7 +314,17 @@ class _BrowserScreenState extends State<BrowserScreen> {
                     child: Stack(
                       children: [
                         Positioned.fill(
-                          child: WebViewWidget(controller: _controller),
+                          child: _webViewReady
+                              ? WebViewWidget(controller: _controller)
+                              : ColoredBox(
+                                  color: scheme.surface,
+                                  child: const Center(
+                                    child: MoliSpinner(
+                                      size: 28,
+                                      strokeWidth: 2.5,
+                                    ),
+                                  ),
+                                ),
                         ),
                         if (_loadError != null)
                           Positioned.fill(
@@ -362,25 +404,31 @@ class _BrowserScreenState extends State<BrowserScreen> {
               left: 14,
               right: 14,
               child: RepaintBoundary(
-                child: BrowserTopBar(
-                  addressController: _addressController,
-                  addressFocus: _addressFocus,
-                  isSecure: _currentUrl.startsWith('https://'),
-                  progress: _progress.value,
-                  progressListenable: _progress,
-                  canGoBack: _canGoBack,
-                  canGoForward: _canGoForward,
-                  title: _pageTitle,
-                  // 左上返回键始终离开本页（网页后退在块内第二行），
-                  // 故绕开 PopScope 的历史拦截直接 pop。
-                  onExit: () => Navigator.of(context).pop(),
-                  onRefresh: () => unawaited(_controller.reload()),
-                  onWebBack: () => unawaited(_controller.goBack()),
-                  onWebForward: () => unawaited(_controller.goForward()),
-                  onHome: () => _submitAddress(MoliBrowserUrl.home),
-                  onCopyLink: () => unawaited(_copyLink()),
-                  onSubmitAddress: _submitAddress,
-                  onClearAddress: () => setState(_addressController.clear),
+                child: ListenableBuilder(
+                  listenable: Listenable.merge([
+                    _addressFocus,
+                    _addressController,
+                  ]),
+                  builder: (context, _) => BrowserTopBar(
+                    addressController: _addressController,
+                    addressFocus: _addressFocus,
+                    isSecure: _currentUrl.startsWith('https://'),
+                    progress: _progress.value,
+                    progressListenable: _progress,
+                    canGoBack: _canGoBack,
+                    canGoForward: _canGoForward,
+                    title: _pageTitle,
+                    // 左上返回键始终离开本页（网页后退在块内第二行），
+                    // 故绕开 PopScope 的历史拦截直接 pop。
+                    onExit: () => Navigator.of(context).pop(),
+                    onRefresh: () => unawaited(_controller.reload()),
+                    onWebBack: () => unawaited(_controller.goBack()),
+                    onWebForward: () => unawaited(_controller.goForward()),
+                    onHome: () => _submitAddress(MoliBrowserUrl.home),
+                    onCopyLink: () => unawaited(_copyLink()),
+                    onSubmitAddress: _submitAddress,
+                    onClearAddress: _addressController.clear,
+                  ),
                 ),
               ),
             ),

@@ -64,15 +64,15 @@ void main() {
     );
     await settle(tester);
     expect(find.byType(LibraryScreen), findsOneWidget);
-    expect(find.text('我的书架'), findsOneWidget);
+    expect(find.text('我的宝藏'), findsOneWidget);
     expect(find.byTooltip('搜索'), findsOneWidget);
-    expect(find.byTooltip('书架工具'), findsOneWidget);
+    expect(find.byTooltip('我的工具'), findsOneWidget);
 
-    // 排序已移入书架布局页：书架筛选行不再有排序入口。
+    // 排序已移入我的布局页：书架筛选行不再有排序入口。
     expect(find.byKey(const ValueKey('shelf-sort-trigger')), findsNothing);
-    await tester.tap(find.byTooltip('书架工具'));
+    await tester.tap(find.byTooltip('我的工具'));
     await settle(tester);
-    await tester.tap(find.text('书架布局'));
+    await tester.tap(find.text('我的布局'));
     await settle(tester);
     expect(find.text('排序方式'), findsOneWidget);
     expect(find.byKey(const ValueKey('shelf-sort-title')), findsOneWidget);
@@ -83,7 +83,7 @@ void main() {
     await tester.tap(find.byKey(const ValueKey('shelf-sort-recent')));
     await settle(tester);
     expect(controller.sort, ShelfSort.recent);
-    Navigator.of(tester.element(find.text('书架布局').last)).pop();
+    Navigator.of(tester.element(find.text('我的布局').last)).pop();
     await settle(tester);
 
     await tester.tap(find.byTooltip('搜索'));
@@ -123,12 +123,12 @@ void main() {
     await tester.tap(find.byTooltip('返回'));
     await settle(tester);
     expect(find.byType(ShelfSearchScreen), findsNothing);
-    await tester.tap(find.byTooltip('书架工具'));
+    await tester.tap(find.byTooltip('我的工具'));
     await settle(tester);
-    expect(find.text('书架管理'), findsOneWidget);
+    expect(find.text('我的管理'), findsOneWidget);
     expect(find.text('分组管理'), findsNothing);
-    expect(find.text('书架布局'), findsOneWidget);
-    final toolsTitle = find.text('书架工具').last;
+    expect(find.text('我的布局'), findsOneWidget);
+    final toolsTitle = find.text('我的工具').last;
     Navigator.of(tester.element(toolsTitle)).pop();
     await settle(tester);
 
@@ -179,9 +179,9 @@ void main() {
     );
     await settle(tester);
     expect(tester.takeException(), isNull);
-    expect(find.text('我的书架'), findsOneWidget);
+    expect(find.text('我的宝藏'), findsOneWidget);
     expect(find.byTooltip('搜索'), findsOneWidget);
-    expect(find.byTooltip('书架工具'), findsOneWidget);
+    expect(find.byTooltip('我的工具'), findsOneWidget);
 
     await tester.tap(find.byType(BookCover).first);
     await settle(tester);

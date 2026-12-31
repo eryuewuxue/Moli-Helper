@@ -268,6 +268,6 @@ void main() {
     controller.dispose();
     // Async completions landing after dispose funnel through the
     // guarded notifyListeners instead of throwing.
-    expect(() => controller.setFilter(ShelfFilter.reading), returnsNormally);
+    expect(() => controller.setFilter(ShelfFilter.unfinished), returnsNormally);
   });
 }

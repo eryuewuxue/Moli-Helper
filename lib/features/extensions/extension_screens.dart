@@ -201,9 +201,10 @@ ExtensionStore _storeOf(BuildContext context) {
 }
 
 /// 扩展页（底栏「扩展」）：我的扩展。搜索与 + 与「我的」页同一个
-/// 搜索页面、同一个导入抽屉（由外壳注入回调）；标题行右侧多选
-/// 按钮（随页面滚动）进入多选（底部悬浮栏选择全部/删除/启用/
-/// 停用，返回退出多选；多选态长按选中卡片整组拖动排序）；
+/// 搜索页面、同一个导入抽屉（由外壳注入回调）；标题行左上角
+/// 「扩展工具」（图标同「我的工具」）打开抽屉：扩展管理（新页面，
+/// 多选功能同旧多选并加移动分组）/ 扩展分组（同「我的分组」：
+/// 新建、拖动排序、无开关、点按筛选）；
 /// 卡片拖动手柄换位置并持久化，终端图标进调试+源码编辑页。
 /// 顶部与「我的/统计/设置」对齐（insets.top+74、serif 31/36 标题），
 /// 上下模糊带高度与「我的」页一致（top+150 / bottom+110）。
@@ -231,13 +232,46 @@ class _ExtensionDiscoverPageState extends State<ExtensionDiscoverPage> {
   bool _loading = true;
   String? _error;
 
-  /// 多选态：标题行按钮进入，返回键/取消退出。
-  bool _selecting = false;
-  final Set<String> _selected = {};
+  /// 类型分组：全部 / 聚合 / 小说 / 漫画 / 视频，点分组只显该类
+  /// 扩展。音频扩展不在分组里单列，只出现在「全部」。
+  String _group = 'all';
 
-  /// 正在拖动的扩展 id（onReorderStart/End 维护）：多选整组拖动
-  /// 时其余选中卡片 dim，代理块列出全部选中项。
-  String? _draggingId;
+  /// 用户自建扩展分组（batch134，同「我的分组」）：与类型分组
+  /// 交叉筛选；null = 全部分组。
+  List<ExtensionGroup> _customGroups = const [];
+  Map<String, String> _extensionGroupIds = const {};
+  String? _selectedCustomGroupId;
+  static const _groups = [
+    ('all', '全部'),
+    ('aggregate', '聚合'),
+    ('book', '小说'),
+    ('comic', '漫画'),
+    ('video', '视频'),
+  ];
+
+  bool _inGroup(InstalledExtension ext, String group) {
+    final config = ext.config;
+    return switch (group) {
+      'all' => true,
+      'aggregate' => config.isAggregate,
+      // 聚合扩展只进聚合组，不按声明类型重复进小说/漫画/视频。
+      _ => !config.isAggregate && config.type == group,
+    };
+  }
+
+  bool _isVisible(InstalledExtension ext) =>
+      _inGroup(ext, _group) &&
+      (_selectedCustomGroupId == null ||
+          _extensionGroupIds[ext.config.id] == _selectedCustomGroupId);
+
+  List<InstalledExtension> get _visibleExtensions => [
+    for (final e in _extensions)
+      if (_isVisible(e)) e,
+  ];
+
+  int _customGroupCount(String groupId) => _extensions
+      .where((e) => _extensionGroupIds[e.config.id] == groupId)
+      .length;
   final _scrollController = ScrollController();
   final _scrolling = ValueNotifier<bool>(false);
 
@@ -391,10 +425,16 @@ class _ExtensionDiscoverPageState extends State<ExtensionDiscoverPage> {
     };
   }
 
-  static String _listSignature(List<InstalledExtension> items) => [
+  static String _listSignature(
+    List<InstalledExtension> items,
+    List<ExtensionGroup> groups,
+    Map<String, String> members,
+  ) => [
     for (final e in items)
       '${e.config.id}|${e.config.name}|${e.config.version}|'
           '${e.config.icon}|${e.enabled}',
+    for (final g in groups) 'g:${g.id}|${g.name}',
+    for (final entry in members.entries) 'm:${entry.key}|${entry.value}',
   ].join(';');
 
   Future<void> _reload() async {
@@ -409,16 +449,28 @@ class _ExtensionDiscoverPageState extends State<ExtensionDiscoverPage> {
         _reloadQueued = false;
         try {
           final items = await _store.list();
+          final groups = await _store.groups();
+          final members = await _store.extensionGroupIds();
           if (!mounted) return;
           // 内容没变不重建（排序落库广播等），防列表闪动。
           if (!_loading &&
               _error == null &&
-              _listSignature(items) == _listSignature(_extensions)) {
+              _listSignature(items, groups, members) ==
+                  _listSignature(
+                    _extensions,
+                    _customGroups,
+                    _extensionGroupIds,
+                  )) {
             continue;
           }
           setState(() {
             _extensions = items;
-            _selected.removeWhere((id) => !items.any((e) => e.config.id == id));
+            _customGroups = groups;
+            _extensionGroupIds = members;
+            if (_selectedCustomGroupId != null &&
+                !groups.any((e) => e.id == _selectedCustomGroupId)) {
+              _selectedCustomGroupId = null;
+            }
             _loading = false;
             _error = null;
           });
@@ -494,86 +546,67 @@ class _ExtensionDiscoverPageState extends State<ExtensionDiscoverPage> {
     if (mounted) await _reload();
   }
 
-  void _exitSelection() {
-    setState(() {
-      _selecting = false;
-      _selected.clear();
-    });
-  }
-
-  void _toggleSelected(String id) {
-    setState(() {
-      if (!_selected.remove(id)) _selected.add(id);
-    });
-  }
-
-  void _selectAll() {
-    setState(() {
-      if (_selected.length == _extensions.length) {
-        _selected.clear();
-      } else {
-        _selected
-          ..clear()
-          ..addAll(_extensions.map((e) => e.config.id));
-      }
-    });
-  }
-
-  Future<void> _applyEnabled(bool enabled) async {
-    if (_selected.isEmpty) return;
-    await _store.setEnabledMany(Set.of(_selected), enabled);
-    if (!mounted) return;
-    _exitSelection();
-    await _reload();
-  }
-
-  Future<void> _deleteSelected() async {
-    if (_selected.isEmpty) return;
-    final count = _selected.length;
-    final confirmed = await showMoliDialog<bool>(
+  /// 左上角「扩展工具」抽屉（同「我的工具」）：扩展管理进新页面
+  /// 多选（同旧多选 + 移动分组），扩展分组同「我的分组」。
+  Future<void> _openExtensionTools() async {
+    final tool = await showMoliSheet<String>(
       context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('删除扩展'),
-        content: Text('删除所选 $count 个扩展？其存储与登录状态一并清除。'),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx, false),
-            child: const Text('取消'),
+      builder: (sheetContext) => MoliMenuSheet(
+        title: '扩展工具',
+        items: [
+          MoliMenuItem(
+            icon: Icons.bookmarks_outlined,
+            label: '扩展管理',
+            onTap: () => Navigator.pop(sheetContext, 'manage'),
           ),
-          FilledButton(
-            key: const ValueKey('extension-multi-delete-confirm'),
-            onPressed: () => Navigator.pop(ctx, true),
-            child: const Text('删除'),
+          MoliMenuItem(
+            icon: Icons.folder_outlined,
+            label: '扩展分组',
+            onTap: () => Navigator.pop(sheetContext, 'groups'),
           ),
         ],
       ),
     );
-    if (confirmed != true || !mounted) return;
-    await _store.removeMany(Set.of(_selected));
-    if (!mounted) return;
-    _exitSelection();
-    await _reload();
-    if (mounted) showMoliSnackBar(context, '已删除 $count 个扩展');
+    if (tool == null || !mounted) return;
+    if (tool == 'manage') {
+      await Navigator.of(context).push(
+        MoliPageRoute<void>(builder: (_) => ExtensionManagePage(store: _store)),
+      );
+    } else {
+      await Navigator.of(context).push(
+        MoliPageRoute<void>(
+          builder: (_) => ExtensionGroupsPage(
+            store: _store,
+            selectedGroupId: _selectedCustomGroupId,
+            onSelect: (groupId) {
+              if (mounted) {
+                setState(() => _selectedCustomGroupId = groupId);
+              }
+            },
+          ),
+        ),
+      );
+    }
+    if (mounted) await _reload();
   }
 
   Future<void> _onReorder(int oldIndex, int newIndex) async {
-    // onReorderItem 的 newIndex 已按移除旧项调整过。
-    // 原地放下不重排（避免长按松手就把选中项聚拢）。
+    // onReorderItem 的 newIndex 已按移除旧项调整过，索引是当前
+    // 可见列表（类型分组 × 自建分组）的。原地放下不重排。
     if (oldIndex == newIndex) return;
-    final draggedId = _extensions[oldIndex].config.id;
-    // 多选态拖选中项且选中多于一个：整组插入落点，相对顺序不变。
-    if (_selecting && _selected.length > 1 && _selected.contains(draggedId)) {
-      final ids = [for (final e in _extensions) e.config.id];
-      final nextIds = insertSelectedGroup(ids, _selected, oldIndex, newIndex);
-      if (nextIds.join() == ids.join()) return;
-      final byId = {for (final e in _extensions) e.config.id: e};
-      setState(() => _extensions = [for (final id in nextIds) byId[id]!]);
-      await _store.reorder(nextIds);
-      return;
-    }
+    final visible = _visibleExtensions;
+    final nextVisibleIds = [for (final e in visible) e.config.id];
+    final moved = nextVisibleIds.removeAt(oldIndex);
+    nextVisibleIds.insert(newIndex, moved);
+    // 可见项新顺序写回它们在全列表占的位置，其它位置不动。
+    final byId = {for (final e in _extensions) e.config.id: e};
     final next = List.of(_extensions);
-    final moved = next.removeAt(oldIndex);
-    next.insert(newIndex, moved);
+    var slot = 0;
+    for (var i = 0; i < next.length; i++) {
+      if (_isVisible(next[i])) {
+        next[i] = byId[nextVisibleIds[slot++]]!;
+      }
+    }
     setState(() => _extensions = next);
     await _store.reorder([for (final e in next) e.config.id]);
   }
@@ -593,237 +626,261 @@ class _ExtensionDiscoverPageState extends State<ExtensionDiscoverPage> {
     final insets = MediaQuery.paddingOf(context);
     final width = MediaQuery.sizeOf(context).width;
     final isDark = Theme.of(context).brightness == Brightness.dark;
-    return PopScope(
-      // 多选态返回键先退出多选，不退出页面/应用。
-      canPop: !_selecting,
-      onPopInvokedWithResult: (didPop, _) {
-        if (!didPop && _selecting) _exitSelection();
-      },
-      child: Scaffold(
-        backgroundColor: scheme.surface,
-        body: Stack(
-          children: [
-            NotificationListener<ScrollNotification>(
-              onNotification: _onScrollNotification,
-              child: CustomScrollView(
-                controller: _scrollController,
-                physics: const AlwaysScrollableScrollPhysics(),
-                slivers: [
-                  SliverPadding(
-                    padding: EdgeInsets.fromLTRB(
-                      18,
-                      insets.top + 74,
-                      18,
-                      insets.bottom + 120,
-                    ),
-                    sliver: SliverMainAxisGroup(
-                      slivers: [
-                        SliverToBoxAdapter(
-                          child: Padding(
-                            padding: const EdgeInsets.only(top: 4, bottom: 8),
-                            child: Row(
-                              children: [
-                                Expanded(
-                                  child: Semantics(
-                                    header: true,
-                                    child: Text(
-                                      _selecting
-                                          ? '已选 ${_selected.length} 个'
-                                          : '我的扩展',
-                                      style: MoliType.serif(
-                                        fontSize: width < 560 ? 31 : 36,
-                                        fontWeight: FontWeight.w700,
-                                        height: 1.2,
-                                        letterSpacing: 1.2,
-                                        color: scheme.onSurface,
-                                      ),
+    return Scaffold(
+      backgroundColor: scheme.surface,
+      body: Stack(
+        children: [
+          NotificationListener<ScrollNotification>(
+            onNotification: _onScrollNotification,
+            child: CustomScrollView(
+              controller: _scrollController,
+              physics: const AlwaysScrollableScrollPhysics(),
+              slivers: [
+                SliverPadding(
+                  padding: EdgeInsets.fromLTRB(
+                    18,
+                    insets.top + 74,
+                    18,
+                    insets.bottom + 120,
+                  ),
+                  sliver: SliverMainAxisGroup(
+                    slivers: [
+                      SliverToBoxAdapter(
+                        child: Padding(
+                          padding: const EdgeInsets.only(top: 4, bottom: 8),
+                          child: Row(
+                            children: [
+                              // 左上角扩展工具：图标与「我的工具」
+                              // 一致（widgets），随页面滚动。
+                              ShelfRoundAction(
+                                key: const ValueKey('extension-tools'),
+                                tooltip: '扩展工具',
+                                icon: Icons.widgets_rounded,
+                                onTap: _openExtensionTools,
+                              ),
+                              const SizedBox(width: 12),
+                              Expanded(
+                                child: Semantics(
+                                  header: true,
+                                  child: Text(
+                                    '我的扩展',
+                                    style: MoliType.serif(
+                                      fontSize: width < 560 ? 31 : 36,
+                                      fontWeight: FontWeight.w700,
+                                      height: 1.2,
+                                      letterSpacing: 1.2,
+                                      color: scheme.onSurface,
                                     ),
                                   ),
                                 ),
-                                // 多选/取消钮在标题行内随页面滚动，样式
-                                // 与「我的」页书架工具键一致
-                                // （ShelfRoundAction 42dp）。无扩展时
-                                // 不显示、保留 42 占位防标题跳动。
-                                if (_selecting)
-                                  ShelfRoundAction(
-                                    key: const ValueKey(
-                                      'extension-multi-cancel',
-                                    ),
-                                    tooltip: '取消多选',
-                                    icon: Icons.close_rounded,
-                                    onTap: _exitSelection,
-                                  )
-                                else if (_extensions.isNotEmpty)
-                                  ShelfRoundAction(
-                                    key: const ValueKey(
-                                      'extension-multi-select',
-                                    ),
-                                    tooltip: '多选',
-                                    icon: Icons.checklist_rounded,
-                                    onTap: () =>
-                                        setState(() => _selecting = true),
-                                  )
-                                else
-                                  const SizedBox(width: 42, height: 42),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
+                      if (!_loading && _error == null && _extensions.isNotEmpty)
+                        SliverToBoxAdapter(
+                          child: Padding(
+                            padding: const EdgeInsets.only(bottom: 14),
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.stretch,
+                              children: [
+                                _groupRow(),
+                                if (_customGroups.isNotEmpty) ...[
+                                  const SizedBox(height: 10),
+                                  _customGroupRow(),
+                                ],
                               ],
                             ),
                           ),
                         ),
-                        _buildBodySliver(),
-                      ],
-                    ),
+                      _buildBodySliver(),
+                    ],
                   ),
-                ],
+                ),
+              ],
+            ),
+          ),
+          Positioned(
+            top: 0,
+            left: 0,
+            right: 0,
+            height: insets.top + 150,
+            child: ValueListenableBuilder<bool>(
+              valueListenable: _scrolling,
+              builder: (context, scrolling, _) => EdgeBlurBand(
+                fromTop: true,
+                tint: scheme.surface,
+                isDark: isDark,
+                blurEnabled: !scrolling && widget.active,
+              ),
+            ),
+          ),
+          Positioned(
+            left: 0,
+            right: 0,
+            bottom: 0,
+            height: insets.bottom + 110,
+            child: ValueListenableBuilder<bool>(
+              valueListenable: _scrolling,
+              builder: (context, scrolling, _) => EdgeBlurBand(
+                fromTop: false,
+                tint: scheme.surface,
+                isDark: isDark,
+                blurEnabled: !scrolling && widget.active,
+              ),
+            ),
+          ),
+          ...[
+            // 与「我的」页一致：右下悬浮搜索（48 圆钮）+ 56 primary
+            // + 圆钮，两钮中心对齐（搜索 right 22、+ right 18），
+            // 且进同一个搜索页面、同一个导入抽屉。
+            Positioned(
+              right: 22,
+              bottom: insets.bottom + 180,
+              child: MoliFloatingButton(
+                key: const ValueKey('extension-search'),
+                icon: Icons.search_rounded,
+                tooltip: '搜索',
+                onPressed: _openSearch,
               ),
             ),
             Positioned(
-              top: 0,
-              left: 0,
-              right: 0,
-              height: insets.top + 150,
-              child: ValueListenableBuilder<bool>(
-                valueListenable: _scrolling,
-                builder: (context, scrolling, _) => EdgeBlurBand(
-                  fromTop: true,
-                  tint: scheme.surface,
-                  isDark: isDark,
-                  blurEnabled: !scrolling && widget.active,
-                ),
-              ),
-            ),
-            Positioned(
-              left: 0,
-              right: 0,
-              bottom: 0,
-              height: insets.bottom + 110,
-              child: ValueListenableBuilder<bool>(
-                valueListenable: _scrolling,
-                builder: (context, scrolling, _) => EdgeBlurBand(
-                  fromTop: false,
-                  tint: scheme.surface,
-                  isDark: isDark,
-                  blurEnabled: !scrolling && widget.active,
-                ),
-              ),
-            ),
-            if (_selecting)
-              Positioned(
-                left: 18,
-                right: 18,
-                bottom: insets.bottom + 112,
-                child: _selectionBar(context),
-              )
-            else ...[
-              // 与「我的」页一致：右下悬浮搜索（48 圆钮）+ 56 primary
-              // + 圆钮，两钮中心对齐（搜索 right 22、+ right 18），
-              // 且进同一个搜索页面、同一个导入抽屉。
-              Positioned(
-                right: 22,
-                bottom: insets.bottom + 180,
-                child: MoliFloatingButton(
-                  key: const ValueKey('extension-search'),
-                  icon: Icons.search_rounded,
-                  tooltip: '搜索',
-                  onPressed: _openSearch,
-                ),
-              ),
-              Positioned(
-                right: 18,
-                bottom: insets.bottom + 112,
-                child: Semantics(
-                  key: const ValueKey('extension-plus'),
-                  button: true,
-                  label: '导入',
-                  child: Material(
-                    color: scheme.primary,
-                    shape: const CircleBorder(),
-                    elevation: 6,
-                    shadowColor: scheme.primary.withValues(alpha: 0.38),
-                    child: InkWell(
-                      customBorder: const CircleBorder(),
-                      onTap: _openPlus,
-                      child: SizedBox(
-                        width: 56,
-                        height: 56,
-                        child: Icon(
-                          Icons.add_rounded,
-                          size: 31,
-                          color: scheme.onPrimary,
-                        ),
+              right: 18,
+              bottom: insets.bottom + 112,
+              child: Semantics(
+                key: const ValueKey('extension-plus'),
+                button: true,
+                label: '导入',
+                child: Material(
+                  color: scheme.primary,
+                  shape: const CircleBorder(),
+                  elevation: 6,
+                  shadowColor: scheme.primary.withValues(alpha: 0.38),
+                  child: InkWell(
+                    customBorder: const CircleBorder(),
+                    onTap: _openPlus,
+                    child: SizedBox(
+                      width: 56,
+                      height: 56,
+                      child: Icon(
+                        Icons.add_rounded,
+                        size: 31,
+                        color: scheme.onPrimary,
                       ),
                     ),
                   ),
                 ),
               ),
-            ],
+            ),
           ],
-        ),
+        ],
       ),
     );
   }
 
-  /// 多选底部悬浮栏：选择全部 / 删除 / 启用 / 停用。
-  /// 整组排序改为长按选中卡片拖动（见 _onReorder）。
-  Widget _selectionBar(BuildContext context) {
+  /// 分组行：全部/聚合/小说/漫画/视频，五等分一排全显，带计数，
+  /// 选中主蓝色。点分组只过滤列表，不重载。
+  Widget _groupRow() {
     final scheme = Theme.of(context).colorScheme;
-    final hasSelection = _selected.isNotEmpty;
-    Widget action({
-      required Key key,
-      required IconData icon,
-      required String label,
-      required VoidCallback? onPressed,
-      Color? color,
-    }) {
-      return Expanded(
-        child: TextButton.icon(
-          key: key,
-          onPressed: onPressed,
-          style: TextButton.styleFrom(
-            foregroundColor: color ?? scheme.onSurface,
-            padding: const EdgeInsets.symmetric(vertical: 12),
+    return Row(
+      children: [
+        for (final (index, (group, label)) in _groups.indexed) ...[
+          if (index > 0) const SizedBox(width: 8),
+          Expanded(
+            child: Material(
+              color: _group == group
+                  ? scheme.primary
+                  : scheme.surfaceContainerHighest.withValues(alpha: 0.66),
+              borderRadius: BorderRadius.circular(999),
+              child: InkWell(
+                key: ValueKey('extension-group-$group'),
+                borderRadius: BorderRadius.circular(999),
+                onTap: () => setState(() => _group = group),
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 4,
+                    vertical: 8,
+                  ),
+                  child: FittedBox(
+                    fit: BoxFit.scaleDown,
+                    child: Text(
+                      '$label ${_extensions.where((e) => _inGroup(e, group)).length}',
+                      maxLines: 1,
+                      style: MoliType.sans(
+                        fontSize: 13.5,
+                        fontWeight: FontWeight.w600,
+                        color: _group == group
+                            ? scheme.onPrimary
+                            : scheme.onSurface,
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ),
           ),
-          icon: Icon(icon, size: 19),
-          label: Text(label),
+        ],
+      ],
+    );
+  }
+
+  /// 自建分组行（同宝藏页）：全部分组 + 各分组横滑胶囊，带计数，
+  /// 选中主蓝色；与类型分组交叉筛选。分组始终显示、无开关，
+  /// 顺序由扩展分组页拖动决定。
+  Widget _customGroupRow() {
+    final scheme = Theme.of(context).colorScheme;
+    Widget pill({
+      required Key key,
+      required String label,
+      required bool selected,
+      required VoidCallback onTap,
+    }) {
+      return Material(
+        color: selected
+            ? scheme.primary
+            : scheme.surfaceContainerHighest.withValues(alpha: 0.66),
+        borderRadius: BorderRadius.circular(999),
+        child: InkWell(
+          key: key,
+          borderRadius: BorderRadius.circular(999),
+          onTap: onTap,
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
+            child: Text(
+              label,
+              maxLines: 1,
+              style: MoliType.sans(
+                fontSize: 13.5,
+                fontWeight: FontWeight.w600,
+                color: selected ? scheme.onPrimary : scheme.onSurface,
+              ),
+            ),
+          ),
         ),
       );
     }
 
-    return Material(
-      key: const ValueKey('extension-selection-bar'),
-      color: scheme.surfaceContainerHigh,
-      elevation: 8,
-      shadowColor: scheme.shadow.withValues(alpha: 0.25),
-      shape: RoundedRectangleBorder(
-        borderRadius: BorderRadius.circular(28),
-        side: BorderSide(color: scheme.outlineVariant.withValues(alpha: 0.6)),
-      ),
-      child: Row(
+    return SizedBox(
+      height: 36,
+      child: ListView(
+        scrollDirection: Axis.horizontal,
         children: [
-          action(
-            key: const ValueKey('extension-multi-select-all'),
-            icon: Icons.select_all_rounded,
-            label: '选择全部',
-            onPressed: _selectAll,
+          pill(
+            key: const ValueKey('extension-custom-group-all'),
+            label: '全部分组 ${_extensions.length}',
+            selected: _selectedCustomGroupId == null,
+            onTap: () => setState(() => _selectedCustomGroupId = null),
           ),
-          action(
-            key: const ValueKey('extension-multi-delete'),
-            icon: Icons.delete_outline_rounded,
-            label: '删除',
-            color: scheme.error,
-            onPressed: hasSelection ? _deleteSelected : null,
-          ),
-          action(
-            key: const ValueKey('extension-multi-enable'),
-            icon: Icons.play_circle_outline_rounded,
-            label: '启用',
-            onPressed: hasSelection ? () => _applyEnabled(true) : null,
-          ),
-          action(
-            key: const ValueKey('extension-multi-disable'),
-            icon: Icons.pause_circle_outline_rounded,
-            label: '停用',
-            onPressed: hasSelection ? () => _applyEnabled(false) : null,
-          ),
+          for (final group in _customGroups) ...[
+            const SizedBox(width: 8),
+            pill(
+              key: ValueKey('extension-custom-group-${group.id}'),
+              label: '${group.name} ${_customGroupCount(group.id)}',
+              selected: _selectedCustomGroupId == group.id,
+              onTap: () => setState(() => _selectedCustomGroupId = group.id),
+            ),
+          ],
         ],
       ),
     );
@@ -874,70 +931,41 @@ class _ExtensionDiscoverPageState extends State<ExtensionDiscoverPage> {
         ),
       );
     }
-    // 非多选态拖动手柄换位置；多选态长按选中卡片整组拖动。
-    // 顺序持久化到扩展列表。
+    final visible = _visibleExtensions;
+    if (visible.isEmpty) {
+      final typeLabel = _groups
+          .where((g) => g.$1 == _group)
+          .map((g) => g.$2)
+          .first;
+      final customLabel = _selectedCustomGroupId == null
+          ? null
+          : _customGroups
+                .where((g) => g.id == _selectedCustomGroupId)
+                .map((g) => g.name)
+                .firstOrNull;
+      final label = customLabel == null
+          ? '$typeLabel分组还没有扩展'
+          : '「$customLabel」里还没有$typeLabel扩展';
+      return SliverToBoxAdapter(
+        child: Padding(
+          padding: const EdgeInsets.only(top: 64),
+          child: Center(child: Text(label)),
+        ),
+      );
+    }
+    // 拖动手柄换位置，顺序持久化到扩展列表
+    // （可见项拖动只换可见项占的位置）。
     return SliverReorderableList(
-      itemCount: _extensions.length,
+      itemCount: visible.length,
       onReorderItem: _onReorder,
-      onReorderStart: (index) =>
-          setState(() => _draggingId = _extensions[index].config.id),
-      onReorderEnd: (_) => setState(() => _draggingId = null),
-      proxyDecorator: (child, index, animation) {
-        final draggedId = index >= 0 && index < _extensions.length
-            ? _extensions[index].config.id
-            : null;
-        // 多选整组拖动：代理块列出全部选中扩展名跟随手指。
-        if (_selecting &&
-            _selected.length > 1 &&
-            draggedId != null &&
-            _selected.contains(draggedId)) {
-          final scheme = Theme.of(context).colorScheme;
-          final names = [
-            for (final e in _extensions)
-              if (_selected.contains(e.config.id)) e.config.name,
-          ];
-          return Material(
-            elevation: 8,
-            color: scheme.primaryContainer,
-            shadowColor: scheme.shadow.withValues(alpha: 0.3),
-            shape: RoundedRectangleBorder(
-              borderRadius: BorderRadius.circular(16),
-            ),
-            child: Padding(
-              padding: const EdgeInsets.fromLTRB(16, 12, 16, 12),
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(
-                    '已选 ${names.length} 个',
-                    style: TextStyle(
-                      fontWeight: FontWeight.w700,
-                      color: scheme.onPrimaryContainer,
-                    ),
-                  ),
-                  const SizedBox(height: 6),
-                  for (final name in names)
-                    Text(
-                      name,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: TextStyle(color: scheme.onPrimaryContainer),
-                    ),
-                ],
-              ),
-            ),
-          );
-        }
-        return Material(
-          elevation: 6,
-          color: Colors.transparent,
-          shadowColor: Theme.of(context).colorScheme.shadow
-              .withValues(alpha: 0.25),
-          child: child,
-        );
-      },
-      itemBuilder: (context, i) => _extensionListCard(_extensions[i], i),
+      proxyDecorator: (child, index, animation) => Material(
+        elevation: 6,
+        color: Colors.transparent,
+        shadowColor: Theme.of(context).colorScheme.shadow
+            .withValues(alpha: 0.25),
+        child: child,
+      ),
+      itemBuilder: (context, i) => _extensionListCard(visible[i], i),
     );
   }
 
@@ -951,10 +979,8 @@ class _ExtensionDiscoverPageState extends State<ExtensionDiscoverPage> {
   Widget _extensionListCard(InstalledExtension ext, int index) {
     final scheme = Theme.of(context).colorScheme;
     final config = ext.config;
-    final selected = _selected.contains(config.id);
     final card = Card(
       margin: const EdgeInsets.only(bottom: 12),
-      color: _selecting && selected ? scheme.primaryContainer : null,
       child: ListTile(
         leading: CircleAvatar(
           backgroundColor: scheme.surfaceContainerHighest,
@@ -977,79 +1003,875 @@ class _ExtensionDiscoverPageState extends State<ExtensionDiscoverPage> {
         trailing: Row(
           mainAxisSize: MainAxisSize.min,
           children: [
-            if (_selecting)
-              Checkbox(
-                key: ValueKey('extension-check-${config.id}'),
-                value: selected,
-                onChanged: (_) => _toggleSelected(config.id),
-              )
-            else ...[
-              IconButton(
-                key: ValueKey('extension-terminal-${config.id}'),
-                tooltip: '终端：调试与编辑源码',
-                icon: const Icon(Icons.terminal_rounded),
-                onPressed: () => _openTerminal(ext),
-              ),
-              Switch(
-                value: ext.enabled,
-                onChanged: (v) async {
-                  await _store.setEnabled(config.id, v);
-                  await _reload();
-                },
-              ),
-              ReorderableDragStartListener(
-                index: index,
-                child: Padding(
-                  key: ValueKey('extension-drag-${config.id}'),
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 6,
-                    vertical: 10,
-                  ),
-                  child: Icon(
-                    Icons.drag_handle_rounded,
-                    color: scheme.onSurfaceVariant,
-                  ),
+            IconButton(
+              key: ValueKey('extension-terminal-${config.id}'),
+              tooltip: '终端：调试与编辑源码',
+              icon: const Icon(Icons.terminal_rounded),
+              onPressed: () => _openTerminal(ext),
+            ),
+            Switch(
+              value: ext.enabled,
+              onChanged: (v) async {
+                await _store.setEnabled(config.id, v);
+                await _reload();
+              },
+            ),
+            ReorderableDragStartListener(
+              index: index,
+              child: Padding(
+                key: ValueKey('extension-drag-${config.id}'),
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 6,
+                  vertical: 10,
+                ),
+                child: Icon(
+                  Icons.drag_handle_rounded,
+                  color: scheme.onSurfaceVariant,
                 ),
               ),
-            ],
+            ),
           ],
         ),
-        onTap: _selecting
-            ? () => _toggleSelected(config.id)
-            : ext.enabled
-            ? () => _openExtension(ext)
-            : null,
-        // 多选态长按起拖（下方 DelayedDragStartListener），
-        // 不触发长按菜单；点按仍切换选中。
-        onLongPress: _selecting
-            ? null
-            : () => showExtensionMenu(
-                context,
-                _store,
-                ext,
-                _reload,
-                onMultiSelect: () => setState(() {
-                  _selecting = true;
-                  _selected.add(config.id);
-                }),
-              ),
+        onTap: ext.enabled ? () => _openExtension(ext) : null,
+        onLongPress: () => showExtensionMenu(context, _store, ext, _reload),
       ),
     );
-    // 整组拖动中其余选中卡片 dim（被拖项由代理合并块呈现）。
-    final dimmed =
-        _draggingId != null &&
-        _selected.length > 1 &&
-        selected &&
-        config.id != _draggingId;
-    Widget result = dimmed ? Opacity(opacity: 0.35, child: card) : card;
-    // 多选态选中卡片长按起拖（未选中不拖）。
-    if (_selecting && selected) {
-      result = ReorderableDelayedDragStartListener(index: index, child: result);
-    }
     // key 必须在 SliverReorderableList 直接子级上。
     return KeyedSubtree(
       key: ValueKey('extension-card-${config.id}'),
-      child: result,
+      child: card,
+    );
+  }
+}
+
+String _extensionTypeLabel(String type) => switch (type) {
+  'comic' => '漫画',
+  'audio' => '音频',
+  'video' => '视频',
+  'aggregate' => '聚合',
+  _ => '小说',
+};
+
+class _ExtensionGroupMoveTarget {
+  const _ExtensionGroupMoveTarget(this.groupId) : create = false;
+  const _ExtensionGroupMoveTarget.create() : groupId = null, create = true;
+
+  final String? groupId;
+  final bool create;
+}
+
+/// 新建扩展分组对话框；重名/空名明确提示，不静默失败。
+Future<ExtensionGroup?> showCreateExtensionGroupDialog(
+  BuildContext context,
+  ExtensionStore store,
+) {
+  return showMoliDialog<ExtensionGroup>(
+    context: context,
+    builder: (_) => _CreateExtensionGroupDialog(store: store),
+  );
+}
+
+class _CreateExtensionGroupDialog extends StatefulWidget {
+  const _CreateExtensionGroupDialog({required this.store});
+
+  final ExtensionStore store;
+
+  @override
+  State<_CreateExtensionGroupDialog> createState() =>
+      _CreateExtensionGroupDialogState();
+}
+
+class _CreateExtensionGroupDialogState
+    extends State<_CreateExtensionGroupDialog> {
+  final _textController = TextEditingController();
+  String? _error;
+  bool _busy = false;
+
+  @override
+  void dispose() {
+    _textController.dispose();
+    super.dispose();
+  }
+
+  Future<void> _submit() async {
+    if (_busy) return;
+    setState(() => _busy = true);
+    final created = await widget.store.createGroup(_textController.text);
+    if (!mounted) return;
+    if (created == null) {
+      setState(() {
+        _busy = false;
+        _error = '名称为空或分组已存在';
+      });
+    } else {
+      Navigator.pop(context, created);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      title: const Text('新建分组'),
+      content: TextField(
+        key: const ValueKey('extension-group-name-input'),
+        controller: _textController,
+        autofocus: true,
+        maxLength: 24,
+        decoration: InputDecoration(
+          hintText: '分组名称',
+          errorText: _error,
+          counterText: '',
+        ),
+        onSubmitted: (_) => _submit(),
+      ),
+      actions: [
+        TextButton(
+          onPressed: _busy ? null : () => Navigator.pop(context),
+          child: const Text('取消'),
+        ),
+        FilledButton(
+          onPressed: _busy ? null : _submit,
+          child: const Text('新建'),
+        ),
+      ],
+    );
+  }
+}
+
+/// 扩展分组：同「我的分组」——新建、拖动排序、点按筛选。
+/// 分组始终显示，没有开关；顺序同步到扩展页自建分组行。
+class ExtensionGroupsPage extends StatefulWidget {
+  const ExtensionGroupsPage({
+    super.key,
+    required this.store,
+    required this.selectedGroupId,
+    required this.onSelect,
+  });
+
+  final ExtensionStore store;
+  final String? selectedGroupId;
+  final ValueChanged<String?> onSelect;
+
+  @override
+  State<ExtensionGroupsPage> createState() => _ExtensionGroupsPageState();
+}
+
+class _ExtensionGroupsPageState extends State<ExtensionGroupsPage> {
+  List<ExtensionGroup> _groups = const [];
+  Map<String, String> _members = const {};
+  Set<String> _extensionIds = const {};
+  bool _loading = true;
+  String? _error;
+  bool _reloading = false;
+  bool _reloadQueued = false;
+
+  @override
+  void initState() {
+    super.initState();
+    widget.store.listRevision.addListener(_onListRevision);
+    _reload();
+  }
+
+  @override
+  void dispose() {
+    widget.store.listRevision.removeListener(_onListRevision);
+    super.dispose();
+  }
+
+  void _onListRevision() {
+    if (mounted) _reload();
+  }
+
+  Future<void> _reload() async {
+    if (_reloading) {
+      _reloadQueued = true;
+      return;
+    }
+    _reloading = true;
+    try {
+      do {
+        _reloadQueued = false;
+        try {
+          final extensions = await widget.store.list();
+          final groups = await widget.store.groups();
+          final members = await widget.store.extensionGroupIds();
+          if (!mounted) return;
+          setState(() {
+            _extensionIds = {for (final e in extensions) e.config.id};
+            _groups = groups;
+            _members = members;
+            _loading = false;
+            _error = null;
+          });
+        } catch (e) {
+          if (!mounted) return;
+          setState(() {
+            _loading = false;
+            _error = '$e';
+          });
+        }
+      } while (_reloadQueued && mounted);
+    } finally {
+      _reloading = false;
+    }
+  }
+
+  int _count(String groupId) => _members.entries
+      .where((e) => e.value == groupId && _extensionIds.contains(e.key))
+      .length;
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    return MoliFloatingScaffold(
+      title: '扩展分组',
+      trailing: [
+        MoliFloatingButton(
+          icon: Icons.create_new_folder_outlined,
+          tooltip: '新建分组',
+          onPressed: () =>
+              showCreateExtensionGroupDialog(context, widget.store),
+        ),
+      ],
+      body: _loading
+          ? const Center(child: MoliSpinner())
+          : _error != null
+          ? _ErrorState(message: _error!, onRetry: _reload)
+          : _groups.isEmpty
+          ? Center(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Icon(
+                    Icons.folder_outlined,
+                    size: 42,
+                    color: scheme.onSurfaceVariant,
+                  ),
+                  const SizedBox(height: 12),
+                  Text(
+                    '还没有分组',
+                    style: MoliType.serif(
+                      fontSize: 17,
+                      color: scheme.onSurfaceVariant,
+                    ),
+                  ),
+                  const SizedBox(height: 14),
+                  FilledButton.icon(
+                    onPressed: () =>
+                        showCreateExtensionGroupDialog(context, widget.store),
+                    icon: const Icon(Icons.add_rounded),
+                    label: const Text('新建分组'),
+                  ),
+                ],
+              ),
+            )
+          : ReorderableListView.builder(
+              padding: EdgeInsets.fromLTRB(
+                18,
+                MoliFloatingScaffold.topPadding(context) + 6,
+                18,
+                MoliFloatingScaffold.bottomPadding(context),
+              ),
+              buildDefaultDragHandles: false,
+              itemCount: _groups.length,
+              onReorderItem: (oldIndex, newIndex) async {
+                final next = [..._groups];
+                final group = next.removeAt(oldIndex);
+                next.insert(newIndex.clamp(0, next.length), group);
+                setState(() => _groups = next);
+                await widget.store.reorderGroup(oldIndex, newIndex);
+              },
+              itemBuilder: (context, index) {
+                final group = _groups[index];
+                final selected = widget.selectedGroupId == group.id;
+                return Padding(
+                  key: ValueKey('extension-group-row-${group.id}'),
+                  padding: const EdgeInsets.only(bottom: 10),
+                  child: Material(
+                    color: selected
+                        ? scheme.primaryContainer.withValues(alpha: 0.55)
+                        : scheme.surfaceContainerLow,
+                    borderRadius: BorderRadius.circular(18),
+                    clipBehavior: Clip.antiAlias,
+                    child: InkWell(
+                      onTap: () {
+                        widget.onSelect(group.id);
+                        Navigator.of(context).maybePop();
+                      },
+                      child: Padding(
+                        padding: const EdgeInsets.fromLTRB(14, 13, 8, 13),
+                        child: Row(
+                          children: [
+                            Icon(
+                              Icons.folder_outlined,
+                              color: selected
+                                  ? scheme.primary
+                                  : scheme.onSurfaceVariant,
+                            ),
+                            const SizedBox(width: 12),
+                            Expanded(
+                              child: Text(
+                                group.name,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: MoliType.sans(
+                                  fontSize: 15.5,
+                                  fontWeight: FontWeight.w700,
+                                  color: scheme.onSurface,
+                                ),
+                              ),
+                            ),
+                            Text(
+                              '${_count(group.id)}',
+                              style: MoliType.sans(
+                                fontSize: 13,
+                                color: scheme.onSurfaceVariant,
+                              ),
+                            ),
+                            ReorderableDragStartListener(
+                              index: index,
+                              child: Padding(
+                                key: ValueKey(
+                                  'extension-group-drag-${group.id}',
+                                ),
+                                padding: const EdgeInsets.all(8),
+                                child: Icon(
+                                  Icons.drag_handle_rounded,
+                                  color: scheme.onSurfaceVariant,
+                                ),
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                  ),
+                );
+              },
+            ),
+    );
+  }
+}
+
+/// 扩展管理：新页面多选，功能同旧扩展页多选（选择全部/删除/
+/// 启用/停用/长按选中整组拖动排序），另加移动分组。
+/// 点行选中/取消，底部悬浮栏执行批量动作。
+class ExtensionManagePage extends StatefulWidget {
+  const ExtensionManagePage({super.key, required this.store});
+
+  final ExtensionStore store;
+
+  @override
+  State<ExtensionManagePage> createState() => _ExtensionManagePageState();
+}
+
+class _ExtensionManagePageState extends State<ExtensionManagePage> {
+  List<InstalledExtension> _extensions = const [];
+  List<ExtensionGroup> _groups = const [];
+  Map<String, String> _members = const {};
+  final Set<String> _selected = {};
+  bool _loading = true;
+  String? _error;
+  bool _busy = false;
+  String? _draggingId;
+  bool _reloading = false;
+  bool _reloadQueued = false;
+
+  @override
+  void initState() {
+    super.initState();
+    widget.store.listRevision.addListener(_onListRevision);
+    _reload();
+  }
+
+  @override
+  void dispose() {
+    widget.store.listRevision.removeListener(_onListRevision);
+    super.dispose();
+  }
+
+  void _onListRevision() {
+    if (mounted) _reload();
+  }
+
+  Future<void> _reload() async {
+    if (_reloading) {
+      _reloadQueued = true;
+      return;
+    }
+    _reloading = true;
+    try {
+      do {
+        _reloadQueued = false;
+        try {
+          final extensions = await widget.store.list();
+          final groups = await widget.store.groups();
+          final members = await widget.store.extensionGroupIds();
+          if (!mounted) return;
+          setState(() {
+            _extensions = extensions;
+            _groups = groups;
+            _members = members;
+            _selected.removeWhere(
+              (id) => !extensions.any((e) => e.config.id == id),
+            );
+            _loading = false;
+            _error = null;
+          });
+        } catch (e) {
+          if (!mounted) return;
+          setState(() {
+            _loading = false;
+            _error = '$e';
+          });
+        }
+      } while (_reloadQueued && mounted);
+    } finally {
+      _reloading = false;
+    }
+  }
+
+  void _toggle(String id) {
+    setState(() {
+      if (!_selected.remove(id)) _selected.add(id);
+    });
+  }
+
+  void _selectAll() {
+    final ids = _extensions.map((e) => e.config.id).toSet();
+    setState(() {
+      if (ids.isNotEmpty && _selected.containsAll(ids)) {
+        _selected.removeAll(ids);
+      } else {
+        _selected.addAll(ids);
+      }
+    });
+  }
+
+  Future<void> _applyEnabled(bool enabled) async {
+    if (_selected.isEmpty || _busy) return;
+    setState(() => _busy = true);
+    await widget.store.setEnabledMany(Set.of(_selected), enabled);
+    if (!mounted) return;
+    setState(() {
+      _busy = false;
+      _selected.clear();
+    });
+    await _reload();
+  }
+
+  Future<void> _deleteSelected() async {
+    if (_selected.isEmpty || _busy) return;
+    final count = _selected.length;
+    final confirmed = await showMoliDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('删除扩展'),
+        content: Text('删除所选 $count 个扩展？其存储与登录状态一并清除。'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            key: const ValueKey('extension-multi-delete-confirm'),
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text('删除'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true || !mounted) return;
+    setState(() => _busy = true);
+    await widget.store.removeMany(Set.of(_selected));
+    if (!mounted) return;
+    setState(() {
+      _busy = false;
+      _selected.clear();
+    });
+    await _reload();
+    if (mounted) showMoliSnackBar(context, '已删除 $count 个扩展');
+  }
+
+  Future<void> _moveSelectedToGroup() async {
+    if (_selected.isEmpty || _busy) return;
+    var target = await showMoliSheet<_ExtensionGroupMoveTarget>(
+      context: context,
+      builder: (sheetContext) => MoliMenuSheet(
+        title: '移动分组',
+        items: [
+          for (final group in _groups)
+            MoliMenuItem(
+              icon: Icons.folder_outlined,
+              label: group.name,
+              onTap: () => Navigator.pop(
+                sheetContext,
+                _ExtensionGroupMoveTarget(group.id),
+              ),
+            ),
+          MoliMenuItem(
+            icon: Icons.create_new_folder_outlined,
+            label: '新建分组',
+            onTap: () => Navigator.pop(
+              sheetContext,
+              const _ExtensionGroupMoveTarget.create(),
+            ),
+          ),
+          MoliMenuItem(
+            icon: Icons.folder_off_outlined,
+            label: '移出分组',
+            onTap: () => Navigator.pop(
+              sheetContext,
+              const _ExtensionGroupMoveTarget(null),
+            ),
+          ),
+        ],
+      ),
+    );
+    if (target == null || !mounted) return;
+    if (target.create) {
+      final created = await showCreateExtensionGroupDialog(
+        context,
+        widget.store,
+      );
+      if (created == null || !mounted) return;
+      target = _ExtensionGroupMoveTarget(created.id);
+    }
+    final count = _selected.length;
+    setState(() => _busy = true);
+    await widget.store.moveExtensionsToGroup(Set.of(_selected), target.groupId);
+    if (!mounted) return;
+    setState(() {
+      _busy = false;
+      _selected.clear();
+    });
+    await _reload();
+    if (!mounted) return;
+    final name = target.groupId == null
+        ? null
+        : _groups.where((e) => e.id == target!.groupId).firstOrNull?.name;
+    showMoliSnackBar(
+      context,
+      name == null ? '已将 $count 个扩展移出分组' : '已将 $count 个扩展移动到「$name」',
+    );
+  }
+
+  Future<void> _onReorder(int oldIndex, int newIndex) async {
+    if (oldIndex == newIndex) return;
+    final ids = [for (final e in _extensions) e.config.id];
+    final draggedId = ids[oldIndex];
+    final List<String> nextIds;
+    // 长按选中项整组拖动：选中项保持相对顺序整组插入落点。
+    if (_selected.length > 1 && _selected.contains(draggedId)) {
+      nextIds = insertSelectedGroup(ids, _selected, oldIndex, newIndex);
+      if (nextIds.join() == ids.join()) return;
+    } else {
+      nextIds = List.of(ids);
+      final moved = nextIds.removeAt(oldIndex);
+      nextIds.insert(newIndex, moved);
+    }
+    final byId = {for (final e in _extensions) e.config.id: e};
+    setState(() => _extensions = [for (final id in nextIds) byId[id]!]);
+    await widget.store.reorder(nextIds);
+  }
+
+  Widget _bottomBar(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    final hasSelection = _selected.isNotEmpty;
+    Widget action({
+      required Key key,
+      required IconData icon,
+      required String label,
+      required VoidCallback? onPressed,
+      Color? color,
+    }) {
+      return Expanded(
+        child: TextButton.icon(
+          key: key,
+          onPressed: _busy ? null : onPressed,
+          style: TextButton.styleFrom(
+            foregroundColor: color ?? scheme.onSurface,
+            padding: const EdgeInsets.symmetric(horizontal: 2, vertical: 12),
+          ),
+          icon: Icon(icon, size: 18),
+          label: FittedBox(
+            fit: BoxFit.scaleDown,
+            child: Text(label, maxLines: 1),
+          ),
+        ),
+      );
+    }
+
+    return Material(
+      key: const ValueKey('extension-selection-bar'),
+      color: scheme.surfaceContainerHigh,
+      elevation: 8,
+      shadowColor: scheme.shadow.withValues(alpha: 0.25),
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(28),
+        side: BorderSide(color: scheme.outlineVariant.withValues(alpha: 0.6)),
+      ),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Padding(
+            padding: const EdgeInsets.only(top: 9),
+            child: Text(
+              _selected.isEmpty
+                  ? '共 ${_extensions.length} 个扩展，点按选择'
+                  : '已选 ${_selected.length} / ${_extensions.length} 个',
+              style: MoliType.sans(
+                fontSize: 12.5,
+                fontWeight: FontWeight.w600,
+                color: scheme.onSurfaceVariant,
+              ),
+            ),
+          ),
+          Row(
+            children: [
+              action(
+                key: const ValueKey('extension-multi-select-all'),
+                icon: Icons.select_all_rounded,
+                label: '选择全部',
+                onPressed: _extensions.isEmpty ? null : _selectAll,
+              ),
+              action(
+                key: const ValueKey('extension-multi-move-group'),
+                icon: Icons.drive_file_move_outline,
+                label: '移动分组',
+                onPressed: hasSelection ? _moveSelectedToGroup : null,
+              ),
+              action(
+                key: const ValueKey('extension-multi-delete'),
+                icon: Icons.delete_outline_rounded,
+                label: '删除',
+                color: scheme.error,
+                onPressed: hasSelection ? _deleteSelected : null,
+              ),
+              action(
+                key: const ValueKey('extension-multi-enable'),
+                icon: Icons.play_circle_outline_rounded,
+                label: '启用',
+                onPressed: hasSelection ? () => _applyEnabled(true) : null,
+              ),
+              action(
+                key: const ValueKey('extension-multi-disable'),
+                icon: Icons.pause_circle_outline_rounded,
+                label: '停用',
+                onPressed: hasSelection ? () => _applyEnabled(false) : null,
+              ),
+            ],
+          ),
+        ],
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    final allSelected =
+        _extensions.isNotEmpty && _selected.length == _extensions.length;
+    return MoliFloatingScaffold(
+      title: '扩展管理',
+      trailing: [
+        MoliFloatingButton(
+          icon: allSelected ? Icons.deselect_rounded : Icons.select_all_rounded,
+          tooltip: allSelected ? '取消全选' : '全选',
+          onPressed: _extensions.isEmpty ? null : _selectAll,
+        ),
+      ],
+      bottomBar: _bottomBar(context),
+      body: _loading
+          ? const Center(child: MoliSpinner())
+          : _error != null
+          ? _ErrorState(message: _error!, onRetry: _reload)
+          : _extensions.isEmpty
+          ? Center(
+              child: Text(
+                '还没有扩展',
+                style: MoliType.serif(
+                  fontSize: 17,
+                  color: scheme.onSurfaceVariant,
+                ),
+              ),
+            )
+          : ReorderableListView.builder(
+              padding: EdgeInsets.fromLTRB(
+                18,
+                MoliFloatingScaffold.topPadding(context) + 6,
+                18,
+                MoliFloatingScaffold.bottomPadding(context, hasBar: true),
+              ),
+              buildDefaultDragHandles: false,
+              itemCount: _extensions.length,
+              onReorderItem: _onReorder,
+              onReorderStart: (index) =>
+                  setState(() => _draggingId = _extensions[index].config.id),
+              onReorderEnd: (_) => setState(() => _draggingId = null),
+              proxyDecorator: (child, index, animation) {
+                final draggedId = index >= 0 && index < _extensions.length
+                    ? _extensions[index].config.id
+                    : null;
+                if (_selected.length > 1 &&
+                    draggedId != null &&
+                    _selected.contains(draggedId)) {
+                  final names = [
+                    for (final e in _extensions)
+                      if (_selected.contains(e.config.id)) e.config.name,
+                  ];
+                  return Material(
+                    elevation: 8,
+                    color: scheme.primaryContainer,
+                    shadowColor: scheme.shadow.withValues(alpha: 0.3),
+                    shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(16),
+                    ),
+                    child: Padding(
+                      padding: const EdgeInsets.fromLTRB(16, 12, 16, 12),
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            '已选 ${names.length} 个',
+                            style: TextStyle(
+                              fontWeight: FontWeight.w700,
+                              color: scheme.onPrimaryContainer,
+                            ),
+                          ),
+                          const SizedBox(height: 6),
+                          for (final name in names)
+                            Text(
+                              name,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(
+                                color: scheme.onPrimaryContainer,
+                              ),
+                            ),
+                        ],
+                      ),
+                    ),
+                  );
+                }
+                return Material(
+                  elevation: 6,
+                  color: Colors.transparent,
+                  shadowColor: scheme.shadow.withValues(alpha: 0.25),
+                  child: child,
+                );
+              },
+              itemBuilder: (context, index) {
+                final ext = _extensions[index];
+                final config = ext.config;
+                final selected = _selected.contains(config.id);
+                final groupName = _groups
+                    .where((e) => e.id == _members[config.id])
+                    .map((e) => e.name)
+                    .firstOrNull;
+                final dimmed =
+                    _draggingId != null &&
+                    _selected.length > 1 &&
+                    selected &&
+                    config.id != _draggingId;
+                Widget row = Material(
+                  color: selected
+                      ? scheme.primaryContainer.withValues(alpha: 0.55)
+                      : scheme.surfaceContainerLow,
+                  borderRadius: BorderRadius.circular(18),
+                  clipBehavior: Clip.antiAlias,
+                  child: InkWell(
+                    key: ValueKey('extension-manage-${config.id}'),
+                    onTap: () => _toggle(config.id),
+                    child: Padding(
+                      padding: const EdgeInsets.fromLTRB(10, 8, 4, 8),
+                      child: Row(
+                        children: [
+                          Checkbox(
+                            key: ValueKey('extension-check-${config.id}'),
+                            value: selected,
+                            onChanged: (_) => _toggle(config.id),
+                          ),
+                          CircleAvatar(
+                            backgroundColor: scheme.surfaceContainerHighest,
+                            child: Text(
+                              (config.icon != null &&
+                                      config.icon!.isNotEmpty &&
+                                      config.icon!.length <= 2)
+                                  ? config.icon!
+                                  : config.name.characters.first,
+                            ),
+                          ),
+                          const SizedBox(width: 12),
+                          Expanded(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                SingleChildScrollView(
+                                  scrollDirection: Axis.horizontal,
+                                  child: Text(
+                                    config.name,
+                                    maxLines: 1,
+                                    softWrap: false,
+                                    style: MoliType.sans(
+                                      fontSize: 15.5,
+                                      fontWeight: FontWeight.w700,
+                                      color: scheme.onSurface,
+                                    ),
+                                  ),
+                                ),
+                                const SizedBox(height: 3),
+                                Text(
+                                  '${_extensionTypeLabel(config.type)} · '
+                                  '${ext.enabled ? '已启用' : '已停用'}'
+                                  '${groupName == null ? '' : ' · $groupName'}',
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: MoliType.sans(
+                                    fontSize: 12,
+                                    color: scheme.onSurfaceVariant,
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                          ReorderableDragStartListener(
+                            index: index,
+                            child: Padding(
+                              key: ValueKey(
+                                'extension-manage-drag-${config.id}',
+                              ),
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 6,
+                                vertical: 10,
+                              ),
+                              child: Icon(
+                                Icons.drag_handle_rounded,
+                                color: scheme.onSurfaceVariant,
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                );
+                if (dimmed) row = Opacity(opacity: 0.35, child: row);
+                // 选中项长按起拖整组移动（同旧多选）；未选中不拖。
+                if (selected) {
+                  row = ReorderableDelayedDragStartListener(
+                    index: index,
+                    child: row,
+                  );
+                }
+                return Padding(
+                  key: ValueKey('extension-manage-row-${config.id}'),
+                  padding: const EdgeInsets.only(bottom: 10),
+                  child: row,
+                );
+              },
+            ),
     );
   }
 }
@@ -1059,20 +1881,13 @@ Future<void> showExtensionMenu(
   BuildContext context,
   ExtensionStore store,
   InstalledExtension ext,
-  Future<void> Function() onChanged, {
-  VoidCallback? onMultiSelect,
-}) async {
+  Future<void> Function() onChanged,
+) async {
   final action = await showMoliSheet<String>(
     context: context,
     builder: (ctx) => MoliMenuSheet(
       title: ext.config.name,
       items: [
-        if (onMultiSelect != null)
-          MoliMenuItem(
-            icon: Icons.check_circle_outline_rounded,
-            label: '多选',
-            onTap: () => Navigator.pop(ctx, 'multi'),
-          ),
         MoliMenuItem(
           icon: Icons.terminal_outlined,
           label: '调试日志',
@@ -1087,9 +1902,7 @@ Future<void> showExtensionMenu(
     ),
   );
   if (!context.mounted) return;
-  if (action == 'multi') {
-    onMultiSelect?.call();
-  } else if (action == 'delete') {
+  if (action == 'delete') {
     await store.remove(ext.config.id);
     await onChanged();
   } else if (action == 'log') {
