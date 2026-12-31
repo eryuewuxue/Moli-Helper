@@ -8,6 +8,7 @@ import '../../core/app_theme.dart';
 import '../../data/library_repository.dart';
 import '../../widgets/floating_button.dart';
 import '../../widgets/moli_floating_page.dart';
+import '../../widgets/moli_page_route.dart';
 import '../library/user_error.dart';
 
 /// In-book full-text search (1.0.3). Debounced, generation-cancelled:
@@ -33,6 +34,7 @@ class BookSearchScreen extends StatefulWidget {
 }
 
 class _BookSearchScreenState extends State<BookSearchScreen> {
+  final _focusNode = FocusNode();
   late final TextEditingController _controller;
   Timer? _debounce;
   int _generation = 0;
@@ -45,17 +47,23 @@ class _BookSearchScreenState extends State<BookSearchScreen> {
   void initState() {
     super.initState();
     _controller = TextEditingController(text: widget.initialQuery);
-    if (widget.initialQuery.trim().isNotEmpty) {
-      WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (mounted) _runSearch();
-      });
-    }
+    WidgetsBinding.instance.addPostFrameCallback((_) async {
+      // batch142: keyboard / whole-book scan wait for entrance.
+      await waitForRouteTransition(context);
+      if (!mounted) return;
+      if (widget.initialQuery.trim().isNotEmpty) {
+        _runSearch();
+      } else {
+        _focusNode.requestFocus();
+      }
+    });
   }
 
   @override
   void dispose() {
     _debounce?.cancel();
     _controller.dispose();
+    _focusNode.dispose();
     super.dispose();
   }
 
@@ -127,7 +135,7 @@ class _BookSearchScreenState extends State<BookSearchScreen> {
         child: TextField(
           key: const ValueKey('fulltext-search-field'),
           controller: _controller,
-          autofocus: widget.initialQuery.isEmpty,
+          focusNode: _focusNode,
           textAlign: TextAlign.center,
           textInputAction: TextInputAction.search,
           onChanged: _onChanged,

@@ -413,6 +413,10 @@ class _LibraryScreenState extends State<LibraryScreen> {
     // over the detail page; no pop-then-push triple transition.
     await Navigator.of(context).push(route);
     if (!mounted) return;
+    // batch142: reload after the exit transition settles, not
+    // mid-exit (push future completes at pop start).
+    await waitForRouteReturn(context);
+    if (!mounted) return;
     await controller.reload();
   }
 
@@ -431,6 +435,9 @@ class _LibraryScreenState extends State<LibraryScreen> {
         ),
       ),
     );
+    if (!mounted) return;
+    // batch142: snackbar + reload after the exit settles.
+    await waitForRouteReturn(context);
     if (!mounted) return;
     if (deleted == true) {
       showMoliSnackBar(context, '已移除《${item.book.title}》');
@@ -539,10 +546,17 @@ class _LibraryScreenState extends State<LibraryScreen> {
             KeyedSubtree(
               key: const ValueKey('root-discover'),
               // 扩展页搜索/+ 与「我的」页同一个搜索页面、同一个导入抽屉。
-              child: ExtensionDiscoverPage(
-                active: _tab == RootTab.extensions,
-                onSearch: () async => _openShelfSearch(context),
-                onPlus: _openImportSheet,
+              child: ListenableBuilder(
+                listenable: _routeTransitioning,
+                builder: (context, _) => ExtensionDiscoverPage(
+                  active: _tab == RootTab.extensions,
+                  blurEnabled:
+                      _tab == RootTab.extensions &&
+                      _settledTab == RootTab.extensions &&
+                      !_routeTransitioning.value,
+                  onSearch: () async => _openShelfSearch(context),
+                  onPlus: _openImportSheet,
+                ),
               ),
             ),
           ),

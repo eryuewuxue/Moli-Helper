@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:math' as math;
 import 'dart:typed_data';
 
@@ -11,6 +12,7 @@ import '../../core/volume_title.dart';
 import '../../data/library_repository.dart';
 import '../../widgets/export_text.dart';
 import '../../widgets/moli_selection_bar.dart';
+import '../../widgets/moli_page_route.dart';
 import '../../widgets/moli_sheet.dart';
 import '../extensions/extension_buttons.dart';
 import '../extensions/extension_store.dart';
@@ -797,7 +799,11 @@ class _ReaderHighlightsPageState extends State<_ReaderHighlightsPage> {
   @override
   void initState() {
     super.initState();
-    _load();
+    // batch142: load after the sheet transition settles.
+    WidgetsBinding.instance.addPostFrameCallback((_) async {
+      await waitForRouteTransition(context);
+      if (mounted) unawaited(_load());
+    });
   }
 
   Future<void> _load() async {

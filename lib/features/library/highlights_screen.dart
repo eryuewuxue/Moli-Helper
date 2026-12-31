@@ -119,7 +119,13 @@ class _HighlightsScreenState extends State<HighlightsScreen> {
   void initState() {
     super.initState();
     _filterBookId = widget.bookId;
-    _load();
+    // batch142: enter first (skeleton/spinner), load after the
+    // transition -- the query + full list rebuild used to land
+    // mid-entrance and steal its frames.
+    WidgetsBinding.instance.addPostFrameCallback((_) async {
+      await waitForRouteTransition(context);
+      if (mounted) _load();
+    });
   }
 
   @override

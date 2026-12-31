@@ -482,6 +482,79 @@ class _EdgeBlurBandState extends State<EdgeBlurBand>
   Size? _lastSize;
   bool _invalidateQueued = false;
 
+  /// Route-transition self-gate (batch142): every page's bands
+  /// suspend their backdrop passes while their own route is
+  /// entering / exiting / predictive-back previewing, or while
+  /// another opaque page covers them (secondary animation past
+  /// rest). Before this only the root shell and the reader
+  /// gated their bands, so a pushed page (detail, highlights,
+  /// extension home, floating secondary pages, comic, audio)
+  /// re-blurred up to eight backdrop passes on every transition
+  /// frame, on both the entering and the leaving page. The
+  /// resident tint compensation keeps edge brightness constant
+  /// while suspended, and blur fades back in once the route
+  /// rests — the same contract scrolling already used.
+  Animation<double>? _routeAnimation;
+  Animation<double>? _routeSecondaryAnimation;
+  final ValueNotifier<bool> _routeResting = ValueNotifier<bool>(true);
+  bool _lastEffectiveBlur = false;
+
+  bool get _effectiveBlurEnabled => widget.blurEnabled && _routeResting.value;
+
+  bool _computeRouteResting() {
+    bool animating(Animation<double>? a) =>
+        a != null &&
+        (a.status == AnimationStatus.forward ||
+            a.status == AnimationStatus.reverse);
+    final primary = _routeAnimation;
+    final secondary = _routeSecondaryAnimation;
+    if (animating(primary) || animating(secondary)) return false;
+    // Value checks catch the predictive-back gesture, which
+    // drives the primary value below 1 without a reverse status,
+    // and a settled opaque page above (secondary at 1: this page
+    // is invisible, its backdrop passes are pure waste). A
+    // settled sheet/dialog leaves secondary at 0
+    // (canTransitionFrom == false), so bands visible around the
+    // card keep their blur.
+    if (primary != null && primary.value < 0.999) return false;
+    if (secondary != null && secondary.value > 0.001) return false;
+    return true;
+  }
+
+  void _onRouteAnimation() {
+    final resting = _computeRouteResting();
+    if (resting != _routeResting.value) {
+      _routeResting.value = resting;
+    }
+    _syncEffectiveBlur();
+  }
+
+  /// Drive resume/suspend from the effective (caller gate AND
+  /// route gate) value, exactly once per change.
+  void _syncEffectiveBlur() {
+    final effective = _effectiveBlurEnabled;
+    if (effective == _lastEffectiveBlur) return;
+    _lastEffectiveBlur = effective;
+    if (effective) {
+      // Resume: fade sigma in from nothing, then stop. The morph
+      // re-earns its settle delay after every suspend.
+      _morph.stop();
+      _morph.value = 0;
+      _restore.forward(from: 0);
+    } else {
+      // Suspend: drop instantly so motion pays zero backdrop
+      // cost from the first frame (1.0.13 heat/frame fix). The
+      // resident tint compensation keys off the same progress
+      // value, so it is fully in effect on this very frame --
+      // no brightness step at suspend either (1.0.16).
+      _settleTimer?.cancel();
+      _morph.stop();
+      _morph.value = 0;
+      _restore.stop();
+      _restore.value = 0;
+    }
+  }
+
   /// Stable ShaderMask callbacks per (direction, mask alpha step):
   /// a fresh closure every build would mark the mask render object
   /// dirty and re-run the backdrop pass even when the quantised
@@ -502,20 +575,44 @@ class _EdgeBlurBandState extends State<EdgeBlurBand>
   void initState() {
     super.initState();
     _restore.addStatusListener(_onRestoreStatus);
+    // Until didChangeDependencies reads the route, assume the
+    // caller's gate alone; the sync there suspends instantly if
+    // this page is still entering.
+    _lastEffectiveBlur = widget.blurEnabled;
     if (widget.blurEnabled) _armSettleTimer();
   }
 
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final route = ModalRoute.of(context);
+    final animation = route?.animation;
+    final secondary = route?.secondaryAnimation;
+    if (!identical(animation, _routeAnimation) ||
+        !identical(secondary, _routeSecondaryAnimation)) {
+      _routeAnimation?.removeListener(_onRouteAnimation);
+      _routeSecondaryAnimation?.removeListener(_onRouteAnimation);
+      _routeAnimation = animation;
+      _routeSecondaryAnimation = secondary;
+      _routeAnimation?.addListener(_onRouteAnimation);
+      _routeSecondaryAnimation?.addListener(_onRouteAnimation);
+    }
+    _onRouteAnimation();
+  }
+
   void _onRestoreStatus(AnimationStatus status) {
-    if (status == AnimationStatus.completed && widget.blurEnabled) {
+    if (status == AnimationStatus.completed && _effectiveBlurEnabled) {
       _armSettleTimer();
     }
   }
 
   void _armSettleTimer() {
     _settleTimer?.cancel();
-    if (!widget.blurEnabled || _morph.value != 0) return;
+    if (!_effectiveBlurEnabled || _morph.value != 0) return;
     _settleTimer = Timer(EdgeBlurBand.settleDelay, () {
-      if (!mounted || !widget.blurEnabled || !_restore.isCompleted) return;
+      if (!mounted || !_effectiveBlurEnabled || !_restore.isCompleted) {
+        return;
+      }
       _morph.forward(from: 0);
     });
   }
@@ -529,31 +626,14 @@ class _EdgeBlurBandState extends State<EdgeBlurBand>
       _morph.stop();
       _morph.value = 0;
     }
-    if (widget.blurEnabled && _restore.isCompleted) _armSettleTimer();
+    if (_effectiveBlurEnabled && _restore.isCompleted) _armSettleTimer();
   }
 
   @override
   void didUpdateWidget(EdgeBlurBand oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (widget.blurEnabled != oldWidget.blurEnabled) {
-      if (widget.blurEnabled) {
-        // Resume: fade sigma in from nothing, then stop. The morph
-        // re-earns its settle delay after every suspend.
-        _morph.stop();
-        _morph.value = 0;
-        _restore.forward(from: 0);
-      } else {
-        // Suspend: drop instantly so scrolling pays zero backdrop
-        // cost from the first frame (1.0.13 heat/frame fix). The
-        // resident tint compensation keys off the same progress
-        // value, so it is fully in effect on this very frame --
-        // no brightness step at suspend either (1.0.16).
-        _settleTimer?.cancel();
-        _morph.stop();
-        _morph.value = 0;
-        _restore.stop();
-        _restore.value = 0;
-      }
+      _syncEffectiveBlur();
       return;
     }
     if (widget.tint != oldWidget.tint ||
@@ -566,6 +646,9 @@ class _EdgeBlurBandState extends State<EdgeBlurBand>
   @override
   void dispose() {
     _settleTimer?.cancel();
+    _routeAnimation?.removeListener(_onRouteAnimation);
+    _routeSecondaryAnimation?.removeListener(_onRouteAnimation);
+    _routeResting.dispose();
     _restore.removeStatusListener(_onRestoreStatus);
     _restore.dispose();
     _morph.dispose();
@@ -630,7 +713,11 @@ class _EdgeBlurBandState extends State<EdgeBlurBand>
                   }
                 }
                 return AnimatedBuilder(
-                  animation: Listenable.merge([_restore, _morph]),
+                  animation: Listenable.merge([
+                    _restore,
+                    _morph,
+                    _routeResting,
+                  ]),
                   builder: (context, _) {
                     // Framework M3 standard easing (1.0.16, replacing
                     // easeOutCubic): zero initial slope, so sigma and
@@ -651,7 +738,7 @@ class _EdgeBlurBandState extends State<EdgeBlurBand>
                     return Stack(
                       fit: StackFit.expand,
                       children: [
-                        if (widget.blurEnabled && t > 0) ...[
+                        if (_effectiveBlurEnabled && t > 0) ...[
                           _layer(
                             align: align,
                             sigma:

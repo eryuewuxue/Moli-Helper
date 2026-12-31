@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
@@ -71,12 +72,17 @@ class _TtsScreenState extends State<TtsScreen> {
   @override
   void initState() {
     super.initState();
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      _controller.start(
-        repository: widget.repository,
-        book: widget.book,
-        chapterIndex: widget.chapterIndex,
-        chapterSource: widget.chapterSource,
+    WidgetsBinding.instance.addPostFrameCallback((_) async {
+      // batch142: speech engine start waits for the entrance.
+      await waitForRouteTransition(context);
+      if (!mounted) return;
+      unawaited(
+        _controller.start(
+          repository: widget.repository,
+          book: widget.book,
+          chapterIndex: widget.chapterIndex,
+          chapterSource: widget.chapterSource,
+        ),
       );
     });
   }

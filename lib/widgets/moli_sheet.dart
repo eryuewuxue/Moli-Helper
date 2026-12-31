@@ -139,13 +139,18 @@ class _MoliSheetPageState extends State<_MoliSheetPage>
 
   /// Current downward displacement of the card in dp. Driven
   /// 1:1 by the handle drag, then by [_release] on release.
-  double _dragDy = 0;
+  /// A notifier, not setState (batch142): dragging used to
+  /// rebuild the whole sheet -- builder(context) re-ran the
+  /// drawer content (lists, panels) on every drag frame. Now
+  /// only the Transform around the cached card rebuilds.
+  final ValueNotifier<double> _dragDy = ValueNotifier<double>(0);
   double _releaseFrom = 0;
   double _releaseTo = 0;
   bool _dismissing = false;
 
   @override
   void dispose() {
+    _dragDy.dispose();
     _release.dispose();
     super.dispose();
   }
@@ -160,14 +165,14 @@ class _MoliSheetPageState extends State<_MoliSheetPage>
     if (route is MoliSheetRoute) {
       final height = _cardHeight;
       route.scrimDragFraction.value = height > 0
-          ? (_dragDy / height).clamp(0.0, 1.0)
+          ? (_dragDy.value / height).clamp(0.0, 1.0)
           : 0.0;
     }
   }
 
   void _onReleaseTick() {
     final t = Easing.standard.transform(_release.value);
-    setState(() => _dragDy = _releaseFrom + (_releaseTo - _releaseFrom) * t);
+    _dragDy.value = _releaseFrom + (_releaseTo - _releaseFrom) * t;
     _syncScrim();
     if (_release.isCompleted && _dismissing && mounted) {
       // One layer only, and never resurrect: if this route is
@@ -192,9 +197,15 @@ class _MoliSheetPageState extends State<_MoliSheetPage>
   }
 
   void _animateTo(double target, {required bool dismiss}) {
-    _releaseFrom = _dragDy;
+    _releaseFrom = _dragDy.value;
     _releaseTo = target;
-    _dismissing = dismiss;
+    if (dismiss && !_dismissing) {
+      // AbsorbPointer flips once for the dismiss slide; the
+      // slide itself runs on the notifier, no per-frame rebuild.
+      setState(() => _dismissing = true);
+    } else {
+      _dismissing = dismiss;
+    }
     _release.forward(from: 0);
   }
 
@@ -209,7 +220,7 @@ class _MoliSheetPageState extends State<_MoliSheetPage>
     // and travel caps just past the card's own height so the
     // dismiss slide never has to travel back up.
     final cap = _cardHeight > 0 ? _cardHeight + 10 : double.infinity;
-    setState(() => _dragDy = (_dragDy + details.delta.dy).clamp(0.0, cap));
+    _dragDy.value = (_dragDy.value + details.delta.dy).clamp(0.0, cap);
     _syncScrim();
   }
 
@@ -221,7 +232,7 @@ class _MoliSheetPageState extends State<_MoliSheetPage>
     // distance threshold is a quarter of the card.
     if (height > 0 &&
         velocity > -700 &&
-        (_dragDy > height * 0.25 || velocity > 700)) {
+        (_dragDy.value > height * 0.25 || velocity > 700)) {
       _animateTo(height + 10, dismiss: true);
     } else {
       _animateTo(0, dismiss: false);
@@ -286,8 +297,12 @@ class _MoliSheetPageState extends State<_MoliSheetPage>
                 alignment: Alignment.bottomCenter,
                 child: Padding(
                   padding: EdgeInsets.only(bottom: media.viewInsets.bottom),
-                  child: Transform.translate(
-                    offset: Offset(0, _dragDy),
+                  child: ValueListenableBuilder<double>(
+                    valueListenable: _dragDy,
+                    builder: (context, dy, child) => Transform.translate(
+                      offset: Offset(0, dy),
+                      child: child,
+                    ),
                     child: ConstrainedBox(
                       // Unified drawer spec (1.0.10): 35%–92% of screen
                       // height, content-adaptive between, internal scroll

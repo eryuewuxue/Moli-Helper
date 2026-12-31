@@ -110,7 +110,10 @@ class _SettingsScreenState extends State<SettingsScreen> {
   @override
   void initState() {
     super.initState();
-    _load();
+    // batch142: inactive roots stay mounted but must not load
+    // at cold start / under another page. Becoming active
+    // loads (didUpdateWidget below).
+    if (widget.active) _load();
   }
 
   @override

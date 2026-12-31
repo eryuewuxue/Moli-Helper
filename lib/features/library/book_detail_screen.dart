@@ -234,7 +234,10 @@ class _BookDetailScreenState extends State<BookDetailScreen> {
   @override
   void initState() {
     super.initState();
-    WidgetsBinding.instance.addPostFrameCallback((_) {
+    WidgetsBinding.instance.addPostFrameCallback((_) async {
+      // batch142: cached detail paints first; stats/meta loads
+      // (and their rebuilds) wait for the entrance to settle.
+      await waitForRouteTransition(context);
       if (!mounted) return;
       unawaited(_loadStats());
       unawaited(_loadExtensionMeta());

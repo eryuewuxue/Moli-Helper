@@ -868,7 +868,10 @@ class _AudioPlayerScreenState extends State<AudioPlayerScreen> {
       _tocStore.tocUpdates.addListener(_onTocUpdated);
     }
     _loadCover();
-    WidgetsBinding.instance.addPostFrameCallback((_) {
+    WidgetsBinding.instance.addPostFrameCallback((_) async {
+      // batch142: extension fetch + player open wait for entrance.
+      await waitForRouteTransition(context);
+      if (!mounted) return;
       _c.open(
         book: widget.book,
         repository: widget.repository,

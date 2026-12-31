@@ -1720,7 +1720,13 @@ class _ReaderScreenState extends State<ReaderScreen>
     if (widget.book.format == 'extension') {
       _tocStore.tocUpdates.addListener(_onTocUpdated);
     }
-    _bootstrap();
+    // batch142: settings/metas/chapter fetch + pagination wait
+    // for the entrance; the loading page paints first and the
+    // transition composites it without competing rebuilds.
+    WidgetsBinding.instance.addPostFrameCallback((_) async {
+      await waitForRouteTransition(context);
+      if (mounted && !_disposed) unawaited(_bootstrap());
+    });
   }
 
   @override

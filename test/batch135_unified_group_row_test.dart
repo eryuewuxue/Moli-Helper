@@ -199,10 +199,11 @@ void main() {
     final row = await store.groupRow();
     expect(row.$1, [
       'fixed:all',
-      'fixed:aggregate',
       'fixed:book',
       'fixed:comic',
+      'fixed:audio',
       'fixed:video',
+      'fixed:aggregate',
       'custom:${groups[0].id}',
       'custom:${groups[1].id}',
     ]);
@@ -272,7 +273,8 @@ void main() {
       }
     }
     expect(find.byKey(const ValueKey('extension-group-comic')), findsNothing);
-    await tester.runAsync(() => store.reorderGroupRow(5, 0));
+    // 六个固定分类（batch141 补音频）之后第一个自建组下标为 6。
+    await tester.runAsync(() => store.reorderGroupRow(6, 0));
     final nextRow = await store.groupRow();
     expect(nextRow.$1.first, 'custom:${groups[0].id}');
     expect(nextRow.$2, contains('fixed:comic'));

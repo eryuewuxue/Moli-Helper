@@ -166,8 +166,13 @@ class _ShelfSearchScreenState extends State<ShelfSearchScreen> {
   @override
   void initState() {
     super.initState();
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (mounted) _focusNode.requestFocus();
+    WidgetsBinding.instance.addPostFrameCallback((_) async {
+      // batch142: keyboard rise and scope load wait for the
+      // entrance to settle -- raising the keyboard mid-transition
+      // ran two full-screen animations against each other.
+      await waitForRouteTransition(context);
+      if (!mounted) return;
+      _focusNode.requestFocus();
       _scopeLoad = _loadScopeAndExtensions();
     });
   }

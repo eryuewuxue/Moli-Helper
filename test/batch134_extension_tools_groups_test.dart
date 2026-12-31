@@ -130,15 +130,16 @@ void main() {
       expect(find.text('扩展分组'), findsOneWidget);
     }
 
-    // 扩展分组：固定五项带开关，新建两个排在后面、拖动排序、
+    // 扩展分组：固定六项带开关（batch141 补音频），新建两个排在后面、拖动排序、
     // 点按筛选回扩展页。
     await openTools();
     await tester.tap(find.text('扩展分组'));
     await settle(tester);
     expect(find.text('扩展分组'), findsOneWidget);
     expect(find.text('还没有分组'), findsNothing);
-    expect(find.byType(Switch), findsNWidgets(5));
+    expect(find.byType(Switch), findsNWidgets(6));
     expect(find.text('聚合'), findsOneWidget);
+    expect(find.text('音频'), findsOneWidget);
 
     Future<void> createGroup(String name) async {
       await tester.tap(find.byTooltip('新建分组'));
@@ -169,7 +170,8 @@ void main() {
     await settle(tester);
     groups = await ExtensionStore(repo).groups();
     expect(groups.map((e) => e.name), ['稍后看', '最爱']);
-    expect(find.byType(Switch), findsNWidgets(7));
+    // 固定六项 + 自建两项（batch141 补音频后）。
+    expect(find.byType(Switch), findsNWidgets(8));
     await _shot(tester, 'batch134-extension-groups.png');
 
     // 点「最爱」回扩展页并按该组筛选（暂无成员）。自建分组与

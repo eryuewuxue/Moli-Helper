@@ -24,6 +24,7 @@ import '../../widgets/export_text.dart'
     show saveBytesViaNativeSavePicker, saveImageToGallery;
 import '../../widgets/moli_dialog.dart';
 import '../../widgets/moli_loading.dart';
+import '../../widgets/moli_page_route.dart';
 import '../../widgets/moli_sheet.dart';
 import '../../widgets/moli_snackbar.dart';
 import '../extensions/extension_buttons.dart';
@@ -683,7 +684,11 @@ class _ComicReaderScreenState extends State<ComicReaderScreen>
     if (widget.book.format == 'extension') {
       _tocStore.tocUpdates.addListener(_onTocUpdated);
     }
-    WidgetsBinding.instance.addPostFrameCallback((_) => _init());
+    WidgetsBinding.instance.addPostFrameCallback((_) async {
+      // batch142: first-chapter fetch/decode waits for entrance.
+      await waitForRouteTransition(context);
+      if (mounted) unawaited(_init());
+    });
   }
 
   @override
@@ -1906,7 +1911,7 @@ class _ComicReaderScreenState extends State<ComicReaderScreen>
       return;
     }
     await Navigator.of(context).pushReplacement(
-      MaterialPageRoute<void>(
+      MoliPageRoute<void>(
         builder: (_) => ComicReaderScreen(
           book: newBook,
           repository: widget.repository,

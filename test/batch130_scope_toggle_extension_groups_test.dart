@@ -1,6 +1,6 @@
 // batch130：搜索范围「全部」可点取消（已全选点它全不选，再点全选）；
-// 我的扩展分组行 全部/聚合/小说/漫画/视频，点分组只显该类，
-// 聚合不重复进小说组，音频只在全部。
+// 我的扩展分组行 全部/小说/漫画/音频/视频/聚合（batch141 起
+// 默认顺序同我的宝藏），点分组只显该类，聚合不重复进小说组。
 import 'dart:io';
 import 'dart:ui' as ui;
 
@@ -88,7 +88,7 @@ void main() {
     fail('未等到文本 $text');
   }
 
-  testWidgets('我的扩展分组：全部/聚合/小说/漫画/视频过滤与计数', (tester) async {
+  testWidgets('我的扩展分组：全部/小说/漫画/音频/视频/聚合过滤与计数', (tester) async {
     tester.view.physicalSize = const Size(412, 915);
     tester.view.devicePixelRatio = 1;
     addTearDown(tester.view.reset);
@@ -103,8 +103,8 @@ void main() {
     await tester.pumpWidget(wrap(const ExtensionDiscoverPage()));
     await waitText(tester, '聚合扩展');
 
-    // 分组行五组带计数，全部默认显全部（含音频）。
-    for (final label in ['全部 6', '聚合 1', '小说 2', '漫画 1', '视频 1']) {
+    // 分组行六组带计数，全部默认显全部（含音频）。
+    for (final label in ['全部 6', '小说 2', '漫画 1', '音频 1', '视频 1', '聚合 1']) {
       expect(find.text(label), findsOneWidget, reason: label);
     }
     expect(find.text('音频扩展'), findsOneWidget);
@@ -138,6 +138,9 @@ void main() {
     await tapGroup('video');
     expect(find.text('视频扩展'), findsOneWidget);
     expect(find.text('漫画扩展'), findsNothing);
+    await tapGroup('audio');
+    expect(find.text('音频扩展'), findsOneWidget);
+    expect(find.text('视频扩展'), findsNothing);
 
     // 回全部全回来。
     await tapGroup('all');

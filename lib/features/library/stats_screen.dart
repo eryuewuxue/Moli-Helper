@@ -118,7 +118,11 @@ class _StatsScreenState extends State<StatsScreen> with WidgetsBindingObserver {
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
-    _load();
+    // batch142: inactive roots stay mounted but must not load
+    // at cold start / under another page -- the aggregate query
+    // and its setState competed with the shelf's first frames.
+    // Becoming active loads (didUpdateWidget below).
+    if (widget.active) _load();
   }
 
   @override

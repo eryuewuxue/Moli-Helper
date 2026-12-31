@@ -17,7 +17,6 @@ import 'package:flutter/material.dart';
 /// cancelled / invoked, debug builds only) so device reports
 /// can be matched against the framework behaviour.
 mixin MoliImmediatePredictiveBack<T> on PageRoute<T> {
-
   void _log(String event, [double? progress]) {
     if (kDebugMode) {
       debugPrint(
@@ -74,9 +73,21 @@ mixin MoliImmediatePredictiveBack<T> on PageRoute<T> {
 
 /// The one page route for every pushed page in the app:
 /// framework [MaterialPageRoute] + predictive-back logging.
+///
+/// The page body sits in its own [RepaintBoundary] (batch142):
+/// the framework transition moves/fades the whole page every
+/// frame, and without a boundary that repaints shadows, covers
+/// and text layers each frame; with one, the transition
+/// composites the page's cached raster -- the page looks exactly
+/// as it did at rest for the whole enter/exit, and the
+/// predictive-back preview of the page underneath reuses its
+/// raster instead of repainting it under the finger.
 class MoliPageRoute<T> extends MaterialPageRoute<T>
     with MoliImmediatePredictiveBack<T> {
-  MoliPageRoute({required super.builder, super.settings});
+  MoliPageRoute({required WidgetBuilder builder, super.settings})
+    : super(
+        builder: (context) => RepaintBoundary(child: Builder(builder: builder)),
+      );
 }
 
 /// 等本页入场转场播完再做重活（解析大扩展 JS、建平台
@@ -93,6 +104,7 @@ Future<void> waitForRouteTransition(BuildContext context) async {
       done.complete();
     }
   }
+
   animation.addStatusListener(listener);
   try {
     await done.future.timeout(const Duration(milliseconds: 600));
@@ -100,5 +112,30 @@ Future<void> waitForRouteTransition(BuildContext context) async {
     // 转场异常未完成也不无限等加载。
   } finally {
     animation.removeStatusListener(listener);
+  }
+}
+
+/// 等盖在本页上面的页面退场转场播完再做返回后的刷新
+/// （batch142）：push 的 future 在 pop 一开始就完成，立刻
+/// reload 会在退场动画中途重建底下整页，和退场帧抢帧、
+/// 还让底下页面在动画里突然变样。先让退场原样播完，
+/// 再刷新，刷新结果在落定后的第一帧出现。
+Future<void> waitForRouteReturn(BuildContext context) async {
+  final animation = ModalRoute.of(context)?.secondaryAnimation;
+  if (animation == null || animation.value <= 0.001) return;
+  final done = Completer<void>();
+  void listener() {
+    if (animation.value <= 0.001 && !done.isCompleted) {
+      done.complete();
+    }
+  }
+
+  animation.addListener(listener);
+  try {
+    await done.future.timeout(const Duration(milliseconds: 600));
+  } on TimeoutException {
+    // 转场异常未完成也不无限等刷新。
+  } finally {
+    animation.removeListener(listener);
   }
 }

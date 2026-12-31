@@ -35,7 +35,7 @@ Future<Uint8List> decodeComicBase64(String text) async {
 }
 
 /// 用户自建扩展分组（batch134）。batch135 起与「我的分组」完全
-/// 同口径：固定分类（全部/聚合/小说/漫画/视频）与自建分组在
+/// 同口径：固定分类（全部/小说/漫画/音频/视频/聚合）与自建分组在
 /// 同一条分组行里，自建排在后面不另开一行；整行可拖动换位置、
 /// 每项可开关显示，扩展管理里批量移动。
 class ExtensionGroup {
@@ -97,14 +97,16 @@ class ExtensionStore {
   static const groupMembersSettingKey = 'extension_group_members_v1';
   static const groupRowSettingKey = 'extension_group_row_v1';
 
-  /// Fixed group-row categories, in default order. Audio
-  /// extensions are not a fixed group; they show under 全部.
+  /// Fixed group-row categories, in default order — same as
+  /// 我的宝藏 (全部/小说/漫画/音频/视频）, with the
+  /// extension-only 聚合 behind them (batch141).
   static const fixedGroupKeys = [
     'fixed:all',
-    'fixed:aggregate',
     'fixed:book',
     'fixed:comic',
+    'fixed:audio',
     'fixed:video',
+    'fixed:aggregate',
   ];
   static String customGroupKey(String groupId) => 'custom:$groupId';
 
@@ -780,6 +782,29 @@ class ExtensionStore {
       for (final g in custom)
         if (seen.add(customGroupKey(g.id))) customGroupKey(g.id),
     ];
+    // One-time migration (batch141): a row saved before 音频 was
+    // a fixed category has no fixed:audio and keeps the old
+    // 全部/聚合/小说/漫画/视频 order. Slot 音频 in at its
+    // default place （漫画后、视频前） and move 聚合 behind 视频
+    // so the row matches 我的宝藏's default order; custom-group
+    // relative order and hidden state are preserved. Once the
+    // migrated order is saved (audio present), later drags are
+    // respected as-is.
+    if (cached.$1.isNotEmpty && !cached.$1.contains('fixed:audio')) {
+      order.remove('fixed:audio');
+      order.remove('fixed:aggregate');
+      final comicAt = order.indexOf('fixed:comic');
+      final videoAt = order.indexOf('fixed:video');
+      final audioAt = comicAt >= 0
+          ? comicAt + 1
+          : (videoAt >= 0 ? videoAt : order.length);
+      order.insert(audioAt, 'fixed:audio');
+      final videoNow = order.indexOf('fixed:video');
+      order.insert(
+        videoNow >= 0 ? videoNow + 1 : order.length,
+        'fixed:aggregate',
+      );
+    }
     return (order, {...cached.$2.where(valid.contains)});
   }
 

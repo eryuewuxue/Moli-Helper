@@ -10,6 +10,7 @@ import '../../data/library_repository.dart';
 import '../../widgets/export_text.dart';
 import '../../widgets/floating_button.dart';
 import '../../widgets/moli_dialog.dart';
+import '../../widgets/moli_page_route.dart';
 import '../../widgets/moli_selection_bar.dart';
 import '../../widgets/moli_snackbar.dart';
 import 'user_error.dart';
@@ -103,7 +104,11 @@ class _BookmarksListState extends State<BookmarksList> {
   @override
   void initState() {
     super.initState();
-    _load();
+    // batch142: load after the sheet/page transition settles.
+    WidgetsBinding.instance.addPostFrameCallback((_) async {
+      await waitForRouteTransition(context);
+      if (mounted) _load();
+    });
   }
 
   Future<void> _load() async {

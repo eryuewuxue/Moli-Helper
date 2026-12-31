@@ -40,7 +40,10 @@ Future<T?> showMoliDialog<T>({
 /// honestly; composing the framework's own mixin is the clean
 /// route (no post-construction flag flip).
 class MoliDialogRoute<T> extends PageRoute<T>
-    with MaterialRouteTransitionMixin<T>, MoliRouteScrim<T>, MoliImmediatePredictiveBack<T> {
+    with
+        MaterialRouteTransitionMixin<T>,
+        MoliRouteScrim<T>,
+        MoliImmediatePredictiveBack<T> {
   MoliDialogRoute({required this.builder});
 
   /// Builds the dialog content inside [_MoliDialogPage].
@@ -90,7 +93,14 @@ class _MoliDialogPage extends StatelessWidget {
                 onTap: () => Navigator.of(context).maybePop(),
               ),
             ),
-            SafeArea(child: Center(child: builder(context))),
+            // RepaintBoundary (batch142): enter/exit composites
+            // the dialog's cached raster instead of repainting
+            // it every transition frame, same as sheet cards.
+            SafeArea(
+              child: Center(
+                child: RepaintBoundary(child: Builder(builder: builder)),
+              ),
+            ),
           ],
         ),
       ),

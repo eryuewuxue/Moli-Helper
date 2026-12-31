@@ -213,10 +213,16 @@ class ExtensionDiscoverPage extends StatefulWidget {
   const ExtensionDiscoverPage({
     super.key,
     this.active = true,
+    this.blurEnabled = true,
     this.onSearch,
     this.onPlus,
   });
   final bool active;
+
+  /// Shell blur gate (batch142), same contract as stats/settings:
+  /// false while another root shows, the root fade runs, or a
+  /// pushed page transitions over the shell.
+  final bool blurEnabled;
 
   /// 与「我的」页同一个搜索页面（外壳注入）。
   final Future<void> Function()? onSearch;
@@ -234,7 +240,7 @@ class _ExtensionDiscoverPageState extends State<ExtensionDiscoverPage> {
   String? _error;
 
   /// Unified group row (batch135), same as 我的宝藏： fixed
-  /// categories （全部/聚合/小说/漫画/视频；音频只在全部） and
+  /// categories （全部/小说/漫画/音频/视频/聚合，默认顺序同我的宝藏） and
   /// user groups in ONE row, custom appended behind. One
   /// selection: `fixed:<type>` or `custom:<groupId>`.
   String _selectedGroupKey = 'fixed:all';
@@ -244,10 +250,11 @@ class _ExtensionDiscoverPageState extends State<ExtensionDiscoverPage> {
   Set<String> _groupRowHidden = const {};
   static const _fixedGroups = [
     ('all', '全部', Icons.apps_rounded),
-    ('aggregate', '聚合', Icons.hub_outlined),
     ('book', '小说', Icons.menu_book_rounded),
     ('comic', '漫画', Icons.photo_library_rounded),
+    ('audio', '音频', Icons.headphones_rounded),
     ('video', '视频', Icons.play_circle_rounded),
+    ('aggregate', '聚合', Icons.hub_outlined),
   ];
 
   bool _inFixedGroup(InstalledExtension ext, String group) {
@@ -255,7 +262,7 @@ class _ExtensionDiscoverPageState extends State<ExtensionDiscoverPage> {
     return switch (group) {
       'all' => true,
       'aggregate' => config.isAggregate,
-      // 聚合扩展只进聚合组，不按声明类型重复进小说/漫画/视频。
+      // 聚合扩展只进聚合组，不按声明类型重复进小说/漫画/音频/视频。
       _ => !config.isAggregate && config.type == group,
     };
   }
@@ -337,7 +344,9 @@ class _ExtensionDiscoverPageState extends State<ExtensionDiscoverPage> {
       // 或第三方打开导入时没人通知就会延迟出现，靠广播补上。
       _listenedStore = _store;
       _listenedStore!.listRevision.addListener(_onListRevision);
-      _reload();
+      // batch142: inactive root does not preload at cold start;
+      // becoming active reloads (didUpdateWidget).
+      if (widget.active) _reload();
     });
   }
 
@@ -349,7 +358,9 @@ class _ExtensionDiscoverPageState extends State<ExtensionDiscoverPage> {
   }
 
   void _onListRevision() {
-    if (mounted) _reload();
+    // batch142: imports while inactive reload on becoming
+    // active instead of rebuilding a hidden root page.
+    if (mounted && widget.active) _reload();
   }
 
   @override
@@ -764,7 +775,7 @@ class _ExtensionDiscoverPageState extends State<ExtensionDiscoverPage> {
                 fromTop: true,
                 tint: scheme.surface,
                 isDark: isDark,
-                blurEnabled: !scrolling && widget.active,
+                blurEnabled: !scrolling && widget.active && widget.blurEnabled,
               ),
             ),
           ),
@@ -779,7 +790,7 @@ class _ExtensionDiscoverPageState extends State<ExtensionDiscoverPage> {
                 fromTop: false,
                 tint: scheme.surface,
                 isDark: isDark,
-                blurEnabled: !scrolling && widget.active,
+                blurEnabled: !scrolling && widget.active && widget.blurEnabled,
               ),
             ),
           ),
@@ -1111,10 +1122,11 @@ class _ExtensionGroupsPageState extends State<ExtensionGroupsPage> {
 
   static const _fixedGroups = [
     ('all', '全部', Icons.apps_rounded),
-    ('aggregate', '聚合', Icons.hub_outlined),
     ('book', '小说', Icons.menu_book_rounded),
     ('comic', '漫画', Icons.photo_library_rounded),
+    ('audio', '音频', Icons.headphones_rounded),
     ('video', '视频', Icons.play_circle_rounded),
+    ('aggregate', '聚合', Icons.hub_outlined),
   ];
 
   @override
@@ -4300,6 +4312,7 @@ class ExtensionSearchPage extends StatefulWidget {
 
 class _ExtensionSearchPageState extends State<ExtensionSearchPage> {
   final _controller = TextEditingController();
+  final _focusNode = FocusNode();
   List<ExtensionItem> _items = const [];
   bool _loading = false;
 
@@ -4323,6 +4336,11 @@ class _ExtensionSearchPageState extends State<ExtensionSearchPage> {
   void initState() {
     super.initState();
     _scrollController.addListener(_onScroll);
+    // batch142: keyboard waits for the entrance to settle.
+    WidgetsBinding.instance.addPostFrameCallback((_) async {
+      await waitForRouteTransition(context);
+      if (mounted) _focusNode.requestFocus();
+    });
   }
 
   @override
@@ -4330,6 +4348,7 @@ class _ExtensionSearchPageState extends State<ExtensionSearchPage> {
     _scrollController.removeListener(_onScroll);
     _scrollController.dispose();
     _controller.dispose();
+    _focusNode.dispose();
     super.dispose();
   }
 
@@ -4413,7 +4432,7 @@ class _ExtensionSearchPageState extends State<ExtensionSearchPage> {
       center: MoliFloatingCapsule(
         child: TextField(
           controller: _controller,
-          autofocus: true,
+          focusNode: _focusNode,
           textInputAction: TextInputAction.search,
           decoration: InputDecoration(
             filled: false,
