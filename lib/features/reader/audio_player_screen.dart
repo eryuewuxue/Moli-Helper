@@ -306,12 +306,6 @@ class AudioPlayerController extends ChangeNotifier with WidgetsBindingObserver {
     );
   }
 
-  /// 暂停/完成/停止不计。
-
-    final b = book;
-    final repo = repository;
-  }
-
   bool get isActive => book != null && state != 'idle';
   bool get isPlaying => state == 'playing';
   ChapterMeta? get meta =>
@@ -442,7 +436,7 @@ class AudioPlayerController extends ChangeNotifier with WidgetsBindingObserver {
       }
       if (generation != _loadGeneration) return;
       // 封面不挡出声（batch143）：先下达 play，封面后台
-      // 到达后经 snapshot/通知刷新补上岛图。
+      // 到达后经 updateCover 补上岛图。
       unawaited(() async {
         final cover =
             await loadBookCoverBytes(repository!, book!) ??
@@ -819,9 +813,6 @@ class AudioPlayerController extends ChangeNotifier with WidgetsBindingObserver {
       percent: percent.clamp(0.0, 1.0),
       finished: finishedChapter && _nextPlayable(chapter + 1, 1) == null,
     );
-    if (finishedChapter && _nextPlayable(chapter + 1, 1) == null) {
-      claimFinishedWork(repo, 'audio', b.id);
-    }
   }
 }
 

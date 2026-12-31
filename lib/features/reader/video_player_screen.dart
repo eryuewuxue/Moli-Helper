@@ -272,12 +272,6 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
   double _danmakuArea = 1.0;
   bool _loading = true;
   bool _playing = false;
-
-  /// 暂停不计；可见自定义播放器兜底时按前台停留计。
-  bool _finishedWork = false;
-
-  }
-
   bool _showControls = true;
   String? _error;
   Duration _position = Duration.zero;
@@ -1574,13 +1568,6 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
           await _loadChapter(_chapter + 1);
           return;
         }
-        if (snap['completed'] == true && !_finishedWork) {
-          // 此前视频 finished 恒 false，统计永远数不到）。
-          _finishedWork = true;
-          _playing = false;
-          claimFinishedWork(widget.repository, 'video', widget.book.id);
-          _saveProgress();
-        }
         // 进度落库节流 5 秒（原每 500ms 写库抢主线程/IO）。
         if (DateTime.now().difference(_lastSaveAt).inSeconds >= 5) {
           _lastSaveAt = DateTime.now();
@@ -1662,7 +1649,7 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
             percent: _duration.inMilliseconds == 0
                 ? 0
                 : _position.inMilliseconds / _duration.inMilliseconds,
-            finished: _finishedWork,
+            finished: false,
           )
           .catchError((_) {}),
     );

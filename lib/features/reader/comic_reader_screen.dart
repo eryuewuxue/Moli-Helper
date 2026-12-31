@@ -456,7 +456,6 @@ class _ComicReaderScreenState extends State<ComicReaderScreen>
   /// 防重复 dispose 多减引用计数）。
   bool _imageCacheBoostHeld = false;
 
-  bool _finishedClaimed = false;
   List<ChapterMeta> _metas = const [];
 
   /// 目录后台刷新（batch140）：新章追加时原位扩目录，
@@ -1150,10 +1149,6 @@ class _ComicReaderScreenState extends State<ComicReaderScreen>
     final fraction = total == 0
         ? 0.0
         : (done + (_page + 1) / _images.length) / total;
-    if (fraction >= 0.999 && !_finishedClaimed) {
-      _finishedClaimed = true;
-      claimFinishedWork(widget.repository, 'comic', widget.book.id);
-    }
     unawaited(
       widget.repository
           .saveProgress(
