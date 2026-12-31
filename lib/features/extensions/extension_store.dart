@@ -13,6 +13,7 @@ import '../../data/chapter_codec.dart';
 import '../../data/database.dart';
 import '../../data/library_repository.dart';
 import 'extension_aggregate.dart';
+import 'extension_export.dart' show decodeExtensionBundle;
 import 'extension_html_content.dart';
 import 'extension_http.dart';
 import 'extension_models.dart';
@@ -81,6 +82,41 @@ class ExtensionTocUpdate {
   final int serial;
 }
 
+/// 一次扩展校验结果（batch162）：全链搜索→发现→详情→目录→
+/// 正文全通且各步有实际数据才算正常；任一步报错或返回空即
+/// 失效，[message] 写明哪一步、什么原因。结果按脚本指纹
+/// 落盘，脚本更新后旧结果自动作废不冒充新脚本状态。
+class ExtensionValidationResult {
+  const ExtensionValidationResult({
+    required this.ok,
+    required this.message,
+    required this.checkedAt,
+    required this.scriptFingerprint,
+  });
+
+  final bool ok;
+  final String message;
+  final int checkedAt;
+  final String scriptFingerprint;
+
+  Map<String, dynamic> toJson() => {
+    'ok': ok,
+    'message': message,
+    'checkedAt': checkedAt,
+    'fp': scriptFingerprint,
+  };
+
+  static ExtensionValidationResult? fromJson(Object? raw) {
+    if (raw is! Map) return null;
+    return ExtensionValidationResult(
+      ok: raw['ok'] == true,
+      message: '${raw['message'] ?? ''}',
+      checkedAt: (raw['checkedAt'] as num?)?.toInt() ?? 0,
+      scriptFingerprint: '${raw['fp'] ?? ''}',
+    );
+  }
+}
+
 class ExtensionStore {
   ExtensionStore(this.repository, {this.comicCacheDirProvider});
 
@@ -96,6 +132,7 @@ class ExtensionStore {
   static const groupsSettingKey = 'extension_groups_v1';
   static const groupMembersSettingKey = 'extension_group_members_v1';
   static const groupRowSettingKey = 'extension_group_row_v1';
+  static const validationSettingKey = 'extension_validation_v1';
 
   /// Fixed group-row categories, in default order — same as
   /// 我的宝藏 (全部/小说/漫画/音频/视频）, with the
@@ -480,6 +517,17 @@ class ExtensionStore {
   Future<InstalledExtension> importScript(String script) async {
     if (script.trim().isEmpty) {
       throw const FormatException('扩展脚本为空');
+    }
+    // 导出合集（batch155）：拆开逐个导入；新导入排最前，
+    // 逆序导入保住合集内原顺序。单个脚本仍受下方 2MB 上限。
+    final bundle = decodeExtensionBundle(script);
+    if (bundle != null) {
+      InstalledExtension? first;
+      for (var i = bundle.length - 1; i >= 0; i--) {
+        final installed = await importScript(bundle[i]);
+        if (i == 0) first = installed;
+      }
+      return first!;
     }
     if (script.length > 2 * 1024 * 1024) {
       throw const FormatException('扩展脚本超过 2MB 上限');
@@ -2293,6 +2341,228 @@ class ExtensionStore {
     overall.stop();
     onLine('调试结束：$passed/$total 步通过，总耗时 ${overall.elapsedMilliseconds}ms');
     return (passed: passed, total: total);
+  }
+
+  // ---- 批量校验（扩展管理红绿标记，batch162） ----
+
+  /// 脚本指纹：FNV-1a 32 位 + 长度，跨进程稳定；脚本改一字
+  /// 指纹就变，旧校验结果不再显示。
+  static String scriptFingerprint(String script) {
+    var hash = 0x811c9dc5;
+    for (final unit in script.codeUnits) {
+      hash ^= unit;
+      hash = (hash * 0x01000193) & 0xffffffff;
+    }
+    return '${script.length}-${hash.toRadixString(16)}';
+  }
+
+  /// 读取已落盘的校验结果，只保留与当前脚本指纹一致的。
+  Future<Map<String, ExtensionValidationResult>> validationResults(
+    List<InstalledExtension> extensions,
+  ) async {
+    final raw = await repository.getSetting(validationSettingKey);
+    if (raw == null || raw.isEmpty) return const {};
+    Object? decoded;
+    try {
+      decoded = jsonDecode(raw);
+    } catch (_) {
+      return const {};
+    }
+    if (decoded is! Map) return const {};
+    final out = <String, ExtensionValidationResult>{};
+    for (final ext in extensions) {
+      final result = ExtensionValidationResult.fromJson(decoded[ext.config.id]);
+      if (result != null &&
+          result.scriptFingerprint == scriptFingerprint(ext.script)) {
+        out[ext.config.id] = result;
+      }
+    }
+    return out;
+  }
+
+  Future<void> saveValidationResult(
+    InstalledExtension ext,
+    ExtensionValidationResult result,
+  ) async {
+    final raw = await repository.getSetting(validationSettingKey);
+    var map = <String, dynamic>{};
+    if (raw != null && raw.isNotEmpty) {
+      try {
+        final decoded = jsonDecode(raw);
+        if (decoded is Map) map = decoded.cast<String, dynamic>();
+      } catch (_) {}
+    }
+    map[ext.config.id] = result.toJson();
+    await repository.setSetting(validationSettingKey, jsonEncode(map));
+  }
+
+  /// 全链校验一个扩展：搜索→发现→详情→目录→正文（按容器
+  /// 类型取正文/图片/播放地址）。与终端调试不同，这里空结果
+  /// 也算失效（搜索/发现无条目、目录为空、正文为空），任一步
+  /// 失败即红并写明原因；搜索与发现互相独立，一边失败另一边
+  /// 照跑，后续链用先拿到的条目继续。整体 [timeout] 未跑完
+  /// 判失效超时（底层调用继续跑完但结果不再采用）。
+  Future<ExtensionValidationResult> validateExtension(
+    InstalledExtension ext, {
+    String keyword = '我的',
+    Duration timeout = const Duration(seconds: 90),
+  }) {
+    final fingerprint = scriptFingerprint(ext.script);
+    final completer = Completer<ExtensionValidationResult>();
+    final fuse = Zone.root.run(
+      () => Timer(timeout, () {
+        if (!completer.isCompleted) {
+          completer.complete(
+            ExtensionValidationResult(
+              ok: false,
+              message: '校验超时（${timeout.inSeconds} 秒未跑完全链）',
+              checkedAt: DateTime.now().millisecondsSinceEpoch,
+              scriptFingerprint: fingerprint,
+            ),
+          );
+        }
+      }),
+    );
+    _validateExtensionChain(ext, keyword, fingerprint).then(
+      (result) {
+        fuse.cancel();
+        if (!completer.isCompleted) completer.complete(result);
+      },
+      onError: (Object e) {
+        fuse.cancel();
+        if (!completer.isCompleted) {
+          completer.complete(
+            ExtensionValidationResult(
+              ok: false,
+              message: '校验异常：$e',
+              checkedAt: DateTime.now().millisecondsSinceEpoch,
+              scriptFingerprint: fingerprint,
+            ),
+          );
+        }
+      },
+    );
+    return completer.future;
+  }
+
+  Future<ExtensionValidationResult> _validateExtensionChain(
+    InstalledExtension ext,
+    String keyword,
+    String fingerprint,
+  ) async {
+    final failures = <String>[];
+    final notes = <String>[];
+    ExtensionValidationResult done() => ExtensionValidationResult(
+      ok: failures.isEmpty,
+      message: failures.isEmpty ? notes.join(' · ') : failures.join('；'),
+      checkedAt: DateTime.now().millisecondsSinceEpoch,
+      scriptFingerprint: fingerprint,
+    );
+
+    List<ExtensionItem>? searched;
+    try {
+      searched = await search(ext, keyword, 1);
+      if (searched.isEmpty) {
+        failures.add('搜索无结果');
+      } else {
+        notes.add('搜索 ${searched.length} 条');
+      }
+    } catch (e) {
+      failures.add('搜索失败：$e');
+    }
+
+    List<ExtensionItem>? explored;
+    final categories = ext.config.categories;
+    if (categories.isNotEmpty) {
+      final first = categories.first;
+      final leaf = first.children.isNotEmpty ? first.children.first : first;
+      try {
+        explored = await explore(ext, leaf.id, const {}, 1);
+        if (explored.isEmpty) {
+          failures.add('发现无结果');
+        } else {
+          notes.add('发现 ${explored.length} 条');
+        }
+      } catch (e) {
+        failures.add('发现失败：$e');
+      }
+    }
+
+    final item = (searched?.isNotEmpty ?? false)
+        ? searched!.first
+        : (explored?.isNotEmpty ?? false)
+        ? explored!.first
+        : null;
+    if (item == null) {
+      failures.add('无条目可验详情/目录/正文');
+      return done();
+    }
+
+    var detail = item;
+    try {
+      detail = await getDetail(ext, item);
+    } catch (e) {
+      failures.add('详情失败：$e');
+    }
+
+    List<ExtensionChapter> chapters = const [];
+    try {
+      chapters = await getChapters(ext, detail);
+      final real = chapters.where((c) => !c.isVolume).length;
+      if (real == 0) {
+        failures.add('目录为空');
+      } else {
+        notes.add('目录 $real 章');
+      }
+    } catch (e) {
+      failures.add('目录失败：$e');
+    }
+
+    final firstChapter = chapters.where((c) => !c.isVolume).firstOrNull;
+    if (firstChapter != null) {
+      final type = effectiveBookType(ext, detail);
+      try {
+        if (type == 'audio') {
+          final audio = await getAudioContent(ext, firstChapter, detail);
+          if ((audio.url ?? '').isEmpty &&
+              (audio.dataBase64 ?? '').isEmpty &&
+              (audio.webviewUrl ?? '').isEmpty &&
+              (audio.webviewHtml ?? '').isEmpty) {
+            failures.add('音频地址为空');
+          } else {
+            notes.add('音频地址正常');
+          }
+        } else if (type == 'video') {
+          final video = await getVideoContent(ext, firstChapter, detail);
+          if ((video.url ?? '').isEmpty &&
+              (video.dataBase64 ?? '').isEmpty &&
+              (video.webviewUrl ?? '').isEmpty &&
+              (video.webviewHtml ?? '').isEmpty &&
+              (video.fallbackHtml ?? '').isEmpty) {
+            failures.add('视频地址为空');
+          } else {
+            notes.add('视频地址正常');
+          }
+        } else if (type == 'comic') {
+          final images = await getComicImages(ext, firstChapter, detail);
+          if (images.isEmpty) {
+            failures.add('漫画图片为空');
+          } else {
+            notes.add('漫画 ${images.length} 页');
+          }
+        } else {
+          final text = await getContent(ext, firstChapter, detail);
+          if (text.trim().isEmpty) {
+            failures.add('正文为空');
+          } else {
+            notes.add('正文 ${text.length} 字');
+          }
+        }
+      } catch (e) {
+        failures.add('正文失败：$e');
+      }
+    }
+    return done();
   }
 
   // ---- 书架 ----

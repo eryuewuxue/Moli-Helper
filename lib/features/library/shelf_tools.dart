@@ -219,14 +219,14 @@ Future<void> showShelfToolsSheet({
           onTap: () => Navigator.pop(sheetContext, _ShelfTool.manage),
         ),
         MoliMenuItem(
-          icon: Icons.grid_view_rounded,
-          label: '我的布局',
-          onTap: () => Navigator.pop(sheetContext, _ShelfTool.layout),
-        ),
-        MoliMenuItem(
           icon: Icons.folder_outlined,
           label: '我的分组',
           onTap: () => Navigator.pop(sheetContext, _ShelfTool.groups),
+        ),
+        MoliMenuItem(
+          icon: Icons.grid_view_rounded,
+          label: '我的布局',
+          onTap: () => Navigator.pop(sheetContext, _ShelfTool.layout),
         ),
       ],
     ),

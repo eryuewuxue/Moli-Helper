@@ -145,6 +145,27 @@ void main() {
     expect(find.text('视频 2'), findsOneWidget);
     expect(find.text('斗破未知'), findsOneWidget);
 
+    // batch158 撤销横滑滑动条：分类行恢复固定五等分一排全显，
+    // 无横滑容器、无滑动条，五项等宽且都在屏内。
+    expect(
+      find.byKey(const ValueKey('shelf-search-type-scroll')),
+      findsNothing,
+    );
+    expect(
+      find.byKey(const ValueKey('shelf-search-type-scrollbar')),
+      findsNothing,
+    );
+    final rects = [
+      for (final type in ['all', 'book', 'comic', 'audio', 'video'])
+        tester.getRect(find.byKey(ValueKey('shelf-search-type-$type'))),
+    ];
+    for (final rect in rects) {
+      expect(rect.width, closeTo(rects.first.width, 0.5));
+      expect(rect.left, greaterThanOrEqualTo(0));
+      expect(rect.right, lessThanOrEqualTo(412));
+      expect(rect.top, closeTo(rects.first.top, 0.5));
+    }
+
     final callsBefore = store.calls.length;
     await tester.tap(find.byKey(const ValueKey('shelf-search-type-comic')));
     await settle(tester);
@@ -187,6 +208,8 @@ void main() {
       Directory(outDir).createSync(recursive: true);
       File('$outDir/batch127-search-result-types.png')
           .writeAsBytesSync(bytes!.buffer.asUint8List());
+      File('$outDir/batch158-search-type-fixed.png')
+          .writeAsBytesSync(bytes.buffer.asUint8List());
     });
   });
 }

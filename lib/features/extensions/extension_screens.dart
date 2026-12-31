@@ -17,6 +17,7 @@ import '../library/search_history.dart';
 import '../library/shelf_search_screen.dart';
 import '../library/shelf_tools.dart' show ShelfRoundAction;
 import '../../widgets/book_cover.dart';
+import '../../widgets/export_text.dart' show saveTextFile;
 import '../../widgets/moli_spinner.dart';
 import '../../widgets/moli_refresh_indicator.dart';
 import '../../widgets/edge_blur_band.dart';
@@ -34,6 +35,7 @@ import '../reader/comic_reader_screen.dart';
 import '../reader/reader_screen.dart';
 import 'extension_aggregate.dart';
 import 'extension_buttons.dart';
+import 'extension_export.dart';
 import 'extension_models.dart';
 import 'extension_open_url.dart';
 import 'extension_panels.dart';
@@ -1434,8 +1436,9 @@ class _ExtensionGroupsPageState extends State<ExtensionGroupsPage> {
   }
 }
 
-/// 扩展管理：新页面多选，功能同旧扩展页多选（选择全部/删除/
-/// 启用/停用/长按选中整组拖动排序），另加移动分组。
+/// 扩展管理：新页面多选，功能同旧扩展页多选（选择全部/校验/
+/// 删除/启用/停用/置顶/置底/长按选中整组拖动排序），另加移动分组。
+/// 校验全链跑搜索→发现→详情→目录→正文，行内红绿标记失效。
 /// 点行选中/取消，底部悬浮栏执行批量动作。
 class ExtensionManagePage extends StatefulWidget {
   const ExtensionManagePage({super.key, required this.store});
@@ -1454,9 +1457,18 @@ class _ExtensionManagePageState extends State<ExtensionManagePage> {
   bool _loading = true;
   String? _error;
   bool _busy = false;
+  bool _exporting = false;
   String? _draggingId;
   bool _reloading = false;
   bool _reloadQueued = false;
+
+  /// 批量校验（batch162）：结果按扩展 id，行内红绿徽标；
+  /// 落盘在 store，重进页面仍显示（脚本更新自动作废）。
+  Map<String, ExtensionValidationResult> _validation = const {};
+  final Set<String> _validatingIds = {};
+  bool _validating = false;
+  int _validateDone = 0;
+  int _validateTotal = 0;
 
   @override
   void initState() {
@@ -1488,11 +1500,18 @@ class _ExtensionManagePageState extends State<ExtensionManagePage> {
           final extensions = await widget.store.list();
           final groups = await widget.store.groups();
           final members = await widget.store.extensionGroupIds();
+          final validation = await widget.store.validationResults(extensions);
           if (!mounted) return;
           setState(() {
             _extensions = extensions;
             _groups = groups;
             _members = members;
+            // 校验进行中不被落盘旧结果覆盖正在跑的那几行。
+            _validation = {
+              ...validation,
+              for (final id in _validatingIds)
+                if (_validation[id] != null) id: _validation[id]!,
+            };
             _selected.removeWhere(
               (id) => !extensions.any((e) => e.config.id == id),
             );
@@ -1513,9 +1532,58 @@ class _ExtensionManagePageState extends State<ExtensionManagePage> {
   }
 
   void _toggle(String id) {
+    if (_validating) return;
     setState(() {
       if (!_selected.remove(id)) _selected.add(id);
     });
+  }
+
+  /// 批量校验：已选验所选、一个没选验全部（同导出口径）。
+  /// 全链搜索→发现→详情→目录→正文，最多 3 个并发（JS 在
+  /// 后台 worker 串行、网络等待并行），逐行出红绿结果并落盘。
+  Future<void> _validateSelected() async {
+    if (_validating || _busy || _extensions.isEmpty) return;
+    final targets = _selected.isEmpty
+        ? List.of(_extensions)
+        : [
+            for (final e in _extensions)
+              if (_selected.contains(e.config.id)) e,
+          ];
+    if (targets.isEmpty) return;
+    setState(() {
+      _validating = true;
+      _validateDone = 0;
+      _validateTotal = targets.length;
+    });
+    var next = 0;
+    var okCount = 0;
+    Future<void> worker() async {
+      while (next < targets.length) {
+        final ext = targets[next++];
+        if (mounted) {
+          setState(() => _validatingIds.add(ext.config.id));
+        }
+        final result = await widget.store.validateExtension(ext);
+        await widget.store.saveValidationResult(ext, result);
+        if (result.ok) okCount++;
+        if (!mounted) return;
+        setState(() {
+          _validatingIds.remove(ext.config.id);
+          _validation = {..._validation, ext.config.id: result};
+          _validateDone++;
+        });
+      }
+    }
+
+    await Future.wait([
+      for (var i = 0; i < 3 && i < targets.length; i++) worker(),
+    ]);
+    if (!mounted) return;
+    setState(() => _validating = false);
+    showMoliSnackBar(
+      context,
+      '校验完成：正常 $okCount 个 · 失效 ${targets.length - okCount} 个',
+    );
   }
 
   void _selectAll() {
@@ -1656,92 +1724,322 @@ class _ExtensionManagePageState extends State<ExtensionManagePage> {
     await widget.store.reorder(nextIds);
   }
 
+  /// 置顶/置底：选中项保持相对顺序整组移到列表最前/最后并持久化。
+  Future<void> _moveSelectedToEdge({required bool top}) async {
+    if (_selected.isEmpty || _busy) return;
+    final selected = [
+      for (final e in _extensions)
+        if (_selected.contains(e.config.id)) e,
+    ];
+    final rest = [
+      for (final e in _extensions)
+        if (!_selected.contains(e.config.id)) e,
+    ];
+    final next = top ? [...selected, ...rest] : [...rest, ...selected];
+    final count = selected.length;
+    setState(() {
+      _busy = true;
+      _extensions = next;
+      _selected.clear();
+    });
+    await widget.store.reorder([for (final e in next) e.config.id]);
+    if (!mounted) return;
+    setState(() => _busy = false);
+    showMoliSnackBar(context, top ? '已置顶 $count 个扩展' : '已置底 $count 个扩展');
+  }
+
+  /// 导出对象：已选的按列表顺序；一个没选时导出全部。
+  List<InstalledExtension> get _exportTargets => _selected.isEmpty
+      ? _extensions
+      : [
+          for (final e in _extensions)
+            if (_selected.contains(e.config.id)) e,
+        ];
+
+  Future<void> _showMoreMenu() async {
+    final action = await showMoliSheet<String>(
+      context: context,
+      builder: (sheetContext) => MoliMenuSheet(
+        title: '更多功能',
+        items: [
+          MoliMenuItem(
+            key: const ValueKey('extension-export-link'),
+            icon: Icons.link_rounded,
+            label: '导出为网络链接',
+            onTap: () => Navigator.pop(sheetContext, 'link'),
+          ),
+          MoliMenuItem(
+            key: const ValueKey('extension-export-js'),
+            icon: Icons.javascript_rounded,
+            label: '导出为 JS 文件',
+            onTap: () => Navigator.pop(sheetContext, 'js'),
+          ),
+        ],
+      ),
+    );
+    if (!mounted || action == null) return;
+    if (action == 'link') {
+      await _exportAsLink();
+    } else {
+      await _exportAsJsFile();
+    }
+  }
+
+  Future<void> _exportAsJsFile() async {
+    if (_exporting || _extensions.isEmpty) return;
+    final payload = buildExtensionExport(_exportTargets);
+    setState(() => _exporting = true);
+    try {
+      final message = await saveTextFile(
+        context,
+        fileName: payload.fileName,
+        text: payload.script,
+        mimeType: 'text/javascript',
+      );
+      if (mounted && message != null) showMoliSnackBar(context, message);
+    } catch (e) {
+      if (mounted) showMoliSnackBar(context, '导出失败：$e');
+    } finally {
+      if (mounted) setState(() => _exporting = false);
+    }
+  }
+
+  Future<void> _exportAsLink() async {
+    if (_exporting || _extensions.isEmpty) return;
+    final payload = buildExtensionExport(_exportTargets);
+    final confirmed = await showMoliDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('导出为网络链接'),
+        content: Text(
+          '将 ${payload.count} 个扩展上传到免费托管 0x0.st，'
+          '生成一个可直接导入的链接。拿到链接的人都能下载，'
+          '请只发给可信的人。',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            key: const ValueKey('extension-export-link-confirm'),
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text('上传'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true || !mounted) return;
+    setState(() => _exporting = true);
+    try {
+      final link = await uploadExtensionExport(payload);
+      if (!mounted) return;
+      var copied = false;
+      await showMoliDialog<void>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          title: const Text('网络链接已生成'),
+          content: SelectableText(link),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx),
+              child: const Text('关闭'),
+            ),
+            FilledButton(
+              key: const ValueKey('extension-export-link-copy'),
+              onPressed: () async {
+                await Clipboard.setData(ClipboardData(text: link));
+                copied = true;
+                if (ctx.mounted) Navigator.pop(ctx);
+              },
+              child: const Text('复制链接'),
+            ),
+          ],
+        ),
+      );
+      if (mounted && copied) showMoliSnackBar(context, '链接已复制');
+    } catch (e) {
+      if (mounted) showMoliSnackBar(context, '导出失败：$e');
+    } finally {
+      if (mounted) setState(() => _exporting = false);
+    }
+  }
+
   Widget _bottomBar(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
     final hasSelection = _selected.isNotEmpty;
+    // 按钮大小与「我的管理」底栏完全一致（batch160）：四等分宽
+    // （栏内宽减三个 7 间距再除四）、上下内边距 11、图标 16、
+    // 图文间距 5、字号 13.5 粗体、胶囊底。动作比我的管理多，
+    // 超出四项的横滑露出，下方常显滑动条（batch157）。
     Widget action({
       required Key key,
+      required double width,
       required IconData icon,
       required String label,
       required VoidCallback? onPressed,
-      Color? color,
+      bool primary = false,
     }) {
-      return Expanded(
-        child: TextButton.icon(
-          key: key,
-          onPressed: _busy ? null : onPressed,
-          style: TextButton.styleFrom(
-            foregroundColor: color ?? scheme.onSurface,
-            padding: const EdgeInsets.symmetric(horizontal: 2, vertical: 12),
-          ),
-          icon: Icon(icon, size: 18),
-          label: FittedBox(
-            fit: BoxFit.scaleDown,
-            child: Text(label, maxLines: 1),
+      final enabled = onPressed != null && !_busy && !_validating;
+      final fg = primary
+          ? scheme.onPrimary
+          : enabled
+          ? scheme.onSurface
+          : scheme.onSurfaceVariant.withValues(alpha: 0.45);
+      return SizedBox(
+        width: width,
+        child: Material(
+          color: primary
+              ? scheme.primary.withValues(alpha: enabled ? 1 : 0.4)
+              : scheme.surfaceContainerHighest.withValues(alpha: 0.65),
+          borderRadius: BorderRadius.circular(999),
+          clipBehavior: Clip.antiAlias,
+          child: InkWell(
+            key: key,
+            onTap: enabled ? onPressed : null,
+            child: Padding(
+              padding: const EdgeInsets.symmetric(vertical: 11),
+              child: FittedBox(
+                fit: BoxFit.scaleDown,
+                child: Row(
+                  mainAxisAlignment: MainAxisAlignment.center,
+                  children: [
+                    Icon(icon, size: 16, color: fg),
+                    const SizedBox(width: 5),
+                    Text(
+                      label,
+                      style: MoliType.sans(
+                        fontSize: 13.5,
+                        fontWeight: FontWeight.w700,
+                        color: fg,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
           ),
         ),
       );
     }
 
-    return Material(
+    return Container(
       key: const ValueKey('extension-selection-bar'),
-      color: scheme.surfaceContainerHigh,
-      elevation: 8,
-      shadowColor: scheme.shadow.withValues(alpha: 0.25),
-      shape: RoundedRectangleBorder(
-        borderRadius: BorderRadius.circular(28),
-        side: BorderSide(color: scheme.outlineVariant.withValues(alpha: 0.6)),
+      padding: const EdgeInsets.fromLTRB(14, 10, 14, 12),
+      decoration: BoxDecoration(
+        color: scheme.surfaceContainerLow.withValues(alpha: 0.94),
+        borderRadius: BorderRadius.circular(26),
+        border: Border.all(color: scheme.outlineVariant.withValues(alpha: 0.6)),
+        boxShadow: [
+          BoxShadow(
+            color: Colors.black.withValues(alpha: 0.10),
+            blurRadius: 24,
+            offset: const Offset(0, 8),
+          ),
+        ],
       ),
       child: Column(
         mainAxisSize: MainAxisSize.min,
         children: [
-          Padding(
-            padding: const EdgeInsets.only(top: 9),
-            child: Text(
-              _selected.isEmpty
-                  ? '共 ${_extensions.length} 个扩展，点按选择'
-                  : '已选 ${_selected.length} / ${_extensions.length} 个',
-              style: MoliType.sans(
-                fontSize: 12.5,
-                fontWeight: FontWeight.w600,
-                color: scheme.onSurfaceVariant,
-              ),
+          Text(
+            _validating
+                ? '校验中 $_validateDone / $_validateTotal 个…'
+                : _selected.isEmpty
+                ? '共 ${_extensions.length} 个扩展，点按选择'
+                : '已选 ${_selected.length} / ${_extensions.length} 个',
+            style: MoliType.sans(
+              fontSize: 12.5,
+              fontWeight: FontWeight.w600,
+              color: scheme.onSurfaceVariant,
             ),
           ),
-          Row(
-            children: [
-              action(
-                key: const ValueKey('extension-multi-select-all'),
-                icon: Icons.select_all_rounded,
-                label: '选择全部',
-                onPressed: _extensions.isEmpty ? null : _selectAll,
-              ),
-              action(
-                key: const ValueKey('extension-multi-move-group'),
-                icon: Icons.drive_file_move_outline,
-                label: '移动分组',
-                onPressed: hasSelection ? _moveSelectedToGroup : null,
-              ),
-              action(
-                key: const ValueKey('extension-multi-delete'),
-                icon: Icons.delete_outline_rounded,
-                label: '删除',
-                color: scheme.error,
-                onPressed: hasSelection ? _deleteSelected : null,
-              ),
-              action(
-                key: const ValueKey('extension-multi-enable'),
-                icon: Icons.play_circle_outline_rounded,
-                label: '启用',
-                onPressed: hasSelection ? () => _applyEnabled(true) : null,
-              ),
-              action(
-                key: const ValueKey('extension-multi-disable'),
-                icon: Icons.pause_circle_outline_rounded,
-                label: '停用',
-                onPressed: hasSelection ? () => _applyEnabled(false) : null,
-              ),
-            ],
+          const SizedBox(height: 9),
+          LayoutBuilder(
+            builder: (context, constraints) {
+              final width = (constraints.maxWidth - 7 * 3) / 4;
+              return MoliHorizontalScroll(
+                scrollKey: const ValueKey('extension-manage-actions-scroll'),
+                barKey: const ValueKey('extension-manage-actions-scrollbar'),
+                child: Row(
+                  children: [
+                    action(
+                      key: const ValueKey('extension-multi-select-all'),
+                      width: width,
+                      icon: Icons.select_all_rounded,
+                      label: '选择全部',
+                      onPressed: _extensions.isEmpty ? null : _selectAll,
+                    ),
+                    const SizedBox(width: 7),
+                    action(
+                      key: const ValueKey('extension-multi-validate'),
+                      width: width,
+                      icon: Icons.fact_check_outlined,
+                      label: _validating ? '校验中' : '校验',
+                      onPressed: _extensions.isEmpty || _validating
+                          ? null
+                          : _validateSelected,
+                    ),
+                    const SizedBox(width: 7),
+                    action(
+                      key: const ValueKey('extension-multi-move-group'),
+                      width: width,
+                      icon: Icons.drive_file_move_outline,
+                      label: '移动分组',
+                      onPressed: hasSelection ? _moveSelectedToGroup : null,
+                    ),
+                    const SizedBox(width: 7),
+                    action(
+                      key: const ValueKey('extension-multi-delete'),
+                      width: width,
+                      icon: Icons.delete_outline_rounded,
+                      label: '删除',
+                      primary: true,
+                      onPressed: hasSelection ? _deleteSelected : null,
+                    ),
+                    const SizedBox(width: 7),
+                    action(
+                      key: const ValueKey('extension-multi-enable'),
+                      width: width,
+                      icon: Icons.play_circle_outline_rounded,
+                      label: '启用',
+                      onPressed: hasSelection
+                          ? () => _applyEnabled(true)
+                          : null,
+                    ),
+                    const SizedBox(width: 7),
+                    action(
+                      key: const ValueKey('extension-multi-disable'),
+                      width: width,
+                      icon: Icons.pause_circle_outline_rounded,
+                      label: '停用',
+                      onPressed: hasSelection
+                          ? () => _applyEnabled(false)
+                          : null,
+                    ),
+                    const SizedBox(width: 7),
+                    action(
+                      key: const ValueKey('extension-multi-pin-top'),
+                      width: width,
+                      icon: Icons.vertical_align_top_rounded,
+                      label: '置顶',
+                      onPressed: hasSelection
+                          ? () => _moveSelectedToEdge(top: true)
+                          : null,
+                    ),
+                    const SizedBox(width: 7),
+                    action(
+                      key: const ValueKey('extension-multi-pin-bottom'),
+                      width: width,
+                      icon: Icons.vertical_align_bottom_rounded,
+                      label: '置底',
+                      onPressed: hasSelection
+                          ? () => _moveSelectedToEdge(top: false)
+                          : null,
+                    ),
+                  ],
+                ),
+              );
+            },
           ),
         ],
       ),
@@ -1751,15 +2049,14 @@ class _ExtensionManagePageState extends State<ExtensionManagePage> {
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
-    final allSelected =
-        _extensions.isNotEmpty && _selected.length == _extensions.length;
     return MoliFloatingScaffold(
       title: '扩展管理',
       trailing: [
         MoliFloatingButton(
-          icon: allSelected ? Icons.deselect_rounded : Icons.select_all_rounded,
-          tooltip: allSelected ? '取消全选' : '全选',
-          onPressed: _extensions.isEmpty ? null : _selectAll,
+          key: const ValueKey('extension-manage-more'),
+          icon: Icons.more_vert_rounded,
+          tooltip: '更多功能',
+          onPressed: _extensions.isEmpty || _exporting ? null : _showMoreMenu,
         ),
       ],
       bottomBar: _bottomBar(context),
@@ -1903,10 +2200,29 @@ class _ExtensionManagePageState extends State<ExtensionManagePage> {
                                   ),
                                 ),
                                 const SizedBox(height: 3),
-                                Text(
-                                  '${_extensionTypeLabel(config.type)} · '
-                                  '${ext.enabled ? '已启用' : '已停用'}'
-                                  '${groupName == null ? '' : ' · $groupName'}',
+                                Text.rich(
+                                  TextSpan(
+                                    children: [
+                                      TextSpan(
+                                        text:
+                                            '${_extensionTypeLabel(config.type)} · '
+                                            '${ext.enabled ? '已启用' : '已停用'}'
+                                            '${groupName == null ? '' : ' · $groupName'}',
+                                      ),
+                                      if (_validatingIds.contains(config.id))
+                                        const TextSpan(text: ' · 校验中…')
+                                      else if (_validation[config.id]
+                                          case final result?)
+                                        TextSpan(
+                                          text: ' · ${result.message}',
+                                          style: TextStyle(
+                                            color: result.ok
+                                                ? const Color(0xFF1E9E50)
+                                                : const Color(0xFFD92D20),
+                                          ),
+                                        ),
+                                    ],
+                                  ),
                                   maxLines: 1,
                                   overflow: TextOverflow.ellipsis,
                                   style: MoliType.sans(
@@ -1917,6 +2233,55 @@ class _ExtensionManagePageState extends State<ExtensionManagePage> {
                               ],
                             ),
                           ),
+                          if (_validatingIds.contains(config.id))
+                            const Padding(
+                              padding: EdgeInsets.only(left: 8),
+                              child: MoliSpinner(size: 18, strokeWidth: 2.5),
+                            )
+                          else if (_validation[config.id] case final result?)
+                            Container(
+                              key: ValueKey(
+                                'extension-validation-${config.id}',
+                              ),
+                              margin: const EdgeInsets.only(left: 8),
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 8,
+                                vertical: 3,
+                              ),
+                              decoration: BoxDecoration(
+                                color: result.ok
+                                    ? const Color(0xFF1E9E50)
+                                          .withValues(alpha: 0.14)
+                                    : const Color(0xFFD92D20)
+                                          .withValues(alpha: 0.12),
+                                borderRadius: BorderRadius.circular(999),
+                              ),
+                              child: Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  Icon(
+                                    result.ok
+                                        ? Icons.check_circle_rounded
+                                        : Icons.error_rounded,
+                                    size: 14,
+                                    color: result.ok
+                                        ? const Color(0xFF1E9E50)
+                                        : const Color(0xFFD92D20),
+                                  ),
+                                  const SizedBox(width: 3),
+                                  Text(
+                                    result.ok ? '正常' : '失效',
+                                    style: MoliType.sans(
+                                      fontSize: 12,
+                                      fontWeight: FontWeight.w700,
+                                      color: result.ok
+                                          ? const Color(0xFF1E9E50)
+                                          : const Color(0xFFD92D20),
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
                           ReorderableDragStartListener(
                             index: index,
                             child: Padding(

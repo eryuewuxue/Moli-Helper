@@ -227,11 +227,23 @@ void main() {
     await tester.tap(find.byKey(const ValueKey('extension-multi-select-all')));
     await tester.pump();
     expect(find.text('已选 5 / 5 个'), findsOneWidget);
+    await tester.ensureVisible(
+      find.byKey(const ValueKey('extension-multi-disable')),
+    );
+    await settle(tester);
     await tester.tap(find.byKey(const ValueKey('extension-multi-disable')));
     await settle(tester);
     expect((await store.list()).every((e) => !e.enabled), isTrue);
+    await tester.ensureVisible(
+      find.byKey(const ValueKey('extension-multi-select-all')),
+    );
+    await settle(tester);
     await tester.tap(find.byKey(const ValueKey('extension-multi-select-all')));
     await tester.pump();
+    await tester.ensureVisible(
+      find.byKey(const ValueKey('extension-multi-enable')),
+    );
+    await settle(tester);
     await tester.tap(find.byKey(const ValueKey('extension-multi-enable')));
     await settle(tester);
     expect((await store.list()).every((e) => e.enabled), isTrue);
@@ -239,6 +251,10 @@ void main() {
     // 删除音频扩展（同旧多选删除确认）。
     await tester.tap(find.byKey(const ValueKey('extension-manage-t.audio')));
     await tester.pump();
+    await tester.ensureVisible(
+      find.byKey(const ValueKey('extension-multi-delete')),
+    );
+    await settle(tester);
     await tester.tap(find.byKey(const ValueKey('extension-multi-delete')));
     await settle(tester);
     await tester.tap(

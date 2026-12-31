@@ -38,9 +38,146 @@ class MoliGroupEntry {
   );
 }
 
+/// Horizontal scroll line with an always-visible slim scrollbar
+/// under it (batch157): a full-width track plus a thumb whose
+/// width/position mirror how much content is off-screen, so a
+/// sideways-scrollable row reads as scrollable at a glance —
+/// the platform scrollbar only flashes while dragging. The bar
+/// space is always reserved (transparent when everything fits)
+/// so rows never jump height when content grows past the edge.
+/// Shared by the group rows （我的宝藏 / 我的扩展） and the
+/// extension-manage bottom action bar.
+class MoliHorizontalScroll extends StatefulWidget {
+  const MoliHorizontalScroll({
+    super.key,
+    required this.child,
+    this.padding,
+    this.scrollKey,
+    this.barKey,
+  });
+
+  final Widget child;
+  final EdgeInsetsGeometry? padding;
+
+  /// Key for the inner [SingleChildScrollView].
+  final Key? scrollKey;
+
+  /// Key for the scrollbar track (thumb is its only child).
+  final Key? barKey;
+
+  @override
+  State<MoliHorizontalScroll> createState() => _MoliHorizontalScrollState();
+}
+
+class _MoliHorizontalScrollState extends State<MoliHorizontalScroll> {
+  final _controller = ScrollController();
+
+  @override
+  void initState() {
+    super.initState();
+    _controller.addListener(_onScroll);
+    // First frame the position is not attached yet; repaint once
+    // extents are known so the thumb shows without a first drag.
+    WidgetsBinding.instance.addPostFrameCallback((_) => _onScroll());
+  }
+
+  @override
+  void didUpdateWidget(MoliHorizontalScroll oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    // Content may have grown/shrunk past the edge.
+    WidgetsBinding.instance.addPostFrameCallback((_) => _onScroll());
+  }
+
+  void _onScroll() {
+    if (mounted) setState(() {});
+  }
+
+  @override
+  void dispose() {
+    _controller.removeListener(_onScroll);
+    _controller.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        SingleChildScrollView(
+          key: widget.scrollKey,
+          controller: _controller,
+          scrollDirection: Axis.horizontal,
+          padding: widget.padding,
+          child: widget.child,
+        ),
+        const SizedBox(height: 5),
+        SizedBox(
+          height: 4,
+          child: LayoutBuilder(
+            builder: (context, constraints) {
+              final trackWidth = constraints.maxWidth;
+              var thumbWidth = trackWidth;
+              var thumbLeft = 0.0;
+              var scrollable = false;
+              if (_controller.hasClients) {
+                final position = _controller.position;
+                final max = position.maxScrollExtent;
+                if (max > 0 && trackWidth > 0) {
+                  scrollable = true;
+                  final viewport = position.viewportDimension;
+                  thumbWidth = (trackWidth * viewport / (viewport + max)).clamp(
+                    28.0,
+                    trackWidth,
+                  );
+                  thumbLeft =
+                      (trackWidth - thumbWidth) *
+                      (position.pixels / max).clamp(0.0, 1.0);
+                }
+              }
+              return Stack(
+                key: widget.barKey,
+                children: [
+                  Positioned.fill(
+                    child: DecoratedBox(
+                      decoration: BoxDecoration(
+                        color: scrollable
+                            ? scheme.onSurfaceVariant.withValues(alpha: 0.18)
+                            : Colors.transparent,
+                        borderRadius: BorderRadius.circular(999),
+                      ),
+                    ),
+                  ),
+                  if (scrollable)
+                    Positioned(
+                      key: const ValueKey('moli-horizontal-scrollbar-thumb'),
+                      left: thumbLeft,
+                      width: thumbWidth,
+                      top: 0,
+                      bottom: 0,
+                      child: DecoratedBox(
+                        decoration: BoxDecoration(
+                          color: scheme.primary.withValues(alpha: 0.55),
+                          borderRadius: BorderRadius.circular(999),
+                        ),
+                      ),
+                    ),
+                ],
+              );
+            },
+          ),
+        ),
+      ],
+    );
+  }
+}
+
 /// The single group row: one horizontal scroll line of pills,
-/// identical height/shape on both pages. Hidden entries are
-/// filtered out by the caller.
+/// identical height/shape on both pages, with the visible
+/// scrollbar under it. Hidden entries are filtered out by the
+/// caller.
 class MoliGroupRow extends StatelessWidget {
   const MoliGroupRow({
     super.key,
@@ -93,13 +230,14 @@ class MoliGroupRow extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return SizedBox(
-      height: 38,
-      // Whole row built at once (entries are few): custom groups
-      // behind the fixed categories exist in the tree even while
-      // scrolled out of view.
-      child: SingleChildScrollView(
-        scrollDirection: Axis.horizontal,
+    // Whole row built at once (entries are few): custom groups
+    // behind the fixed categories exist in the tree even while
+    // scrolled out of view. Pills stay 38 high; the visible
+    // scrollbar sits under them (batch157).
+    return MoliHorizontalScroll(
+      barKey: const ValueKey('moli-group-row-scrollbar'),
+      child: SizedBox(
+        height: 38,
         child: Row(
           children: [
             for (final (index, entry) in entries.indexed) ...[

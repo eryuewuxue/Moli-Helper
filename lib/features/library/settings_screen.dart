@@ -9,6 +9,8 @@ import '../../widgets/edge_blur_band.dart';
 import '../../widgets/moli_action_row.dart';
 import '../../widgets/moli_snackbar.dart';
 import '../browser/browser_screen.dart';
+import '../extensions/extension_screens.dart' show ExtensionManagePage;
+import '../extensions/extension_store.dart' show ExtensionStore;
 import 'backup_actions.dart';
 import 'import_dir.dart';
 import 'highlights_screen.dart';
@@ -310,6 +312,20 @@ class _SettingsScreenState extends State<SettingsScreen> {
                   _Group(
                     title: '工具',
                     children: [
+                      MoliActionRow(
+                        key: const ValueKey('settings-extension-manage'),
+                        showChevron: true,
+                        icon: Icons.extension_outlined,
+                        title: '扩展管理',
+                        subtitle: '多选、分组与导出',
+                        onTap: () => Navigator.of(context).push(
+                          MoliPageRoute<void>(
+                            builder: (_) => ExtensionManagePage(
+                              store: ExtensionStore(widget.repository),
+                            ),
+                          ),
+                        ),
+                      ),
                       MoliActionRow(
                         key: const ValueKey('settings-browser'),
                         showChevron: true,
@@ -663,26 +679,9 @@ class _NavEditor extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final scheme = Theme.of(context).colorScheme;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        Padding(
-          padding: const EdgeInsets.fromLTRB(
-            MoliSpace.lg,
-            MoliSpace.md,
-            MoliSpace.lg,
-            MoliSpace.xs,
-          ),
-          child: Text(
-            '拖动手柄排序，关闭后底栏不显示；「我的」「设置」不可关闭。',
-            style: MoliType.sans(
-              fontSize: 12.5,
-              height: 1.5,
-              color: scheme.onSurfaceVariant,
-            ),
-          ),
-        ),
         const SizedBox(height: MoliSpace.sm),
         ReorderableListView.builder(
           shrinkWrap: true,

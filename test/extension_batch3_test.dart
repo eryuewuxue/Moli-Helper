@@ -304,6 +304,10 @@ void main() {
     await tester.tap(find.byKey(const ValueKey('extension-multi-select-all')));
     await tester.pumpAndSettle();
     expect(find.text('已选 3 / 3 个'), findsOneWidget);
+    await tester.ensureVisible(
+      find.byKey(const ValueKey('extension-multi-disable')),
+    );
+    await tester.pumpAndSettle();
     await tester.tap(find.byKey(const ValueKey('extension-multi-disable')));
     await tester.pumpAndSettle();
     expect(find.text('共 3 个扩展，点按选择'), findsOneWidget);
