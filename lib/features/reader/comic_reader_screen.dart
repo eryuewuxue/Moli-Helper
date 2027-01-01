@@ -31,6 +31,7 @@ import '../../widgets/moli_snackbar.dart';
 import '../extensions/extension_buttons.dart';
 import '../extensions/extension_models.dart';
 import '../library/book_detail_opener.dart';
+import '../extensions/extension_login_sheet.dart' show ExtensionLoginButton;
 import '../extensions/extension_store.dart';
 import 'audio_player_screen.dart';
 import 'change_source.dart';
@@ -3191,9 +3192,17 @@ class _ComicReaderScreenState extends State<ComicReaderScreen>
                       ),
                     ),
                   ),
-                  // 右侧留 48+8，胶囊与顶部书名胶囊齐平同宽。
+                  // 右侧 48 位：带登录的扩展显示登录按钮
+                  // （batch193），没登录占位同宽不移位。
                   const SizedBox(width: 8),
-                  const SizedBox(width: 48),
+                  if (widget.book.format == 'extension')
+                    ExtensionLoginButton(
+                      store: _tocStore,
+                      bookId: widget.book.id,
+                      onSubmitted: () => unawaited(_refreshChapterImages()),
+                    )
+                  else
+                    const SizedBox(width: 48),
                 ],
               );
             },

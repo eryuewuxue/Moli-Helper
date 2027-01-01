@@ -37,6 +37,7 @@ import '../../widgets/moli_sheet.dart';
 import '../../widgets/moli_snackbar.dart';
 import '../extensions/extension_buttons.dart';
 import '../extensions/extension_open_url.dart';
+import '../extensions/extension_login_sheet.dart' show ExtensionLoginButton;
 import '../extensions/extension_store.dart';
 import '../browser/embedded_web_page.dart';
 import '../extensions/paragraph_comments.dart';
@@ -9462,9 +9463,17 @@ class _ReaderScreenState extends State<ReaderScreen>
                   ),
                 ),
               ),
-              // 右侧留 48+8，胶囊与顶部书名胶囊齐平同宽。
+              // 右侧 48 位：带登录的扩展显示登录按钮（batch193），
+              // 没登录占位同宽，胶囊与顶部书名胶囊齐平不变。
               const SizedBox(width: 8),
-              const SizedBox(width: 48),
+              if (widget.book.format == 'extension')
+                ExtensionLoginButton(
+                  store: _tocStore,
+                  bookId: widget.book.id,
+                  onSubmitted: () => unawaited(_refreshCurrentPage()),
+                )
+              else
+                const SizedBox(width: 48),
             ],
           ),
         );

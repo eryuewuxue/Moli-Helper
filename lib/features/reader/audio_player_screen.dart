@@ -22,6 +22,7 @@ import '../../widgets/moli_spinner.dart';
 import '../../widgets/moli_snackbar.dart';
 import '../extensions/extension_buttons.dart';
 import '../extensions/extension_models.dart';
+import '../extensions/extension_login_sheet.dart' show ExtensionLoginButton;
 import '../extensions/extension_store.dart';
 import '../library/book_detail_opener.dart';
 import 'change_source.dart';
@@ -1557,51 +1558,76 @@ class _AudioPlayerScreenState extends State<AudioPlayerScreen> {
                       ),
                     ),
                     const SizedBox(height: 8),
-                    // 网址胶囊整行高 36：左复制/中地址可滑/右刷新。
+                    // 网址胶囊整行高 36：左复制/中地址可滑/右刷新；
+                    // 带登录的扩展行右边显示登录按钮（batch193）。
                     Padding(
-                      padding: const EdgeInsets.symmetric(horizontal: 72),
-                      child: Container(
-                        height: 36,
-                        decoration: BoxDecoration(
-                          color: scheme.surfaceContainerLowest,
-                          borderRadius: BorderRadius.circular(18),
-                          border: Border.all(color: scheme.outlineVariant),
-                        ),
-                        child: Row(
-                          children: [
-                            IconButton(
-                              icon: const Icon(Icons.copy, size: 16),
-                              tooltip: '复制地址',
-                              onPressed: () async {
-                                await Clipboard.setData(
-                                  ClipboardData(text: urlText),
-                                );
-                                if (context.mounted) {
-                                  showMoliSnackBar(context, '地址已复制');
-                                }
-                              },
-                            ),
-                            Expanded(
-                              child: SingleChildScrollView(
-                                scrollDirection: Axis.horizontal,
-                                child: Text(
-                                  urlText,
-                                  maxLines: 1,
-                                  style: const TextStyle(fontSize: 12),
+                      padding: const EdgeInsets.fromLTRB(14, 0, 14, 0),
+                      child: Row(
+                        children: [
+                          const SizedBox(width: 58),
+                          Expanded(
+                            child: Container(
+                              height: 36,
+                              decoration: BoxDecoration(
+                                color: scheme.surfaceContainerLowest,
+                                borderRadius: BorderRadius.circular(18),
+                                border: Border.all(
+                                  color: scheme.outlineVariant,
                                 ),
                               ),
+                              child: Row(
+                                children: [
+                                  IconButton(
+                                    icon: const Icon(Icons.copy, size: 16),
+                                    tooltip: '复制地址',
+                                    onPressed: () async {
+                                      await Clipboard.setData(
+                                        ClipboardData(text: urlText),
+                                      );
+                                      if (context.mounted) {
+                                        showMoliSnackBar(context, '地址已复制');
+                                      }
+                                    },
+                                  ),
+                                  Expanded(
+                                    child: SingleChildScrollView(
+                                      scrollDirection: Axis.horizontal,
+                                      child: Text(
+                                        urlText,
+                                        maxLines: 1,
+                                        style: const TextStyle(fontSize: 12),
+                                      ),
+                                    ),
+                                  ),
+                                  IconButton(
+                                    icon: const Icon(Icons.refresh, size: 16),
+                                    tooltip: '重新取地址',
+                                    onPressed: () => _c.loadChapter(
+                                      _c.chapter,
+                                      position: _c.position,
+                                      forceRefresh: true,
+                                    ),
+                                  ),
+                                ],
+                              ),
                             ),
-                            IconButton(
-                              icon: const Icon(Icons.refresh, size: 16),
-                              tooltip: '重新取地址',
-                              onPressed: () => _c.loadChapter(
+                          ),
+                          const SizedBox(width: 8),
+                          if (widget.book.format == 'extension')
+                            ExtensionLoginButton(
+                              store: _tocStore,
+                              bookId: widget.book.id,
+                              width: 56,
+                              placeholderWidth: 56,
+                              onSubmitted: () => _c.loadChapter(
                                 _c.chapter,
                                 position: _c.position,
                                 forceRefresh: true,
                               ),
-                            ),
-                          ],
-                        ),
+                            )
+                          else
+                            const SizedBox(width: 56),
+                        ],
                       ),
                     ),
                     Expanded(
