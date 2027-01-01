@@ -10,8 +10,6 @@ import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.graphics.Bitmap
 import android.media.AudioAttributes
-import android.media.AudioFocusRequest
-import android.media.AudioManager
 import android.media.MediaMetadata
 import android.media.MediaPlayer
 import android.media.session.MediaSession
@@ -123,7 +121,6 @@ class AudioPlaybackService : Service() {
     private var wantPlaying = false
     private var bufferedPercent = 0
     private var pendingSeekMs = 0
-    private var focusRequest: AudioFocusRequest? = null
     private var artwork: Bitmap? = null
     private var cencProxy: CencDecryptProxy? = null
     private var externalMode = false
@@ -215,34 +212,14 @@ class AudioPlaybackService : Service() {
         return START_STICKY
     }
 
+    /// 共享音频焦点（batch241）：externalMode 是视频后台
+    /// 挂岛，owner=video 与视频播放器同一，不误杀自己；
+    /// 音频开播 owner=audio，抢焦点时旧视频自动暂停。
     private fun requestFocus(): Boolean {
-        return try { requestFocusInternal() } catch (_: Exception) { false }
-    }
-
-    private fun requestFocusInternal(): Boolean {
-        val am = getSystemService(AUDIO_SERVICE) as? AudioManager ?: return false
-        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val req = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
-                .setAudioAttributes(
-                    AudioAttributes.Builder()
-                        .setUsage(AudioAttributes.USAGE_MEDIA)
-                        .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
-                        .build()
-                )
-                .setOnAudioFocusChangeListener { change ->
-                    if (change == AudioManager.AUDIOFOCUS_LOSS ||
-                        change == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT
-                    ) pauseInternal()
-                }
-                .build()
-            // 复用同一 request：每次新建会让旧监听收到 LOSS 把刚恢复的播放暂停。
-            val reuse = focusRequest ?: req.also { focusRequest = it }
-            am.requestAudioFocus(reuse) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
+        return if (externalMode) {
+            MediaAudioFocus.request(this, "video") { pauseInternal() }
         } else {
-            @Suppress("DEPRECATION")
-            am.requestAudioFocus(
-                null, AudioManager.STREAM_MUSIC, AudioManager.AUDIOFOCUS_GAIN
-            ) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
+            MediaAudioFocus.request(this, "audio") { pauseInternal() }
         }
     }
 

@@ -409,6 +409,7 @@ class VideoPlayerView(
     }
 
     private fun startPlayer(url: String, headers: Map<String, String>) {
+        if (autoplay) requestFocus()
         cancelStandby()
         releasePlayer()
         completed = false
@@ -619,6 +620,18 @@ class VideoPlayerView(
         }
     }
 
+    /// 共享音频焦点（batch241）：视频开播抢焦点，正在播
+    /// 的音频自动暂停、视频出声；音频开播抢回去时本视频
+    /// 暂停。后台挂岛 owner 同为 video，不误杀。
+    private fun requestFocus() {
+        MediaAudioFocus.request(context, "video") {
+            desiredPlaying = false
+            pausedByExternalControl = true
+            if (prepared) try { player?.pause() } catch (_: Exception) {}
+            AudioPlaybackService.notifyExternalStateChanged()
+        }
+    }
+
     // ExternalControl：岛/通知控制同一个视频播放器。
     override fun pause() {
         pausedByExternalControl = true
@@ -627,6 +640,7 @@ class VideoPlayerView(
     }
 
     override fun resume() {
+        requestFocus()
         pausedByExternalControl = false
         desiredPlaying = true
         if (prepared) try { player?.start() } catch (_: Exception) {}
@@ -709,7 +723,10 @@ class VideoPlayerView(
                             }
                             player?.playbackParams =
                                 player!!.playbackParams.setSpeed(speed)
-                            if (autoplay) player?.start() else player?.pause()
+                            if (autoplay) {
+                                requestFocus()
+                                player?.start()
+                            } else player?.pause()
                         } catch (_: Exception) {}
                         firstFrame = true
                         buffering = false
@@ -743,6 +760,7 @@ class VideoPlayerView(
                     result.success(null)
                 }
                 "resume" -> {
+                    requestFocus()
                     pausedByExternalControl = false
                     desiredPlaying = true
                     if (prepared) try { player?.start() } catch (_: Exception) {}

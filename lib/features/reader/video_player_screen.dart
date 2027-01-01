@@ -25,7 +25,9 @@ import 'change_source.dart';
 import 'contents_sheet.dart';
 import 'cover_artwork.dart';
 import 'danmaku_overlay.dart';
+import 'playback_arbiter.dart';
 import 'player_settings.dart';
+import 'tts_engine.dart' show TtsReadingController;
 import 'stats_banking.dart';
 
 /// 视频容器：全屏黑底白字白图标（不用胶囊白蓝）、
@@ -898,6 +900,8 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
     _myGen = ++_immersiveGen;
     _statsBanker.bind(widget.repository, widget.book.id);
     WidgetsBinding.instance.addObserver(this);
+    // 音视频互斥（batch241）：音频开播时暂停本视频。
+    PlaybackArbiter.registerVideoPause(_pauseForAudio);
     _syncBars(true, force: true);
     _pageController = PageController(initialPage: widget.initialChapter ?? 0);
     _landscape = widget.initialLandscape ?? _playerSettings.defaultLandscape;
@@ -947,6 +951,7 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
 
   @override
   void dispose() {
+    PlaybackArbiter.unregisterVideoPause(_pauseForAudio);
     _statsBanker.dispose();
     _tocStore.tocUpdates.removeListener(_onTocUpdated);
     WidgetsBinding.instance.removeObserver(this);
@@ -1459,6 +1464,7 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
   }) async {
     if (_viewId < 0) return;
     if (!force && _alreadyPlayed(_viewId, _chapter, url)) return;
+    await _pauseOthersForVideo();
     _markPlayed(_viewId, _chapter, url);
     _playIssuedAt = DateTime.now();
     _armFirstFrameWatchdog();
@@ -2163,10 +2169,30 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
     });
   }
 
+  /// 音视频互斥（batch241）：视频开播前暂停音频与 TTS，
+  /// 视频声音不再被音频焦点压住、两边不同时出声。
+  Future<void> _pauseOthersForVideo() async {
+    await PlaybackArbiter.pauseAudio();
+    unawaited(TtsReadingController.instance.stop().catchError((_) {}));
+  }
+
+  /// 音频开播时被仲裁暂停：原生暂停+图标同步，不自动恢复。
+  Future<void> _pauseForAudio() async {
+    if (!_playing && !_loading) return;
+    _userPaused = true;
+    _playing = false;
+    _saveProgress();
+    if (mounted) setState(() {});
+    try {
+      await _channel.invokeMethod('pause', {'viewId': _viewId});
+    } catch (_) {}
+  }
+
   Future<void> _togglePlay() async {
     // 乐观更新：图标先变，通道后发（等通道回包才变图标
     // 点按/双击暂停显得不跟手）。
     final target = !_playing;
+    if (target) await _pauseOthersForVideo();
     _userPaused = !target;
     setState(() => _playing = target);
     if (!target) _saveProgress();
@@ -2488,6 +2514,7 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
   /// 期间继续嗅探（导航/资源/页面脚本），嗅到真实地址
   /// 立即切回原生播放器；ts 分片不触发切换。
   Future<void> _openFallback(VideoContent content) async {
+    await _pauseOthersForVideo();
     if (widget.debugContent != null) {
       // 测试环境无 WebView 平台实现：只显示兜底骨架截图。
       if (mounted) setState(() => _fallbackVisible = true);

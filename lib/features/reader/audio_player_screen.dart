@@ -28,6 +28,7 @@ import '../library/book_detail_opener.dart';
 import 'change_source.dart';
 import 'contents_sheet.dart';
 import 'cover_artwork.dart';
+import 'playback_arbiter.dart';
 import 'player_settings.dart'
     show loadPlayerSettings, playerSettingsCache, precacheChapterIndices;
 import 'stats_banking.dart';
@@ -86,6 +87,10 @@ class AudioPlayerController extends ChangeNotifier with WidgetsBindingObserver {
 
   AudioPlayerController._() {
     WidgetsBinding.instance.addObserver(this);
+    // 音视频互斥（batch241）：视频开播时暂停音频。
+    PlaybackArbiter.registerAudioPause(() async {
+      if (state == 'playing' || state == 'preparing') await pause();
+    });
   }
 
   /// 原生服务被系统杀掉：snapshot 回 idle/0 时保留 Dart 侧
@@ -479,8 +484,9 @@ class AudioPlayerController extends ChangeNotifier with WidgetsBindingObserver {
     notifyListeners();
     AudioContent? resolved;
     try {
-      // 音频与 TTS 互斥：新播停旧。
+      // 音频与 TTS/视频互斥：新播停旧（batch241）。
       unawaited(TtsReadingController.instance.stop().catchError((_) {}));
+      if (autoplay) await PlaybackArbiter.pauseVideo();
       final fetched =
           debugContent ??
           (_nextContentChapter == chapter && _nextContent != null
@@ -843,6 +849,9 @@ class AudioPlayerController extends ChangeNotifier with WidgetsBindingObserver {
   }
 
   Future<void> resume() async {
+    // 音视频互斥（batch241）：音频恢复先暂停视频。
+    await PlaybackArbiter.pauseVideo();
+    unawaited(TtsReadingController.instance.stop().catchError((_) {}));
     if (_serviceLost) {
       _serviceLost = false;
       await loadChapter(chapter, position: position);
