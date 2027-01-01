@@ -4,7 +4,7 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>茉莉助手 · Moli-Helper</title>
-<meta name="description" content="欢迎大家使用的本地优先阅读器，小说、漫画、音频、视频都能装。">
+<meta name="description" content="以扩展为核心的内容软件，小说、漫画、音频、视频四种容器一应俱全。欢迎大家使用，欢迎提意见。">
 <style>
 *{margin:0;padding:0;box-sizing:border-box}
 :root{--bg:#f4f8ff;--card:rgba(255,255,255,.72);--text:#14213d;--muted:#5b6b8c;--blue:#2f6bff;--blue2:#7fb0ff;--border:rgba(47,107,255,.18)}
@@ -83,7 +83,7 @@ footer a{color:var(--blue);text-decoration:none;font-weight:700}
   <div class="hero">
     <img class="icon" src="icon.png" alt="茉莉助手图标">
     <h1>茉莉助手</h1>
-    <p>欢迎大家使用的本地优先阅读器<br>小说、漫画、音频、视频都能装</p>
+    <p>以扩展为核心，小说、漫画、音频、视频四种容器一应俱全<br>欢迎大家使用，欢迎提意见</p>
     <div class="quote">茉莉结契，愿君莫离。</div>
     <div class="cta">
       <a class="btn primary" href="https://github.com/eryuewuxue/Moli-Helper/releases">下载 Android 版</a>
@@ -96,15 +96,15 @@ footer a{color:var(--blue);text-decoration:none;font-weight:700}
 
   <section id="features" class="reveal">
     <h2>一个软件，装下全部</h2>
-    <p class="sub">本地的书导入就能看，在线内容靠纯 JS 扩展，软件自动识别类型、用对应容器打开。</p>
+    <p class="sub">内容靠纯 JS 扩展和扩展+，软件自动识别类型、用对应容器打开；本地文件也能导入。</p>
     <div class="grid" id="cards"></div>
   </section>
 
   <div class="marquee"><div class="track" id="track"></div></div>
 
   <section id="ext" class="reveal">
-    <h2>扩展是纯 JS 小程序</h2>
-    <p class="sub">标准 JS 就行，不用看项目源码。扩展只负责拿数据，排版和播放软件统一来。</p>
+    <h2>扩展与扩展+</h2>
+    <p class="sub">标准 JS 就行，不用看项目源码。扩展提供数据和逻辑，排版和播放软件统一来；扩展+还能自己设计页面、打开原网页并去广告。</p>
     <div class="code"><span class="c">// 一个扩展，就这么简单</span>
 <span class="k">export default</span> {
   config: { name: <span class="s">"我的扩展"</span>, type: <span class="s">"book"</span> },
@@ -117,10 +117,10 @@ footer a{color:var(--blue);text-decoration:none;font-weight:700}
 
   <section class="reveal">
     <h2>数字说话</h2>
-    <p class="sub">四种容器、五种本地格式、一个软件。</p>
+    <p class="sub">四种容器、扩展与扩展+、一个软件。</p>
     <div class="stats">
       <div class="stat"><b data-n="4">0</b><span>种容器</span></div>
-      <div class="stat"><b data-n="5">0</b><span>种本地格式</span></div>
+      <div class="stat"><b data-n="2">0</b><span>种扩展形态</span></div>
       <div class="stat"><b data-n="3">0</b><span>种导入方式</span></div>
       <div class="stat"><b data-n="1">0</b><span>个软件搞定</span></div>
     </div>
@@ -151,6 +151,7 @@ const CARDS=[
  ["💎","我的宝藏","按完成状态和类型分组，自己建分组、拖动排序、开关显隐，刚导入的排最前。"],
  ["🔀","四容器换源","搜同名同作者，进度、书签、划线跟着走，只留一本。"],
  ["🧩","JS 扩展","文件、链接、粘贴导入，合集一个链接导入多个；批量校验，正常失效一眼看出来。"],
+ ["➕","扩展+","增强版扩展，自己设计页面和详情，支持原网页与去广告，最终内容进对应容器。"],
  ["📏","直链与字典规则","默认知秋网盘和必应词典，可删可加，网络、新建、本地三种导入。"],
  ["📊","我的统计","不只统计宝藏，看过听过的都算，等级从初探者到万象宗师。"],
  ["🧹","缓存自动清理","不在宝藏的预览缓存每天清一次，宝藏里的不动，重进直接开。"]];
@@ -163,7 +164,7 @@ CARDS.forEach(([emo,t,p])=>{
   c.onmouseleave=()=>c.style.transform='';
   cardsEl.appendChild(c);
 });
-const words=["小说","漫画","音频","视频","我的宝藏","换源","JS 扩展","必应词典","直链规则","我的统计","本地优先","欢迎提意见"];
+const words=["小说","漫画","音频","视频","我的宝藏","换源","JS 扩展","必应词典","直链规则","我的统计","扩展+","欢迎提意见"];
 document.getElementById('track').innerHTML=[...words,...words].map(w=>`<span>✿ ${w}</span>`).join('');
 
 const io=new IntersectionObserver(es=>es.forEach(e=>{if(e.isIntersecting){e.target.classList.add('in');
