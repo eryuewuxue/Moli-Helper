@@ -200,6 +200,10 @@ class _BrowseHistoryPageState extends State<BrowseHistoryPage> {
                                     child: Image.network(
                                       entry.coverUrl!,
                                       fit: BoxFit.cover,
+                                      // 按显示尺寸解码+无缝换图，
+                                      // 列表滚动不闪不重解码大图。
+                                      cacheWidth: 120,
+                                      gaplessPlayback: true,
                                       errorBuilder: (_, _, _) => BookCover(
                                         title: entry.title,
                                         author: entry.author,

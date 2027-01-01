@@ -14,6 +14,7 @@ import '../extensions/extension_screens.dart'
 import '../extensions/extension_store.dart' show ExtensionStore;
 import '../reader/bubble_rule.dart' show BubbleRulesPage;
 import '../reader/dictionary_rule.dart' show DictionaryRulesPage;
+import '../reader/player_settings.dart' show OtherSettingsPage;
 import 'backup_actions.dart';
 import 'about_screen.dart';
 import 'cache_manage_screen.dart';
@@ -368,6 +369,20 @@ class _SettingsScreenState extends State<SettingsScreen> {
                         onTap: () => Navigator.of(context).push(
                           MoliPageRoute<void>(
                             builder: (_) => BubbleRulesPage(
+                              repository: widget.repository,
+                            ),
+                          ),
+                        ),
+                      ),
+                      MoliActionRow(
+                        key: const ValueKey('settings-other'),
+                        showChevron: true,
+                        icon: Icons.tune_outlined,
+                        title: '其它设置',
+                        subtitle: '播放器：默认方向、长按速度、双击动作',
+                        onTap: () => Navigator.of(context).push(
+                          MoliPageRoute<void>(
+                            builder: (_) => OtherSettingsPage(
                               repository: widget.repository,
                             ),
                           ),

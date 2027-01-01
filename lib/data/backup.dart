@@ -221,6 +221,7 @@ const backupSettingsWhitelist = <String>{
   'browse_history_v1',
   'bubble_rules_v1',
   'dictionary_rules_v1',
+  'player_settings_v1',
 };
 
 /// app_settings keys that only existed for removed features

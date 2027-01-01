@@ -165,6 +165,24 @@ async function getParagraphComments(c, i, p) {
       expect(browser.openUrl, '/review?para=3');
       expect(browser.baseUrl, 'https://x.test');
 
+      // batch179：drawer 声明全链保全标记，进抽屉不进浏览器。
+      final drawer = await store.fetchParagraphComments(
+        bookId,
+        'c1',
+        const ParagraphCommentRef(
+          index: 5,
+          count: 18000,
+          url: 'https://x.test/get_para_review?a=1',
+          openMode: ParagraphCommentOpenMode.drawer,
+          openUrl: 'https://x.test/get_para_review?a=1',
+          cookies: 'qttoken=x',
+        ),
+      );
+      expect(drawer.openInDrawer, isTrue);
+      expect(drawer.openUrl, 'https://x.test/get_para_review?a=1');
+      expect(drawer.cookies, contains('qttoken=x'));
+      expect(drawer.baseUrl, 'https://x.test');
+
       final inline = await store.fetchParagraphComments(
         bookId,
         'c1',

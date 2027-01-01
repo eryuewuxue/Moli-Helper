@@ -35,6 +35,7 @@ import '../extensions/extension_store.dart';
 import 'audio_player_screen.dart';
 import 'change_source.dart';
 import 'contents_sheet.dart';
+import 'player_settings.dart' show playerSettingsCache, loadPlayerSettings;
 import 'reader_screen.dart';
 import 'stats_banking.dart';
 import 'video_player_screen.dart';
@@ -393,8 +394,12 @@ class ComicImageCacheBoost {
       final target = cache ?? PaintingBinding.instance.imageCache;
       _cache = target;
       _previousBytes = target.maximumSizeBytes;
-      if (target.maximumSizeBytes < boostedBytes) {
-        target.maximumSizeBytes = boostedBytes;
+      // 用户在其它设置定的图片绘制缓存上限优先：漫画
+      // 提升不超过该上限（默认 50MB 时不提升）。
+      final userCap = playerSettingsCache.value.imageCacheMaxMb << 20;
+      final cap = boostedBytes < userCap ? boostedBytes : userCap;
+      if (target.maximumSizeBytes < cap) {
+        target.maximumSizeBytes = cap;
       }
     }
     _depth++;
@@ -745,6 +750,12 @@ class _ComicReaderScreenState extends State<ComicReaderScreen>
     // （引用计数见 ComicImageCacheBoost，batch114）。
     ComicImageCacheBoost.acquire();
     _imageCacheBoostHeld = true;
+    // 预缓存页数/图片缓存上限（其它设置）冷启动补读。
+    unawaited(
+      loadPlayerSettings(widget.repository).catchError((_) {
+        return playerSettingsCache.value;
+      }),
+    );
     _scrollController.addListener(_onScroll);
     _motionNotifier.addListener(() {
       if (!_motionNotifier.value) _pumpFetchQueue();
@@ -1184,6 +1195,10 @@ class _ComicReaderScreenState extends State<ComicReaderScreen>
     final aspect = comicImageAspectFromBytes(bytes);
     if (aspect != null) {
       _aspectCache[url] = aspect;
+      // 静态缓存封顶防长期增长（batch181）。
+      while (_aspectCache.length > 512) {
+        _aspectCache.remove(_aspectCache.keys.first);
+      }
       _typicalAspectCache = null;
     }
   }
@@ -1342,11 +1357,19 @@ class _ComicReaderScreenState extends State<ComicReaderScreen>
         _schedulePrefetch(center, delay: const Duration(milliseconds: 300));
         return;
       }
-      final offsets = _mode == 'page'
-          ? const [1, 2, -1, 3]
-          : const [1, 2, 3, 4, -1];
+      // 向前/向后预缓存页数（其它设置，默认各 1，可 0，
+      // 最多 30）：向前优先、逐页串行。
+      final settings = playerSettingsCache.value;
+      final offsets = <int>[
+        for (var i = 1; i <= settings.forwardPrecache; i++) i,
+        for (var i = 1; i <= settings.backwardPrecache; i++) -i,
+      ];
       for (final off in offsets) {
         if (!mounted || gen != _prefetchGen) return;
+        // 预缓存途中开始滚动立即停（batch181）：解码不与
+        // 滚动光栅抢帧，停稳后由落页调度续预取。预缓存
+        // 页数调大（最多 30）时尤其重要。
+        if (_motionNotifier.value) return;
         // 条漫预取跨章：以拼接全局序号取邻条目，章界后
         // 的首图提前就绪，滚过去不转圈。
         final ComicImage image;
@@ -2526,7 +2549,7 @@ class _ComicReaderScreenState extends State<ComicReaderScreen>
             // 与出图同帧，图片 120ms 淡入不硬跳。同步命中
             // 缓存（预取已解码）直接上屏不淡入，滚动中
             // 不引入额外动画帧。
-            if (wasSync) return child;
+            if (wasSync || _motionNotifier.value) return child;
             if (frame == null) return placeholder();
             return TweenAnimationBuilder<double>(
               tween: Tween(begin: 0, end: 1),

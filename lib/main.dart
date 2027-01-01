@@ -14,6 +14,7 @@ import 'features/library/library_controller.dart';
 import 'features/extensions/extension_store.dart';
 import 'features/library/search_history.dart';
 import 'features/onboarding/welcome_flow.dart';
+import 'features/reader/player_settings.dart';
 import 'import/import_service.dart';
 import 'widgets/moli_color_panel.dart';
 
@@ -21,7 +22,7 @@ Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
   // Cap decoded-bitmap cache so large EPUB artwork cannot grow it without
   // bound; covers/inline images also decode near their display size.
-  PaintingBinding.instance.imageCache.maximumSizeBytes = 128 << 20;
+  PaintingBinding.instance.imageCache.maximumSizeBytes = 50 << 20;
   // True edge-to-edge: content and the edge blur bands extend behind both the
   // status bar and the gesture navigation bar on every Android version.
   await SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
@@ -72,6 +73,7 @@ Future<void> main() async {
       controller.preload(),
       MoliColorStore.instance.load(repository),
       SearchHistoryStore.instance.load(repository),
+      loadPlayerSettings(repository),
       repository.getSetting(onboardingCompletedKey).then((v) {
         onboardingDone = v == '1';
       }),

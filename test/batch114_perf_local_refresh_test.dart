@@ -21,6 +21,7 @@ import 'package:moli_reader/features/extensions/extension_models.dart';
 import 'package:moli_reader/features/reader/audio_player_screen.dart';
 import 'package:moli_reader/features/reader/comic_reader_screen.dart';
 import 'package:moli_reader/features/reader/danmaku_overlay.dart';
+import 'package:moli_reader/features/reader/player_settings.dart';
 
 DanmakuItem _item(int ms, String text, {String mode = 'scroll'}) => DanmakuItem(
   time: Duration(milliseconds: ms),
@@ -293,7 +294,12 @@ void main() {
   });
 
   group('batch114 漫画图片缓存恢复', () {
+    setUp(() {
+      // batch180：用户图片缓存上限优先，本组验提升逻辑先放宽上限。
+      playerSettingsCache.value = const PlayerSettings(imageCacheMaxMb: 500);
+    });
     tearDown(() {
+      playerSettingsCache.value = const PlayerSettings();
       while (ComicImageCacheBoost.depth > 0) {
         ComicImageCacheBoost.release();
       }
@@ -330,9 +336,9 @@ void main() {
       expect(large.maximumSizeBytes, 256 << 20);
     });
 
-    test('main 仍为 128MiB，漫画页 init/dispose 配对', () {
+    test('main 默认 50MiB，漫画页 init/dispose 配对', () {
       final main = File('lib/main.dart').readAsStringSync();
-      expect(main.contains('imageCache.maximumSizeBytes = 128 << 20'), isTrue);
+      expect(main.contains('imageCache.maximumSizeBytes = 50 << 20'), isTrue);
       final comic = File('lib/features/reader/comic_reader_screen.dart')
           .readAsStringSync();
       expect(comic.contains('ComicImageCacheBoost.acquire();'), isTrue);

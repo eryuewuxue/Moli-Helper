@@ -3699,15 +3699,9 @@ class ExtensionStore {
           // Cookie jar 读取失败不挡扩展声明的打开动作。
         }
       }
-      return ParagraphCommentResult(
-        comments: result.comments,
-        openUrl: result.openUrl,
-        cookies: cookies,
-        baseUrl: baseUrl,
-        message: result.message,
-        copyText: result.copyText,
-        handled: result.handled,
-      );
+      // copyWith 保全 openInDrawer/drawerHtml：手写重建曾丢掉
+      // 抽屉标记，段评网页被误送整页内置浏览器（batch179）。
+      return result.copyWith(cookies: cookies, baseUrl: baseUrl);
     }
 
     final declared = paragraphCommentDeclaredResult(ref);

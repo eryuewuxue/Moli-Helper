@@ -319,14 +319,54 @@ Color? parseBubbleColor(String? raw) {
   };
 }
 
-/// SVG path（M/L/H/V/Q/S/C/Z，绝对+相对）→ Flutter Path，
-/// 按 viewBox 非等比缩放进 [size]。
-Path svgPathToFlutter(SvgBubbleShape shape, Size size) {
+/// 九宫格拉伸映射（batch179）：气泡为容纳数量变宽时，
+/// 只拉长中间直边，左右尖角/圆角按等比缩放不变形；
+/// 整图非等比缩放会把尖角和圆角一起横向拉扁（真机反馈）。
+/// 两端各 1/3 为固定区，中间 1/3 吸收多出的长度。
+double _bubbleAxis(
+  double value,
+  double start,
+  double length,
+  double outLength,
+  double scale,
+) {
+  final edge = length / 3;
+  final rel = value - start;
+  final edgeOut = edge * scale;
+  if (rel <= edge) return rel * scale;
+  if (rel >= length - edge) return outLength - (length - rel) * scale;
+  final midOut = math.max(0.0, outLength - edgeOut * 2);
+  return edgeOut + (rel - edge) / edge * midOut;
+}
+
+/// SVG 坐标 → 气泡盒坐标（九宫格拉伸，等比基准取短边）。
+Offset svgBubblePoint(SvgBubbleShape shape, Size size, Offset point) {
   final vb = shape.viewBox;
-  Offset p(double x, double y) => Offset(
-    (x - vb.left) / vb.width * size.width,
-    (y - vb.top) / vb.height * size.height,
+  final scale = math.min(size.width / vb.width, size.height / vb.height);
+  return Offset(
+    _bubbleAxis(point.dx, vb.left, vb.width, size.width, scale),
+    _bubbleAxis(point.dy, vb.top, vb.height, size.height, scale),
   );
+}
+
+/// 数量中心：按规则 textX/textY 在原图中的位置推 body 两边，
+/// 变宽后取映射后两边的中点，数量始终居 body 中心，
+/// 不随中间拉伸段漂移。
+Offset bubbleTextCenter(SvgBubbleShape shape, Size size, BubbleRule rule) {
+  final vb = shape.viewBox;
+  final cx = vb.left + rule.textX * vb.width;
+  final cy = vb.top + rule.textY * vb.height;
+  final left = svgBubblePoint(shape, size, Offset(2 * cx - vb.right, cy)).dx;
+  final right = svgBubblePoint(shape, size, Offset(vb.right, cy)).dx;
+  final top = svgBubblePoint(shape, size, Offset(cx, 2 * cy - vb.bottom)).dy;
+  final bottom = svgBubblePoint(shape, size, Offset(cx, vb.bottom)).dy;
+  return Offset((left + right) / 2, (top + bottom) / 2);
+}
+
+/// SVG path（M/L/H/V/Q/S/C/Z，绝对+相对）→ Flutter Path，
+/// 九宫格拉伸进 [size]（尖角/圆角不变形，只拉长直边）。
+Path svgPathToFlutter(SvgBubbleShape shape, Size size) {
+  Offset p(double x, double y) => svgBubblePoint(shape, size, Offset(x, y));
   final tokens = RegExp(r'[MLHVQSCZmlhvqscz]|-?\d*\.?\d+(?:e[-+]?\d+)?')
       .allMatches(shape.pathData)
       .map((m) => m.group(0)!)
@@ -475,6 +515,27 @@ Path svgPathToFlutter(SvgBubbleShape shape, Size size) {
   return path;
 }
 
+/// 气泡固定大小（batch179 用户定版）：只随正文字号缩放，
+/// 不随数量位数变长；数量在里面。整体再小一档，
+/// 宽高保持原比例（原 1.85em × 1.30em）。
+Size paragraphCommentBubbleSize(double em) => Size(em * 1.67, em * 1.17);
+
+/// 气泡数量字号：比初版小一档（高×0.36，原 0.44），
+/// 999+ 也装得下、不贴边不超出。
+double paragraphCommentBubbleFontSize(Size size) => size.height * 0.36;
+
+/// 气泡数量显示（batch179 用户定版）：超过 999 显示 999+，
+/// 1.8万/2843 都显示 999+；999 及以下原样。
+String paragraphCommentBubbleLabel(String count) {
+  final raw = count.trim().replaceAll(',', '');
+  final wan = RegExp(r'^([\d.]+)万$').firstMatch(raw);
+  final value = wan != null
+      ? (double.tryParse(wan.group(1)!) ?? 0) * 10000
+      : double.tryParse(raw);
+  if (value != null && value > 999) return '999+';
+  return raw;
+}
+
 /// 段评气泡：按规则 SVG 画轮廓，数量在里面。
 class ParagraphCommentBubble extends StatelessWidget {
   const ParagraphCommentBubble({
@@ -539,41 +600,35 @@ class _BubblePainter extends CustomPainter {
         ..color = stroke,
     );
     final textColor = parseBubbleColor(rule.textColor) ?? stroke;
-    var textPainter = TextPainter(
+    // 字号小一档（高×0.36）；再按 body 可用宽兜底，
+    // 任何字体下数量都不超出气泡。
+    TextPainter layoutLabel(double fontSize) => TextPainter(
       text: TextSpan(
-        text: count,
+        text: paragraphCommentBubbleLabel(count),
         style: style.copyWith(
           color: textColor,
           decoration: TextDecoration.none,
           height: 1,
+          fontSize: fontSize,
         ),
       ),
       textDirection: TextDirection.ltr,
       textScaler: TextScaler.noScaling,
     )..layout();
-    final maxTextWidth = size.width * 0.62;
+    var fontSize = paragraphCommentBubbleFontSize(size);
+    var textPainter = layoutLabel(fontSize);
+    final maxTextWidth = size.width * 0.64;
     if (textPainter.width > maxTextWidth && textPainter.width > 0) {
-      final shrink = maxTextWidth / textPainter.width;
+      fontSize *= maxTextWidth / textPainter.width;
       textPainter.dispose();
-      textPainter = TextPainter(
-        text: TextSpan(
-          text: count,
-          style: style.copyWith(
-            color: textColor,
-            decoration: TextDecoration.none,
-            height: 1,
-            fontSize: (style.fontSize ?? 14) * shrink,
-          ),
-        ),
-        textDirection: TextDirection.ltr,
-        textScaler: TextScaler.noScaling,
-      )..layout();
+      textPainter = layoutLabel(fontSize);
     }
+    final center = bubbleTextCenter(shape, size, rule);
     textPainter.paint(
       canvas,
       Offset(
-        size.width * rule.textX - textPainter.width / 2,
-        size.height * rule.textY - textPainter.height / 2,
+        center.dx - textPainter.width / 2,
+        center.dy - textPainter.height / 2,
       ),
     );
     textPainter.dispose();

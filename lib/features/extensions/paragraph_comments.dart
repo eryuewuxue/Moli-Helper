@@ -203,17 +203,20 @@ class ParagraphCommentResult {
       (copyText != null && copyText!.isNotEmpty) ||
       handled;
 
-  ParagraphCommentResult withBaseUrl(String? value) => ParagraphCommentResult(
-    comments: comments,
-    openUrl: openUrl,
-    cookies: cookies,
-    baseUrl: value,
-    message: message,
-    copyText: copyText,
-    handled: handled,
-    openInDrawer: openInDrawer,
-    drawerHtml: drawerHtml,
-  );
+  ParagraphCommentResult copyWith({String? cookies, String? baseUrl}) =>
+      ParagraphCommentResult(
+        comments: comments,
+        openUrl: openUrl,
+        cookies: cookies ?? this.cookies,
+        baseUrl: baseUrl ?? this.baseUrl,
+        message: message,
+        copyText: copyText,
+        handled: handled,
+        openInDrawer: openInDrawer,
+        drawerHtml: drawerHtml,
+      );
+
+  ParagraphCommentResult withBaseUrl(String? value) => copyWith(baseUrl: value);
 }
 
 int? _intOf(dynamic v) {

@@ -25,6 +25,7 @@ import 'change_source.dart';
 import 'contents_sheet.dart';
 import 'cover_artwork.dart';
 import 'danmaku_overlay.dart';
+import 'player_settings.dart';
 import 'stats_banking.dart';
 
 /// 视频容器：全屏黑底白字白图标（不用胶囊白蓝）、
@@ -313,6 +314,10 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
   /// 预加载封面页，拖动跟指、落位切集（短剧式衔接）。
   late final PageController _pageController;
   bool _landscape = false;
+
+  /// 播放器设置（batch180）：默认方向/长按倍速/双击动作。
+  PlayerSettings _playerSettings = playerSettingsCache.value;
+  bool _orientationTouched = false;
 
   /// 平台视图稳定 GlobalKey：切集时画面元素跨页移动不重建，
   /// AndroidView 不销毁重建（旧实现切集新页重建平台视图，
@@ -639,8 +644,29 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
     WidgetsBinding.instance.addObserver(this);
     _syncBars(true, force: true);
     _pageController = PageController(initialPage: widget.initialChapter ?? 0);
-    _landscape = widget.initialLandscape ?? false;
+    _landscape = widget.initialLandscape ?? _playerSettings.defaultLandscape;
     _applyOrientation(_landscape);
+    // 冷启动缓存未读：异步读播放器设置补默认方向（用户
+    // 已手动切过方向则不覆盖）。
+    if (widget.initialLandscape == null && !playerSettingsLoaded) {
+      loadPlayerSettings(widget.repository)
+          .then((settings) {
+            if (!mounted) return;
+            _playerSettings = settings;
+            if (!_orientationTouched &&
+                settings.defaultLandscape != _landscape) {
+              setState(() => _landscape = settings.defaultLandscape);
+              _applyOrientation(_landscape);
+            }
+          })
+          .catchError((_) {});
+    } else if (!playerSettingsLoaded) {
+      loadPlayerSettings(widget.repository)
+          .then((settings) {
+            if (mounted) _playerSettings = settings;
+          })
+          .catchError((_) {});
+    }
     // 首进先上海报层（封面随后预载到自动补图），等待期
     // 不是黑屏+光圈；首帧就绪淡出。
     _posterChapter = widget.debugContent == null
@@ -762,6 +788,7 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
   /// 防 Surface 拉伸变形），尺寸落定（didChangeMetrics）
   /// 后控件淡回。
   void _cycleOrientation() {
+    _orientationTouched = true;
     setState(() {
       _landscape = !_landscape;
       _rotating = true;
@@ -1726,6 +1753,7 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
   /// 系统返回手势/按键走 PopScope，顶栏返回钮走这里。
   void _handleBack() {
     if (_landscape) {
+      _orientationTouched = true;
       setState(() {
         _landscape = false;
         _rotating = true;
@@ -1749,11 +1777,16 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
     if (_boosting == on || _fallbackVisible) return;
     _boosting = on;
     _seekHintTimer?.cancel();
-    if (mounted) setState(() => _seekHint = on ? '2.0× 快进中' : null);
+    final boost = _playerSettings.longPressSpeed;
+    if (mounted) {
+      setState(
+        () => _seekHint = on ? '${boost.toStringAsFixed(1)}× 快进中' : null,
+      );
+    }
     try {
       await _channel.invokeMethod('setSpeed', {
         'viewId': _viewId,
-        'speed': on ? 2.0 : _speed,
+        'speed': on ? boost : _speed,
       });
     } catch (_) {}
   }
@@ -2408,12 +2441,20 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
         _lastTapAt != null && now.difference(_lastTapAt!).inMilliseconds <= 320;
     _lastTapAt = isDouble ? null : now;
     if (isDouble) {
-      // 双击暂停/播放，不再快进退（快进退用中央按钮/横滑）。
-      // 第一下已切换菜单，第二下切回后按播放态定显隐：
-      // 暂停亮菜单，播放隐菜单。
-      final willPlay = !_playing;
-      unawaited(_togglePlay());
-      setState(() => _showControls = !willPlay);
+      if (_playerSettings.doubleTapAction == DoubleTapAction.seek) {
+        // 双击快退/快进（其它设置）：左半屏快退、右半屏
+        // 快进，秒数自填；菜单显隐不变（第一下已切换）。
+        final width = MediaQuery.sizeOf(context).width;
+        final seconds = _playerSettings.doubleTapSeekSeconds;
+        unawaited(_seekBy(position.dx < width / 2 ? -seconds : seconds));
+      } else {
+        // 双击暂停/播放（默认）。第一下已切换菜单，
+        // 第二下切回后按播放态定显隐：暂停亮菜单，
+        // 播放隐菜单。
+        final willPlay = !_playing;
+        unawaited(_togglePlay());
+        setState(() => _showControls = !willPlay);
+      }
     } else {
       setState(() => _showControls = !_showControls);
     }

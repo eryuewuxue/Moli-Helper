@@ -2282,11 +2282,9 @@ class ReaderStyles {
               : '$n';
         }
         final emNow = runStyle.fontSize ?? baseStyle.fontSize ?? _em;
-        final textSize = measureRun(count, runStyle);
-        final bubbleSize = Size(
-          math.max(textSize.width + emNow * 1.15, emNow * 1.9),
-          emNow * 1.3,
-        );
+        // 大小固定（batch179 用户定版）：不随数量位数变长，
+        // 数量在气泡里面，字体固定，超过 999 显示 999+。
+        final bubbleSize = paragraphCommentBubbleSize(emNow);
         Widget bubble = ParagraphCommentBubble(
           count: count,
           style: runStyle,
