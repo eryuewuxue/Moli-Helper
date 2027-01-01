@@ -216,7 +216,7 @@ async function search(k, p) { return []; }
           'tags': ['hot'],
         },
       ),
-      '女频·热门',
+      '女频·重生·热门', // batch217 全级齐：题材无值显默认重生
     );
     // 与路径段重复的已选标签不重复拼。
     expect(
@@ -225,7 +225,7 @@ async function search(k, p) { return []; }
         fields: fields,
         values: {'channel': 'male'},
       ),
-      '男频·都市',
+      '男频·都市·重生', // batch217 全级齐
     );
   });
 

@@ -1,4 +1,4 @@
-import 'dart:async' show unawaited;
+import 'dart:async' show Timer, unawaited;
 import 'dart:convert' show jsonEncode;
 
 import 'package:flutter/material.dart';
@@ -19,6 +19,7 @@ class EmbeddedWebPage extends StatefulWidget {
     this.onBridge,
     this.imageSrcReplacements = const {},
     this.onPullRefresh,
+    this.reloadNonce = 0,
   });
 
   /// 网页图懒加载（batch201）：原 src -> 已取图/解密的 data URI。
@@ -43,6 +44,10 @@ class EmbeddedWebPage extends StatefulWidget {
   /// 回调这里。未传不注入、不建通道，其它内嵌网页不变。
   final Future<void> Function()? onPullRefresh;
 
+  /// 强制重载计数（batch217）：下拉刷新拉回的 HTML 与当前
+  /// 相同也要整页重载，否则看起来刷新没生效。
+  final int reloadNonce;
+
   @override
   State<EmbeddedWebPage> createState() => _EmbeddedWebPageState();
 }
@@ -64,6 +69,15 @@ class _EmbeddedWebPageState extends State<EmbeddedWebPage> {
   bool _applying = false;
   int _pageGen = 0;
 
+  /// batch218：页面已渲染但加载圈一直转的兜底。扩展+网页
+  /// 里图片直连慢/挂死的图床时，Android WebView 的
+  /// onPageFinished 会等子资源迟迟不回调（内容早已可见），
+  /// 旧实现加载圈只靠它收起、换图与下拉脚本也只靠它
+  /// 放行，于是圈一直转、图不换。现进度到 80 先收圈，
+  /// 加载后 4 秒仍无 finished 按已就绪处理（收圈+换图+
+  /// 注入下拉），页面在底下继续加载不受影响。
+  Timer? _readyFallback;
+
   @override
   void initState() {
     super.initState();
@@ -79,18 +93,15 @@ class _EmbeddedWebPageState extends State<EmbeddedWebPage> {
         ..setJavaScriptMode(JavaScriptMode.unrestricted)
         ..setNavigationDelegate(
           NavigationDelegate(
-            onPageFinished: (_) {
-              if (mounted) setState(() => _loading = false);
-              _pageReady = true;
-              _applyImageReplacements();
-              if (widget.onPullRefresh != null) {
-                unawaited(
-                  _controller
-                      ?.runJavaScript(embeddedPullRefreshScript)
-                      .catchError((_) {}),
-                );
+            onProgress: (progress) {
+              // 内容已基本渲染先收圈，不等挂死的子资源。
+              if (mounted &&
+                  _loading &&
+                  embeddedProgressHidesSpinner(progress)) {
+                setState(() => _loading = false);
               }
             },
+            onPageFinished: (_) => _markPageReady(_pageGen),
             onWebResourceError: (error) {
               if (!mounted || error.isForMainFrame == false) return;
               setState(() {
@@ -115,7 +126,21 @@ class _EmbeddedWebPageState extends State<EmbeddedWebPage> {
           'MoliPullRefresh',
           onMessageReceived: (_) {
             final refresh = widget.onPullRefresh;
-            if (refresh != null) unawaited(refresh());
+            if (refresh == null) return;
+            // 刷新真正完成才通知页内指示圈收起（batch217）；
+            // 整页已重载时旧页脚本不存在，调用自然无-op。
+            unawaited(() async {
+              try {
+                await refresh();
+              } finally {
+                await _controller
+                    ?.runJavaScript(
+                      'window.__moliPullRefreshDone&&'
+                      'window.__moliPullRefreshDone()',
+                    )
+                    .catchError((_) {});
+              }
+            }());
           },
         );
       }
@@ -129,14 +154,49 @@ class _EmbeddedWebPageState extends State<EmbeddedWebPage> {
     });
   }
 
+  /// 页面就绪统一出口：finished 回调与超时兜底都走这里，
+  /// 收圈、放行换图、注入下拉刷新脚本。重复调用无害
+  /// （换图增量、脚本幂等）。
+  void _markPageReady(int gen) {
+    if (gen != _pageGen) return;
+    _readyFallback?.cancel();
+    _readyFallback = null;
+    _pageReady = true;
+    if (mounted && _loading) setState(() => _loading = false);
+    _applyImageReplacements();
+    if (widget.onPullRefresh != null) {
+      unawaited(
+        _controller
+            ?.runJavaScript(embeddedPullRefreshScript)
+            .catchError((_) {}),
+      );
+    }
+  }
+
+  void _armReadyFallback(int gen) {
+    _readyFallback?.cancel();
+    _readyFallback = Timer(embeddedReadyFallbackDelay, () {
+      if (mounted) _markPageReady(gen);
+    });
+  }
+
+  @override
+  void dispose() {
+    _readyFallback?.cancel();
+    super.dispose();
+  }
+
   @override
   void didUpdateWidget(EmbeddedWebPage oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (widget.html != oldWidget.html && widget.html != null) {
+    if (widget.html != null &&
+        (widget.html != oldWidget.html ||
+            widget.reloadNonce != oldWidget.reloadNonce)) {
       // html 变了整页重载（旧实现不重载会一直显示上一页）。
       _pageGen++;
       _pageReady = false;
       _appliedSrcs.clear();
+      _armReadyFallback(_pageGen);
       unawaited(
         _controller
             ?.loadHtmlString(widget.html!, baseUrl: widget.url)
@@ -179,24 +239,31 @@ class _EmbeddedWebPageState extends State<EmbeddedWebPage> {
     if (raw.isNotEmpty && uri != null && uri.host.isNotEmpty) {
       try {
         final manager = WebViewCookieManager();
-        for (final part in raw.split(';')) {
-          final pair = part.trim();
-          final eq = pair.indexOf('=');
-          if (eq <= 0) continue;
-          await manager.setCookie(
-            WebViewCookie(
-              name: pair.substring(0, eq).trim(),
-              value: pair.substring(eq + 1).trim(),
-              domain: uri.host,
-              path: '/',
-            ),
-          );
-        }
+        // 预置挂死不挡打开：3 秒上限，超时直接加载页面。
+        await Future.wait([
+          for (final part in raw.split(';'))
+            if (part.trim().indexOf('=') > 0)
+              manager.setCookie(
+                WebViewCookie(
+                  name: part
+                      .trim()
+                      .substring(0, part.trim().indexOf('='))
+                      .trim(),
+                  value: part
+                      .trim()
+                      .substring(part.trim().indexOf('=') + 1)
+                      .trim(),
+                  domain: uri.host,
+                  path: '/',
+                ),
+              ),
+        ]).timeout(const Duration(seconds: 3));
       } catch (_) {
         // Cookie 预置失败不挡打开，页面内可重新登录。
       }
     }
     if (!mounted) return;
+    _armReadyFallback(_pageGen);
     if (widget.html != null) {
       await _controller?.loadHtmlString(widget.html!, baseUrl: widget.url);
     } else if (uri != null) {
@@ -240,6 +307,12 @@ class _EmbeddedWebPageState extends State<EmbeddedWebPage> {
     );
   }
 }
+
+/// 加载后无 onPageFinished 的就绪兜底延时（batch218）。
+const embeddedReadyFallbackDelay = Duration(seconds: 4);
+
+/// 进度到此先收加载圈（内容已渲染，子资源可能挂死）。
+bool embeddedProgressHidesSpinner(int progress) => progress >= 80;
 
 /// 生成换图脚本：按原 src 找 img，换成已解密 data URI 并
 /// 恢复显示（扩展页给未就绪图加了 onerror 隐藏）。纯函数，
@@ -285,6 +358,14 @@ const embeddedPullRefreshScript = r'''
     + 'align-items:center;justify-content:center;font-size:18px;'
     + 'pointer-events:none;font-family:sans-serif;';
   badge.textContent = '↓';
+  var style = document.createElement('style');
+  style.textContent = '@keyframes moliPullSpin{from{transform:translateY(52px) rotate(0)}'
+    + 'to{transform:translateY(52px) rotate(360deg)}}'
+    + '.moli-pull-spinning{animation:moliPullSpin .8s linear infinite}';
+  (document.head || document.documentElement).appendChild(style);
+  window.__moliPullRefreshDone = function(){
+    badge.classList.remove('moli-pull-spinning'); hide();
+  };
   function mount(){ if (document.body && !badge.parentNode) document.body.appendChild(badge); }
   mount();
   function docTop(){
@@ -298,7 +379,10 @@ const embeddedPullRefreshScript = r'''
     }
     return false;
   }
-  function hide(){ badge.style.display = 'none'; badge.textContent = '↓'; }
+  function hide(){
+    badge.style.display = 'none'; badge.textContent = '↓';
+    badge.classList.remove('moli-pull-spinning');
+  }
   document.addEventListener('touchstart', function(e){
     if (e.touches.length !== 1) { tracking = false; return; }
     tracking = docTop() && !nestedScrolled(e.target);
@@ -320,8 +404,9 @@ const embeddedPullRefreshScript = r'''
       fired = true;
       badge.textContent = '↻';
       badge.style.transform = 'translateY(52px)';
+      badge.classList.add('moli-pull-spinning');
       if (window.MoliPullRefresh) MoliPullRefresh.postMessage('refresh');
-      setTimeout(hide, 900);
+      // 不再定时自隐：等 Flutter 刷新完成回调 Done 收起。
     }
   }, {passive: true});
   document.addEventListener('touchend', function(){
@@ -330,7 +415,7 @@ const embeddedPullRefreshScript = r'''
   }, {passive: true});
   document.addEventListener('touchcancel', function(){
     tracking = false;
-    hide();
+    if (!fired) hide();
   }, {passive: true});
 })();
 ''';

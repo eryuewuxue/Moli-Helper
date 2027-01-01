@@ -1102,6 +1102,9 @@ class _ExtensionPlusPageState extends State<ExtensionPlusPage> {
   /// 加载页，顶部小光圈提示，拉完原位换新内容。
   bool _refreshing = false;
 
+  /// 下拉刷新强制网页重载计数（batch217）。
+  int _webReloadNonce = 0;
+
   /// 网页图懒加载（batch201）：页面先渲染，图片逐张取图+
   /// 解密后换 src。_loadGen 防旧页图片串到新页。
   int _loadGen = 0;
@@ -1155,18 +1158,32 @@ class _ExtensionPlusPageState extends State<ExtensionPlusPage> {
       }
     });
     try {
-      final result = await widget.store.plusPage(widget.extension, {
+      var pageFuture = widget.store.plusPage(widget.extension, {
         'page': _page,
         'values': _values,
         ..._detailCtx,
         ...ctx,
       });
+      if (refreshing) {
+        // batch218：下拉刷新防挂死宽松上限，超时保留旧页
+        // 收起指示圈，不在已加载页面上一直转。
+        pageFuture = pageFuture.timeout(const Duration(seconds: 60));
+      }
+      final result = await pageFuture;
       if (!mounted || gen != _loadGen) return;
       // 页面先出（不再等全部图片内嵌完才渲染，batch201）；
       // 图片后台逐张取图+解密，就绪一张换一张。
+      final oldHtml = _htmlOf(_result);
       await _apply(result);
       if (mounted && gen == _loadGen && _refreshing) {
-        setState(() => _refreshing = false);
+        setState(() {
+          _refreshing = false;
+          // 拉回 HTML 相同也要整页重载（batch217），
+          // 否则刷新看起来没生效；不同已由 html 变化重载。
+          if (_htmlOf(result) != null && _htmlOf(result) == oldHtml) {
+            _webReloadNonce++;
+          }
+        });
       }
       unawaited(_inlineHtmlImages(result, gen));
     } catch (e) {
@@ -1454,6 +1471,12 @@ class _ExtensionPlusPageState extends State<ExtensionPlusPage> {
     }
   }
 
+  String? _htmlOf(dynamic result) => result is String && result.contains('<')
+      ? result
+      : result is Map
+      ? result['html'] as String?
+      : null;
+
   List<ExtensionItem> _itemsOf(dynamic result) {
     final raw = result is List
         ? result
@@ -1485,8 +1508,10 @@ class _ExtensionPlusPageState extends State<ExtensionPlusPage> {
         : const <ExtensionPanelField>[];
     final items = _itemsOf(result);
     // 全屏时内容顶到屏幕顶；非全屏避开悬浮头。
+    // batch217：全屏 edge-to-edge，内容铺到状态栏下
+    // （状态栏本就透明），不再留状态栏高白边。
     final contentTop = _fullscreen
-        ? MediaQuery.paddingOf(context).top
+        ? 0.0
         : MoliFloatingScaffold.topPadding(context);
     return PopScope(
       // batch214：全屏时侧滑/系统返回先退全屏不退页，
@@ -1545,6 +1570,7 @@ class _ExtensionPlusPageState extends State<ExtensionPlusPage> {
                         // batch214：刷新按钮已删，网页顶部下拉刷新
                         // （页内触摸监听经 JS 通道回调）。
                         onPullRefresh: _pullRefresh,
+                        reloadNonce: _webReloadNonce,
                       ),
                     )
                   : MoliRefreshIndicator(
@@ -1625,7 +1651,11 @@ class _ExtensionPlusPageState extends State<ExtensionPlusPage> {
             // 网页分支靠这层；两处同现也只叠一个位置）。
             if (_refreshing)
               Positioned(
-                top: contentTop + 8,
+                top:
+                    (_fullscreen
+                        ? MediaQuery.paddingOf(context).top
+                        : contentTop) +
+                    8,
                 left: 0,
                 right: 0,
                 child: const IgnorePointer(
@@ -4293,24 +4323,55 @@ String extensionCategoryPathLabel({
     for (final s in path.split('·'))
       if (s.trim().isNotEmpty) s.trim(),
   ];
-  final picked = <String>[];
-  for (final field in fields) {
-    if (!field.isSelect && !field.isDropdown) continue;
-    final raw = values[field.id];
+  // 每级显所选值、全级齐（batch217）：无值取字段默认/首项
+  // （如题材默认「全部题材」也要显）；值可为 option value
+  // 或 label 本身。
+  List<String> labelsOf(ExtensionPanelField field) {
+    var raw = values[field.id];
+    if (raw == null || '$raw'.isEmpty || (raw is List && raw.isEmpty)) {
+      raw = field.initialValue;
+    }
     final selected = raw is List
         ? [for (final e in raw) '$e']
         : (raw == null || '$raw'.isEmpty ? const <String>[] : ['$raw']);
-    for (final value in selected) {
-      for (final option in field.options) {
-        if (option.value == value && option.label.trim().isNotEmpty) {
-          final label = option.label.trim();
-          // 「全部/不限」是未选状态，不进已选路径行。
-          if (label == '全部' || label == '不限') break;
-          if (!segments.contains(label) && !picked.contains(label)) {
-            picked.add(label);
-          }
-          break;
-        }
+    // 默认项 value 为空（如「全部题材」id:'')也要显该级。
+    if (selected.isEmpty && !field.isMulti && field.options.isNotEmpty) {
+      return [field.options.first.label.trim()];
+    }
+    return [
+      for (final value in selected)
+        for (final option in field.options)
+          if ((option.value == value || option.label == value) &&
+              option.label.trim().isNotEmpty)
+            option.label.trim(),
+    ];
+  }
+
+  final selectFields = [
+    for (final f in fields)
+      if (f.isSelect || f.isDropdown) f,
+  ];
+  final consumed = <ExtensionPanelField>{};
+  // 路径段是分级标题（如「类型」）时原位换成该级所选值
+  // （如「短剧」），不显标题、顺序不变。
+  for (var i = 0; i < segments.length; i++) {
+    for (final field in selectFields) {
+      if (consumed.contains(field) || field.title.trim() != segments[i]) {
+        continue;
+      }
+      final labels = labelsOf(field);
+      if (labels.isEmpty) break;
+      segments[i] = labels.first;
+      consumed.add(field);
+      break;
+    }
+  }
+  final picked = <String>[];
+  for (final field in selectFields) {
+    if (consumed.contains(field)) continue;
+    for (final label in labelsOf(field)) {
+      if (!segments.contains(label) && !picked.contains(label)) {
+        picked.add(label);
       }
     }
   }
