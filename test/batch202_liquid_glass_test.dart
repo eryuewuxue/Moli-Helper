@@ -120,7 +120,8 @@ void main() {
     await tester.pumpWidget(scene());
     await tester.pump(const Duration(milliseconds: 300));
     expect(find.byType(BackdropFilter), findsOneWidget);
-    expect(find.byType(AnimatedScale), findsOneWidget);
+    // batch204: press is Transform around cached child, no AnimatedScale rebuild.
+    expect(find.byType(Transform), findsWidgets);
 
     // 模糊 0 = 纯清透；动态光效关 = 无按压动画层。
     MoliLiquidGlass.setConfig(
@@ -430,7 +431,6 @@ void main() {
                   child: Column(
                     children: [
                       for (final (icon, label) in [
-                        (Icons.mode_comment_outlined, '章评'),
                         (Icons.search_rounded, '搜索'),
                         (Icons.record_voice_over_rounded, '朗读'),
                       ]) ...[

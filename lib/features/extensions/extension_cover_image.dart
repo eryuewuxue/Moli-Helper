@@ -313,13 +313,21 @@ class _ExtensionCoverImageState extends State<ExtensionCoverImage> {
   Widget build(BuildContext context) {
     final bytes = _bytes;
     if (bytes == null) return widget.fallback;
+    // 动态封面（batch208）：GIF 带 cacheWidth 走 ResizeImage
+    // 只剩首帧，动图封面不设解码尺寸、原样播放。
+    final isGif =
+        bytes.length > 4 &&
+        bytes[0] == 0x47 &&
+        bytes[1] == 0x49 &&
+        bytes[2] == 0x46 &&
+        bytes[3] == 0x38;
     return Image.memory(
       bytes,
       width: widget.width,
       height: widget.height,
       fit: widget.fit,
-      cacheWidth: widget.cacheWidth,
-      cacheHeight: widget.cacheHeight,
+      cacheWidth: isGif ? null : widget.cacheWidth,
+      cacheHeight: isGif ? null : widget.cacheHeight,
       gaplessPlayback: true,
       errorBuilder: (_, _, _) => widget.fallback,
     );

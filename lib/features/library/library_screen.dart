@@ -26,6 +26,7 @@ import '../reader/comic_reader_screen.dart';
 import '../reader/tts_mini_player.dart';
 import '../reader/audio_player_screen.dart';
 import 'book_detail_screen.dart';
+import 'browse_history_screen.dart';
 import 'book_file_picker.dart';
 import 'library_controller.dart';
 import 'root_nav.dart';
@@ -379,6 +380,7 @@ class _LibraryScreenState extends State<LibraryScreen> {
 
   /// 书架 +：与扩展页同一个导入抽屉（导入本地文件 / 导入 JS 扩展）。
   Future<void> _openImportSheet() async {
+    FocusManager.instance.primaryFocus?.unfocus();
     await showMoliImportDrawer(context, onImportBook: _importLocal);
   }
 
@@ -518,10 +520,8 @@ class _LibraryScreenState extends State<LibraryScreen> {
                     for (final tab in nav.visibleTabs)
                       MoliBottomBarItem(
                         icon: _tab == tab ? tab.selectedIcon : tab.icon,
-                        // 扩展+绿色增强图标。
-                        iconColor: tab == RootTab.extensionsPlus
-                            ? const Color(0xFF16A34A)
-                            : null,
+                        // 扩展+：同扩展图标，内部加 +。
+                        plusBadge: tab == RootTab.extensionsPlus,
                         label: tab.label,
                         selected: _tab == tab,
                         onTap: () => _onTabTap(tab),
@@ -783,6 +783,18 @@ class _LibraryScreenState extends State<LibraryScreen> {
                                         ),
                                       ),
                                     ),
+                                    ShelfRoundAction(
+                                      tooltip: '浏览记录',
+                                      icon: Icons.history_rounded,
+                                      onTap: () => Navigator.of(context).push(
+                                        MoliPageRoute<void>(
+                                          builder: (_) => BrowseHistoryPage(
+                                            controller: controller,
+                                          ),
+                                        ),
+                                      ),
+                                    ),
+                                    const SizedBox(width: 8),
                                     ShelfRoundAction(
                                       tooltip: '我的工具',
                                       icon: Icons.widgets_rounded,

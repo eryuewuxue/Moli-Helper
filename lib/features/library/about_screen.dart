@@ -352,7 +352,6 @@ class _AboutMoliPageState extends State<AboutMoliPage> {
                     showChevron: true,
                     icon: Icons.info_outlined,
                     title: '免责声明',
-                    subtitle: '内容来源与使用责任',
                     onTap: () => _showText(
                       '免责声明',
                       '茉莉助手仅提供本地阅读与扩展运行环境，软件本身不提供、不存储任何书籍、漫画、音频、视频内容。'
@@ -372,7 +371,6 @@ class _AboutMoliPageState extends State<AboutMoliPage> {
                     showChevron: true,
                     icon: Icons.privacy_tip_outlined,
                     title: '用户隐私与协议',
-                    subtitle: '数据只保存在本机',
                     onTap: () => _showText(
                       '用户隐私与协议',
                       '书籍、进度、书签、划线、笔记与设置只保存在本机，系统云备份已关闭，软件不收集、不上传你的个人数据。'
@@ -391,7 +389,6 @@ class _AboutMoliPageState extends State<AboutMoliPage> {
                     showChevron: true,
                     icon: Icons.code_rounded,
                     title: '开源声明',
-                    subtitle: '所用开源组件与许可',
                     onTap: () => _showText(
                       '开源声明',
                       '本软件基于 Flutter 框架开发，使用了 QuickJS、Drift/SQLite、OkHttp 等开源组件，'

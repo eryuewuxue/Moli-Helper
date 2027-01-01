@@ -228,10 +228,14 @@ class MoliGlassTheme extends ThemeExtension<MoliGlassTheme> {
   double alphaFor(MoliGlassStrength strength) {
     final i = config.intensity;
     final base = switch (strength) {
-      MoliGlassStrength.control => 0.26 + 0.30 * i,
-      MoliGlassStrength.floating => 0.34 + 0.32 * i,
-      MoliGlassStrength.overlay => 0.68 + 0.24 * i,
-      MoliGlassStrength.accent => 0.38 + 0.38 * i,
+      // batch204: markedly clearer than batch202 (user: 不够通透).
+      // Reference calibrations (cupertino_liquid_glass tintOpacity
+      // ~0.12, liquid_glass_widgets clear tier) keep tint low and
+      // let rim/gloss/vibrancy carry the material.
+      MoliGlassStrength.control => 0.13 + 0.24 * i,
+      MoliGlassStrength.floating => 0.18 + 0.28 * i,
+      MoliGlassStrength.overlay => 0.50 + 0.30 * i,
+      MoliGlassStrength.accent => 0.24 + 0.34 * i,
     };
     return (isDark ? base + 0.06 : base).clamp(0.0, 0.97);
   }
@@ -273,8 +277,14 @@ class MoliGlassTheme extends ThemeExtension<MoliGlassTheme> {
       end: Alignment.bottomRight,
       colors: [
         top.withValues(alpha: alpha),
-        bottom.withValues(alpha: (alpha * 0.82).clamp(0.0, 1.0)),
+        Color.lerp(
+          top,
+          bottom,
+          0.55,
+        )!.withValues(alpha: (alpha * 0.55).clamp(0.0, 1.0)),
+        bottom.withValues(alpha: (alpha * 0.78).clamp(0.0, 1.0)),
       ],
+      stops: const [0, 0.52, 1],
     );
   }
 
@@ -396,6 +406,7 @@ class MoliGlassSurface extends StatefulWidget {
     this.shadow = true,
     this.interactive = false,
     this.glassEnabled,
+    this.backdrop = true,
   });
 
   final Widget child;
@@ -417,15 +428,112 @@ class MoliGlassSurface extends StatefulWidget {
   /// paint only their fallback, no pill). Null = global switch.
   final bool? glassEnabled;
 
+  /// False for large content cards (stats, history): tint +
+  /// optics only, no BackdropFilter layer per card — resting
+  /// surfaces hold zero backdrop layers (liquid_glass_widgets
+  /// budget), so lists never pay or flicker for glass.
+  final bool backdrop;
+
   @override
   State<MoliGlassSurface> createState() => _MoliGlassSurfaceState();
 }
 
-class _MoliGlassSurfaceState extends State<MoliGlassSurface> {
-  bool _pressed = false;
+class _MoliGlassSurfaceState extends State<MoliGlassSurface>
+    with SingleTickerProviderStateMixin {
+  // batch204 flicker fix: press feedback is an animation value
+  // read only by the optics painter (repaint listenable) and a
+  // Transform around a cached child. It never setState-rebuilds
+  // the surface, so the BackdropFilter layer identity and its
+  // filter object stay stable across press/release — batch202
+  // rebuilt the whole surface with a fresh ImageFilter and an
+  // instant gloss jump, which re-rasterised the backdrop and
+  // flashed on every tap.
+  late final AnimationController _press = AnimationController(
+    vsync: this,
+    duration: const Duration(milliseconds: 260),
+  );
 
-  void _setPressed(bool value) {
-    if (_pressed != value && mounted) setState(() => _pressed = value);
+  // Route-transition guard: mounting a BackdropFilter while the
+  // route is still transforming/ fading makes Impeller sample a
+  // half-composited backdrop for a frame (换页闪). Tint+optics
+  // paint from frame one; blur joins once the route rests —
+  // same resting rule the edge blur bands already use.
+  bool _routeResting = true;
+  Animation<double>? _routeAnimation;
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final animation = ModalRoute.of(context)?.animation;
+    if (animation != _routeAnimation) {
+      _routeAnimation?.removeStatusListener(_onRouteStatus);
+      _routeAnimation = animation;
+      _routeResting =
+          animation == null || animation.status == AnimationStatus.completed;
+      animation?.addStatusListener(_onRouteStatus);
+    }
+  }
+
+  void _onRouteStatus(AnimationStatus status) {
+    final resting = status == AnimationStatus.completed;
+    if (resting != _routeResting && mounted) {
+      setState(() => _routeResting = resting);
+    }
+  }
+
+  @override
+  void dispose() {
+    _routeAnimation?.removeStatusListener(_onRouteStatus);
+    _press.dispose();
+    super.dispose();
+  }
+
+  void _setPressed(bool down) {
+    if (down) {
+      _press.animateTo(1, curve: Curves.easeOutCubic);
+    } else {
+      _press.animateBack(0, curve: Curves.easeOutBack);
+    }
+  }
+
+  // Cached filter objects: a new ImageFilter instance per build
+  // marks the backdrop layer dirty. Blur + saturation vibrancy
+  // compose (cupertino_liquid_glass / liquid_glass_widgets use a
+  // Rec.709 saturation lift so colour behind clear glass stays
+  // vivid instead of washing grey).
+  static final _filterCache = <int, ui.ImageFilter>{};
+  static ui.ImageFilter _filterFor(double sigma) {
+    final key = (sigma * 20).round();
+    return _filterCache.putIfAbsent(key, () {
+      const sat = 1.28;
+      const lr = 0.2126, lg = 0.7152, lb = 0.0722;
+      final matrix = <double>[
+        lr + (1 - lr) * sat,
+        lg - lg * sat,
+        lb - lb * sat,
+        0,
+        0,
+        lr - lr * sat,
+        lg + (1 - lg) * sat,
+        lb - lb * sat,
+        0,
+        0,
+        lr - lr * sat,
+        lg - lg * sat,
+        lb + (1 - lb) * sat,
+        0,
+        0,
+        0,
+        0,
+        0,
+        1,
+        0,
+      ];
+      return ui.ImageFilter.compose(
+        outer: ui.ColorFilter.matrix(matrix),
+        inner: ui.ImageFilter.blur(sigmaX: sigma, sigmaY: sigma),
+      );
+    });
   }
 
   @override
@@ -443,13 +551,12 @@ class _MoliGlassSurfaceState extends State<MoliGlassSurface> {
         );
         final reduced = glass.qualityFor(context) == MoliGlassQuality.reduced;
         final dynamic = effective.enabled && config.dynamicLight && !reduced;
-        final sigma = glass.blurSigmaFor(widget.strength, reduced: reduced);
+        final sigma =
+            widget.backdrop &&
+                (_routeResting || (_routeAnimation?.isCompleted ?? true))
+            ? glass.blurSigmaFor(widget.strength, reduced: reduced)
+            : 0.0;
 
-        // DecoratedBox, not AnimatedContainer: a decoration
-        // tween would chase the AnimatedTheme cross-fade and
-        // slider tuning a frame behind (border flash, laggy
-        // parameters). Theme colours already cross-fade;
-        // press feedback animates separately.
         Widget surface = DecoratedBox(
           decoration: glass.decorationFor(
             widget.strength,
@@ -465,15 +572,10 @@ class _MoliGlassSurfaceState extends State<MoliGlassSurface> {
               builder: (context, constraints) => Stack(
                 alignment: Alignment.center,
                 children: [
-                  // Small-area backdrop blur, clipped to this
-                  // surface only; sigma capped per strength.
                   if (sigma > 0)
                     Positioned.fill(
                       child: BackdropFilter(
-                        filter: ui.ImageFilter.blur(
-                          sigmaX: sigma,
-                          sigmaY: sigma,
-                        ),
+                        filter: _filterFor(sigma),
                         child: const SizedBox.expand(),
                       ),
                     ),
@@ -485,15 +587,12 @@ class _MoliGlassSurfaceState extends State<MoliGlassSurface> {
                             gloss: config.gloss,
                             edge: config.edgeHighlight,
                             dark: glass.isDark,
-                            pressed: dynamic && _pressed,
+                            radius: widget.borderRadius,
+                            press: _press,
                           ),
                         ),
                       ),
                     ),
-                  // Bounded width (bottom-bar items, capsules in
-                  // Expanded): child fills it so centred content
-                  // stays centred; unbounded (floating button in
-                  // a Row) keeps hugging its content.
                   if (constraints.hasBoundedWidth &&
                       (constraints.minWidth >= constraints.maxWidth - 0.5 ||
                           widget.strength == MoliGlassStrength.overlay))
@@ -506,23 +605,24 @@ class _MoliGlassSurfaceState extends State<MoliGlassSurface> {
           ),
         );
 
-        // Floating/overlay surfaces rasterise once and move as
-        // a cached layer during transitions/drag.
-        if (widget.strength == MoliGlassStrength.floating ||
-            widget.strength == MoliGlassStrength.overlay) {
-          surface = RepaintBoundary(child: surface);
-        }
+        // No RepaintBoundary around a BackdropFilter (batch202
+        // had one): the boundary forces an offscreen pass whose
+        // backdrop snapshot goes stale under transitions/drag,
+        // a direct flash source.
 
         if (!widget.interactive || !dynamic) return surface;
         return Listener(
           onPointerDown: (_) => _setPressed(true),
           onPointerUp: (_) => _setPressed(false),
           onPointerCancel: (_) => _setPressed(false),
-          child: AnimatedScale(
-            scale: _pressed ? 0.97 : 1.0,
-            duration: const Duration(milliseconds: 140),
-            curve: Easing.emphasizedDecelerate,
+          child: AnimatedBuilder(
+            animation: _press,
+            // Cached child: only the Transform updates per frame.
             child: surface,
+            builder: (context, child) {
+              final t = _press.value.clamp(0.0, 1.0);
+              return Transform.scale(scale: 1 - 0.018 * t, child: child);
+            },
           ),
         );
       },
@@ -530,73 +630,106 @@ class _MoliGlassSurfaceState extends State<MoliGlassSurface> {
   }
 }
 
-/// Static optics: diagonal gloss band, bright top edge,
-/// faint bottom refraction line. Repaints only when the
-/// parameters (or press state) actually change.
+/// Optics: diagonal gloss sweep (flows with press), full
+/// rounded-rect rim — bright top-left, pale-blue bottom-right —
+/// plus a faint chromatic fringe and inner refraction line, so
+/// the edge reads as a bevel bending light, not a flat border.
+/// Repaints via [press] listenable without rebuilding widgets.
 class _GlassOpticsPainter extends CustomPainter {
-  const _GlassOpticsPainter({
+  _GlassOpticsPainter({
     required this.gloss,
     required this.edge,
     required this.dark,
-    required this.pressed,
-  });
+    required this.radius,
+    required this.press,
+  }) : super(repaint: press);
 
   final double gloss;
   final double edge;
   final bool dark;
-  final bool pressed;
+  final BorderRadius radius;
+  final Animation<double> press;
 
   @override
   void paint(Canvas canvas, Size size) {
     if (size.isEmpty) return;
     final rect = Offset.zero & size;
-    // Gloss band: soft diagonal sheen entering from top-left;
-    // press shifts it slightly (dynamic light feedback).
+    final t = press.value.clamp(0.0, 1.0);
     if (gloss > 0.01) {
-      final shift = pressed ? 0.18 : 0.0;
+      // Sweep travels across the surface as press deepens.
+      final shift = -0.25 + 0.85 * t;
       final glossPaint = Paint()
         ..shader = LinearGradient(
           begin: Alignment(-1 + shift, -1),
-          end: Alignment(0.6 + shift, 1),
+          end: Alignment(0.45 + shift, 1),
           colors: [
             Colors.white.withValues(
-              alpha: (dark ? 0.16 : 0.42) * gloss * (pressed ? 1.25 : 1),
+              alpha: (dark ? 0.20 : 0.50) * gloss * (1 + 0.35 * t),
             ),
-            const Color(0xFFB9D9FF).withValues(alpha: 0.10 * gloss),
+            const Color(0xFFB9D9FF).withValues(alpha: 0.14 * gloss),
             Colors.white.withValues(alpha: 0),
           ],
-          stops: const [0, 0.45, 0.85],
+          stops: const [0, 0.42, 0.8],
         ).createShader(rect);
       canvas.drawRect(rect, glossPaint);
-    }
-    // Edge highlight: top edge catches the light, bottom edge
-    // refracts a fainter line. Drawn inside the clip.
-    if (edge > 0.01) {
-      final topPaint = Paint()
+      // Specular streak along the top, strongest top-left.
+      final streak = Paint()
         ..shader = LinearGradient(
           colors: [
-            Colors.white.withValues(alpha: 0),
-            Colors.white.withValues(alpha: (dark ? 0.55 : 0.9) * edge),
+            Colors.white.withValues(alpha: (dark ? 0.28 : 0.55) * gloss),
             Colors.white.withValues(alpha: 0),
           ],
-        ).createShader(rect)
-        ..strokeWidth = 1.2
-        ..style = PaintingStyle.stroke;
-      canvas.drawLine(
-        Offset(size.width * 0.08, 0.8),
-        Offset(size.width * 0.92, 0.8),
-        topPaint,
+        ).createShader(rect);
+      canvas.drawRect(
+        Rect.fromLTWH(0, 0, size.width, size.height * 0.38),
+        streak,
       );
-      final bottomPaint = Paint()
-        ..color = (dark ? Colors.white : const Color(0xFF7FB2F0)).withValues(
-          alpha: 0.28 * edge,
-        )
-        ..strokeWidth = 1
+    }
+    if (edge > 0.01) {
+      final rrect = radius
+          .resolve(TextDirection.ltr)
+          .toRRect(rect.deflate(0.6));
+      // Chromatic fringe: offset cyan/magenta hairlines.
+      for (final (dx, color) in [
+        (-0.7, const Color(0xFF7FD4FF)),
+        (0.7, const Color(0xFFFFB3E2)),
+      ]) {
+        canvas.drawRRect(
+          rrect.shift(Offset(dx, 0)),
+          Paint()
+            ..color = color.withValues(alpha: 0.10 * edge)
+            ..strokeWidth = 0.8
+            ..style = PaintingStyle.stroke,
+        );
+      }
+      // Rim: directional gradient stroke around the whole bevel.
+      final rim = Paint()
+        ..shader = LinearGradient(
+          begin: Alignment.topLeft,
+          end: Alignment.bottomRight,
+          colors: [
+            Colors.white.withValues(alpha: (dark ? 0.75 : 0.95) * edge),
+            Colors.white.withValues(alpha: 0.18 * edge),
+            (dark ? const Color(0xFF8FB8FF) : const Color(0xFF6FA8F0))
+                .withValues(alpha: 0.55 * edge),
+          ],
+          stops: const [0, 0.5, 1],
+        ).createShader(rect)
+        ..strokeWidth = 1.1
         ..style = PaintingStyle.stroke;
-      canvas.drawLine(
-        Offset(size.width * 0.12, size.height - 0.8),
-        Offset(size.width * 0.88, size.height - 0.8),
-        bottomPaint,
+      canvas.drawRRect(rrect, rim);
+      // Inner refraction line just inside the bottom edge.
+      final inner = radius
+          .resolve(TextDirection.ltr)
+          .toRRect(rect.deflate(2.2));
+      canvas.drawRRect(
+        inner,
+        Paint()
+          ..color = (dark ? Colors.white : const Color(0xFF7FB2F0)).withValues(
+            alpha: 0.16 * edge,
+          )
+          ..strokeWidth = 0.8
+          ..style = PaintingStyle.stroke,
       );
     }
   }
@@ -606,5 +739,5 @@ class _GlassOpticsPainter extends CustomPainter {
       old.gloss != gloss ||
       old.edge != edge ||
       old.dark != dark ||
-      old.pressed != pressed;
+      old.radius != radius;
 }

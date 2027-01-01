@@ -27,8 +27,8 @@ enum RootTab {
   extensionsPlus(
     'extensionsPlus',
     '扩展+',
-    Icons.bolt_rounded,
-    Icons.bolt_outlined,
+    Icons.extension_rounded,
+    Icons.extension_outlined,
     canHide: true,
   ),
   stats(

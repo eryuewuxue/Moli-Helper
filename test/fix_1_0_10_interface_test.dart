@@ -153,7 +153,9 @@ void main() {
         const ReaderSettings().copyWith(firstLineIndent: -1).firstLineIndent,
         0,
       );
-      final oneOff = const ReaderSettings().copyWith(showHeaderDivider: false);
+      final oneOff = const ReaderSettings()
+          .copyWith(showDividers: true)
+          .copyWith(showHeaderDivider: false);
       expect(oneOff.showHeaderDivider, isFalse);
       expect(oneOff.showFooterDivider, isTrue);
       expect(oneOff.showDividers, isFalse);
@@ -294,7 +296,7 @@ void main() {
         ),
         base.copyWith(headerMarginTop: 20),
         base.copyWith(footerMarginLeft: 8),
-        base.copyWith(showFooterDivider: false),
+        base.copyWith(showFooterDivider: true),
         base.copyWith(headerFontSize: 16),
         base.copyWith(titleAlign: 'hidden'),
         base.copyWith(titleMarginBottom: 40),
@@ -308,7 +310,8 @@ void main() {
     test('geometry defaults on baseline grid (1.0.32)', () {
       const settings = ReaderSettings();
       // Compact phone: legacy headerHeight 18, footerHeight 18,
-      // 6dp gaps, 1dp rules, body margins 10/10, side margin 24.
+      // 6dp gaps, no divider rules by default (batch203), body
+      // margins 10/10, side margin 24.
       final g = ReaderChromeGeometry.compute(
         390,
         844,
@@ -319,14 +322,14 @@ void main() {
       expect(g.compact, isTrue);
       expect(g.left, 24);
       expect(g.contentWidth, 390 - 48);
-      expect(g.topPad, 49); // base 34 + remainder half 15 (1.0.34)
-      expect(g.bottomPad, 41);
+      expect(g.topPad, 50); // base 34 + remainder half 16 (1.0.34)
+      expect(g.bottomPad, 42);
       expect(g.headerHeight, 18);
       expect(g.footerHeight, 18);
-      // Baseline grid: raw content 714 -> 684 (19x36), remainder
-      // 30 split into safe-area pads (1.0.34); totals declared.
-      expect(g.headerTotal, 18 + 6 + 1 + 10);
-      expect(g.footerTotal, 10 + 1 + 6 + 18);
+      // Baseline grid: raw content 716 -> 684 (19x36), remainder
+      // 32 split into safe-area pads (1.0.34); totals declared.
+      expect(g.headerTotal, 18 + 6 + 0 + 10);
+      expect(g.footerTotal, 10 + 0 + 6 + 18);
       expect(g.contentHeight, 684);
       expect(g.contentHeight % 36, 0);
       // Header/footer sides follow the body until separated.
@@ -352,7 +355,7 @@ void main() {
       // Raw content 699 -> grid 684, remainder 15 halves into
       // safe-area pads (1.0.34); declared margins unchanged.
       expect(g.headerTotal, 12 + 24 + 2 + 0 + 10);
-      expect(g.footerTotal, 10 + 1 + 0 + 18 + 20);
+      expect(g.footerTotal, 10 + 0 + 0 + 18 + 20);
       expect(g.contentHeight, 684);
       expect(g.headerLeft, 8);
       expect(g.headerRight, g.right); // unset side still follows body
@@ -775,7 +778,7 @@ void main() {
         tester,
         onImportBackground: () async => imported,
       );
-      await tester.tap(find.text('导入'));
+      await tester.tap(find.text('导入').last); // 背景行导入圆钮（标题行另有排版包导入）
       await tester.pumpAndSettle();
       expect(current().customBackgroundId, 'bgx');
       await tester.pump(const Duration(seconds: 2));

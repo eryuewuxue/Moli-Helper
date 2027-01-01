@@ -64,6 +64,13 @@ const backupPickerGroup = XTypeGroup(
   uniformTypeIdentifiers: ['public.zip-archive', 'public.json'],
 );
 
+const readerLayoutPackPickerGroup = XTypeGroup(
+  label: '茉莉排版背景',
+  extensions: ['zip'],
+  mimeTypes: [pickerMimeAll],
+  uniformTypeIdentifiers: ['public.zip-archive'],
+);
+
 const extensionPickerGroup = XTypeGroup(
   label: 'JS 扩展',
   extensions: ['js', 'mjs', 'txt'],

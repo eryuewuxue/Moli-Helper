@@ -20,6 +20,7 @@ class MoliFloatingScaffold extends StatefulWidget {
     this.onBack,
     this.backgroundColor,
     this.center,
+    this.edgeBlurEnabled = true,
   });
 
   final String title;
@@ -36,6 +37,13 @@ class MoliFloatingScaffold extends StatefulWidget {
 
   /// 自定义悬浮头中部（如搜索胶囊），替代标题药丸。
   final Widget? center;
+
+  /// batch207：body 是 WebView 时关边缘模糊带的 BackdropFilter。
+  /// WebView 内滚动不发 Flutter ScrollNotification，_scrolling
+  /// 恒假，上下两条大面积模糊带（150+110 高、sigma 至 28）
+  /// 在平台视图上每帧重模糊——扩展+滚动掉帧主因之一。关后
+  /// 只留色调渐变，悬浮按钮/标题胶囊不变。
+  final bool edgeBlurEnabled;
 
   /// 正文顶部留白：状态栏 + 悬浮头高。
   static double topPadding(BuildContext context) =>
@@ -98,7 +106,7 @@ class _MoliFloatingScaffoldState extends State<MoliFloatingScaffold> {
                   fromTop: true,
                   tint: bg,
                   isDark: isDark,
-                  blurEnabled: !scrolling,
+                  blurEnabled: widget.edgeBlurEnabled && !scrolling,
                 ),
               ),
             ),
@@ -118,7 +126,7 @@ class _MoliFloatingScaffoldState extends State<MoliFloatingScaffold> {
                     fromTop: false,
                     tint: bg,
                     isDark: isDark,
-                    blurEnabled: !scrolling,
+                    blurEnabled: widget.edgeBlurEnabled && !scrolling,
                   ),
                 ),
               ),

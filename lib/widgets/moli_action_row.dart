@@ -58,10 +58,11 @@ class MoliActionRow extends StatelessWidget {
                 const SizedBox(width: MoliSpace.md),
                 Expanded(
                   child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
+                    crossAxisAlignment: CrossAxisAlignment.center,
                     children: [
                       Text(
                         title,
+                        textAlign: TextAlign.center,
                         maxLines: subtitle == null ? 1 : null,
                         overflow: subtitle == null
                             ? TextOverflow.ellipsis
@@ -76,6 +77,7 @@ class MoliActionRow extends StatelessWidget {
                         const SizedBox(height: MoliSpace.xs),
                         Text(
                           subtitle!,
+                          textAlign: TextAlign.center,
                           style: MoliType.sans(
                             fontSize: 12.5,
                             height: 1.45,

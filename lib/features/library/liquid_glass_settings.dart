@@ -51,7 +51,6 @@ class _LiquidGlassSettingsPageState extends State<LiquidGlassSettingsPage> {
 
   @override
   Widget build(BuildContext context) {
-    final scheme = Theme.of(context).colorScheme;
     final margin = MoliSpace.pageMarginFor(MediaQuery.sizeOf(context).width);
     return MoliFloatingScaffold(
       title: '液态玻璃',
@@ -74,7 +73,6 @@ class _LiquidGlassSettingsPageState extends State<LiquidGlassSettingsPage> {
                     key: const ValueKey('liquid-glass-switch'),
                     icon: Icons.blur_on_rounded,
                     title: '液态玻璃',
-                    subtitle: config.enabled ? '已开启，全软件适用组件统一启用' : '已关闭，恢复原材质',
                     value: config.enabled,
                     onChanged: (v) => _apply(config.copyWith(enabled: v)),
                   ),
@@ -131,23 +129,11 @@ class _LiquidGlassSettingsPageState extends State<LiquidGlassSettingsPage> {
                     key: const ValueKey('liquid-glass-dynamic'),
                     icon: Icons.auto_awesome_outlined,
                     title: '动态光效',
-                    subtitle: '点按时光泽移动；关闭后静态光学效果',
                     value: config.dynamicLight,
                     enabled: config.enabled,
                     onChanged: (v) => _apply(config.copyWith(dynamicLight: v)),
                   ),
                 ],
-              ),
-              const SizedBox(height: MoliSpace.lg),
-              Text(
-                '玻璃只用于按钮、底栏、抽屉、弹窗与播放器控制等悬浮组件；'
-                '正文、书单与视频画面保持清晰。模糊只作用于玻璃组件本身，'
-                '不做全屏模糊。',
-                style: MoliType.sans(
-                  fontSize: 12.5,
-                  height: 1.6,
-                  color: scheme.onSurfaceVariant,
-                ),
               ),
             ],
           );
@@ -407,7 +393,6 @@ class _SwitchRow extends StatelessWidget {
     super.key,
     required this.icon,
     required this.title,
-    required this.subtitle,
     required this.value,
     required this.onChanged,
     this.enabled = true,
@@ -415,7 +400,6 @@ class _SwitchRow extends StatelessWidget {
 
   final IconData icon;
   final String title;
-  final String subtitle;
   final bool value;
   final ValueChanged<bool> onChanged;
   final bool enabled;
@@ -435,27 +419,14 @@ class _SwitchRow extends StatelessWidget {
             Icon(icon, size: 22, color: scheme.onSurfaceVariant),
             const SizedBox(width: MoliSpace.md),
             Expanded(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(
-                    title,
-                    style: MoliType.sans(
-                      fontSize: 15,
-                      fontWeight: FontWeight.w600,
-                      color: scheme.onSurface,
-                    ),
-                  ),
-                  const SizedBox(height: 2),
-                  Text(
-                    subtitle,
-                    style: MoliType.sans(
-                      fontSize: 12.5,
-                      height: 1.45,
-                      color: scheme.onSurfaceVariant,
-                    ),
-                  ),
-                ],
+              child: Text(
+                title,
+                textAlign: TextAlign.center,
+                style: MoliType.sans(
+                  fontSize: 15,
+                  fontWeight: FontWeight.w600,
+                  color: scheme.onSurface,
+                ),
               ),
             ),
             Switch(value: value, onChanged: enabled ? onChanged : null),
@@ -502,6 +473,7 @@ class _SliderRow extends StatelessWidget {
                 Expanded(
                   child: Text(
                     title,
+                    textAlign: TextAlign.center,
                     style: MoliType.sans(
                       fontSize: 15,
                       fontWeight: FontWeight.w600,

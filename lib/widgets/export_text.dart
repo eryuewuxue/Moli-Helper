@@ -105,6 +105,33 @@ Future<String?> saveTextFile(
   }
 }
 
+/// Saves binary [bytes] through the platform save dialog (Android
+/// SAF / desktop save panel). Returns a user-facing result message,
+/// or null when the user cancelled. Throws on save failure so the
+/// caller can show its own error (batch203 layout-pack export).
+Future<String?> saveBytesFile({
+  required String fileName,
+  required Uint8List bytes,
+  required String mimeType,
+}) async {
+  if (Platform.isAndroid) {
+    final saved = await saveBytesViaNativeSavePicker(
+      bytes: bytes,
+      fileName: fileName,
+      mimeType: mimeType,
+    );
+    return saved ? '已保存 $fileName' : null;
+  }
+  final location = await getSaveLocation(suggestedName: fileName);
+  if (location == null) return null;
+  await XFile.fromData(
+    bytes,
+    mimeType: mimeType,
+    name: fileName,
+  ).saveTo(location.path);
+  return '已保存到 ${location.path}';
+}
+
 /// One entry in the share preview: quoted text plus its source line
 /// and, when the caller knows it, the book it came from (1.0.10:
 /// drives the cover/title/author header of the styled share card).

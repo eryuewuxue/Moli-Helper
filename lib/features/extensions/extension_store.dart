@@ -11,6 +11,7 @@ import 'package:path_provider/path_provider.dart';
 import '../../core/content_block.dart';
 import '../../data/chapter_codec.dart';
 import '../../data/database.dart';
+import '../../data/browse_history.dart';
 import '../../data/library_repository.dart';
 import 'extension_aggregate.dart';
 import 'extension_image_decrypt.dart';
@@ -3285,11 +3286,11 @@ class ExtensionStore {
     }
   }
 
-  /// 移除书架 = 移除 + 删缓存（用户 2026-12-28 定版）：整本
-  /// 扩展书记录连同正文缓存/目录/进度/书签/划线/封面/预览
-  /// 记录/扩展元数据/编辑原文快照全部删除，再进详情为全新
-  /// 未入架态、阅读从头开始。仅处理 format='extension' 的书，
-  /// 本地书删除语义不受影响（id 带 ext: 前缀也不会撞本地书）。
+  /// 存储规则（batch208，用户定版）：在宝藏记缓存+进度；
+  /// 不在宝藏只记进度（浏览记录承载，不留正文/图片缓存）；
+  /// 既不在宝藏也不在浏览记录啥也不记。
+  /// 移除宝藏：还在浏览记录的清缓存、留进度与记录（标记
+  /// 翻未入架）；不在浏览记录的整本删除不留孤儿。
   Future<void> removeFromShelf(String extensionId, String itemId) async {
     final ext = (await list())
         .where((e) => e.config.id == extensionId)
@@ -3300,18 +3301,109 @@ class ExtensionStore {
     final bookId = shelfBookId(extensionId, itemId);
     final book = await repository.getBook(bookId);
     if (book != null && book.format != 'extension') return;
+    if (book == null) return;
+    final inHistory = (await BrowseHistoryStore(
+      repository,
+    ).list()).any((e) => e.key == bookId);
+    if (!inHistory) {
+      await _deleteExtensionBookRecord(bookId);
+      return;
+    }
+    await repository.setSetting(shelfMarkerKey(bookId), '0');
+    try {
+      final raw = await repository.getSetting(bookMetaKey(bookId));
+      final meta = raw == null
+          ? <String, dynamic>{}
+          : (jsonDecode(raw) as Map).cast<String, dynamic>();
+      meta['extensionId'] ??= extensionId;
+      meta['onShelf'] = false;
+      await repository.setSetting(bookMetaKey(bookId), jsonEncode(meta));
+      _metaCache[bookId] = meta;
+    } catch (_) {}
+    await _clearCacheKeepProgress(bookId);
+  }
+
+  /// 只清缓存留进度：正文缓存、章节图片资产（封面资产留给
+  /// 浏览列表显示）、漫画落盘图、编辑原文快照、音视频地址
+  /// 内存缓存。进度、书签、划线、笔记等数据保留，目录缓存不留。
+  Future<void> _clearCacheKeepProgress(String bookId) async {
+    // 目录缓存也不留（batch208 确认口径）：章节行与 meta
+    // 内目录、toc 键清掉，重进凭浏览记录条目重新拉目录；
+    // 进度行独立保留，目录回来按下标对齐。
+    await repository.clearExtensionChapterCache([bookId]);
+    await (repository.db.delete(
+      repository.db.chapters,
+    )..where((t) => t.bookId.equals(bookId))).go();
+    await repository.deleteSetting(tocKey(bookId));
+    try {
+      final raw = await repository.getSetting(bookMetaKey(bookId));
+      if (raw != null) {
+        final meta = (jsonDecode(raw) as Map).cast<String, dynamic>();
+        meta.remove('chapters');
+        await repository.setSetting(bookMetaKey(bookId), jsonEncode(meta));
+        _metaCache[bookId] = meta;
+      }
+    } catch (_) {}
+    final book = await repository.getBook(bookId);
+    final db = repository.db;
+    if (book?.coverAssetId == null) {
+      await (db.delete(
+        db.bookAssets,
+      )..where((t) => t.bookId.equals(bookId))).go();
+    } else {
+      await (db.delete(db.bookAssets)
+            ..where((t) => t.bookId.equals(bookId))
+            ..where((t) => t.id.isNotValue(book!.coverAssetId!)))
+          .go();
+    }
+    final originalPrefix = 'chapter_original:$bookId:';
+    final keyQuery = db.selectOnly(db.appSettings)
+      ..addColumns([db.appSettings.key]);
+    final originalKeys = [
+      for (final row in await keyQuery.get())
+        if ((row.read(db.appSettings.key) ?? '').startsWith(originalPrefix))
+          row.read(db.appSettings.key)!,
+    ];
+    if (originalKeys.isNotEmpty) {
+      await (db.delete(
+        db.appSettings,
+      )..where((t) => t.key.isIn(originalKeys))).go();
+    }
+    _audioMemCache.removeWhere((k, _) => k.startsWith('$bookId|'));
+    _videoMemCache.removeWhere((k, _) => k.startsWith('$bookId|'));
+    unawaited(clearComicImageCache(bookId));
+  }
+
+  /// 删浏览记录后清孤儿（batch208）：不在宝藏的扩展记录
+  /// 整本删除（进度缓存一并清）；在宝藏/本地书不动。
+  Future<void> purgeOrphanAfterHistoryRemoved(String bookId) async {
+    final book = await repository.getBook(bookId);
+    if (book == null || book.format != 'extension') return;
+    final marker = await repository.getSetting(shelfMarkerKey(bookId));
+    if (marker == '1') return;
+    if (marker != '0') {
+      // 无标记旧数据按宝藏处理，不误删。
+      var explicitPreview = false;
+      try {
+        final raw = await repository.getSetting(bookMetaKey(bookId));
+        if (raw != null) {
+          explicitPreview = (jsonDecode(raw) as Map)['onShelf'] == false;
+        }
+      } catch (_) {}
+      if (!explicitPreview) return;
+    }
     await _deleteExtensionBookRecord(bookId);
   }
 
-  /// 每日清理不在宝藏的预览缓存与进度（batch166，用户
-  /// 2026-12-31 定版）：冷启动时后台调用，每天最多跑一次
+  /// 每日清理不在宝藏的预览缓存（batch166 + batch208 存储
+  /// 规则）：在浏览记录的只清缓存留进度；不在浏览记录的
+  /// 整本删除不留孤儿。冷启动时后台调用，每天最多跑一次
   /// （以本地日期记账）。防误判硬口径——三重确认全满足才删：
   /// ①format='extension'（本地书绝不动）；②小标记键
   /// `ext_shelf:<id>` 明确为 '0'；③ext_book 元数据 onShelf
   /// 明确为 false。宝藏内（标记 '1'）、旧数据无标记/无
   /// onShelf 字段、元数据损坏或缺失，一律按宝藏处理不清。
-  /// 删除走与移除宝藏同一整本路径（目录/正文缓存/进度/
-  /// 书签/划线/封面/元数据全清），再进从头开始。
+  /// 防误判口径不变（见下三重确认）。
   /// 返回本次实际清理的本数；当天已清理过返回 0。
   Future<int> cleanupPreviewCacheDaily({DateTime? now}) async {
     final today = now ?? DateTime.now();
@@ -3326,6 +3418,9 @@ class ExtensionStore {
     final extBooks = await (db.select(
       db.books,
     )..where((t) => t.format.equals('extension'))).get();
+    final historyKeys = {
+      for (final e in await BrowseHistoryStore(repository).list()) e.key,
+    };
     var cleaned = 0;
     for (final book in extBooks) {
       // ②标记必须明确为 '0'：无标记（旧数据）或 '1'（宝藏）跳过。
@@ -3348,13 +3443,17 @@ class ExtensionStore {
       if (await repository.getSetting(shelfMarkerKey(book.id)) != '0') {
         continue;
       }
-      await _deleteExtensionBookRecord(book.id);
+      if (historyKeys.contains(book.id)) {
+        await _clearCacheKeepProgress(book.id);
+      } else {
+        await _deleteExtensionBookRecord(book.id);
+      }
       cleaned++;
     }
     // 全部跑完才记账：中途失败下次启动重试，不漏清。
     await repository.setSetting(previewCleanupDayKey, dayKey);
     if (cleaned > 0) {
-      _log('extension-store', '每日清理不在宝藏的预览缓存：$cleaned 本');
+      _log('extension-store', '每日清理不在宝藏的预览缓存：$cleaned 本（浏览记录内留进度）');
     }
     return cleaned;
   }

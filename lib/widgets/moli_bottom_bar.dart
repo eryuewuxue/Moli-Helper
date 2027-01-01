@@ -20,6 +20,7 @@ class MoliBottomBarItem {
     required this.onTap,
     this.selected = false,
     this.iconColor,
+    this.plusBadge = false,
   });
 
   final IconData icon;
@@ -27,8 +28,10 @@ class MoliBottomBarItem {
   final VoidCallback onTap;
   final bool selected;
 
-  /// 扩展+绿色增强图标（batch184）；null 用主题色。
   final Color? iconColor;
+
+  /// 扩展+：extension puzzle icon with a + inside it.
+  final bool plusBadge;
 }
 
 /// Solid floating capsule bottom bar. [items] share the width evenly;
@@ -157,12 +160,27 @@ class MoliBottomBar extends StatelessWidget {
                                                   duration: MoliMotion.fast,
                                                   curve: MoliMotion.curve,
                                                   builder:
-                                                      (context, color, _) =>
+                                                      (
+                                                        context,
+                                                        color,
+                                                        _,
+                                                      ) => Stack(
+                                                        alignment:
+                                                            Alignment.center,
+                                                        children: [
                                                           Icon(
                                                             item.icon,
                                                             size: 21,
                                                             color: color,
                                                           ),
+                                                          if (item.plusBadge)
+                                                            Icon(
+                                                              Icons.add_rounded,
+                                                              size: 11,
+                                                              color: color,
+                                                            ),
+                                                        ],
+                                                      ),
                                                 ),
                                           ),
                                           const SizedBox(height: MoliSpace.xs),

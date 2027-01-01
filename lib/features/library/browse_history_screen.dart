@@ -1,9 +1,12 @@
 import 'dart:async' show unawaited;
+import 'dart:convert';
+import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 
 import '../../core/app_theme.dart';
+import '../../core/liquid_glass.dart';
 import '../../data/browse_history.dart';
 import '../../data/library_repository.dart';
 import '../../widgets/book_cover.dart';
@@ -20,7 +23,7 @@ import 'book_detail_opener.dart';
 import 'library_controller.dart';
 
 /// 浏览记录（batch170）：所有浏览都在，包括未加入宝藏的
-/// 扩展预览。入口在「我的工具」。点按回详情（扩展内容
+/// 扩展预览。入口在我的页工具图标左边。点按回详情（扩展内容
 /// 即使预览缓存已被每日清理删掉，也能凭记录里的条目
 /// 重新打开），长按删除单条，右上角清空全部。
 class BrowseHistoryPage extends StatefulWidget {
@@ -35,6 +38,8 @@ class BrowseHistoryPage extends StatefulWidget {
 class _BrowseHistoryPageState extends State<BrowseHistoryPage> {
   List<BrowseHistoryEntry>? _entries;
   Set<String> _onShelfKeys = const {};
+  Map<int, Uint8List> _coverBytes = const {};
+  Map<String, ExtensionImageDecrypt?> _extDecrypts = const {};
 
   LibraryRepository get _repository => widget.controller.repository;
   BrowseHistoryStore get _store => BrowseHistoryStore(_repository);
@@ -46,7 +51,77 @@ class _BrowseHistoryPageState extends State<BrowseHistoryPage> {
   }
 
   Future<void> _load() async {
-    final entries = await _store.list();
+    var entries = await _store.list();
+    // 已有记录补封面（batch208）：缺封面的从书籍记录封面
+    // 资产 / ext_item 条目 JSON 补回并落盘；扩展+加密封面
+    // 补解密声明。详情页有封面、浏览列表没有的多半在此。
+    var backfilled = false;
+    for (final entry in entries) {
+      final hasCover =
+          (entry.coverUrl?.trim().isNotEmpty ?? false) ||
+          entry.coverAssetId != null;
+      if (hasCover && entry.coverDecrypt != null) continue;
+      String? coverUrl = entry.coverUrl;
+      int? coverAssetId = entry.coverAssetId;
+      Map<String, dynamic>? decrypt = entry.coverDecrypt;
+      Map<String, dynamic>? itemJson = entry.itemJson;
+      if (itemJson != null) {
+        coverUrl ??= extensionCoverOf(itemJson);
+        decrypt ??= extensionCoverDecryptOf(itemJson)?.toJson();
+      }
+      final book = await _repository.getBook(entry.key);
+      if (book != null) {
+        coverAssetId ??= book.coverAssetId;
+        if (itemJson == null && book.format == 'extension') {
+          try {
+            final raw = await _repository.getSetting('ext_item:${entry.key}');
+            if (raw != null && raw.isNotEmpty) {
+              final decoded = jsonDecode(raw);
+              if (decoded is Map) {
+                itemJson = decoded.cast<String, dynamic>();
+                coverUrl ??= extensionCoverOf(itemJson);
+                decrypt ??= extensionCoverDecryptOf(itemJson)?.toJson();
+              }
+            }
+          } catch (_) {}
+        }
+      }
+      if (coverUrl != entry.coverUrl ||
+          coverAssetId != entry.coverAssetId ||
+          decrypt != entry.coverDecrypt ||
+          itemJson != entry.itemJson) {
+        backfilled = true;
+        await _store.backfillCover(
+          entry.key,
+          coverUrl: coverUrl,
+          coverAssetId: coverAssetId,
+          coverDecrypt: decrypt,
+          itemJson: itemJson,
+        );
+      }
+    }
+    if (backfilled) entries = await _store.list();
+    // 本地/入架封面资产字节（此前存了 coverAssetId 却不显示）。
+    final assetIds = {
+      for (final e in entries)
+        if (e.coverAssetId != null) e.coverAssetId!,
+    };
+    final coverBytes = assetIds.isEmpty
+        ? const <int, Uint8List>{}
+        : await _repository.getAssetBytesForIds(assetIds);
+    // 扩展 config 级图片解密（one 等）：旧记录没存声明时兜底。
+    final extDecrypts = <String, ExtensionImageDecrypt?>{};
+    try {
+      ExtensionStore store;
+      try {
+        store = Provider.of<ExtensionStore>(context, listen: false);
+      } catch (_) {
+        store = ExtensionStore(_repository);
+      }
+      for (final ext in await store.list()) {
+        extDecrypts[ext.config.id] = ext.config.imageDecrypt;
+      }
+    } catch (_) {}
     // 宝藏标记现查：本地书恒在宝藏，扩展看 ext_shelf 标记，
     // 无标记的旧记录按在宝藏处理（与书架列表同口径）。
     final onShelf = <String>{};
@@ -62,6 +137,8 @@ class _BrowseHistoryPageState extends State<BrowseHistoryPage> {
     setState(() {
       _entries = entries;
       _onShelfKeys = onShelf;
+      _coverBytes = coverBytes;
+      _extDecrypts = extDecrypts;
     });
   }
 
@@ -107,6 +184,11 @@ class _BrowseHistoryPageState extends State<BrowseHistoryPage> {
 
   Future<void> _remove(BrowseHistoryEntry entry) async {
     await _store.remove(entry.key);
+    // 存储规则：不在宝藏的删浏览记录后整本清，不留孤儿。
+    if (entry.isExtension) {
+      await ExtensionStore(_repository)
+          .purgeOrphanAfterHistoryRemoved(entry.key);
+    }
     await _load();
   }
 
@@ -117,7 +199,14 @@ class _BrowseHistoryPageState extends State<BrowseHistoryPage> {
       content: '全部浏览记录都会删除，宝藏和进度不受影响。',
     );
     if (ok != true) return;
+    final entries = _entries ?? const <BrowseHistoryEntry>[];
     await _store.clear();
+    final store = ExtensionStore(_repository);
+    for (final entry in entries) {
+      if (entry.isExtension) {
+        await store.purgeOrphanAfterHistoryRemoved(entry.key);
+      }
+    }
     await _load();
   }
 
@@ -140,6 +229,47 @@ class _BrowseHistoryPageState extends State<BrowseHistoryPage> {
     'video' => '视频',
     _ => '小说',
   };
+
+  Widget _coverFor(BrowseHistoryEntry entry) {
+    final fallback = BookCover(
+      title: entry.title,
+      author: entry.author,
+      seed: entry.key,
+      borderRadius: BorderRadius.circular(6),
+    );
+    final bytes = entry.coverAssetId == null
+        ? null
+        : _coverBytes[entry.coverAssetId];
+    if (bytes != null && bytes.isNotEmpty) {
+      final isGif =
+          bytes.length > 4 &&
+          bytes[0] == 0x47 &&
+          bytes[1] == 0x49 &&
+          bytes[2] == 0x46 &&
+          bytes[3] == 0x38;
+      return Image.memory(
+        bytes,
+        fit: BoxFit.cover,
+        // 动态封面不设解码尺寸，否则只剩首帧。
+        cacheWidth: isGif ? null : 120,
+        gaplessPlayback: true,
+        errorBuilder: (_, _, _) => fallback,
+      );
+    }
+    final itemJson = entry.itemJson;
+    return ExtensionCoverImage(
+      url: (entry.coverUrl?.trim().isNotEmpty ?? false)
+          ? entry.coverUrl
+          : (itemJson == null ? null : extensionCoverOf(itemJson)),
+      decrypt:
+          ExtensionImageDecrypt.tryParse(entry.coverDecrypt) ??
+          (itemJson == null ? null : extensionCoverDecryptOf(itemJson)) ??
+          _extDecrypts[entry.extensionId],
+      // 按显示尺寸解码，列表滚动不重解码大图（GIF 除外）。
+      cacheWidth: 120,
+      fallback: fallback,
+    );
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -178,79 +308,75 @@ class _BrowseHistoryPageState extends State<BrowseHistoryPage> {
               itemBuilder: (context, index) {
                 final entry = entries[index];
                 final onShelf = _onShelfKeys.contains(entry.key);
-                return Material(
-                  color: scheme.surfaceContainerLow,
+                return MoliGlassSurface(
+                  strength: MoliGlassStrength.overlay,
+                  backdrop: false,
                   borderRadius: BorderRadius.circular(18),
-                  clipBehavior: Clip.antiAlias,
-                  child: InkWell(
-                    key: ValueKey('browse-history-${entry.key}'),
-                    onTap: () => unawaited(_open(entry)),
-                    onLongPress: () => unawaited(_remove(entry)),
-                    child: Padding(
-                      padding: const EdgeInsets.all(10),
-                      child: Row(
-                        children: [
-                          SizedBox(
-                            width: 40,
-                            height: 58,
-                            child: ClipRRect(
-                              borderRadius: BorderRadius.circular(6),
-                              child: ExtensionCoverImage(
-                                url: entry.coverUrl,
-                                // 按显示尺寸解码，列表滚动不重解码大图。
-                                cacheWidth: 120,
-                                fallback: BookCover(
-                                  title: entry.title,
-                                  author: entry.author,
-                                  seed: entry.key,
-                                  borderRadius: BorderRadius.circular(6),
-                                ),
+                  fallbackColor: scheme.surfaceContainerLow,
+                  child: Material(
+                    color: Colors.transparent,
+                    borderRadius: BorderRadius.circular(18),
+                    clipBehavior: Clip.antiAlias,
+                    child: InkWell(
+                      key: ValueKey('browse-history-${entry.key}'),
+                      onTap: () => unawaited(_open(entry)),
+                      onLongPress: () => unawaited(_remove(entry)),
+                      child: Padding(
+                        padding: const EdgeInsets.all(10),
+                        child: Row(
+                          children: [
+                            SizedBox(
+                              width: 40,
+                              height: 58,
+                              child: ClipRRect(
+                                borderRadius: BorderRadius.circular(6),
+                                child: _coverFor(entry),
                               ),
                             ),
-                          ),
-                          const SizedBox(width: 12),
-                          Expanded(
-                            child: Column(
-                              crossAxisAlignment: CrossAxisAlignment.start,
-                              children: [
-                                Text(
-                                  entry.title,
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: MoliType.sans(
-                                    fontSize: 15,
-                                    fontWeight: FontWeight.w700,
+                            const SizedBox(width: 12),
+                            Expanded(
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  Text(
+                                    entry.title,
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: MoliType.sans(
+                                      fontSize: 15,
+                                      fontWeight: FontWeight.w700,
+                                    ),
                                   ),
-                                ),
-                                const SizedBox(height: 3),
-                                Text(
-                                  [
-                                    _typeText(entry.type),
-                                    if (entry.author.isNotEmpty) entry.author,
-                                    if (entry.sourceName != null &&
-                                        entry.sourceName!.isNotEmpty)
-                                      entry.sourceName!,
-                                  ].join(' · '),
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: MoliType.sans(
-                                    fontSize: 12.5,
-                                    color: scheme.onSurfaceVariant,
+                                  const SizedBox(height: 3),
+                                  Text(
+                                    [
+                                      _typeText(entry.type),
+                                      if (entry.author.isNotEmpty) entry.author,
+                                      if (entry.sourceName != null &&
+                                          entry.sourceName!.isNotEmpty)
+                                        entry.sourceName!,
+                                    ].join(' · '),
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: MoliType.sans(
+                                      fontSize: 12.5,
+                                      color: scheme.onSurfaceVariant,
+                                    ),
                                   ),
-                                ),
-                                const SizedBox(height: 3),
-                                Text(
-                                  '${_timeText(entry.lastAt)} · '
-                                  '${onShelf ? '在宝藏' : '未加入宝藏'}',
-                                  style: MoliType.sans(
-                                    fontSize: 12.5,
-                                    color: scheme.onSurfaceVariant,
+                                  const SizedBox(height: 3),
+                                  Text(
+                                    '${_timeText(entry.lastAt)} · '
+                                    '${onShelf ? '在宝藏' : '未加入宝藏'}',
+                                    style: MoliType.sans(
+                                      fontSize: 12.5,
+                                      color: scheme.onSurfaceVariant,
+                                    ),
                                   ),
-                                ),
-                              ],
+                                ],
+                              ),
                             ),
-                          ),
-                        ],
+                          ],
+                        ),
                       ),
                     ),
                   ),

@@ -61,6 +61,7 @@ MaterialApp _moliMaterialApp({
   required Widget home,
   ScrollBehavior? scrollBehavior,
   TransitionBuilder? builder,
+  Duration themeAnimationDuration = MoliMotion.themeSwitch,
 }) {
   return MaterialApp(
     navigatorKey: moliNavigatorKey,
@@ -75,7 +76,7 @@ MaterialApp _moliMaterialApp({
     // never flashes. themeMode is the single switch for the
     // whole app — shelf, settings, detail and reader chrome
     // all read the same ThemeData (1.0.10 white-blue).
-    themeAnimationDuration: MoliMotion.themeSwitch,
+    themeAnimationDuration: themeAnimationDuration,
     themeAnimationCurve: MoliMotion.curve,
     locale: const Locale('zh', 'CN'),
     supportedLocales: const [Locale('zh', 'CN'), Locale('en', 'US')],
@@ -106,6 +107,7 @@ class MoliApp extends StatefulWidget {
 }
 
 class _MoliAppState extends State<MoliApp> {
+  MoliAppearanceMode? _lastAppearance;
   @override
   void initState() {
     super.initState();
@@ -157,33 +159,46 @@ class _MoliAppState extends State<MoliApp> {
       builder: (context, appearance, _) {
         return ValueListenableBuilder<MoliGlassConfig>(
           valueListenable: MoliLiquidGlass.config,
-          builder: (context, glass, _) => _moliMaterialApp(
-            themeMode: appearance.themeMode,
-            glass: glass,
-            scrollBehavior: const MoliScrollBehavior(),
-            builder: (context, child) {
-              // Status-bar icons follow the effective theme even on
-              // pages without an AppBar (the whole shell).
-              final brightness = switch (appearance) {
-                MoliAppearanceMode.light => Brightness.light,
-                MoliAppearanceMode.dark => Brightness.dark,
-                MoliAppearanceMode.system => MediaQuery.platformBrightnessOf(
-                  context,
-                ),
-              };
-              return AnnotatedRegion<SystemUiOverlayStyle>(
-                value: MoliTheme.systemOverlayStyle(brightness),
-                child: child ?? const SizedBox.shrink(),
-              );
-            },
-            home: (read != null && write != null)
-                ? OnboardingGate(
-                    isCompleted: read,
-                    markCompleted: write,
-                    child: const LibraryScreen(),
-                  )
-                : const LibraryScreen(),
-          ),
+          builder: (context, glass, _) {
+            // batch204: glass slider/switch changes rebuild the
+            // theme; running the 250ms AnimatedTheme cross-fade
+            // for them made theme-component tints lag a frame
+            // behind the directly-read glass surfaces (闪).
+            // Cross-fade only for day/night appearance changes.
+            final appearanceChanged =
+                _lastAppearance != null && _lastAppearance != appearance;
+            _lastAppearance = appearance;
+            return _moliMaterialApp(
+              themeAnimationDuration: appearanceChanged
+                  ? MoliMotion.themeSwitch
+                  : Duration.zero,
+              themeMode: appearance.themeMode,
+              glass: glass,
+              scrollBehavior: const MoliScrollBehavior(),
+              builder: (context, child) {
+                // Status-bar icons follow the effective theme even on
+                // pages without an AppBar (the whole shell).
+                final brightness = switch (appearance) {
+                  MoliAppearanceMode.light => Brightness.light,
+                  MoliAppearanceMode.dark => Brightness.dark,
+                  MoliAppearanceMode.system => MediaQuery.platformBrightnessOf(
+                    context,
+                  ),
+                };
+                return AnnotatedRegion<SystemUiOverlayStyle>(
+                  value: MoliTheme.systemOverlayStyle(brightness),
+                  child: child ?? const SizedBox.shrink(),
+                );
+              },
+              home: (read != null && write != null)
+                  ? OnboardingGate(
+                      isCompleted: read,
+                      markCompleted: write,
+                      child: const LibraryScreen(),
+                    )
+                  : const LibraryScreen(),
+            );
+          },
         );
       },
     );

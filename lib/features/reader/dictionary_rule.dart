@@ -535,7 +535,10 @@ class _DictionaryRulesPageState extends State<DictionaryRulesPage> {
           ),
           FilledButton(
             key: ValueKey(confirmKey),
-            onPressed: () => Navigator.pop(ctx, true),
+            onPressed: () {
+              FocusManager.instance.primaryFocus?.unfocus();
+              Navigator.pop(ctx, true);
+            },
             child: const Text('导入'),
           ),
         ],

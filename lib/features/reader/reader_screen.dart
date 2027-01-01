@@ -6149,90 +6149,6 @@ class _ReaderScreenState extends State<ReaderScreen>
     );
   }
 
-  /// 章评（batch195）：扩展书菜单「章评」入口，整章评论抽屉，
-  /// 与段评同列表（图片/emoji/回复/滚动加载更多）。
-  Future<void> _showChapterComments() async {
-    final locator = _chapterIndex >= 0 && _chapterIndex < _metas.length
-        ? _metas[_chapterIndex].locator
-        : null;
-    if (locator == null || locator.isEmpty) {
-      _toast('本章没有章评来源');
-      return;
-    }
-    final future = ExtensionStore(widget.repository)
-        .fetchChapterComments(widget.book.id, locator);
-    await showMoliSheet<void>(
-      context: _readerContext,
-      builder: (sheetContext) {
-        return SafeArea(
-          top: false,
-          child: Padding(
-            padding: const EdgeInsets.fromLTRB(0, 4, 0, 24),
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                const SheetHeading(title: '章评'),
-                Flexible(
-                  child: FutureBuilder<ParagraphCommentResult>(
-                    future: future,
-                    builder: (context, snapshot) {
-                      if (snapshot.connectionState != ConnectionState.done) {
-                        return const Padding(
-                          padding: EdgeInsets.symmetric(vertical: 36),
-                          child: Center(child: MoliPageSpinner()),
-                        );
-                      }
-                      if (snapshot.hasError) {
-                        return Padding(
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: MoliSpace.sheetInset,
-                            vertical: 24,
-                          ),
-                          child: Text('${snapshot.error}'),
-                        );
-                      }
-                      final result = snapshot.data!;
-                      if (result.comments.isEmpty) {
-                        return Padding(
-                          padding: const EdgeInsets.symmetric(vertical: 36),
-                          child: Center(child: Text(result.message ?? '暂无章评')),
-                        );
-                      }
-                      return SizedBox(
-                        height: MediaQuery.sizeOf(context).height * 0.72,
-                        child: ParagraphCommentList(
-                          initial: result,
-                          onLoadMore: (cursor, page) =>
-                              ExtensionStore(widget.repository)
-                                  .fetchChapterComments(
-                                    widget.book.id,
-                                    locator,
-                                    cursor: cursor,
-                                    page: page,
-                                  ),
-                          onLoadReplies: (comment, cursor, page) =>
-                              ExtensionStore(widget.repository)
-                                  .fetchParagraphReplies(
-                                    widget.book.id,
-                                    locator,
-                                    comment,
-                                    cursor: cursor,
-                                    page: page,
-                                  ),
-                        ),
-                      );
-                    },
-                  ),
-                ),
-              ],
-            ),
-          ),
-        );
-      },
-    );
-  }
-
   Future<void> _confirmExternalLink(String href) async {
     if (!mounted) return;
     final copy = await showMoliDialog<bool>(
@@ -11358,10 +11274,6 @@ class _ReaderScreenState extends State<ReaderScreen>
                                       palette: chromePalette,
                                       onSearch: () => _openBookSearch(),
                                       onTts: _openTtsScreen,
-                                      onChapterComments:
-                                          widget.book.format == 'extension'
-                                          ? _showChapterComments
-                                          : null,
                                     ),
                                   ),
                                 ),
@@ -15901,15 +15813,11 @@ class _ReaderQuickActions extends StatelessWidget {
     required this.palette,
     required this.onSearch,
     required this.onTts,
-    this.onChapterComments,
   });
 
   final ReadingPalette palette;
   final VoidCallback onSearch;
   final VoidCallback onTts;
-
-  /// 章评入口（batch195）：仅扩展书显示。
-  final VoidCallback? onChapterComments;
 
   @override
   Widget build(BuildContext context) {
@@ -15979,16 +15887,6 @@ class _ReaderQuickActions extends StatelessWidget {
         mainAxisSize: MainAxisSize.min,
         crossAxisAlignment: CrossAxisAlignment.end,
         children: [
-          if (onChapterComments != null) ...[
-            pill(
-              key: const ValueKey('reader-chapter-comments'),
-              icon: Icons.mode_comment_outlined,
-              label: '章评',
-              tooltip: '本章评论',
-              onTap: onChapterComments!,
-            ),
-            const SizedBox(height: 8),
-          ],
           pill(
             key: const ValueKey('reader-search'),
             icon: Icons.search_rounded,

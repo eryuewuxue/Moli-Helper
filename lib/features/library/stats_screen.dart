@@ -6,9 +6,11 @@ import 'package:flutter/material.dart';
 
 import '../../core/app_theme.dart';
 import '../../core/duration_format.dart';
+import '../../core/liquid_glass.dart';
 import '../../data/library_repository.dart';
 import '../../data/reading_stats.dart';
 import '../../widgets/book_cover.dart';
+import '../../widgets/moli_dialog.dart';
 import '../../widgets/edge_blur_band.dart';
 import '../../widgets/moli_sheet.dart';
 import 'stats_profile.dart';
@@ -521,10 +523,25 @@ class _StatsScreenState extends State<StatsScreen> with WidgetsBindingObserver {
     );
   }
 
+  /// 长按隐藏单条时长（batch208 定版）：只是不显示在时长
+  /// 列表，总时间不变（不扣累计时长），书籍/进度不动。
+  Future<void> _deleteDuration(_BookDuration item) async {
+    final ok = await showMoliConfirmDialog(
+      context,
+      title: '删除时长记录',
+      content:
+          '「${item.book.title}」不再显示在时长列表？'
+          '总时长不变，书籍与阅读进度不受影响。',
+      confirmLabel: '删除',
+    );
+    if (ok != true || !mounted) return;
+    final repo = widget.repository;
+    await repo.deleteSetting(statsBookSecondsKey(item.book.id));
+    if (mounted) await _load();
+  }
+
   Widget _durationTab(BuildContext context, ReadingStatsSnapshot snapshot) {
     final scheme = Theme.of(context).colorScheme;
-    // batch144: fixed categories 全部 / 小说 / 漫画 / 音频 / 视频;
-    // unsettled-type items only appear under 全部.
     final items = [
       for (final item in _bookDurations)
         if (_durationType == null || item.book.type == _durationType) item,
@@ -601,6 +618,7 @@ class _StatsScreenState extends State<StatsScreen> with WidgetsBindingObserver {
                   onTap: widget.onOpenBook == null
                       ? null
                       : () => widget.onOpenBook!(items[i].book.id),
+                  onLongPress: () => _deleteDuration(items[i]),
                 ),
               ],
             ],
@@ -618,7 +636,9 @@ class _StatsScreenState extends State<StatsScreen> with WidgetsBindingObserver {
 /// Weekday labels, Monday first.
 const _weekdayLabels = ['一', '二', '三', '四', '五', '六', '日'];
 
-/// White (dark: night-card) rounded card, no border, weak shadow.
+/// Card surface: original solid white/night-card when glass
+/// is off; clear liquid glass (tint+optics, no per-card
+/// backdrop layer) when on (batch204 — stats was missed).
 class _Card extends StatelessWidget {
   const _Card({required this.child, this.padding});
 
@@ -629,20 +649,15 @@ class _Card extends StatelessWidget {
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
     final isDark = Theme.of(context).brightness == Brightness.dark;
-    return Container(
-      padding: padding ?? const EdgeInsets.all(MoliSpace.lg),
-      decoration: BoxDecoration(
-        color: isDark ? scheme.surfaceContainerLow : Colors.white,
-        borderRadius: BorderRadius.circular(24),
-        boxShadow: [
-          BoxShadow(
-            color: Colors.black.withValues(alpha: isDark ? 0.25 : 0.05),
-            blurRadius: 16,
-            offset: const Offset(0, 4),
-          ),
-        ],
+    return MoliGlassSurface(
+      strength: MoliGlassStrength.overlay,
+      backdrop: false,
+      borderRadius: BorderRadius.circular(24),
+      fallbackColor: isDark ? scheme.surfaceContainerLow : Colors.white,
+      child: Padding(
+        padding: padding ?? const EdgeInsets.all(MoliSpace.lg),
+        child: child,
       ),
-      child: child,
     );
   }
 }
@@ -813,30 +828,37 @@ class _DurationCategoryRow extends StatelessWidget {
               selected: selected == category.$1,
               label: category.$2,
               child: ExcludeSemantics(
-                child: Material(
-                  color: selected == category.$1
+                child: MoliGlassSurface(
+                  strength: selected == category.$1
+                      ? MoliGlassStrength.accent
+                      : MoliGlassStrength.control,
+                  interactive: true,
+                  fallbackColor: selected == category.$1
                       ? scheme.primary
                       : (isDark
                             ? scheme.surfaceContainerHigh
                             : const Color(0xFFDCE7F5)),
-                  borderRadius: BorderRadius.circular(999),
-                  child: InkWell(
-                    key: ValueKey('stats-duration-${category.$1 ?? 'all'}'),
+                  child: Material(
+                    color: Colors.transparent,
                     borderRadius: BorderRadius.circular(999),
-                    onTap: () => onChanged(category.$1),
-                    child: Container(
-                      constraints: const BoxConstraints(
-                        minHeight: MoliSpace.touchTarget,
-                      ),
-                      alignment: Alignment.center,
-                      child: Text(
-                        category.$2,
-                        style: MoliType.sans(
-                          fontSize: 15,
-                          fontWeight: FontWeight.w700,
-                          color: selected == category.$1
-                              ? scheme.onPrimary
-                              : scheme.onSurfaceVariant,
+                    child: InkWell(
+                      key: ValueKey('stats-duration-${category.$1 ?? 'all'}'),
+                      borderRadius: BorderRadius.circular(999),
+                      onTap: () => onChanged(category.$1),
+                      child: Container(
+                        constraints: const BoxConstraints(
+                          minHeight: MoliSpace.touchTarget,
+                        ),
+                        alignment: Alignment.center,
+                        child: Text(
+                          category.$2,
+                          style: MoliType.sans(
+                            fontSize: 15,
+                            fontWeight: FontWeight.w700,
+                            color: selected == category.$1
+                                ? scheme.onPrimary
+                                : scheme.onSurfaceVariant,
+                          ),
                         ),
                       ),
                     ),
@@ -878,29 +900,36 @@ class _TabRow extends StatelessWidget {
               selected: tab == entry.key,
               label: entry.value,
               child: ExcludeSemantics(
-                child: Material(
-                  color: tab == entry.key
+                child: MoliGlassSurface(
+                  strength: tab == entry.key
+                      ? MoliGlassStrength.accent
+                      : MoliGlassStrength.control,
+                  interactive: true,
+                  fallbackColor: tab == entry.key
                       ? scheme.primary
                       : (isDark
                             ? scheme.surfaceContainerHigh
                             : const Color(0xFFDCE7F5)),
-                  borderRadius: BorderRadius.circular(999),
-                  child: InkWell(
+                  child: Material(
+                    color: Colors.transparent,
                     borderRadius: BorderRadius.circular(999),
-                    onTap: () => onChanged(entry.key),
-                    child: Container(
-                      constraints: const BoxConstraints(
-                        minHeight: MoliSpace.touchTarget,
-                      ),
-                      alignment: Alignment.center,
-                      child: Text(
-                        entry.value,
-                        style: MoliType.sans(
-                          fontSize: 16,
-                          fontWeight: FontWeight.w700,
-                          color: tab == entry.key
-                              ? scheme.onPrimary
-                              : scheme.onSurfaceVariant,
+                    child: InkWell(
+                      borderRadius: BorderRadius.circular(999),
+                      onTap: () => onChanged(entry.key),
+                      child: Container(
+                        constraints: const BoxConstraints(
+                          minHeight: MoliSpace.touchTarget,
+                        ),
+                        alignment: Alignment.center,
+                        child: Text(
+                          entry.value,
+                          style: MoliType.sans(
+                            fontSize: 16,
+                            fontWeight: FontWeight.w700,
+                            color: tab == entry.key
+                                ? scheme.onPrimary
+                                : scheme.onSurfaceVariant,
+                          ),
                         ),
                       ),
                     ),
@@ -1047,6 +1076,7 @@ class _BookDurationRow extends StatelessWidget {
     required this.item,
     required this.totalSeconds,
     this.onTap,
+    this.onLongPress,
   });
 
   final _BookDuration item;
@@ -1054,6 +1084,7 @@ class _BookDurationRow extends StatelessWidget {
 
   /// 点整行进阅读页；null 时无操作。
   final VoidCallback? onTap;
+  final VoidCallback? onLongPress;
 
   @override
   Widget build(BuildContext context) {
@@ -1086,6 +1117,7 @@ class _BookDurationRow extends StatelessWidget {
           child: InkWell(
             key: ValueKey('stats-book-row-${item.book.id}'),
             onTap: onTap,
+            onLongPress: onLongPress,
             borderRadius: BorderRadius.circular(12),
             child: Padding(
               padding: const EdgeInsets.symmetric(vertical: MoliSpace.md),

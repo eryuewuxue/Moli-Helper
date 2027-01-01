@@ -45,6 +45,18 @@ class _EmbeddedWebPageState extends State<EmbeddedWebPage> {
   bool _loading = true;
   String? _error;
 
+  /// batch207 掉帧修复：换图只发增量。旧实现每张图就绪都把
+  /// 全部已就绪 data URI 重新 JSON 编码经平台通道发一遍，
+  /// 60 张图总流量 O(n²)（平均 100KB/张约 240MB 脚本），
+  /// WebView 每收一遍还要全页 querySelectorAll 重排——滚动
+  /// 中图片陆续就绪时逐帧掉帧。现只发未应用的条目，分片
+  /// 串行发送；页面未 finished 前只排队不标记已应用（DOM
+  /// 会被 loadHtmlString 换掉，提前标记会漏换图）。
+  final _appliedSrcs = <String>{};
+  bool _pageReady = false;
+  bool _applying = false;
+  int _pageGen = 0;
+
   @override
   void initState() {
     super.initState();
@@ -62,6 +74,7 @@ class _EmbeddedWebPageState extends State<EmbeddedWebPage> {
           NavigationDelegate(
             onPageFinished: (_) {
               if (mounted) setState(() => _loading = false);
+              _pageReady = true;
               _applyImageReplacements();
             },
             onWebResourceError: (error) {
@@ -98,6 +111,9 @@ class _EmbeddedWebPageState extends State<EmbeddedWebPage> {
     super.didUpdateWidget(oldWidget);
     if (widget.html != oldWidget.html && widget.html != null) {
       // html 变了整页重载（旧实现不重载会一直显示上一页）。
+      _pageGen++;
+      _pageReady = false;
+      _appliedSrcs.clear();
       unawaited(
         _controller
             ?.loadHtmlString(widget.html!, baseUrl: widget.url)
@@ -109,13 +125,30 @@ class _EmbeddedWebPageState extends State<EmbeddedWebPage> {
   }
 
   void _applyImageReplacements() {
-    final map = widget.imageSrcReplacements;
-    if (map.isEmpty || _controller == null) return;
-    unawaited(
-      _controller!
-          .runJavaScript(embeddedImageSwapScript(map))
-          .catchError((_) {}),
-    );
+    if (!_pageReady || _applying || _controller == null) return;
+    _applying = true;
+    final gen = _pageGen;
+    unawaited(() async {
+      try {
+        while (mounted && gen == _pageGen && _pageReady) {
+          final delta = embeddedImageSwapDelta(
+            _appliedSrcs,
+            widget.imageSrcReplacements,
+          );
+          if (delta.isEmpty) break;
+          // 分片串行：一片最多 6 张，避免单条脚本过大卡住
+          // WebView 主线程一帧以上。
+          final chunk = Map.fromEntries(delta.entries.take(6));
+          await _controller!.runJavaScript(embeddedImageSwapScript(chunk));
+          if (gen != _pageGen) break;
+          _appliedSrcs.addAll(chunk.keys);
+        }
+      } catch (_) {
+        // 换图失败保留原 src，下一批增量时重试未应用条目。
+      } finally {
+        _applying = false;
+      }
+    }());
   }
 
   Future<void> _load(Uri? uri) async {
@@ -191,8 +224,21 @@ class _EmbeddedWebPageState extends State<EmbeddedWebPage> {
 String embeddedImageSwapScript(Map<String, String> replacements) {
   final encoded = jsonEncode(replacements);
   return '(function(){var m=$encoded;'
-      'document.querySelectorAll("img").forEach(function(im){'
-      'var src=im.getAttribute("src");'
-      'if(src&&m[src]){im.removeAttribute("onerror");'
-      'im.style.opacity="1";im.src=m[src];}});})();';
+      'Object.keys(m).forEach(function(src){'
+      'var sel=window.CSS&&CSS.escape?CSS.escape(src):null;'
+      'var imgs=sel?document.querySelectorAll("img[src=\\""+sel+"\\"]")'
+      ':document.querySelectorAll("img");'
+      'imgs.forEach(function(im){'
+      'if(im.getAttribute("src")===src){'
+      'im.removeAttribute("onerror");'
+      'im.style.opacity="1";im.src=m[src];}});});})();';
 }
+
+/// 未应用增量（batch207）：已换过的 src 不再重发。纯函数。
+Map<String, String> embeddedImageSwapDelta(
+  Set<String> appliedSrcs,
+  Map<String, String> replacements,
+) => {
+  for (final e in replacements.entries)
+    if (!appliedSrcs.contains(e.key)) e.key: e.value,
+};

@@ -18,6 +18,7 @@ class BrowseHistoryEntry {
     required this.lastAt,
     this.coverUrl,
     this.coverAssetId,
+    this.coverDecrypt,
     this.type,
     this.sourceName,
     this.extensionId,
@@ -33,6 +34,11 @@ class BrowseHistoryEntry {
   final int lastAt;
   final String? coverUrl;
   final int? coverAssetId;
+
+  /// 封面解密声明（batch208）：扩展+加密封面（one 等）详情页
+  /// 靠 config/条目声明解密，浏览记录此前没存、列表拿密文
+  /// 当图片必然空白。存声明 JSON，显示时解析。
+  final Map<String, dynamic>? coverDecrypt;
 
   /// book/comic/audio/video，未定型为 null。
   final String? type;
@@ -52,6 +58,7 @@ class BrowseHistoryEntry {
     'lastAt': lastAt,
     if (coverUrl != null) 'coverUrl': coverUrl,
     if (coverAssetId != null) 'coverAssetId': coverAssetId,
+    if (coverDecrypt != null) 'coverDecrypt': coverDecrypt,
     if (type != null) 'type': type,
     if (sourceName != null) 'sourceName': sourceName,
     if (extensionId != null) 'extensionId': extensionId,
@@ -78,6 +85,9 @@ class BrowseHistoryEntry {
       coverAssetId: json['coverAssetId'] is num
           ? (json['coverAssetId'] as num).toInt()
           : null,
+      coverDecrypt: json['coverDecrypt'] is Map
+          ? (json['coverDecrypt'] as Map).cast<String, dynamic>()
+          : null,
       type: json['type'] is String ? json['type'] as String : null,
       sourceName: json['sourceName'] is String
           ? json['sourceName'] as String
@@ -96,6 +106,7 @@ class BrowseHistoryEntry {
     int? lastAt,
     String? coverUrl,
     int? coverAssetId,
+    Map<String, dynamic>? coverDecrypt,
     String? type,
     String? sourceName,
     Map<String, dynamic>? itemJson,
@@ -107,6 +118,7 @@ class BrowseHistoryEntry {
     lastAt: lastAt ?? this.lastAt,
     coverUrl: coverUrl ?? this.coverUrl,
     coverAssetId: coverAssetId ?? this.coverAssetId,
+    coverDecrypt: coverDecrypt ?? this.coverDecrypt,
     type: type ?? this.type,
     sourceName: sourceName ?? this.sourceName,
     extensionId: extensionId,
@@ -162,8 +174,12 @@ class BrowseHistoryStore {
           title: entry.title,
           author: entry.author,
           lastAt: entry.lastAt,
-          coverUrl: entry.coverUrl,
-          coverAssetId: entry.coverAssetId,
+          // 空封面不冲掉已有封面（详情补全前列表条目常无封面）。
+          coverUrl: (entry.coverUrl?.trim().isNotEmpty ?? false)
+              ? entry.coverUrl
+              : old.coverUrl,
+          coverAssetId: entry.coverAssetId ?? old.coverAssetId,
+          coverDecrypt: entry.coverDecrypt ?? old.coverDecrypt,
           type: entry.type,
           sourceName: entry.sourceName,
           itemJson: entry.itemJson,
@@ -185,6 +201,7 @@ class BrowseHistoryStore {
   Future<void> recordBook(Book book) async {
     Map<String, dynamic>? itemJson;
     String? coverUrl;
+    Map<String, dynamic>? coverDecrypt;
     String? extensionId;
     String? type;
     if (book.format == 'extension') {
@@ -199,7 +216,48 @@ class BrowseHistoryStore {
           final decoded = jsonDecode(raw);
           if (decoded is Map) {
             itemJson = decoded.cast<String, dynamic>();
-            coverUrl = itemJson['cover'] as String?;
+            // 封面认别名与 {url,decrypt} 对象（batch208）：旧实现
+            // 只认 cover 字符串，对象/别名时浏览列表无封面。
+            for (final k in const [
+              'cover',
+              'coverUrl',
+              'cover_url',
+              'image',
+              'imageUrl',
+              'poster',
+              'pic',
+              'thumbnail',
+              'thumb',
+              'img',
+              'imgUrl',
+            ]) {
+              final v = itemJson[k];
+              if (v is Map) {
+                final u = v['url'] ?? v['src'] ?? v['href'];
+                if (u is String && u.trim().isNotEmpty) {
+                  coverUrl = u.trim();
+                  final d = v['decrypt'] ?? v['imageDecrypt'];
+                  if (d is Map) coverDecrypt = d.cast<String, dynamic>();
+                  break;
+                }
+              } else if (v is String && v.trim().isNotEmpty) {
+                coverUrl = v.trim();
+                break;
+              }
+            }
+            if (coverDecrypt == null) {
+              for (final k in const [
+                'coverDecrypt',
+                'imageDecrypt',
+                'decrypt',
+              ]) {
+                final d = itemJson[k];
+                if (d is Map) {
+                  coverDecrypt = d.cast<String, dynamic>();
+                  break;
+                }
+              }
+            }
             type ??= itemJson['type'] as String?;
           }
         }
@@ -220,11 +278,40 @@ class BrowseHistoryStore {
         lastAt: DateTime.now().millisecondsSinceEpoch,
         coverUrl: coverUrl,
         coverAssetId: book.coverAssetId,
+        coverDecrypt: coverDecrypt,
         type: type,
         extensionId: extensionId,
         itemJson: itemJson,
       ),
     );
+  }
+
+  /// 补封面（batch208）：已有记录缺封面时从书籍记录/条目
+  /// JSON 补回并落盘，不改时间与计数。
+  Future<void> backfillCover(
+    String key, {
+    String? coverUrl,
+    int? coverAssetId,
+    Map<String, dynamic>? coverDecrypt,
+    Map<String, dynamic>? itemJson,
+  }) {
+    final task = _queue.then((_) async {
+      final entries = await list();
+      final index = entries.indexWhere((e) => e.key == key);
+      if (index < 0) return;
+      final old = entries[index];
+      entries[index] = old.copyWith(
+        coverUrl: (coverUrl?.trim().isNotEmpty ?? false)
+            ? coverUrl
+            : old.coverUrl,
+        coverAssetId: coverAssetId ?? old.coverAssetId,
+        coverDecrypt: coverDecrypt ?? old.coverDecrypt,
+        itemJson: itemJson ?? old.itemJson,
+      );
+      await _save(entries);
+    });
+    _queue = task.catchError((_) {});
+    return task;
   }
 
   Future<void> remove(String key) {

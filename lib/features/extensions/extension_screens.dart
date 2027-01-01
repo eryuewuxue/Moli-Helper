@@ -1,7 +1,10 @@
-import 'dart:async' show unawaited;
+import 'dart:async' show Timer, unawaited;
 import 'dart:convert';
+import 'dart:typed_data';
+import 'dart:ui' as ui;
 
 import 'package:file_selector/file_selector.dart';
+import 'package:flutter/foundation.dart' show compute;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:provider/provider.dart';
@@ -17,7 +20,7 @@ import '../library/library_controller.dart';
 import '../library/search_history.dart';
 import '../library/shelf_tools.dart' show ShelfRoundAction;
 import '../../widgets/book_cover.dart';
-import '../../widgets/export_text.dart' show saveTextFile;
+import '../../widgets/export_text.dart' show saveImageToGallery, saveTextFile;
 import '../../widgets/moli_spinner.dart';
 import '../../widgets/moli_refresh_indicator.dart';
 import '../../widgets/edge_blur_band.dart';
@@ -171,7 +174,10 @@ Future<bool> showIncomingExtensionConfirm(
           child: const Text('取消'),
         ),
         FilledButton(
-          onPressed: () => Navigator.pop(ctx, true),
+          onPressed: () {
+            FocusManager.instance.primaryFocus?.unfocus();
+            Navigator.pop(ctx, true);
+          },
           child: const Text('确认导入'),
         ),
       ],
@@ -602,7 +608,7 @@ class _ExtensionDiscoverPageState extends State<ExtensionDiscoverPage> {
             onTap: () => Navigator.pop(sheetContext, 'manage'),
           ),
           MoliMenuItem(
-            icon: Icons.bolt_rounded,
+            icon: Icons.extension_outlined,
             label: '扩展+管理',
             onTap: () => Navigator.pop(sheetContext, 'plusManage'),
           ),
@@ -705,14 +711,6 @@ class _ExtensionDiscoverPageState extends State<ExtensionDiscoverPage> {
                                 child: Row(
                                   mainAxisSize: MainAxisSize.min,
                                   children: [
-                                    if (widget.plusOnly) ...[
-                                      const Icon(
-                                        Icons.bolt_rounded,
-                                        color: Color(0xFF16A34A),
-                                        size: 30,
-                                      ),
-                                      const SizedBox(width: 4),
-                                    ],
                                     Text(
                                       widget.plusOnly ? '扩展+' : '我的扩展',
                                       style: MoliType.serif(
@@ -982,6 +980,16 @@ ExtensionItem? plusBridgeItem(Uri uri) {
   return (action: action, keyword: uri.queryParameters['keyword'] ?? '');
 }
 
+/// moli://save?url=<原图地址> -> 存相册（batch208）：软件走
+/// 扩展取图通道取原图、按 config.imageDecrypt 解密后存相册，
+/// 不导航、不关大图层，成功/失败弹提示。
+String? plusBridgeSave(Uri uri) {
+  if (uri.scheme != 'moli' || uri.host != 'save') return null;
+  final url = uri.queryParameters['url']?.trim() ?? '';
+  if (!url.startsWith('http://') && !url.startsWith('https://')) return null;
+  return url;
+}
+
 /// moli://open?data=<JSON>&chapter=<下标> -> 直达最终容器
 /// （扩展+详情网页的开始阅读/播放/选集，跳过软件详情页）。
 ({ExtensionItem item, int? chapter})? plusBridgeOpen(Uri uri) {
@@ -998,6 +1006,67 @@ ExtensionItem? plusBridgeItem(Uri uri) {
   } catch (_) {
     return null;
   }
+}
+
+/// batch207：data URI 编码放后台 isolate 批量做。旧实现每张
+/// 图在主线程 base64Encode（单张至 1.5MB）+ setState 整页
+/// 重建，60 张图滚动中陆续就绪逐张卡帧。
+Map<String, String> encodePlusPageImages(Map<String, Uint8List> batch) => {
+  for (final e in batch.entries)
+    e.key: 'data:${_plusImageMime(e.value)};base64,${base64Encode(e.value)}',
+};
+
+/// 大图封面降采样（batch208）：one 影视动图封面原图 3-5MB
+/// 无小图，旧 1.5MB 上限直接放弃换图整批空白。现上限放宽
+/// 到 8MB：GIF 6MB 内原样保留动态；其余大图解码缩到 720
+/// 宽 PNG 再换，仍超限再缩 480。逐张后台处理不整页预解密。
+Future<Uint8List?> shrinkPlusPageImageBytes(Uint8List bytes) async {
+  const cap = 1536 * 1024;
+  if (bytes.isEmpty || bytes.length > 8 * 1024 * 1024) return null;
+  final isGif =
+      bytes.length > 4 &&
+      bytes[0] == 0x47 &&
+      bytes[1] == 0x49 &&
+      bytes[2] == 0x46 &&
+      bytes[3] == 0x38;
+  if (bytes.length <= cap) return bytes;
+  if (isGif && bytes.length <= 6 * 1024 * 1024) return bytes;
+  for (final width in [720, 480]) {
+    try {
+      final codec = await ui.instantiateImageCodec(bytes, targetWidth: width);
+      final frame = await codec.getNextFrame();
+      final data = await frame.image.toByteData(format: ui.ImageByteFormat.png);
+      frame.image.dispose();
+      codec.dispose();
+      final out = data?.buffer.asUint8List();
+      if (out != null && out.length <= cap) return out;
+      if (out != null && width == 480) return out;
+    } catch (_) {
+      return null;
+    }
+  }
+  return null;
+}
+
+String _plusImageMime(Uint8List b) {
+  if (b.length >= 8 &&
+      b[0] == 0x89 &&
+      b[1] == 0x50 &&
+      b[2] == 0x4E &&
+      b[3] == 0x47) {
+    return 'image/png';
+  }
+  if (b.length >= 6 && b[0] == 0x47 && b[1] == 0x49 && b[2] == 0x46) {
+    return 'image/gif';
+  }
+  if (b.length >= 12 &&
+      b[0] == 0x52 &&
+      b[1] == 0x49 &&
+      b[2] == 0x46 &&
+      b[3] == 0x46) {
+    return 'image/webp';
+  }
+  return 'image/jpeg';
 }
 
 /// 扩展+自定义页面（batch184）：扩展声明式 fields / HTML /
@@ -1036,6 +1105,17 @@ class _ExtensionPlusPageState extends State<ExtensionPlusPage> {
   int _loadGen = 0;
   Map<String, String> _imgReplacements = const {};
 
+  /// batch207：就绪图片先攒批（满 6 张或 120ms）再一次
+  /// setState，不逐张整页重建；data URI 跨页缓存（自动加载
+  /// 整页重出时旧图直接命中，不重取不重编码），总量封顶
+  /// 约 24MB 字符，超限淘汰最旧。
+  final _pendingImgBytes = <String, Uint8List>{};
+  final _pendingCachedImgs = <String, String>{};
+  Timer? _imgFlushTimer;
+  final _imgDataUriCache = <String, String>{};
+  int _imgCacheChars = 0;
+  static const _imgCacheCharCap = 24 * 1024 * 1024;
+
   Map<String, dynamic> get _detailCtx => widget.detailItem == null
       ? const {}
       : {'action': 'detail', 'item': widget.detailItem!.toJson()};
@@ -1046,8 +1126,17 @@ class _ExtensionPlusPageState extends State<ExtensionPlusPage> {
     _load(const {});
   }
 
+  @override
+  void dispose() {
+    _imgFlushTimer?.cancel();
+    super.dispose();
+  }
+
   Future<void> _load(Map<String, dynamic> ctx) async {
     final gen = ++_loadGen;
+    _imgFlushTimer?.cancel();
+    _pendingImgBytes.clear();
+    _pendingCachedImgs.clear();
     setState(() {
       _loading = true;
       _error = null;
@@ -1096,48 +1185,80 @@ class _ExtensionPlusPageState extends State<ExtensionPlusPage> {
       for (final m in srcPattern.allMatches(html)) m.group(1)!,
     }.take(60).toList();
     if (urls.isEmpty) return;
+    // 缓存命中（自动加载重出/回页）直接攒批换图，不重取。
+    for (final url in urls) {
+      final hit = _imgDataUriCache.remove(url);
+      if (hit != null) {
+        _imgDataUriCache[url] = hit;
+        _queueImgReplacement(gen, url, hit);
+      }
+    }
     await Future.wait([
       for (final url in urls)
-        () async {
-          try {
-            final bytes = await ExtensionCoverImage.load(
-              url,
-              decrypt: widget.extension.config.imageDecrypt,
-            ).timeout(const Duration(seconds: 8));
-            if (bytes.isEmpty || bytes.length > 1536 * 1024) return;
-            if (!mounted || gen != _loadGen) return;
-            setState(() {
-              _imgReplacements = {
-                ..._imgReplacements,
-                url: 'data:${_imageMime(bytes)};base64,${base64Encode(bytes)}',
-              };
-            });
-          } catch (_) {
-            // 取图失败保留原 src，网页自己再试。
-          }
-        }(),
+        if (!_imgDataUriCache.containsKey(url))
+          () async {
+            try {
+              final bytes = await ExtensionCoverImage.load(
+                url,
+                decrypt: widget.extension.config.imageDecrypt,
+              ).timeout(const Duration(seconds: 8));
+              final shrunk = await shrinkPlusPageImageBytes(bytes);
+              if (shrunk == null) return;
+              if (!mounted || gen != _loadGen) return;
+              _pendingImgBytes[url] = shrunk;
+              _scheduleImgFlush(gen);
+            } catch (_) {
+              // 取图失败保留原 src，网页自己再试。
+            }
+          }(),
     ]);
   }
 
-  String _imageMime(Uint8List b) {
-    if (b.length >= 8 &&
-        b[0] == 0x89 &&
-        b[1] == 0x50 &&
-        b[2] == 0x4E &&
-        b[3] == 0x47) {
-      return 'image/png';
+  void _queueImgReplacement(int gen, String url, String dataUri) {
+    if (!mounted || gen != _loadGen) return;
+    if (_imgReplacements[url] == dataUri) return;
+    // 同批多张合并一次 setState：借 pending 定时器节奏，
+    // 缓存命中也走 120ms 攒批，避免逐张重建。
+    _pendingCachedImgs[url] = dataUri;
+    _scheduleImgFlush(gen);
+  }
+
+  void _scheduleImgFlush(int gen) {
+    if (_pendingImgBytes.length + _pendingCachedImgs.length >= 6) {
+      _imgFlushTimer?.cancel();
+      unawaited(_flushPendingImgs(gen));
+      return;
     }
-    if (b.length >= 6 && b[0] == 0x47 && b[1] == 0x49 && b[2] == 0x46) {
-      return 'image/gif';
+    _imgFlushTimer ??= Timer(
+      const Duration(milliseconds: 120),
+      () => unawaited(_flushPendingImgs(gen)),
+    );
+  }
+
+  Future<void> _flushPendingImgs(int gen) async {
+    _imgFlushTimer = null;
+    if (_pendingImgBytes.isEmpty && _pendingCachedImgs.isEmpty) return;
+    final batch = Map<String, Uint8List>.of(_pendingImgBytes);
+    final cached = Map<String, String>.of(_pendingCachedImgs);
+    _pendingImgBytes.clear();
+    _pendingCachedImgs.clear();
+    final encoded = batch.isEmpty
+        ? const <String, String>{}
+        : await compute(encodePlusPageImages, batch);
+    if (!mounted || gen != _loadGen) return;
+    for (final e in encoded.entries) {
+      final old = _imgDataUriCache.remove(e.key);
+      if (old != null) _imgCacheChars -= old.length;
+      _imgDataUriCache[e.key] = e.value;
+      _imgCacheChars += e.value.length;
+      while (_imgCacheChars > _imgCacheCharCap && _imgDataUriCache.length > 1) {
+        final first = _imgDataUriCache.keys.first;
+        _imgCacheChars -= _imgDataUriCache.remove(first)!.length;
+      }
     }
-    if (b.length >= 12 &&
-        b[0] == 0x52 &&
-        b[1] == 0x49 &&
-        b[2] == 0x46 &&
-        b[3] == 0x46) {
-      return 'image/webp';
-    }
-    return 'image/jpeg';
+    setState(() {
+      _imgReplacements = {..._imgReplacements, ...cached, ...encoded};
+    });
   }
 
   Future<void> _apply(dynamic result) async {
@@ -1181,6 +1302,11 @@ class _ExtensionPlusPageState extends State<ExtensionPlusPage> {
   /// 直达最终容器；moli://action?action=..&keyword=.. 页签/
   /// 搜索/下一页回扩展 getPlusPage 重出网页。
   void _onBridge(Uri uri) {
+    final saveUrl = plusBridgeSave(uri);
+    if (saveUrl != null) {
+      unawaited(_savePlusImage(saveUrl));
+      return;
+    }
     final open = plusBridgeOpen(uri);
     if (open != null) {
       unawaited(_openContainer(open.item, chapter: open.chapter));
@@ -1203,6 +1329,39 @@ class _ExtensionPlusPageState extends State<ExtensionPlusPage> {
     _load({'action': act.action, 'keyword': act.keyword});
   }
 
+  Future<void> _savePlusImage(String url) async {
+    try {
+      final bytes = await ExtensionCoverImage.load(
+        url,
+        decrypt: widget.extension.config.imageDecrypt,
+      ).timeout(const Duration(seconds: 30));
+      final mime = _plusImageMime(bytes);
+      final ext = switch (mime) {
+        'image/png' => 'png',
+        'image/gif' => 'gif',
+        'image/webp' => 'webp',
+        _ => 'jpg',
+      };
+      var name = Uri.tryParse(url)?.pathSegments.lastOrNull ?? '';
+      name = name.replaceAll(RegExp(r'[^A-Za-z0-9._-]'), '_');
+      if (name.isEmpty || !name.contains('.')) {
+        name = 'moli-${DateTime.now().millisecondsSinceEpoch}.$ext';
+      }
+      final status = await saveImageToGallery(bytes, name, mime);
+      if (!mounted) return;
+      showMoliSnackBar(
+        context,
+        status == 'saved'
+            ? '已保存到相册'
+            : status == 'permissionDenied'
+            ? '保存失败：没有相册权限'
+            : '保存失败',
+      );
+    } catch (e) {
+      if (mounted) showMoliSnackBar(context, '保存失败：$e');
+    }
+  }
+
   void _recordHistory(ExtensionItem item) {
     // 扩展+看过的进浏览记录（60 秒内去重）。
     unawaited(
@@ -1213,6 +1372,9 @@ class _ExtensionPlusPageState extends State<ExtensionPlusPage> {
           author: item.author ?? '佚名',
           lastAt: DateTime.now().millisecondsSinceEpoch,
           coverUrl: item.cover,
+          coverDecrypt:
+              (item.coverDecrypt ?? widget.extension.config.imageDecrypt)
+                  ?.toJson(),
           type: item.type ?? widget.extension.config.type,
           sourceName: item.sourceName ?? widget.extension.config.name,
           extensionId: widget.extension.config.id,
@@ -1303,6 +1465,9 @@ class _ExtensionPlusPageState extends State<ExtensionPlusPage> {
     final items = _itemsOf(result);
     return MoliFloatingScaffold(
       title: title,
+      // batch207：网页 body 上停边缘模糊带 backdrop（见
+      // MoliFloatingScaffold.edgeBlurEnabled），防滚动掉帧。
+      edgeBlurEnabled: html == null || html.isEmpty,
       trailing: [
         MoliFloatingButton(
           key: const ValueKey('extension-plus-refresh'),
@@ -1381,10 +1546,7 @@ class _ExtensionPlusPageState extends State<ExtensionPlusPage> {
                           fallback: const SizedBox(
                             width: 48,
                             height: 64,
-                            child: Icon(
-                              Icons.bolt_rounded,
-                              color: Color(0xFF16A34A),
-                            ),
+                            child: Icon(Icons.extension_outlined),
                           ),
                         ),
                       ),
@@ -1990,7 +2152,10 @@ class _ExportTargetsPageState extends State<ExportTargetsPage> {
           ),
           FilledButton(
             key: const ValueKey('export-target-network-confirm'),
-            onPressed: () => Navigator.pop(ctx, true),
+            onPressed: () {
+              FocusManager.instance.primaryFocus?.unfocus();
+              Navigator.pop(ctx, true);
+            },
             child: const Text('导入'),
           ),
         ],
@@ -3263,7 +3428,7 @@ Future<void> showExtensionMenu(
           onTap: () => Navigator.pop(ctx, 'log'),
         ),
         MoliMenuItem(
-          icon: Icons.bolt_rounded,
+          icon: Icons.extension_outlined,
           label: isPlus ? '移出扩展+' : '移入扩展+',
           onTap: () => Navigator.pop(ctx, 'plus'),
         ),
@@ -3409,6 +3574,8 @@ class _ExtensionImportPageState extends State<ExtensionImportPage> {
     Future<List<InstalledExtension>> Function() action,
   ) async {
     if (_busy) return;
+    // 点击导入先收键盘（batch208，各导入入口一致）。
+    FocusManager.instance.primaryFocus?.unfocus();
     _begin(source, [label]);
     try {
       final exts = await action();
@@ -3423,6 +3590,7 @@ class _ExtensionImportPageState extends State<ExtensionImportPage> {
   /// 多个链接依次导入：逐条原位进度与成功/失败，用户自己返回。
   Future<void> _doImportLinks(String source, List<String> urls) async {
     if (_busy || urls.isEmpty) return;
+    FocusManager.instance.primaryFocus?.unfocus();
     if (urls.length == 1) {
       await _doImport(
         source,
@@ -3451,6 +3619,7 @@ class _ExtensionImportPageState extends State<ExtensionImportPage> {
 
   Future<void> _importFromFile() async {
     if (_busy) return;
+    FocusManager.instance.primaryFocus?.unfocus();
     final file = await openFile(
       acceptedTypeGroups: const [extensionPickerGroup],
     );
@@ -3600,8 +3769,10 @@ class _ExtensionImportPageState extends State<ExtensionImportPage> {
             Card(
               child: ListTile(
                 leading: const Icon(Icons.file_open_outlined),
-                title: const Text('从文件导入 .js'),
-                subtitle: const Text('选择扩展文件'),
+                title: const Text(
+                  '从文件导入 .js',
+                  textAlign: TextAlign.center,
+                ),
                 trailing: _busy && _busySource == 'file'
                     ? const SizedBox(
                         width: 20,
@@ -3699,6 +3870,7 @@ class _OnlineMediaImportPageState extends State<OnlineMediaImportPage> {
 
   Future<void> _submit() async {
     if (_busy) return;
+    FocusManager.instance.primaryFocus?.unfocus();
     final url = _linkController.text.trim();
     if (url.isEmpty) {
       setState(() => _error = '请输入链接');
@@ -5485,23 +5657,29 @@ class _ExtensionDetailPageState extends State<ExtensionDetailPage> {
 
   /// 详情 / 目录 / 成员进度三路并行、独立落位：详情失败
   /// 不挡目录，目录失败不挡详情，任一路慢都不拖住其它。
-  Future<void> _load() async {
-    // 浏览记录：未加入宝藏的预览也记（batch170）。
+  void _recordHistory(ExtensionItem item) {
     unawaited(
       BrowseHistoryStore(_store.repository).record(
         BrowseHistoryEntry(
-          key: ExtensionStore.shelfBookId(ext.config.id, _item.id),
-          title: _item.title,
-          author: _item.author ?? '佚名',
+          key: ExtensionStore.shelfBookId(ext.config.id, item.id),
+          title: item.title,
+          author: item.author ?? '佚名',
           lastAt: DateTime.now().millisecondsSinceEpoch,
-          coverUrl: _item.cover,
-          type: _item.type ?? ext.config.type,
-          sourceName: _item.sourceName ?? ext.config.name,
+          coverUrl: item.cover,
+          coverDecrypt: (item.coverDecrypt ?? ext.config.imageDecrypt)
+              ?.toJson(),
+          type: item.type ?? ext.config.type,
+          sourceName: item.sourceName ?? ext.config.name,
           extensionId: ext.config.id,
-          itemJson: _item.toJson(),
+          itemJson: item.toJson(),
         ),
       ),
     );
+  }
+
+  Future<void> _load() async {
+    // 浏览记录：未加入宝藏的预览也记（batch170）。
+    _recordHistory(_item);
     final runtime = _store.runtimeFor(ext);
     unawaited(runtime.emit('detail.open', {'item': _item.toJson()}));
     final shelfId = ExtensionStore.shelfBookId(ext.config.id, _item.id);
@@ -5528,6 +5706,9 @@ class _ExtensionDetailPageState extends State<ExtensionDetailPage> {
             _item = detail;
             _loadingDetail = false;
           });
+          // 详情补全后回写浏览记录（batch208）：列表条目无
+          // 封面、详情才有封面时，浏览列表不再空白。
+          _recordHistory(detail);
         }
       } catch (e) {
         if (mounted) {

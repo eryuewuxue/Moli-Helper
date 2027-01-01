@@ -413,7 +413,7 @@ class CustomReaderBackground {
     required this.id,
     required this.name,
     required this.fileName,
-    this.opacity = 0.8,
+    this.opacity = 1.0,
     this.textColorArgb,
     this.averageLuminance,
   });
@@ -428,6 +428,8 @@ class CustomReaderBackground {
 
   /// Image opacity over the palette background, 0.1–1. Lower values
   /// wash the image toward the palette colour for readability.
+  /// Imported images default to 1.0 (fully opaque, batch203); a
+  /// stored opacity is always respected.
   final double opacity;
 
   /// Body text colour (ARGB) while this background is active; null
@@ -450,7 +452,7 @@ class CustomReaderBackground {
       id: id,
       name: name ?? this.name,
       fileName: fileName,
-      opacity: _finiteClamp(opacity ?? this.opacity, 0.8, 0.1, 1.0),
+      opacity: _finiteClamp(opacity ?? this.opacity, 1.0, 0.1, 1.0),
       textColorArgb: clearTextColor
           ? null
           : (textColorArgb ?? this.textColorArgb),
@@ -481,7 +483,7 @@ class CustomReaderBackground {
       id: id,
       name: name is String && name.isNotEmpty ? name : '自定义背景',
       fileName: fileName,
-      opacity: _finiteClamp(opacity, 0.8, 0.1, 1.0),
+      opacity: _finiteClamp(opacity, 1.0, 0.1, 1.0),
       textColorArgb: _argbOrNull(textColor),
       averageLuminance: _finiteOptionalClamp(raw['averageLuminance'], 0.0, 1.0),
     );
@@ -739,7 +741,7 @@ class ReaderSettings {
     this.justify = false,
     this.showHeader = true,
     this.showFooter = true,
-    this.showDividers = true,
+    this.showDividers = false,
     this.marginTop,
     this.marginBottom,
     this.marginLeft,
@@ -759,8 +761,8 @@ class ReaderSettings {
     this.customFonts = const [],
     this.customBackgrounds = const [],
     this.customBackgroundId,
-    this.showHeaderDivider = true,
-    this.showFooterDivider = true,
+    this.showHeaderDivider = false,
+    this.showFooterDivider = false,
     this.headerMarginTop = 0,
     this.headerMarginBottom = 6,
     this.headerMarginLeft,
@@ -876,6 +878,9 @@ class ReaderSettings {
   final String? customBackgroundId;
 
   /// Per-side divider switches （边距页眉/页脚「显示分隔线」).
+  /// Default off (batch203): a fresh reader shows no header/footer
+  /// divider lines. Stored values are explicit choices and are
+  /// never overwritten by the new default.
   final bool showHeaderDivider;
   final bool showFooterDivider;
 

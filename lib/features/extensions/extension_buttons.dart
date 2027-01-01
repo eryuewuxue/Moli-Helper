@@ -4,16 +4,21 @@ import 'package:flutter/material.dart';
 
 import '../../data/library_repository.dart';
 import '../../widgets/moli_sheet.dart';
+import '../browser/embedded_web_page.dart';
 import '../../widgets/moli_snackbar.dart';
 import 'extension_models.dart';
 import 'extension_open_url.dart';
 import 'extension_store.dart';
+import 'paragraph_comment_sheet.dart';
+import 'paragraph_comments.dart';
 
 /// 自定义按钮全链路：config.buttons / moli.ui.addButton 按 place
 /// 渲染到发现/搜索/详情/目录/正文/四容器，点击 emit `button.tap`
 /// ctx {buttonId, place, item?, chapter?}，handler 返回
 /// {toast|message} 提示、{openUrl,cookies?} 内置浏览器、
-/// {refresh:true} 回调当前页刷新。
+/// {refresh:true} 回调当前页刷新、{comments,cursor?,hasMore?}
+/// 原生评论抽屉（章评由扩展自己声明按钮打开，软件无固定入口）、
+/// {drawerHtml} / {open:{mode:"drawer",url|html}} 抽屉网页。
 Future<void> tapExtensionButton(
   BuildContext context, {
   required ExtensionStore store,
@@ -36,6 +41,38 @@ Future<void> tapExtensionButton(
     if (result is Map) {
       final copied = await applyExtensionCopyAction(result);
       if (!context.mounted) return;
+      // 评论/抽屉返回（章评等由扩展自定义按钮自己打开）：
+      // comments -> 原生评论抽屉；drawerHtml / open drawer -> 抽屉网页。
+      // 滚动加载更多同按钮再 emit button.tap，ctx 带 cursor/page。
+      final commentResult = parseParagraphCommentResult(result);
+      if (commentResult != null &&
+          (commentResult.comments.isNotEmpty || commentResult.openInDrawer)) {
+        await _showExtensionButtonDrawer(
+          context,
+          title: button.label,
+          initial: commentResult,
+          baseUrl: extensionBaseUrlOf(extension.config),
+          onLoadMore: (cursor, page) async {
+            final more = await store.emitEvent(extension, 'button.tap', {
+              'buttonId': button.id,
+              'place': button.place,
+              if (item != null) 'item': ExtensionStore.jsItemJson(item),
+              if (chapter != null) 'chapter': chapter.toJson(),
+              ...extra,
+              if (cursor != null && cursor.isNotEmpty) 'cursor': cursor,
+              'page': page,
+              'loadMore': true,
+            });
+            return parseParagraphCommentResult(more) ??
+                const ParagraphCommentResult();
+          },
+        );
+        if (!context.mounted) return;
+        if (result['refresh'] == true && onRefresh != null) {
+          await onRefresh();
+        }
+        return;
+      }
       final openUrl = extensionOpenUrlRequestOf(result);
       if (openUrl != null) {
         await openExtensionUrl(
@@ -61,6 +98,60 @@ Future<void> tapExtensionButton(
   } catch (e) {
     if (context.mounted) showMoliSnackBar(context, '操作失败：$e');
   }
+}
+
+/// 自定义按钮返回的评论/抽屉内容：软件只出抽屉容器，
+/// 标题用扩展按钮名，内容全由扩展返回决定。
+Future<void> _showExtensionButtonDrawer(
+  BuildContext context, {
+  required String title,
+  required ParagraphCommentResult initial,
+  required String? baseUrl,
+  required ParagraphCommentPageLoader onLoadMore,
+}) async {
+  final isDrawerPage =
+      initial.openInDrawer &&
+      ((initial.openUrl != null && initial.openUrl!.isNotEmpty) ||
+          (initial.drawerHtml != null && initial.drawerHtml!.isNotEmpty));
+  await showMoliSheet<void>(
+    context: context,
+    builder: (sheetContext) => SafeArea(
+      top: false,
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(0, 4, 0, 24),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            if (!isDrawerPage) SheetHeading(title: title),
+            Flexible(
+              child: isDrawerPage
+                  ? SizedBox(
+                      height: MediaQuery.sizeOf(sheetContext).height * 0.72,
+                      child: EmbeddedWebPage(
+                        url: initial.openUrl == null
+                            ? null
+                            : resolveExtensionOpenUrl(
+                                initial.openUrl!,
+                                baseUrl: initial.baseUrl ?? baseUrl,
+                              )?.toString(),
+                        cookies: initial.cookies,
+                        html: initial.drawerHtml,
+                      ),
+                    )
+                  : SizedBox(
+                      height: MediaQuery.sizeOf(sheetContext).height * 0.72,
+                      child: ParagraphCommentList(
+                        initial: initial,
+                        onLoadMore: onLoadMore,
+                      ),
+                    ),
+            ),
+          ],
+        ),
+      ),
+    ),
+  );
 }
 
 /// 按 place 加载按钮的横滑 chips 行（发现/搜索/目录工具栏）。

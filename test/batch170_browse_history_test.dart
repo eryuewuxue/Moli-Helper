@@ -1,5 +1,5 @@
 // batch170：浏览记录——所有浏览都记，包括未加入宝藏的
-// 扩展预览；入口在「我的工具」，点回详情，长按删单条。
+// 扩展预览；入口在我的页工具图标左边（batch208），点回详情，长按删单条。
 import 'dart:io';
 import 'dart:ui' as ui;
 
@@ -13,7 +13,6 @@ import 'package:moli_reader/data/database.dart';
 import 'package:moli_reader/data/library_repository.dart';
 import 'package:moli_reader/features/library/browse_history_screen.dart';
 import 'package:moli_reader/features/library/library_controller.dart';
-import 'package:moli_reader/features/library/shelf_tools.dart';
 import 'package:moli_reader/import/import_service.dart';
 
 const _outDir = '/home/hatch/workspace/your_files/screenshots';
@@ -72,7 +71,7 @@ void main() {
     expect(await store.list(), isEmpty);
   });
 
-  testWidgets('我的工具进浏览记录，未入宝藏也显示', (tester) async {
+  testWidgets('浏览记录页未入宝藏也显示（入口 batch208 移出工具）', (tester) async {
     tester.view.physicalSize = const Size(412 * 2, 915 * 2);
     tester.view.devicePixelRatio = 2;
     addTearDown(tester.view.reset);
@@ -116,22 +115,19 @@ void main() {
           body: Builder(
             builder: (context) => Center(
               child: FilledButton(
-                onPressed: () => showShelfToolsSheet(
-                  context: context,
-                  controller: controller,
-                  onDetail: (_) {},
+                onPressed: () => Navigator.of(context).push(
+                  MaterialPageRoute<void>(
+                    builder: (_) => BrowseHistoryPage(controller: controller),
+                  ),
                 ),
-                child: const Text('打开我的工具'),
+                child: const Text('打开浏览记录'),
               ),
             ),
           ),
         ),
       ),
     );
-    await tester.tap(find.text('打开我的工具'));
-    await tester.pumpAndSettle();
-    expect(find.text('浏览记录'), findsOneWidget);
-    await tester.tap(find.text('浏览记录'));
+    await tester.tap(find.text('打开浏览记录'));
     await tester.pump();
     await tester.runAsync(
       () => Future<void>.delayed(const Duration(milliseconds: 300)),
@@ -139,7 +135,10 @@ void main() {
     await tester.pumpAndSettle();
 
     expect(find.byType(BrowseHistoryPage), findsOneWidget);
-    expect(find.byKey(const ValueKey('browse-history-ext:fanqie:1')), findsOneWidget);
+    expect(
+      find.byKey(const ValueKey('browse-history-ext:fanqie:1')),
+      findsOneWidget,
+    );
     expect(find.textContaining('未加入宝藏'), findsOneWidget);
     expect(find.textContaining('· 在宝藏'), findsNWidgets(2));
 
@@ -155,7 +154,9 @@ void main() {
     });
 
     // 长按删单条。
-    await tester.longPress(find.byKey(const ValueKey('browse-history-local-1')));
+    await tester.longPress(
+      find.byKey(const ValueKey('browse-history-local-1')),
+    );
     await tester.pump();
     await tester.runAsync(
       () => Future<void>.delayed(const Duration(milliseconds: 300)),

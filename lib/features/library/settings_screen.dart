@@ -80,9 +80,6 @@ class _SettingsScreenState extends State<SettingsScreen> {
 
   int _loadGeneration = 0;
 
-  /// 第三方导入目录（原生持有）；null = 未设置/平台缺失。
-  ImportDirInfo? _importDir;
-
   bool _pickingImportDir = false;
 
   /// True while a 导航栏 row is being dragged: the page scroll
@@ -139,9 +136,6 @@ class _SettingsScreenState extends State<SettingsScreen> {
     // stored value is discarded.
     final generation = MoliAppearance.generation;
     final loadGeneration = ++_loadGeneration;
-    // 导入目录与外观并行读；通道缺失时 getImportDir 返回 null，
-    // 副标题按「未设置」展示，不阻断设置页。
-    final importDirFuture = getImportDir();
     final navGeneration = RootNav.generation;
     unawaited(() async {
       try {
@@ -172,9 +166,6 @@ class _SettingsScreenState extends State<SettingsScreen> {
       // Defaults stay on screen; a settings read failure must not
       // take the root page down with it.
     }
-    final importDir = await importDirFuture;
-    if (!mounted || loadGeneration != _loadGeneration) return;
-    setState(() => _importDir = importDir);
   }
 
   Future<void> _pickImportDir() async {
@@ -184,17 +175,10 @@ class _SettingsScreenState extends State<SettingsScreen> {
       final picked = await pickImportDir();
       // 取消选择（null）保持原目录，不打扰。
       if (!mounted || picked == null) return;
-      setState(() => _importDir = picked);
       showMoliSnackBar(context, '第三方导入目录已设为「${picked.name}」');
     } finally {
       _pickingImportDir = false;
     }
-  }
-
-  String get _importDirSubtitle {
-    final dir = _importDir;
-    if (dir == null) return '未设置，首次导入时选择';
-    return dir.valid ? dir.name : '${dir.name}（授权已失效，请重新选择）';
   }
 
   void _setAppearance(MoliAppearanceMode mode) {
@@ -313,7 +297,6 @@ class _SettingsScreenState extends State<SettingsScreen> {
                           showChevron: true,
                           icon: Icons.blur_on_rounded,
                           title: '液态玻璃',
-                          subtitle: glass.enabled ? '已开启' : '已关闭',
                           onTap: () => Navigator.of(context).push(
                             MoliPageRoute<void>(
                               builder: (_) => LiquidGlassSettingsPage(
@@ -349,7 +332,6 @@ class _SettingsScreenState extends State<SettingsScreen> {
                         showChevron: true,
                         icon: Icons.extension_outlined,
                         title: '扩展管理',
-                        subtitle: '多选、分组与导出',
                         onTap: () => Navigator.of(context).push(
                           MoliPageRoute<void>(
                             builder: (_) => ExtensionManagePage(
@@ -361,10 +343,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
                       MoliActionRow(
                         key: const ValueKey('settings-extension-plus-manage'),
                         showChevron: true,
-                        icon: Icons.bolt_rounded,
-                        iconColor: const Color(0xFF16A34A),
+                        icon: Icons.extension_outlined,
                         title: '扩展+管理',
-                        subtitle: '增强版扩展，多选、分组与导出',
                         onTap: () => Navigator.of(context).push(
                           MoliPageRoute<void>(
                             builder: (_) => ExtensionManagePage(
@@ -379,7 +359,6 @@ class _SettingsScreenState extends State<SettingsScreen> {
                         showChevron: true,
                         icon: Icons.link_rounded,
                         title: '直链规则',
-                        subtitle: '导出为网络链接时上传到的地方',
                         onTap: () => Navigator.of(context).push(
                           MoliPageRoute<void>(
                             builder: (_) => ExportTargetsPage(
@@ -393,7 +372,6 @@ class _SettingsScreenState extends State<SettingsScreen> {
                         showChevron: true,
                         icon: Icons.menu_book_outlined,
                         title: '字典规则',
-                        subtitle: '阅读器选区查词，默认必应词典',
                         onTap: () => Navigator.of(context).push(
                           MoliPageRoute<void>(
                             builder: (_) => DictionaryRulesPage(
@@ -407,7 +385,6 @@ class _SettingsScreenState extends State<SettingsScreen> {
                         showChevron: true,
                         icon: Icons.chat_bubble_outline_rounded,
                         title: '气泡规则',
-                        subtitle: '段评气泡，默认开启压过扩展气泡',
                         onTap: () => Navigator.of(context).push(
                           MoliPageRoute<void>(
                             builder: (_) =>
@@ -420,7 +397,6 @@ class _SettingsScreenState extends State<SettingsScreen> {
                         showChevron: true,
                         icon: Icons.language_outlined,
                         title: '内置浏览器',
-                        subtitle: '必应搜索 · 微软 Bing',
                         onTap: () => Navigator.of(context).push(
                           MoliPageRoute<void>(
                             builder: (_) => const BrowserScreen(),
@@ -432,7 +408,6 @@ class _SettingsScreenState extends State<SettingsScreen> {
                         showChevron: true,
                         icon: Icons.tune_outlined,
                         title: '其它设置',
-                        subtitle: '播放器：默认方向、长按速度、双击动作',
                         onTap: () => Navigator.of(context).push(
                           MoliPageRoute<void>(
                             builder: (_) => OtherSettingsPage(
@@ -451,7 +426,6 @@ class _SettingsScreenState extends State<SettingsScreen> {
                         showChevron: true,
                         icon: Icons.format_quote_rounded,
                         title: '划线、笔记与书签',
-                        subtitle: '全部书籍的摘录与书签，可多选分享',
                         onTap: () async {
                           await Navigator.of(context).push(
                             MoliPageRoute<void>(
@@ -467,7 +441,6 @@ class _SettingsScreenState extends State<SettingsScreen> {
                         showChevron: true,
                         icon: Icons.backup_outlined,
                         title: '数据备份与恢复',
-                        subtitle: '进度、书签、划线、笔记与阅读设置',
                         onTap: () => showBackupSheet(
                           context,
                           repository: widget.repository,
@@ -482,7 +455,6 @@ class _SettingsScreenState extends State<SettingsScreen> {
                         showChevron: true,
                         icon: Icons.storage_outlined,
                         title: '缓存管理',
-                        subtitle: '按小说、漫画、音频、视频查看与清理缓存',
                         onTap: () => Navigator.of(context).push(
                           MoliPageRoute<void>(
                             builder: (_) =>
@@ -495,7 +467,6 @@ class _SettingsScreenState extends State<SettingsScreen> {
                         showChevron: true,
                         icon: Icons.folder_outlined,
                         title: '第三方导入目录',
-                        subtitle: _importDirSubtitle,
                         onTap: _pickImportDir,
                       ),
                     ],
@@ -509,7 +480,6 @@ class _SettingsScreenState extends State<SettingsScreen> {
                         showChevron: true,
                         icon: Icons.local_florist_outlined,
                         title: '关于茉莉',
-                        subtitle: '版本、作者与声明',
                         onTap: () => Navigator.of(context).push(
                           MoliPageRoute<void>(
                             builder: (_) => const AboutMoliPage(),
@@ -776,7 +746,8 @@ class _NavEditor extends StatelessWidget {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        const SizedBox(height: MoliSpace.sm),
+        // No top/bottom spacer: it painted a stray bottom box
+        // strip under the last row inside the group card.
         ReorderableListView.builder(
           shrinkWrap: true,
           physics: const NeverScrollableScrollPhysics(),
@@ -794,7 +765,11 @@ class _NavEditor extends StatelessWidget {
           // 与扩展页单项拖动代理完全一致。
           proxyDecorator: (child, index, animation) => Material(
             elevation: 6,
-            color: Colors.transparent,
+            // Opaque only while lifted; resting rows are
+            // transparent so the group glass shows through and
+            // no bottom box strip appears under the list.
+            color: MoliSemanticColors.of(context).card,
+            borderRadius: BorderRadius.circular(14),
             shadowColor: Theme.of(context).colorScheme.shadow
                 .withValues(alpha: 0.25),
             child: child,
@@ -802,7 +777,6 @@ class _NavEditor extends StatelessWidget {
           itemBuilder: (context, index) =>
               _row(context, nav.order[index], index),
         ),
-        const SizedBox(height: MoliSpace.sm),
       ],
     );
   }
@@ -816,11 +790,9 @@ class _NavEditor extends StatelessWidget {
       // key 必须在 ReorderableListView 直接子级上。
       key: ValueKey('settings-nav-${tab.id}'),
       height: _rowHeight,
-      // 行自带卡片底色：拖起时代理不透底（同扩展卡片），
-      // 静止时与分组卡片同色无缝。
-      decoration: BoxDecoration(
-        color: semantic.card,
-        borderRadius: BorderRadius.circular(14),
+      decoration: const BoxDecoration(
+        color: Colors.transparent,
+        borderRadius: BorderRadius.all(Radius.circular(14)),
       ),
       child: Stack(
         children: [

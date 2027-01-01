@@ -1901,15 +1901,36 @@ class ReaderStyles {
       if (data.strikethrough) TextDecoration.lineThrough,
     ];
     final spanSize = (baseSize * scale).clamp(8.0, _em * 2.6);
+    // batch205: chat nicknames (《这游戏也太真实了》管理员/群主
+    // name rows) carry `text-shadow: 0 2px 2px #fff` at ~0.65em.
+    // Verbatim, the offset white copy sits a full 2px below the
+    // black glyphs over the coloured label/background — a distinct
+    // black/white double layer, not a halo. Cap the offset to a
+    // sub-pixel nudge, widen the blur and fade the shadow so it
+    // softens the glyph edge without painting a second copy.
     final shadows = data.textShadows == null
         ? base.shadows
         : [
             for (final shadow in data.textShadows!)
-              Shadow(
-                color: Color(adaptedShadowArgb(shadow.colorArgb)),
-                offset: Offset(shadow.dxEm * spanSize, shadow.dyEm * spanSize),
-                blurRadius: shadow.blurEm * spanSize,
-              ),
+              () {
+                final dx = shadow.dxEm * spanSize;
+                final dy = shadow.dyEm * spanSize;
+                final magnitude = math.sqrt(dx * dx + dy * dy);
+                final cap = spanSize * 0.045;
+                final scale = magnitude > cap ? cap / magnitude : 1.0;
+                final faded = magnitude > spanSize * 0.08;
+                final color = Color(adaptedShadowArgb(shadow.colorArgb));
+                return Shadow(
+                  color: faded
+                      ? color.withValues(alpha: color.a * 0.55)
+                      : color,
+                  offset: Offset(dx * scale, dy * scale),
+                  blurRadius: math.max(
+                    shadow.blurEm * spanSize,
+                    spanSize * 0.10,
+                  ),
+                );
+              }(),
           ];
     return base.copyWith(
       color: Color(foreground),
