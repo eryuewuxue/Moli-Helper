@@ -3719,8 +3719,10 @@ class ExtensionStore {
   Future<ParagraphCommentResult> fetchParagraphComments(
     String bookId,
     String chapterId,
-    ParagraphCommentRef ref,
-  ) async {
+    ParagraphCommentRef ref, {
+    String? cursor,
+    int page = 1,
+  }) async {
     final ctx = await _resolveChapter(bookId, chapterId);
     final baseUrl = () {
       for (final v in [
@@ -3758,7 +3760,14 @@ class ExtensionStore {
       return result.copyWith(cookies: cookies, baseUrl: baseUrl);
     }
 
-    final paragraph = ref.toJson();
+    final paragraph = <String, dynamic>{
+      ...ref.toJson(),
+      // 滚动加载更多（batch195）：续拉时把 cursor/page 带给扩展，
+      // 同一入口（tap/getParagraphComments）按页返回。
+      if (cursor != null && cursor.isNotEmpty) 'cursor': cursor,
+      'page': page,
+      if (page > 1) 'loadMore': true,
+    };
     // 扩展当前版本的 tap 处理优先于气泡里缓存的旧声明
     // （batch182）：旧章节缓存可能还写着 open:"browser"，
     // 扩展更新后声明抽屉，点气泡应按新逻辑走抽屉，不被
@@ -3771,7 +3780,7 @@ class ExtensionStore {
     final eventResult = parseParagraphCommentResult(eventValue);
     if (eventResult != null) return finish(eventResult);
 
-    final declared = paragraphCommentDeclaredResult(ref);
+    final declared = page > 1 ? null : paragraphCommentDeclaredResult(ref);
     if (declared != null) {
       if (ref.openMode == ParagraphCommentOpenMode.browser &&
           (declared.openUrl == null || declared.openUrl!.isEmpty)) {
@@ -3829,6 +3838,108 @@ class ExtensionStore {
       '${lastError == null ? '' : '（扩展处理失败：$lastError）'}',
       extensionId: ctx.ext.config.id,
       functionName: 'getParagraphComments',
+    );
+  }
+
+  /// 章评（batch195）：整章评论。扩展入口任一：
+  /// `chapterComment.tap` 事件 / `getChapterComments(chapter,item,ctx)`
+  /// （别名 getChapterComment），返回同段评：
+  /// `{comments:[{author,text,images?,emojis?,replies?,replyCount?}],
+  /// cursor?,hasMore?,total?}`，滚动加载更多带 cursor/page 续拉；
+  /// 也可返回 openUrl/drawerHtml/message 等段评同式动作。
+  /// 扩展没实现时明确报错，不猜。
+  Future<ParagraphCommentResult> fetchChapterComments(
+    String bookId,
+    String chapterId, {
+    String? cursor,
+    int page = 1,
+  }) async {
+    final ctx = await _resolveChapter(bookId, chapterId);
+    final arg = <String, dynamic>{
+      'chapter': ctx.chapter.toJson(),
+      'item': jsItemJson(ctx.item),
+      if (cursor != null && cursor.isNotEmpty) 'cursor': cursor,
+      'page': page,
+      if (page > 1) 'loadMore': true,
+    };
+    final eventValue = await emitEvent(ctx.ext, 'chapterComment.tap', arg);
+    final eventResult = parseParagraphCommentResult(eventValue);
+    if (eventResult != null) return eventResult;
+    Object? lastError;
+    for (final name in ['getChapterComments', 'getChapterComment']) {
+      dynamic value;
+      try {
+        value = await runtimeFor(ctx.ext)
+            .call(name, [ctx.chapter.toJson(), jsItemJson(ctx.item), arg]);
+      } catch (e) {
+        lastError = e;
+        continue;
+      }
+      final result = parseParagraphCommentResult(value);
+      if (result != null) return result;
+      if (value != null) break;
+    }
+    throw ExtensionException(
+      '扩展未提供章评：请实现 getChapterComments(chapter,item,ctx) '
+      '或 chapterComment.tap 事件'
+      '${lastError == null ? '' : '（扩展处理失败：$lastError）'}',
+      extensionId: ctx.ext.config.id,
+      functionName: 'getChapterComments',
+    );
+  }
+
+  /// 楼中楼回复续拉（batch195）：评论 replyCount 大于内联
+  /// replies 时点「查看回复」调用。扩展入口
+  /// `getParagraphReplies(chapter,item,comment,ctx)`（别名
+  /// getCommentReplies）或 `paragraphComment.replies` 事件，
+  /// 返回 `{comments,cursor?,hasMore?}` 同段评。
+  Future<ParagraphCommentResult> fetchParagraphReplies(
+    String bookId,
+    String chapterId,
+    ParagraphComment comment, {
+    String? cursor,
+    int page = 1,
+  }) async {
+    final ctx = await _resolveChapter(bookId, chapterId);
+    final arg = <String, dynamic>{
+      'chapter': ctx.chapter.toJson(),
+      'item': jsItemJson(ctx.item),
+      'comment': comment.toJson(),
+      if (cursor != null && cursor.isNotEmpty) 'cursor': cursor,
+      'page': page,
+      if (page > 1) 'loadMore': true,
+    };
+    final eventValue = await emitEvent(
+      ctx.ext,
+      'paragraphComment.replies',
+      arg,
+    );
+    final eventResult = parseParagraphCommentResult(eventValue);
+    if (eventResult != null) return eventResult;
+    Object? lastError;
+    for (final name in ['getParagraphReplies', 'getCommentReplies']) {
+      dynamic value;
+      try {
+        value = await runtimeFor(ctx.ext).call(name, [
+          ctx.chapter.toJson(),
+          jsItemJson(ctx.item),
+          comment.toJson(),
+          arg,
+        ]);
+      } catch (e) {
+        lastError = e;
+        continue;
+      }
+      final result = parseParagraphCommentResult(value);
+      if (result != null) return result;
+      if (value != null) break;
+    }
+    throw ExtensionException(
+      '扩展未提供回复列表：请实现 getParagraphReplies'
+      '(chapter,item,comment,ctx)'
+      '${lastError == null ? '' : '（扩展处理失败：$lastError）'}',
+      extensionId: ctx.ext.config.id,
+      functionName: 'getParagraphReplies',
     );
   }
 

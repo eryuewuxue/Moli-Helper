@@ -98,26 +98,97 @@ String? _paragraphCommentOpenModeName(ParagraphCommentOpenMode mode) =>
       ParagraphCommentOpenMode.none => 'none',
     };
 
+/// 评论者徽章/头衔（batch195）：等级、VIP、作家、粉丝称号等，
+/// 扩展给 label 即可，icon/color 可选。
+class ParagraphCommentBadge {
+  const ParagraphCommentBadge({required this.label, this.icon, this.color});
+  final String label;
+  final String? icon;
+  final String? color;
+
+  Map<String, dynamic> toJson() => {
+    'label': label,
+    if (icon != null) 'icon': icon,
+    if (color != null) 'color': color,
+  };
+}
+
 class ParagraphComment {
   const ParagraphComment({
     required this.author,
     required this.text,
+    this.id,
     this.likes,
     this.time,
     this.avatar,
+    this.images = const [],
+    this.emojis = const {},
+    this.replies = const [],
+    this.replyCount,
+    this.replyTo,
+    this.level,
+    this.badges = const [],
+    this.location,
+    this.floor,
+    this.views,
+    this.pinned = false,
+    this.signature,
   });
   final String author;
   final String text;
+  final String? id;
   final int? likes;
   final String? time;
   final String? avatar;
 
+  /// 评论图片（batch195）：扩展 `images:[url|{url}]`，软件网格
+  /// 显示、点开大图；旧 `[图片] url` 文本也归一到这里。
+  final List<String> images;
+
+  /// 自定义 emoji：`emojis:{名字:url}` 或 `[{name,url}]`，
+  /// 正文里的 `[名字]` 渲染成行内小图；Unicode emoji 原样显示。
+  final Map<String, String> emojis;
+
+  /// 楼中楼回复（内联）；[replyCount] 为总数，大于内联数时
+  /// 点「查看回复」由软件再向扩展取（getParagraphReplies）。
+  final List<ParagraphComment> replies;
+  final int? replyCount;
+
+  /// 回复对象昵称（「回复 @x」）。
+  final String? replyTo;
+
+  /// 等级文案（如 `Lv.12`/`粉丝榜 36`），扩展原样给。
+  final String? level;
+
+  /// 头衔徽章（VIP/作家/粉丝称号…）。
+  final List<ParagraphCommentBadge> badges;
+
+  /// 属地/来源、楼层、浏览量、置顶、个性签名：有就显示。
+  final String? location;
+  final String? floor;
+  final int? views;
+  final bool pinned;
+  final String? signature;
+
   Map<String, dynamic> toJson() => {
     'author': author,
     'text': text,
+    if (id != null) 'id': id,
     if (likes != null) 'likes': likes,
     if (time != null) 'time': time,
     if (avatar != null) 'avatar': avatar,
+    if (images.isNotEmpty) 'images': images,
+    if (emojis.isNotEmpty) 'emojis': emojis,
+    if (replies.isNotEmpty) 'replies': [for (final r in replies) r.toJson()],
+    if (replyCount != null) 'replyCount': replyCount,
+    if (replyTo != null) 'replyTo': replyTo,
+    if (level != null) 'level': level,
+    if (badges.isNotEmpty) 'badges': [for (final b in badges) b.toJson()],
+    if (location != null) 'location': location,
+    if (floor != null) 'floor': floor,
+    if (views != null) 'views': views,
+    if (pinned) 'pinned': true,
+    if (signature != null) 'signature': signature,
   };
 }
 
@@ -176,6 +247,9 @@ class ParagraphCommentResult {
     this.handled = false,
     this.openInDrawer = false,
     this.drawerHtml,
+    this.cursor,
+    this.hasMore = false,
+    this.total,
   });
   final List<ParagraphComment> comments;
 
@@ -194,6 +268,12 @@ class ParagraphCommentResult {
 
   /// 扩展自己控制的抽屉 HTML 内容，软件只提供抽屉容器渲染。
   final String? drawerHtml;
+
+  /// 滚动加载更多（batch195）：扩展返回 `{comments,cursor,hasMore}`，
+  /// 软件滚到底再带 cursor/page 调同一入口续拉。
+  final String? cursor;
+  final bool hasMore;
+  final int? total;
 
   bool get hasAction =>
       comments.isNotEmpty ||
@@ -214,6 +294,9 @@ class ParagraphCommentResult {
         handled: handled,
         openInDrawer: openInDrawer,
         drawerHtml: drawerHtml,
+        cursor: cursor,
+        hasMore: hasMore,
+        total: total,
       );
 
   ParagraphCommentResult withBaseUrl(String? value) => copyWith(baseUrl: value);
@@ -240,22 +323,137 @@ String formatParagraphCommentCount(int count) {
   return '$count';
 }
 
-ParagraphComment? _commentOf(dynamic raw) {
+List<String> _commentImages(dynamic raw) {
+  final out = <String>[];
+  void add(dynamic v) {
+    if (v is String) {
+      final t = v.trim();
+      if (t.startsWith('http') || t.startsWith('//')) out.add(t);
+    } else if (v is Map) {
+      add(v['url'] ?? v['src'] ?? v['web_url'] ?? v['image'] ?? v['href']);
+    } else if (v is List) {
+      for (final e in v) {
+        add(e);
+      }
+    }
+  }
+
+  add(raw);
+  return out;
+}
+
+Map<String, String> _commentEmojis(dynamic raw) {
+  final out = <String, String>{};
+  if (raw is Map) {
+    for (final e in raw.entries) {
+      final url = _commentImages(e.value);
+      if (url.isNotEmpty) out['${e.key}'.trim()] = url.first;
+    }
+  } else if (raw is List) {
+    for (final e in raw) {
+      if (e is Map) {
+        final name = '${e['name'] ?? e['code'] ?? e['text'] ?? ''}'.trim();
+        final url = _commentImages(e['url'] ?? e['src'] ?? e['image']);
+        if (name.isNotEmpty && url.isNotEmpty) out[name] = url.first;
+      }
+    }
+  }
+  return out;
+}
+
+List<ParagraphCommentBadge> _commentBadges(dynamic raw) {
+  final out = <ParagraphCommentBadge>[];
+  if (raw is List) {
+    for (final e in raw) {
+      if (e is String && e.trim().isNotEmpty) {
+        out.add(ParagraphCommentBadge(label: e.trim()));
+      } else if (e is Map) {
+        final label = _textOf(
+          e['label'] ?? e['title'] ?? e['name'] ?? e['text'],
+        );
+        if (label != null) {
+          out.add(
+            ParagraphCommentBadge(
+              label: label,
+              icon: _textOf(e['icon'] ?? e['iconUrl']),
+              color: _textOf(e['color']),
+            ),
+          );
+        }
+      }
+    }
+  } else if (raw is String && raw.trim().isNotEmpty) {
+    out.add(ParagraphCommentBadge(label: raw.trim()));
+  }
+  return out;
+}
+
+ParagraphComment? _commentOf(dynamic raw, [int depth = 0]) {
   if (raw is String) {
     final t = raw.trim();
     return t.isEmpty ? null : ParagraphComment(author: '读者', text: t);
   }
   if (raw is! Map) return null;
   final m = raw.cast<dynamic, dynamic>();
-  final text = '${m['text'] ?? m['content'] ?? m['comment'] ?? ''}'.trim();
-  if (text.isEmpty) return null;
+  var text = '${m['text'] ?? m['content'] ?? m['comment'] ?? ''}'.trim();
+  final images = _commentImages(
+    m['images'] ?? m['image'] ?? m['pics'] ?? m['photos'] ?? m['imageUrls'],
+  );
+  // 旧写法 `[图片] url` / `[emoji] url` 行归一成图片，不再
+  // 把裸链接显示在正文里（batch195 前番茄即此写法）。
+  final kept = <String>[];
+  for (final line in text.split('\n')) {
+    final match = RegExp(
+      r'^\[(?:图片|image|emoji|表情)\]\s*(\S+)$',
+      caseSensitive: false,
+    ).firstMatch(line.trim());
+    if (match != null) {
+      images.add(match.group(1)!);
+    } else {
+      kept.add(line);
+    }
+  }
+  text = kept.join('\n').trim();
+  // 旧写法尾行「（回复 N）」归一成 replyCount。
+  int? legacyReply;
+  final replyLine = RegExp(r'（回复\s*(\d+)）\s*$').firstMatch(text);
+  if (replyLine != null) {
+    legacyReply = int.tryParse(replyLine.group(1)!);
+    text = text.substring(0, replyLine.start).trim();
+  }
+  final replies = depth >= 2
+      ? const <ParagraphComment>[]
+      : [
+          for (final r
+              in (m['replies'] ?? m['replyList'] ?? m['children'] ?? const [])
+                      as List? ??
+                  const [])
+            if (_commentOf(r, depth + 1) case final c?) c,
+        ];
+  if (text.isEmpty && images.isEmpty) return null;
   return ParagraphComment(
+    id: (m['id'] ?? m['commentId'] ?? m['comment_id'])?.toString(),
     author: '${m['author'] ?? m['user'] ?? m['nickname'] ?? m['name'] ?? '读者'}'
         .trim(),
     text: text,
     likes: _intOf(m['likes'] ?? m['like'] ?? m['digg'] ?? m['praise']),
     time: (m['time'] ?? m['date'] ?? m['createdAt'])?.toString(),
     avatar: (m['avatar'] ?? m['avatarUrl'])?.toString(),
+    images: images,
+    emojis: _commentEmojis(m['emojis'] ?? m['emoji'] ?? m['emoticons']),
+    replies: replies,
+    replyCount:
+        _intOf(m['replyCount'] ?? m['reply_count'] ?? m['repliesCount']) ??
+        legacyReply ??
+        (replies.isEmpty ? null : replies.length),
+    replyTo: (m['replyTo'] ?? m['reply_to'] ?? m['toUser'])?.toString(),
+    level: _textOf(m['level'] ?? m['lv'] ?? m['rank']),
+    badges: _commentBadges(m['badges'] ?? m['titles'] ?? m['tags']),
+    location: _textOf(m['location'] ?? m['ipLocation'] ?? m['region']),
+    floor: _textOf(m['floor']),
+    views: _intOf(m['views'] ?? m['pv'] ?? m['showPv']),
+    pinned: m['pinned'] == true || m['stick'] == true || m['top'] == true,
+    signature: _textOf(m['signature'] ?? m['desc'] ?? m['description']),
   );
 }
 
@@ -362,9 +560,13 @@ ParagraphCommentResult? parseParagraphCommentResult(dynamic value) {
       open.mode == ParagraphCommentOpenMode.browser ||
       open.mode == ParagraphCommentOpenMode.drawer ||
       open.html != null;
+  final cursor = _textOf(m['cursor'] ?? m['nextCursor'] ?? m['next_cursor']);
   final result = ParagraphCommentResult(
     // 扩展显式声明打开网页时以网页为准，不同时弹原生评论列表。
     comments: opensPage ? const [] : comments,
+    cursor: cursor,
+    hasMore: m['hasMore'] == true || m['has_more'] == true || cursor != null,
+    total: _intOf(m['total'] ?? m['count']),
     openUrl: opensPage ? open.openUrl : null,
     cookies: open.cookies,
     message: open.message,
