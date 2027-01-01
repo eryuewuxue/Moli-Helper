@@ -42,6 +42,92 @@ String? extensionCoverOf(Map<String, dynamic> json) {
   return null;
 }
 
+/// 图片解密声明（batch196）：扩展只声明，软件在图片真正
+/// 显示时逐张取图+解密（懒加载），扩展不必整页预解密成
+/// data URI 拖慢列表。config.imageDecrypt 为全扩展默认，
+/// 条目 cover:{url,decrypt} / coverDecrypt / imageDecrypt、
+/// 漫画 {url,decrypt}、getContent {images,imageDecrypt}
+/// 可逐张覆盖。scheme: aes-cbc|aes-ecb|aes-ctr|aes-cfb|
+/// aes-ofb|xor；key/iv 默认 utf8，keyEncoding/ivEncoding
+/// 可声明 hex|base64|utf8。
+class ExtensionImageDecrypt {
+  const ExtensionImageDecrypt({
+    required this.scheme,
+    required this.key,
+    this.iv,
+    this.keyEncoding,
+    this.ivEncoding,
+  });
+  final String scheme;
+  final String key;
+  final String? iv;
+  final String? keyEncoding;
+  final String? ivEncoding;
+
+  static ExtensionImageDecrypt? tryParse(Object? raw) {
+    if (raw is! Map) return null;
+    final json = raw.cast<String, dynamic>();
+    final key = (json['key'] ?? json['aesKey'] ?? json['imageKey'])
+        ?.toString()
+        .trim();
+    if (key == null || key.isEmpty) return null;
+    var scheme =
+        (json['scheme'] ?? json['mode'] ?? json['algorithm'] ?? 'aes-cbc')
+            .toString()
+            .trim()
+            .toLowerCase()
+            .replaceAll('_', '-')
+            .replaceAll('/', '-');
+    if (scheme == 'cbc' || scheme == 'aes') scheme = 'aes-cbc';
+    if (scheme == 'ecb') scheme = 'aes-ecb';
+    if (!scheme.startsWith('aes-') && scheme != 'xor') return null;
+    final iv = (json['iv'] ?? json['aesIv'] ?? json['imageIv'])
+        ?.toString()
+        .trim();
+    return ExtensionImageDecrypt(
+      scheme: scheme,
+      key: key,
+      iv: iv == null || iv.isEmpty ? null : iv,
+      keyEncoding: json['keyEncoding']?.toString().trim().toLowerCase(),
+      ivEncoding: json['ivEncoding']?.toString().trim().toLowerCase(),
+    );
+  }
+
+  Map<String, dynamic> toJson() => {
+    'scheme': scheme,
+    'key': key,
+    if (iv != null) 'iv': iv,
+    if (keyEncoding != null) 'keyEncoding': keyEncoding,
+    if (ivEncoding != null) 'ivEncoding': ivEncoding,
+  };
+}
+
+/// 从条目 JSON 提取封面解密声明：cover 对象内 decrypt 优先，
+/// 其次 coverDecrypt/imageDecrypt/decrypt（extra 同名兜底）。
+ExtensionImageDecrypt? extensionCoverDecryptOf(Map<String, dynamic> json) {
+  for (final key in const ['cover', 'coverUrl', 'image', 'poster']) {
+    final v = json[key];
+    if (v is Map) {
+      final d = ExtensionImageDecrypt.tryParse(
+        v['decrypt'] ?? v['imageDecrypt'],
+      );
+      if (d != null) return d;
+    }
+  }
+  for (final key in const ['coverDecrypt', 'imageDecrypt', 'decrypt']) {
+    final d = ExtensionImageDecrypt.tryParse(json[key]);
+    if (d != null) return d;
+  }
+  final extra = json['extra'];
+  if (extra is Map) {
+    for (final key in const ['coverDecrypt', 'imageDecrypt', 'decrypt']) {
+      final d = ExtensionImageDecrypt.tryParse(extra[key]);
+      if (d != null) return d;
+    }
+  }
+  return null;
+}
+
 /// 茉莉扩展（纯 JS 小程序）数据模型。扩展只做数据层+声明，渲染全软件。
 /// 协议见设计文档：config 顶层声明 + 五函数（book 型第一期）。
 
@@ -196,6 +282,12 @@ class ExtensionConfig {
     final text = v?.toString().trim() ?? '';
     return text.isEmpty ? null : text;
   }
+
+  /// 全扩展图片解密默认声明（config.imageDecrypt，兼容
+  /// image_decrypt/coverDecrypt）。条目/漫画逐张声明优先。
+  ExtensionImageDecrypt? get imageDecrypt => ExtensionImageDecrypt.tryParse(
+    raw['imageDecrypt'] ?? raw['image_decrypt'] ?? raw['coverDecrypt'],
+  );
 
   static ExtensionConfig fromJson(Map<String, dynamic> json) {
     String req(String key) {
@@ -944,6 +1036,7 @@ class ExtensionItem {
     required this.title,
     this.author,
     this.cover,
+    this.coverDecrypt,
     this.intro,
     this.kind,
     this.tags = const [],
@@ -971,6 +1064,9 @@ class ExtensionItem {
   final String? sourceName;
   final String? author;
   final String? cover;
+
+  /// 封面解密声明（batch196）：软件显示时才取图解密。
+  final ExtensionImageDecrypt? coverDecrypt;
   final String? intro;
   final String? kind;
 
@@ -1029,6 +1125,7 @@ class ExtensionItem {
       title: '$title',
       author: json['author']?.toString(),
       cover: extensionCoverOf(json),
+      coverDecrypt: extensionCoverDecryptOf(json),
       intro: json['intro']?.toString(),
       kind: kind is List ? kind.join(' · ') : kind as String?,
       tags: tags,
@@ -1069,6 +1166,29 @@ class ExtensionItem {
     );
   }
 
+  /// 注入扩展级图片解密默认（条目自己声明优先）。
+  ExtensionItem withCoverDecrypt(ExtensionImageDecrypt? fallback) =>
+      coverDecrypt != null || fallback == null
+      ? this
+      : ExtensionItem(
+          id: id,
+          title: title,
+          author: author,
+          cover: cover,
+          coverDecrypt: fallback,
+          intro: intro,
+          kind: kind,
+          tags: tags,
+          latest: latest,
+          wordCount: wordCount,
+          score: score,
+          type: type,
+          sourceId: sourceId,
+          sourceName: sourceName,
+          extra: extra,
+          sections: sections,
+        );
+
   ExtensionItem merge(ExtensionItem other) => ExtensionItem(
     id: id,
     title: other.title.isEmpty ? title : other.title,
@@ -1076,6 +1196,7 @@ class ExtensionItem {
     cover: (other.cover != null && other.cover!.trim().isNotEmpty)
         ? other.cover
         : cover,
+    coverDecrypt: other.coverDecrypt ?? coverDecrypt,
     intro: other.intro ?? intro,
     kind: other.kind ?? kind,
     tags: other.tags.isNotEmpty ? other.tags : tags,
@@ -1098,6 +1219,7 @@ class ExtensionItem {
       title: title,
       author: author,
       cover: cover,
+      coverDecrypt: coverDecrypt,
       intro: intro,
       kind: kind,
       tags: tags,
@@ -1122,6 +1244,7 @@ class ExtensionItem {
     'title': title,
     if (author != null) 'author': author,
     if (cover != null) 'cover': cover,
+    if (coverDecrypt != null) 'coverDecrypt': coverDecrypt!.toJson(),
     if (intro != null) 'intro': intro,
     if (kind != null) 'kind': kind,
     if (tags.isNotEmpty) 'tags': tags,
@@ -1323,18 +1446,23 @@ class InstalledExtension {
 /// 软件经扩展 fetch 拉取，自动带本源 Cookie 与默认 UA，
 /// headers 显式值优先）。
 class ComicImage {
-  const ComicImage({required this.url, this.headers = const {}});
+  const ComicImage({required this.url, this.headers = const {}, this.decrypt});
   final String url;
   final Map<String, String> headers;
+
+  /// 图片解密声明（batch196）：翻到该页才取图解密。
+  final ExtensionImageDecrypt? decrypt;
 
   Map<String, dynamic> toJson() => {
     'url': url,
     if (headers.isNotEmpty) 'headers': headers,
+    if (decrypt != null) 'decrypt': decrypt!.toJson(),
   };
 
   static ComicImage? tryFromJson(Object? raw, {Uri? base}) {
     String? url;
     var headers = const <String, String>{};
+    ExtensionImageDecrypt? decrypt;
     if (raw is String) {
       url = raw.trim();
     } else if (raw is Map) {
@@ -1355,6 +1483,9 @@ class ComicImage {
           !headers.keys.any((k) => k.toLowerCase() == 'referer')) {
         headers = {...headers, 'Referer': '$referer'};
       }
+      decrypt = ExtensionImageDecrypt.tryParse(
+        json['decrypt'] ?? json['imageDecrypt'],
+      );
       final ua = json['userAgent'] ?? json['ua'];
       if (ua != null &&
           !headers.keys.any((k) => k.toLowerCase() == 'user-agent')) {
@@ -1368,7 +1499,7 @@ class ComicImage {
         !url.startsWith('data:')) {
       url = base.resolve(url).toString();
     }
-    return ComicImage(url: url, headers: headers);
+    return ComicImage(url: url, headers: headers, decrypt: decrypt);
   }
 }
 
@@ -1390,7 +1521,11 @@ List<ComicImage>? _parseComicImages(
   if (depth > 3) return null;
   if (value is String) return _parseComicImageString(value, base, depth);
   Object? list = value;
+  ExtensionImageDecrypt? sharedDecrypt;
   if (value is Map) {
+    sharedDecrypt = ExtensionImageDecrypt.tryParse(
+      value['imageDecrypt'] ?? value['decrypt'],
+    );
     list =
         value['images'] ??
         value['pages'] ??
@@ -1420,7 +1555,17 @@ List<ComicImage>? _parseComicImages(
       }
     }
     final image = ComicImage.tryFromJson(raw, base: base);
-    if (image != null) images.add(image);
+    if (image != null) {
+      images.add(
+        image.decrypt != null || sharedDecrypt == null
+            ? image
+            : ComicImage(
+                url: image.url,
+                headers: image.headers,
+                decrypt: sharedDecrypt,
+              ),
+      );
+    }
   }
   return images;
 }

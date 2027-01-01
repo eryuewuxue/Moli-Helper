@@ -1423,6 +1423,7 @@ class _ExtSectionRow extends StatelessWidget {
           height: 60,
           child: ExtensionCoverImage(
             url: entry.cover,
+            decrypt: entry.coverDecrypt,
             cacheWidth: 132,
             cacheHeight: 180,
             fallback: BookCover(

@@ -5,6 +5,8 @@ import 'dart:typed_data';
 import 'package:flutter/material.dart';
 
 import 'extension_http.dart';
+import 'extension_image_decrypt.dart';
+import 'extension_models.dart';
 import 'extension_runtime.dart';
 import 'system_proxy.dart';
 
@@ -45,6 +47,7 @@ class ExtensionCoverImage extends StatefulWidget {
     this.cacheWidth,
     this.cacheHeight,
     this.fit = BoxFit.cover,
+    this.decrypt,
   });
 
   final String? url;
@@ -56,6 +59,10 @@ class ExtensionCoverImage extends StatefulWidget {
   final int? cacheWidth;
   final int? cacheHeight;
   final BoxFit fit;
+
+  /// 图片解密声明（batch196）：显示时才取图+逐张解密，
+  /// 扩展不必整页预解密。null 为明文图。
+  final ExtensionImageDecrypt? decrypt;
 
   /// 测试注入取图实现（返回图片字节，抛错算失败）。
   @visibleForTesting
@@ -78,38 +85,49 @@ class ExtensionCoverImage extends StatefulWidget {
   static final _waiters = <Completer<void>>[];
   static const _maxConcurrent = 4;
 
-  static Future<Uint8List> load(String url) {
-    final hit = _cache.remove(url);
+  static String _cacheKey(String url, ExtensionImageDecrypt? decrypt) =>
+      decrypt == null
+      ? url
+      : '$url#${decrypt.scheme}:${decrypt.key.hashCode}:${decrypt.iv?.hashCode}';
+
+  static Future<Uint8List> load(String url, {ExtensionImageDecrypt? decrypt}) {
+    final key = _cacheKey(url, decrypt);
+    final hit = _cache.remove(key);
     if (hit != null) {
-      _cache[url] = hit; // LRU 触摸
+      _cache[key] = hit; // LRU 触摸
       return Future.value(hit);
     }
-    final failed = _failedAt[url];
+    final failed = _failedAt[key];
     if (failed != null &&
         DateTime.now().difference(failed) < _failureCooldown) {
       return Future.error(StateError('封面刚失败过，冷却中：$url'));
     }
-    return _inFlight.putIfAbsent(url, () async {
+    return _inFlight.putIfAbsent(key, () async {
       try {
-        final bytes = await _fetch(url);
-        _failedAt.remove(url);
-        _cache[url] = bytes;
+        final bytes = await _fetch(url, decrypt: decrypt);
+        _failedAt.remove(key);
+        _cache[key] = bytes;
         while (_cache.length > _maxCacheEntries) {
           _cache.remove(_cache.keys.first);
         }
         return bytes;
       } catch (e) {
-        _failedAt[url] = DateTime.now();
+        _failedAt[key] = DateTime.now();
         rethrow;
       } finally {
-        _inFlight.remove(url);
+        _inFlight.remove(key);
       }
     });
   }
 
-  static Future<Uint8List> _fetch(String url) async {
+  static Future<Uint8List> _fetch(
+    String url, {
+    ExtensionImageDecrypt? decrypt,
+  }) async {
     final debug = debugFetcher;
-    if (debug != null) return debug(url);
+    if (debug != null) {
+      return decryptExtensionImageBytes(await debug(url), decrypt);
+    }
     if (url.startsWith('data:image/')) {
       final comma = url.indexOf(',');
       if (comma < 0) throw const FormatException('data 封面格式不对');
@@ -123,7 +141,8 @@ class ExtensionCoverImage extends StatefulWidget {
       // （防盗链拒外站来源）重试一次。
       for (final referer in ['${uri.origin}/', null]) {
         try {
-          final bytes = await _fetchOnce(uri, referer: referer);
+          final raw = await _fetchOnce(uri, referer: referer);
+          final bytes = await decryptExtensionImageBytes(raw, decrypt);
           if (_looksLikeImage(bytes)) return bytes;
           lastError = StateError('封面响应不是图片：$url');
         } catch (e) {
@@ -208,40 +227,84 @@ class ExtensionCoverImage extends StatefulWidget {
 
 class _ExtensionCoverImageState extends State<ExtensionCoverImage> {
   Uint8List? _bytes;
-  String? _loadedUrl;
+  String? _loadedKey;
+  ScrollPosition? _scrollPosition;
+  bool _started = false;
 
   @override
   void initState() {
     super.initState();
-    _load();
+    // 懒加载（batch196）：首帧后确认在可见范围附近才取图，
+    // 列表预构建的屏外封面不抢带宽/不预解密；滚动进入
+    // 范围时再启动。无滚动祖先（详情等）直接加载。
+    WidgetsBinding.instance.addPostFrameCallback((_) => _maybeLoad());
   }
 
   @override
   void didUpdateWidget(ExtensionCoverImage oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (oldWidget.url != widget.url) {
+    if (oldWidget.url != widget.url || oldWidget.decrypt != widget.decrypt) {
       _bytes = null;
-      _load();
+      _started = false;
+      _loadedKey = null;
+      WidgetsBinding.instance.addPostFrameCallback((_) => _maybeLoad());
     }
   }
 
-  void _load() {
+  @override
+  void dispose() {
+    _scrollPosition?.removeListener(_maybeLoad);
+    super.dispose();
+  }
+
+  void _maybeLoad() {
+    if (!mounted || _started) return;
     final url = normalizeExtensionCoverUrl(widget.url);
-    _loadedUrl = url;
     if (url == null) return;
-    final cached = ExtensionCoverImage._cache[url];
-    if (cached != null) {
-      _bytes = cached;
+    if (!_nearViewport()) {
+      final position = Scrollable.maybeOf(context)?.position;
+      if (position != null && !identical(position, _scrollPosition)) {
+        _scrollPosition?.removeListener(_maybeLoad);
+        _scrollPosition = position..addListener(_maybeLoad);
+      }
       return;
     }
-    ExtensionCoverImage.load(url).then(
+    _scrollPosition?.removeListener(_maybeLoad);
+    _scrollPosition = null;
+    _started = true;
+    _load(url);
+  }
+
+  /// 是否在屏幕可见范围（含上下各 160 预取带）内。
+  bool _nearViewport() {
+    final box = context.findRenderObject() as RenderBox?;
+    if (box == null || !box.hasSize) return true;
+    final topLeft = box.localToGlobal(Offset.zero);
+    final size = MediaQuery.sizeOf(context);
+    const margin = 160.0;
+    return topLeft.dy + box.size.height > -margin &&
+        topLeft.dy < size.height + margin &&
+        topLeft.dx + box.size.width > -margin &&
+        topLeft.dx < size.width + margin;
+  }
+
+  void _load(String url) {
+    final key = ExtensionCoverImage._cacheKey(url, widget.decrypt);
+    _loadedKey = key;
+    final cached = ExtensionCoverImage._cache[key];
+    if (cached != null) {
+      setState(() => _bytes = cached);
+      return;
+    }
+    ExtensionCoverImage.load(url, decrypt: widget.decrypt).then(
       (bytes) {
-        if (mounted && _loadedUrl == url) {
+        if (mounted && _loadedKey == key) {
           setState(() => _bytes = bytes);
         }
       },
       onError: (_) {
         // 失败保留占位封面；冷却后滚动回来会重试。
+        _started = false;
       },
     );
   }

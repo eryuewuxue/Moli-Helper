@@ -1268,7 +1268,8 @@ class _ExtensionPlusPageState extends State<ExtensionPlusPage> {
     if (raw is! List) return const [];
     return [
       for (final e in raw)
-        if (ExtensionItem.tryFromJson(e) case final item?) item,
+        if (ExtensionItem.tryFromJson(e) case final item?)
+          item.withCoverDecrypt(widget.extension.config.imageDecrypt),
     ];
   }
 
@@ -1354,6 +1355,9 @@ class _ExtensionPlusPageState extends State<ExtensionPlusPage> {
                         borderRadius: BorderRadius.circular(8),
                         child: ExtensionCoverImage(
                           url: item.cover,
+                          decrypt:
+                              item.coverDecrypt ??
+                              widget.extension.config.imageDecrypt,
                           width: 48,
                           height: 64,
                           cacheWidth: 144,
@@ -3811,6 +3815,9 @@ class AggregateEntryTile extends StatelessWidget {
                 height: 60,
                 child: ExtensionCoverImage(
                   url: item.cover,
+                  decrypt:
+                      item.coverDecrypt ??
+                      entry.primary.extension.config.imageDecrypt,
                   // 44×60 显示位按 3x 限解码，免原图全尺寸解码掉帧/占内存。
                   cacheWidth: 132,
                   cacheHeight: 180,
@@ -3919,6 +3926,7 @@ class ExtensionItemTile extends StatelessWidget {
           height: 60,
           child: ExtensionCoverImage(
             url: item.cover,
+            decrypt: item.coverDecrypt,
             cacheWidth: 132,
             cacheHeight: 180,
             fallback: ColoredBox(
@@ -6047,6 +6055,7 @@ class _ExtensionDetailPageState extends State<ExtensionDetailPage> {
     return MoliBookDetailScaffold(
       cover: ExtensionCoverImage(
         url: _item.cover,
+        decrypt: _item.coverDecrypt ?? widget.extension.config.imageDecrypt,
         // 详情封面 124×170，按 3x 限解码。
         cacheWidth: 372,
         cacheHeight: 510,

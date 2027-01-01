@@ -824,6 +824,46 @@ class MoliCrypto {
         : _hex(result);
   }
 
+  /// Raw AES bytes (batch196 图片解密）：key/iv 已是原始字节，
+  /// mode ECB/CBC/CFB/OFB/CTR，PKCS5Padding。供软件逐张
+  /// 解密图片，不经 hex/base64 大字符串中转。
+  static Uint8List aesBytes(
+    Uint8List data,
+    Uint8List key,
+    bool encrypt, {
+    String mode = 'CBC',
+    Uint8List? iv,
+  }) {
+    if (key.length != 16 && key.length != 24 && key.length != 32) {
+      throw ArgumentError('AES key must be 16/24/32 bytes, got ${key.length}');
+    }
+    final m = mode.toUpperCase();
+    final ivBytes = iv ?? Uint8List(16);
+    if (m != 'ECB' && ivBytes.length != 16) {
+      throw ArgumentError('AES IV must be 16 bytes, got ${ivBytes.length}');
+    }
+    final segmentMatch = RegExp(r'^(CFB|OFB)(\d*)$').firstMatch(m);
+    if (segmentMatch != null || m == 'CTR') {
+      var segmentBytes = 16;
+      if (segmentMatch != null && segmentMatch.group(2)!.isNotEmpty) {
+        segmentBytes = int.parse(segmentMatch.group(2)!) ~/ 8;
+      }
+      return _streamMode(
+        data,
+        (block) => _aesCbc(block, key, 'ECB', true, 'NOPADDING', ivBytes),
+        m == 'CTR' ? 'CTR' : segmentMatch!.group(1)!,
+        segmentBytes,
+        ivBytes,
+        encrypt,
+        'PKCS5PADDING',
+      );
+    }
+    if (m != 'ECB' && m != 'CBC') {
+      throw ArgumentError('Unsupported AES mode: $mode');
+    }
+    return _aesCbc(data, key, m, encrypt, 'PKCS5PADDING', ivBytes);
+  }
+
   /// CFB/OFB/CTR over a single-block encryptor. These are stream-like:
   /// a partial final segment is allowed and NoPadding is the norm, but
   /// PKCS padding is honoured when the transformation asks for it (JCE

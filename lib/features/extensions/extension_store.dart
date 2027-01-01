@@ -13,6 +13,7 @@ import '../../data/chapter_codec.dart';
 import '../../data/database.dart';
 import '../../data/library_repository.dart';
 import 'extension_aggregate.dart';
+import 'extension_image_decrypt.dart';
 import 'extension_export.dart' show ExportTarget, decodeExtensionBundle;
 import 'extension_html_content.dart';
 import 'extension_http.dart';
@@ -1480,7 +1481,7 @@ class ExtensionStore {
       if (item == null) {
         dropped++;
       } else {
-        items.add(item);
+        items.add(item.withCoverDecrypt(ext.config.imageDecrypt));
       }
     }
     if (dropped > 0) {
@@ -1971,7 +1972,9 @@ class ExtensionStore {
       final value = await runtime.call('getDetail', [jsItemJson(item)]);
       final detail = ExtensionItem.tryFromJson(value);
       if (detail == null) return item;
-      final merged = item.merge(detail);
+      final merged = item
+          .merge(detail)
+          .withCoverDecrypt(ext.config.imageDecrypt);
       emitEventLater(ext, 'detail.loaded', {'item': merged.toJson()});
       return merged;
     } on ExtensionException catch (e) {
@@ -2339,7 +2342,13 @@ class ExtensionStore {
     if (bytes.isEmpty) {
       throw ExtensionException('漫画图片拉取失败：${image.url}');
     }
-    return Uint8List.fromList(bytes);
+    // 逐张解密（batch196）：翻到该页才取图+解密，扩展
+    // 不必整章预解密成 data URI。声明优先图片自带，
+    // 其次扩展 config.imageDecrypt。
+    return decryptExtensionImageBytes(
+      Uint8List.fromList(bytes),
+      image.decrypt ?? ext.config.imageDecrypt,
+    );
   }
 
   /// 条目有效容器类型：条目 type > 子源 type > 扩展 type。
@@ -3058,6 +3067,7 @@ class ExtensionStore {
         extensionId: ext.config.id,
         coverUrl: item.cover,
         title: item.title,
+        decrypt: item.coverDecrypt ?? ext.config.imageDecrypt,
       );
     }
     // shelf.add 只在成员资格真正变为已入架时发；每次打开阅读器
@@ -3126,6 +3136,7 @@ class ExtensionStore {
     required String extensionId,
     required String? coverUrl,
     required String title,
+    ExtensionImageDecrypt? decrypt,
   }) async {
     final raw = coverUrl?.trim() ?? '';
     if (raw.isEmpty) return false;
@@ -3148,7 +3159,10 @@ class ExtensionStore {
         _log(extensionId, '封面下载失败《$title》：HTTP ${response.status}（$uri）');
         return false;
       }
-      final bytes = response.bodyBytes;
+      final bytes = await decryptExtensionImageBytes(
+        Uint8List.fromList(response.bodyBytes),
+        decrypt,
+      );
       if (bytes.isEmpty) {
         _log(extensionId, '封面下载失败《$title》：响应为空（$uri）');
         return false;
@@ -3169,7 +3183,7 @@ class ExtensionStore {
       }
       final assetId = await repository.setBookCover(
         bookId,
-        bytes: Uint8List.fromList(bytes),
+        bytes: bytes,
         mimeType: mime,
       );
       if (assetId == null) {
@@ -3216,6 +3230,7 @@ class ExtensionStore {
     for (final book in books) {
       var extensionId = '';
       String? cover;
+      ExtensionImageDecrypt? coverDecrypt;
       try {
         final raw = await repository.getSetting(bookMetaKey(book.id));
         if (raw == null) {
@@ -3225,6 +3240,9 @@ class ExtensionStore {
         final meta = (jsonDecode(raw) as Map).cast<String, dynamic>();
         extensionId = '${meta['extensionId'] ?? ''}';
         cover = (meta['item'] as Map?)?['cover'] as String?;
+        coverDecrypt = ExtensionImageDecrypt.tryParse(
+          (meta['item'] as Map?)?['coverDecrypt'],
+        );
       } catch (e) {
         _log(
           extensionId.isEmpty ? book.id : extensionId,
@@ -3240,6 +3258,7 @@ class ExtensionStore {
         extensionId: extensionId,
         coverUrl: cover,
         title: book.title,
+        decrypt: coverDecrypt ?? ext?.config.imageDecrypt,
       )) {
         filled++;
       }
