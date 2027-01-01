@@ -2590,6 +2590,12 @@ class _ExtensionManagePageState extends State<ExtensionManagePage> {
   }
 
   @override
+  void didUpdateWidget(ExtensionManagePage oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.plusOnly != widget.plusOnly) _reload();
+  }
+
+  @override
   void dispose() {
     widget.store.listRevision.removeListener(_onListRevision);
     super.dispose();
@@ -2610,13 +2616,11 @@ class _ExtensionManagePageState extends State<ExtensionManagePage> {
         _reloadQueued = false;
         try {
           var extensions = await widget.store.list();
-          if (widget.plusOnly) {
-            final plusIds = await widget.store.plusIds();
-            extensions = [
-              for (final e in extensions)
-                if (ExtensionStore.isPlus(e, plusIds)) e,
-            ];
-          }
+          final plusIds = await widget.store.plusIds();
+          extensions = [
+            for (final e in extensions)
+              if (ExtensionStore.isPlus(e, plusIds) == widget.plusOnly) e,
+          ];
           final groups = await widget.store.groups(plus: widget.plusOnly);
           final members = await widget.store.extensionGroupIds(
             plus: widget.plusOnly,
