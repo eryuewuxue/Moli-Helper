@@ -219,6 +219,8 @@ const backupSettingsWhitelist = <String>{
   'extension_group_members_v1',
   'extension_group_row_v1',
   'browse_history_v1',
+  'bubble_rules_v1',
+  'dictionary_rules_v1',
 };
 
 /// app_settings keys that only existed for removed features

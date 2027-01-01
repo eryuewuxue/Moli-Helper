@@ -141,7 +141,7 @@ void main() {
     await tester.pump(const Duration(milliseconds: 300));
     await tester.pump(const Duration(milliseconds: 300));
     await tester.tap(find.text('清理'));
-    await tester.pump(const Duration(seconds: 4));
+    await tester.pump(const Duration(seconds: 8));
     expect(find.text('缓存小说甲'), findsNothing);
     final stats = await repo.bookCacheStats();
     final novel = stats.firstWhere((s) => s.book.id == 'ext:fanqie:1');

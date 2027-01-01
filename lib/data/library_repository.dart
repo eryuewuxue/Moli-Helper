@@ -847,7 +847,8 @@ class LibraryRepository {
   }
 
   /// 缓存管理统计（batch172）：每本书目录章数、已缓存章数与
-  /// 章节缓存字节（blocks_json 长度合计）。只统计，不解码正文。
+  /// 章节缓存字节（blocks_json 的 UTF-8 字节合计，CAST AS BLOB
+  /// 后 LENGTH 才是字节数，中文不再按 1 字符算）。只统计，不解码正文。
   Future<List<({Book book, int total, int cached, int bytes})>>
   bookCacheStats() async {
     final books = await db.select(db.books).get();
@@ -855,7 +856,7 @@ class LibraryRepository {
         .customSelect(
           'SELECT book_id AS bid, COUNT(*) AS total, '
           "SUM(CASE WHEN blocks_json <> '' THEN 1 ELSE 0 END) AS cached, "
-          'COALESCE(SUM(LENGTH(blocks_json)), 0) AS bytes '
+          'COALESCE(SUM(LENGTH(CAST(blocks_json AS BLOB))), 0) AS bytes '
           'FROM chapters GROUP BY book_id',
         )
         .get();
@@ -880,12 +881,14 @@ class LibraryRepository {
 
   /// 某本书已缓存的章节目录（batch172 缓存管理展开查看）。
   Future<List<({int idx, String title, int bytes})>> cachedChapters(
-    String bookId,
-  ) async {
+    String bookId, {
+    bool includeEmpty = false,
+  }) async {
     final rows = await db
         .customSelect(
-          'SELECT idx, title, LENGTH(blocks_json) AS bytes FROM chapters '
-          "WHERE book_id = ? AND blocks_json <> '' ORDER BY idx",
+          'SELECT idx, title, LENGTH(CAST(blocks_json AS BLOB)) AS bytes FROM chapters '
+          'WHERE book_id = ?${includeEmpty ? '' : " AND blocks_json <> ''"} '
+          'ORDER BY idx',
           variables: [Variable.withString(bookId)],
         )
         .get();

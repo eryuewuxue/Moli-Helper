@@ -53,14 +53,21 @@ void main() {
     expect(find.byKey(const ValueKey('about-intro')), findsOneWidget);
     expect(find.text('茉莉助手'), findsWidgets);
     expect(find.textContaining('本地优先阅读器'), findsOneWidget);
-    expect(find.textContaining('作者 Ey'), findsOneWidget);
+    expect(find.byKey(const ValueKey('about-version')), findsOneWidget);
+    expect(find.text('版本号'), findsOneWidget);
+    expect(find.byKey(const ValueKey('about-author')), findsOneWidget);
+    expect(find.text('Ey'), findsOneWidget);
+    expect(find.byKey(const ValueKey('about-contact')), findsOneWidget);
+    expect(find.byKey(const ValueKey('about-feedback')), findsOneWidget);
+    expect(find.textContaining('本地优先离线阅读'), findsNothing);
+    expect(find.textContaining('换机或卸载后不会自动恢复'), findsNothing);
     expect(find.textContaining('eryuewuxue@gmail.com'), findsOneWidget);
     expect(find.textContaining('QQ 1820480783'), findsOneWidget);
     expect(find.byKey(const ValueKey('settings-disclaimer')), findsOneWidget);
     expect(find.byKey(const ValueKey('settings-privacy')), findsOneWidget);
     expect(find.byKey(const ValueKey('settings-open-source')), findsOneWidget);
 
-    await _shot(tester, 'batch173-about-moli.png');
+    await _shot(tester, 'batch175-about-menu-rows.png');
 
     await tester.ensureVisible(
       find.byKey(const ValueKey('settings-disclaimer')),

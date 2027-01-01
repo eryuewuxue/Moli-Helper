@@ -1,3 +1,5 @@
+import 'dart:io' show Directory;
+
 import 'package:flutter/material.dart';
 
 import '../../core/app_theme.dart';
@@ -15,9 +17,16 @@ import '../extensions/extension_store.dart' show ExtensionStore;
 /// 清理只清章节正文缓存与漫画落盘图，目录、进度、书签、
 /// 划线保留，下次打开重新拉取；本地书正文即本体，不可清理。
 class CacheManagePage extends StatefulWidget {
-  const CacheManagePage({super.key, required this.repository});
+  const CacheManagePage({
+    super.key,
+    required this.repository,
+    this.comicCacheDirProvider,
+  });
 
   final LibraryRepository repository;
+
+  /// 漫画图片缓存目录（测试注入；缺省应用支持目录）。
+  final Future<Directory> Function()? comicCacheDirProvider;
 
   @override
   State<CacheManagePage> createState() => _CacheManagePageState();
@@ -31,6 +40,8 @@ class _CacheEntry {
     required this.total,
     required this.cached,
     required this.bytes,
+    this.imageByChapter = const {},
+    this.imageOtherBytes = 0,
   });
 
   final Book book;
@@ -41,6 +52,12 @@ class _CacheEntry {
   final int total;
   final int cached;
   final int bytes;
+
+  /// 漫画落盘图按章字节（目录下标 -> 字节），逐章明细用。
+  final Map<int, int> imageByChapter;
+
+  /// 解析不出章号的图片文件字节，明细单列一行对账。
+  final int imageOtherBytes;
 
   bool get isExtension => book.format == 'extension';
 }
@@ -96,7 +113,10 @@ String _localType(String format) => switch (format.toLowerCase()) {
 String formatCacheBytes(int bytes) {
   if (bytes < 1024) return '$bytes B';
   if (bytes < 1024 * 1024) return '${(bytes / 1024).toStringAsFixed(1)} KB';
-  return '${(bytes / 1024 / 1024).toStringAsFixed(1)} MB';
+  if (bytes < 1024 * 1024 * 1024) {
+    return '${(bytes / 1024 / 1024).toStringAsFixed(1)} MB';
+  }
+  return '${(bytes / 1024 / 1024 / 1024).toStringAsFixed(2)} GB';
 }
 
 class _CacheManagePageState extends State<CacheManagePage> {
@@ -107,7 +127,10 @@ class _CacheManagePageState extends State<CacheManagePage> {
   List<({int idx, String title, int bytes})> _expandedChapters = const [];
   bool _clearing = false;
 
-  ExtensionStore get _store => ExtensionStore(widget.repository);
+  ExtensionStore get _store => ExtensionStore(
+    widget.repository,
+    comicCacheDirProvider: widget.comicCacheDirProvider,
+  );
 
   @override
   void initState() {
@@ -118,42 +141,65 @@ class _CacheManagePageState extends State<CacheManagePage> {
   Future<void> _load() async {
     final stats = await widget.repository.bookCacheStats();
     final store = _store;
-    final entries = <_CacheEntry>[];
-    for (final stat in stats) {
-      final book = stat.book;
-      var bytes = stat.bytes;
-      String type;
-      var onShelf = true;
-      if (book.format == 'extension') {
-        type =
-            normalizeExtensionContentType(await store.bookType(book.id)) ??
-            'book';
-        onShelf =
-            await widget.repository.getSetting('ext_shelf:${book.id}') != '0';
-        if (type == 'comic') {
-          bytes += await store.comicCacheBytesFor(book.id);
-        }
-      } else {
-        type = _localType(book.format);
-      }
-      if (stat.cached <= 0 && bytes <= 0) continue;
-      entries.add(
-        _CacheEntry(
-          book: book,
-          type: type,
-          onShelf: onShelf,
-          total: stat.total,
-          cached: stat.cached,
-          bytes: bytes,
-        ),
-      );
-    }
-    entries.sort((a, b) => b.bytes.compareTo(a.bytes));
+    // 每本并行查类型/图片目录，书多时不串行等。
+    final loaded = await Future.wait([
+      for (final stat in stats) _loadEntry(store, stat),
+    ]);
+    final entries = [for (final e in loaded) ?e]
+      ..sort((a, b) => b.bytes.compareTo(a.bytes));
     if (!mounted) return;
     setState(() {
       _entries = entries;
       _loading = false;
     });
+  }
+
+  Future<_CacheEntry?> _loadEntry(
+    ExtensionStore store,
+    ({Book book, int total, int cached, int bytes}) stat,
+  ) async {
+    final book = stat.book;
+    var bytes = stat.bytes;
+    var cached = stat.cached;
+    String type;
+    var onShelf = true;
+    var imageByChapter = const <int, int>{};
+    var imageOtherBytes = 0;
+    if (book.format == 'extension') {
+      type =
+          normalizeExtensionContentType(await store.bookType(book.id)) ??
+          'book';
+      onShelf =
+          await widget.repository.getSetting('ext_shelf:${book.id}') != '0';
+      // 不只漫画类型才查图片：类型未定型/已变更时落盘图仍在，
+      // 不查总数就对不上、清理也清不掉。
+      final images = await store.comicCacheBytesByChapter(book.id);
+      if (images.total > 0) {
+        bytes += images.total;
+        imageByChapter = images.byChapter;
+        imageOtherBytes = images.otherBytes;
+        // 已缓存章数 = 有正文缓存的章 ∪ 有图片的章，与展开
+        // 明细行数一致。
+        final blocksCached = await widget.repository.cachedChapters(book.id);
+        cached = <int>{
+          for (final c in blocksCached) c.idx,
+          ...images.byChapter.keys,
+        }.length;
+      }
+    } else {
+      type = _localType(book.format);
+    }
+    if (cached <= 0 && bytes <= 0) return null;
+    return _CacheEntry(
+      book: book,
+      type: type,
+      onShelf: onShelf,
+      total: stat.total,
+      cached: cached,
+      bytes: bytes,
+      imageByChapter: imageByChapter,
+      imageOtherBytes: imageOtherBytes,
+    );
   }
 
   List<_CacheEntry> get _visible => _category == 'all'
@@ -168,11 +214,36 @@ class _CacheManagePageState extends State<CacheManagePage> {
       setState(() => _expandedId = null);
       return;
     }
-    final chapters = await widget.repository.cachedChapters(entry.book.id);
+    // 逐章真实大小（batch176）：章节缓存字节 + 该章漫画图片
+    // 字节。漫画要连未缓存正文的章一起取标题（图片可能先于
+    // 正文落盘/正文已被清），目录里没有的章号与解析不出的
+    // 文件单列「其它图片缓存」，明细合计恒等于书目总数。
+    final hasImages =
+        entry.imageByChapter.isNotEmpty || entry.imageOtherBytes > 0;
+    final chapters = await widget.repository.cachedChapters(
+      entry.book.id,
+      includeEmpty: hasImages,
+    );
+    final rows = <({int idx, String title, int bytes})>[];
+    final seen = <int>{};
+    for (final chapter in chapters) {
+      seen.add(chapter.idx);
+      final bytes = chapter.bytes + (entry.imageByChapter[chapter.idx] ?? 0);
+      if (bytes > 0) {
+        rows.add((idx: chapter.idx, title: chapter.title, bytes: bytes));
+      }
+    }
+    var other = entry.imageOtherBytes;
+    for (final e in entry.imageByChapter.entries) {
+      if (!seen.contains(e.key)) other += e.value;
+    }
+    if (other > 0) {
+      rows.add((idx: -1, title: '其它图片缓存', bytes: other));
+    }
     if (!mounted) return;
     setState(() {
       _expandedId = entry.book.id;
-      _expandedChapters = chapters;
+      _expandedChapters = rows;
     });
   }
 
@@ -218,7 +289,7 @@ class _CacheManagePageState extends State<CacheManagePage> {
         for (final e in clearable) e.book.id,
       ]);
       for (final e in clearable) {
-        if (e.type == 'comic') await _store.clearComicCacheFor(e.book.id);
+        await _store.clearComicCacheFor(e.book.id);
       }
       if (!mounted) return;
       setState(() => _expandedId = null);
@@ -428,6 +499,38 @@ class _CacheManagePageState extends State<CacheManagePage> {
                     ],
                   ),
                 ),
+            if (_expandedChapters.isNotEmpty)
+              Padding(
+                padding: const EdgeInsets.only(top: 6),
+                child: Row(
+                  children: [
+                    Expanded(
+                      child: Text(
+                        '合计',
+                        style: MoliType.sans(
+                          fontSize: 13,
+                          fontWeight: FontWeight.w600,
+                          color: scheme.onSurface,
+                        ),
+                      ),
+                    ),
+                    Text(
+                      formatCacheBytes(
+                        _expandedChapters.fold<int>(
+                          0,
+                          (sum, c) => sum + c.bytes,
+                        ),
+                      ),
+                      key: ValueKey('cache-expanded-total-${entry.book.id}'),
+                      style: MoliType.sans(
+                        fontSize: 12,
+                        fontWeight: FontWeight.w600,
+                        color: scheme.onSurface,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
           ],
         ],
       ),

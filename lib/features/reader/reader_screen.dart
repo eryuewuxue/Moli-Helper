@@ -38,9 +38,11 @@ import '../../widgets/moli_snackbar.dart';
 import '../extensions/extension_buttons.dart';
 import '../extensions/extension_open_url.dart';
 import '../extensions/extension_store.dart';
+import '../browser/embedded_web_page.dart';
 import '../extensions/paragraph_comments.dart';
 import '../library/book_detail_opener.dart';
 import 'change_source.dart';
+import 'bubble_rule.dart' show bubbleRuleConfig, loadBubbleRuleConfig;
 import 'dictionary_rule.dart' show showDictionarySheet;
 import '../library/highlights_screen.dart';
 import '../library/user_error.dart';
@@ -1804,6 +1806,7 @@ class _ReaderScreenState extends State<ReaderScreen>
       // bookmarks/highlights/touch no longer block the first
       // content frame (deferred to after it, below).
       final settingsFuture = widget.repository.getSetting('reader_settings');
+      final bubbleFuture = loadBubbleRuleConfig(widget.repository);
       final menuPrefsFuture = widget.repository.getSetting(readerMenuPrefsKey);
       final tableHintSeenFuture = widget.repository.getSetting(
         _tableHintSeenKey,
@@ -1816,6 +1819,7 @@ class _ReaderScreenState extends State<ReaderScreen>
       final progressFuture = widget.repository.getProgress(widget.book.id);
       final cacheFuture = _loadPersistedPaginationCache();
       _settings = ReaderSettings.decode(await settingsFuture);
+      await bubbleFuture;
       final rawMenuPrefs = await menuPrefsFuture;
       _tableHintSeen = await tableHintSeenFuture == '1';
       _menuPrefs = ReaderMenuPrefs.decode(rawMenuPrefs);
@@ -4099,7 +4103,7 @@ class _ReaderScreenState extends State<ReaderScreen>
     // different glyph metrics).
     final families = _fontFamilies.entries.toList()
       ..sort((a, b) => a.key.compareTo(b.key));
-    return '${_settings.paginationLayoutKey}|$_fontVersion|'
+    return '${_settings.paginationLayoutKey}|${bubbleRuleConfig.value.signature}|$_fontVersion|'
         '${families.map((e) => '${e.key}=${e.value}').join(',')}';
   }
 
@@ -5967,10 +5971,12 @@ class _ReaderScreenState extends State<ReaderScreen>
               mainAxisSize: MainAxisSize.min,
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
-                SheetHeading(
-                  overline: 'PARAGRAPH COMMENTS',
-                  title: '段评 ${formatParagraphCommentCount(ref.count)}',
-                ),
+                // 抽屉内容由扩展控制时软件只给容器，不套标题。
+                if (ref.openMode != ParagraphCommentOpenMode.drawer)
+                  SheetHeading(
+                    overline: 'PARAGRAPH COMMENTS',
+                    title: '段评 ${formatParagraphCommentCount(ref.count)}',
+                  ),
                 Flexible(
                   child: FutureBuilder<ParagraphCommentResult>(
                     future: future,
@@ -5991,8 +5997,16 @@ class _ReaderScreenState extends State<ReaderScreen>
                         );
                       }
                       final result = snapshot.data!;
+                      // 段评/短评网页抽屉内打开（batch177），不跳整页。
+                      final isDrawerPage =
+                          result.openInDrawer &&
+                          ((result.openUrl != null &&
+                                  result.openUrl!.isNotEmpty) ||
+                              (result.drawerHtml != null &&
+                                  result.drawerHtml!.isNotEmpty));
                       final shouldLeaveSheet =
-                          result.openUrl != null || result.comments.isEmpty;
+                          (result.openUrl != null && !isDrawerPage) ||
+                          (result.comments.isEmpty && !isDrawerPage);
                       if (!actionHandled &&
                           (shouldLeaveSheet ||
                               result.copyText != null ||
@@ -6021,7 +6035,7 @@ class _ReaderScreenState extends State<ReaderScreen>
                               !result.handled) {
                             _toast('暂无段评');
                           }
-                          if (result.openUrl != null) {
+                          if (result.openUrl != null && !isDrawerPage) {
                             await openExtensionUrl(
                               _readerContext,
                               ExtensionOpenUrlRequest(
@@ -6037,6 +6051,24 @@ class _ReaderScreenState extends State<ReaderScreen>
                         return const Padding(
                           padding: EdgeInsets.symmetric(vertical: 36),
                           child: Center(child: MoliPageSpinner()),
+                        );
+                      }
+                      if (isDrawerPage) {
+                        final uri = result.openUrl == null
+                            ? null
+                            : resolveExtensionOpenUrl(
+                                result.openUrl!,
+                                baseUrl: result.baseUrl,
+                              );
+                        return SizedBox(
+                          height: MediaQuery.sizeOf(context).height * 0.72,
+                          child: uri == null && result.drawerHtml == null
+                              ? Center(child: Text('网址无效：${result.openUrl}'))
+                              : EmbeddedWebPage(
+                                  url: uri?.toString(),
+                                  cookies: result.cookies,
+                                  html: result.drawerHtml,
+                                ),
                         );
                       }
                       if (result.comments.isEmpty) {

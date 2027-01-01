@@ -6,6 +6,7 @@ import '../../widgets/moli_action_row.dart';
 import '../../widgets/moli_dialog.dart';
 import '../../widgets/moli_floating_page.dart';
 import '../../widgets/moli_mark.dart';
+import '../../widgets/moli_snackbar.dart';
 
 /// 关于茉莉（batch173）：设置列表选项点击进入的新页面。
 /// 版本号实时读安装包，作者/联系方式/反馈与免责声明、
@@ -34,6 +35,11 @@ class _AboutMoliPageState extends State<AboutMoliPage> {
         // 通道缺失时保留兜底版本字样。
       }
     }();
+  }
+
+  Future<void> _copy(String text, String message) async {
+    await Clipboard.setData(ClipboardData(text: text));
+    if (mounted) showMoliSnackBar(context, message);
   }
 
   void _showText(String title, String body) {
@@ -120,60 +126,64 @@ class _AboutMoliPageState extends State<AboutMoliPage> {
           ),
           const SizedBox(height: 12),
           Container(
-            padding: const EdgeInsets.fromLTRB(16, 14, 16, 14),
             decoration: BoxDecoration(
               color: semantic.card,
               borderRadius: MoliRadius.mediumBorder,
               border: Border.all(color: semantic.hairline),
               boxShadow: MoliShadow.card(Theme.of(context).brightness),
             ),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(
-                  '版本 ${_appVersion ?? MoliAppInfo.versionLabel}',
-                  key: const ValueKey('about-version'),
-                  style: MoliType.sans(
-                    fontSize: 13.5,
-                    fontWeight: FontWeight.w600,
-                    color: semantic.accent,
+            child: ClipRRect(
+              borderRadius: MoliRadius.mediumBorder,
+              child: Column(
+                children: [
+                  MoliActionRow(
+                    key: const ValueKey('about-version'),
+                    icon: Icons.info_outline_rounded,
+                    title: '版本号',
+                    subtitle: _appVersion ?? MoliAppInfo.versionLabel,
+                    onTap: null,
                   ),
-                ),
-                const SizedBox(height: MoliSpace.sm),
-                Text(
-                  '作者 Ey',
-                  style: MoliType.sans(fontSize: 13.5, color: scheme.onSurface),
-                ),
-                const SizedBox(height: 4),
-                SelectableText(
-                  '联系作者 eryuewuxue@gmail.com',
-                  style: MoliType.sans(fontSize: 13.5, color: scheme.onSurface),
-                ),
-                const SizedBox(height: 4),
-                SelectableText(
-                  '优化建议和 bug 反馈 QQ 1820480783',
-                  style: MoliType.sans(fontSize: 13.5, color: scheme.onSurface),
-                ),
-                const SizedBox(height: MoliSpace.sm),
-                Text(
-                  '本地优先离线阅读，茉莉结契，愿君莫离。',
-                  style: MoliType.serif(
-                    fontSize: 15,
-                    height: 1.6,
-                    color: scheme.onSurface,
+                  Divider(
+                    height: 1,
+                    indent: MoliSpace.lg,
+                    endIndent: MoliSpace.lg,
+                    color: semantic.hairline,
                   ),
-                ),
-                const SizedBox(height: MoliSpace.sm),
-                Text(
-                  '书籍、进度、书签与划线只保存在本机，系统云备份已关闭：'
-                  '换机或卸载后不会自动恢复，请用设置里「数据备份与恢复」导出备份。',
-                  style: MoliType.sans(
-                    fontSize: 13,
-                    height: 1.65,
-                    color: scheme.onSurfaceVariant,
+                  const MoliActionRow(
+                    key: ValueKey('about-author'),
+                    icon: Icons.person_outline_rounded,
+                    title: '作者',
+                    subtitle: 'Ey',
+                    onTap: null,
                   ),
-                ),
-              ],
+                  Divider(
+                    height: 1,
+                    indent: MoliSpace.lg,
+                    endIndent: MoliSpace.lg,
+                    color: semantic.hairline,
+                  ),
+                  MoliActionRow(
+                    key: const ValueKey('about-contact'),
+                    icon: Icons.mail_outline_rounded,
+                    title: '联系作者',
+                    subtitle: 'eryuewuxue@gmail.com',
+                    onTap: () => _copy('eryuewuxue@gmail.com', '邮箱已复制'),
+                  ),
+                  Divider(
+                    height: 1,
+                    indent: MoliSpace.lg,
+                    endIndent: MoliSpace.lg,
+                    color: semantic.hairline,
+                  ),
+                  MoliActionRow(
+                    key: const ValueKey('about-feedback'),
+                    icon: Icons.bug_report_outlined,
+                    title: '优化建议和 bug 反馈',
+                    subtitle: 'QQ 1820480783',
+                    onTap: () => _copy('1820480783', 'QQ 号已复制'),
+                  ),
+                ],
+              ),
             ),
           ),
           const SizedBox(height: 12),

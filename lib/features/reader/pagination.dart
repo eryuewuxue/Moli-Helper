@@ -9,8 +9,10 @@ import '../../core/content_block.dart';
 import '../../core/reader_settings.dart';
 import 'chinese_conversion.dart';
 import 'pagination_helpers.dart';
+import 'bubble_rule.dart';
 import 'reader_chrome_geometry.dart';
 
+export 'bubble_rule.dart' show BubbleRule, ParagraphCommentBubble;
 export 'chinese_conversion.dart';
 export 'pagination_helpers.dart';
 export 'reader_chrome_geometry.dart';
@@ -1891,7 +1893,10 @@ class ReaderStyles {
       }
     }
     final decorations = <TextDecoration>[
-      if (data.underline || isLink || data.underlineArgb != null)
+      // 段评气泡是原版默认样式（蓝气泡+数量），不带链接下划线。
+      if (data.underline ||
+          (isLink && data.linkKind != 'paragraphComment') ||
+          data.underlineArgb != null)
         TextDecoration.underline,
       if (data.strikethrough) TextDecoration.lineThrough,
     ];
@@ -2254,6 +2259,53 @@ class ReaderStyles {
           );
           offset++;
         }
+      } else if (data.linkKind == 'paragraphComment' &&
+          bubbleRuleConfig.value.enabled &&
+          RegExp(r'^(💬|●)?[\d.]+万?条?$|^〔[\d.]+万?条〕$|^💬$')
+              .hasMatch(runText.trim())) {
+        // 气泡规则开启（batch178，默认开）：强制软件气泡，
+        // 压过扩展声明的 style；关闭时走扩展自己的文字样式。
+        var count = runText
+            .trim()
+            .replaceFirst('💬', '')
+            .replaceFirst('●', '')
+            .replaceAll('〔', '')
+            .replaceAll('〕', '');
+        if (count.endsWith('条')) count = count.substring(0, count.length - 1);
+        if (count.isEmpty) {
+          // icon 样式只有 💬：数量从气泡链接里取。
+          final hrefCount = Uri.tryParse(data.linkHref ?? '')
+              ?.queryParameters['count'];
+          final n = int.tryParse(hrefCount ?? '') ?? 0;
+          count = n >= 10000
+              ? '${(n / 10000).toStringAsFixed(1).replaceAll(RegExp(r'\.0$'), '')}万'
+              : '$n';
+        }
+        final emNow = runStyle.fontSize ?? baseStyle.fontSize ?? _em;
+        final textSize = measureRun(count, runStyle);
+        final bubbleSize = Size(
+          math.max(textSize.width + emNow * 1.15, emNow * 1.9),
+          emNow * 1.3,
+        );
+        Widget bubble = ParagraphCommentBubble(
+          count: count,
+          style: runStyle,
+          size: bubbleSize,
+          rule: bubbleRuleConfig.value.active,
+        );
+        if (isLink) {
+          bubble = GestureDetector(
+            behavior: HitTestBehavior.opaque,
+            onTap: tap,
+            child: bubble,
+          );
+        }
+        children.add(
+          WidgetSpan(alignment: PlaceholderAlignment.middle, child: bubble),
+        );
+        plain.write('\uFFFC');
+        addSegment(1, runStart, span.end);
+        addPlaceholder(bubbleSize, PlaceholderAlignment.middle);
       } else if (ruby != null && ruby.isNotEmpty && runText.length <= 16) {
         final rubySize = (baseStyle.fontSize ?? _em) * 0.5;
         Widget stacked = Column(

@@ -35,6 +35,30 @@ Future<Uint8List> decodeComicBase64(String text) async {
   return compute(_decodeBase64Sync, text);
 }
 
+/// 漫画落盘图目录扫描（batch176）：后台 isolate 同步扫，
+/// 文件多时不卡界面。返回 [byChapter, otherBytes, total]。
+List<Object> _scanComicCacheDir(String dirPath) {
+  final byChapter = <int, int>{};
+  var otherBytes = 0;
+  var total = 0;
+  final dir = Directory(dirPath);
+  if (!dir.existsSync()) return [byChapter, 0, 0];
+  final pattern = RegExp(r'^(\d+)_\d+_.+\.bin$');
+  for (final entity in dir.listSync()) {
+    if (entity is! File) continue;
+    final size = entity.lengthSync();
+    total += size;
+    final match = pattern.firstMatch(entity.uri.pathSegments.last);
+    final chapter = match == null ? null : int.tryParse(match.group(1)!);
+    if (chapter == null) {
+      otherBytes += size;
+    } else {
+      byChapter[chapter] = (byChapter[chapter] ?? 0) + size;
+    }
+  }
+  return [byChapter, otherBytes, total];
+}
+
 /// 用户自建扩展分组（batch134）。batch135 起与「我的分组」完全
 /// 同口径：固定分类（全部/小说/漫画/音频/视频/聚合）与自建分组在
 /// 同一条分组行里，自建排在后面不另开一行；整行可拖动换位置、
@@ -4097,25 +4121,33 @@ class ExtensionStore {
   }
 
   /// 某本书漫画落盘图缓存字节（batch172 缓存管理）。
-  Future<int> comicCacheBytesFor(String bookId) async {
+  Future<int> comicCacheBytesFor(String bookId) async =>
+      (await comicCacheBytesByChapter(bookId)).total;
+
+  /// 漫画落盘图按章汇总（batch176 缓存管理逐章对账）：文件名
+  /// `{chapter}_{page}_{hash}.bin`，chapter 为目录下标。
+  /// 解析不出章号的文件计入 otherBytes，total 恒等于目录真实
+  /// 总量，逐章明细加 other 必须与书目总数对得上。
+  Future<({Map<int, int> byChapter, int otherBytes, int total})>
+  comicCacheBytesByChapter(String bookId) async {
     try {
       final root = await _comicCacheRoot().timeout(const Duration(seconds: 3));
       final dir = Directory('${root.path}/${_cacheHash(bookId)}');
-      if (!await dir.exists()) return 0;
-      var total = 0;
-      await for (final entity in dir.list()) {
-        if (entity is File) total += await entity.length();
-      }
-      return total;
+      final scanned = await compute(_scanComicCacheDir, dir.path);
+      return (
+        byChapter: scanned[0] as Map<int, int>,
+        otherBytes: scanned[1] as int,
+        total: scanned[2] as int,
+      );
     } catch (_) {
-      return 0;
+      return (byChapter: const <int, int>{}, otherBytes: 0, total: 0);
     }
   }
 
   /// 清掉某本书漫画落盘图缓存（batch172 缓存管理）。
   Future<void> clearComicCacheFor(String bookId) async {
     try {
-      final root = await _comicCacheRoot();
+      final root = await _comicCacheRoot().timeout(const Duration(seconds: 3));
       final dir = Directory('${root.path}/${_cacheHash(bookId)}');
       if (await dir.exists()) await dir.delete(recursive: true);
     } catch (_) {
@@ -4174,10 +4206,39 @@ class ExtensionStore {
           total += await entity.length();
         }
       }
+      // 同一章同一页只留最新一份（batch176）：源站换图地址后
+      // 旧 hash 文件成孤儿，以前要等超 512MB 上限才被淘汰，
+      // 是漫画占用虚高的一块。修剪扫描时顺手清掉。
+      final newestByPage = <String, (File, DateTime, int)>{};
+      final pagePattern = RegExp(r'^(\d+_\d+_)');
+      for (final f in files) {
+        final name = f.uri.pathSegments.last;
+        final match = pagePattern.firstMatch(name);
+        if (match == null) continue;
+        final key = '${f.parent.path}/${match.group(1)}';
+        final stat = await f.stat();
+        final current = newestByPage[key];
+        if (current == null) {
+          newestByPage[key] = (f, stat.modified, stat.size);
+        } else if (stat.modified.isAfter(current.$2)) {
+          try {
+            await current.$1.delete();
+            total -= current.$3;
+          } catch (_) {}
+          newestByPage[key] = (f, stat.modified, stat.size);
+        } else {
+          try {
+            await f.delete();
+            total -= stat.size;
+          } catch (_) {}
+        }
+      }
       if (total <= comicCacheCapBytes) return;
       final stats = <(File, DateTime, int)>[];
       for (final f in files) {
         final stat = await f.stat();
+        // 上面去重已删的旧图 stat.size 为 -1，跳过免得总量算反。
+        if (stat.size < 0) continue;
         stats.add((f, stat.modified, stat.size));
       }
       stats.sort((a, b) => a.$2.compareTo(b.$2));
@@ -4267,6 +4328,17 @@ class ExtensionStore {
       try {
         await file.parent.create(recursive: true);
         await file.writeAsBytes(bytes, flush: false);
+        // 同章同页旧地址的图立即删（batch176），不留孤儿等修剪。
+        final prefix = '${chapter}_${page}_';
+        await for (final entity in file.parent.list()) {
+          if (entity is File &&
+              entity.path != file.path &&
+              entity.uri.pathSegments.last.startsWith(prefix)) {
+            try {
+              await entity.delete();
+            } catch (_) {}
+          }
+        }
       } catch (_) {}
       unawaited(_trimComicCacheThrottled());
     }

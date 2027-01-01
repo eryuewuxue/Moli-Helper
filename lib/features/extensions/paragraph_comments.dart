@@ -14,6 +14,11 @@ import '../../core/content_block.dart';
 ///   → 原生评论抽屉；
 /// - 只有扩展显式声明 `openUrl`、`open:{mode:"browser",url}` 或
 ///   `open:"browser"`（此时 url 为目标），点击才进内置浏览器；
+/// - 声明 `open:"drawer"`+`openUrl`（batch177，光遇段评/短评页）：
+///   评论网页在阅读器抽屉里打开，不跳整页浏览器；
+/// - 抽屉内容由扩展控制、软件只提供容器：条目/点击返回
+///   `open:{mode:"drawer",html:"…"}` 或 `{drawerHtml:"…"}`，
+///   扩展自己的 HTML 在抽屉里渲染，软件不套评论列表格式；
 /// - 扩展也可返回 `{toast|message}`、`{copyText,message?}` 或
 ///   `{preventDefault:true}`/`open:"none"`，分别提示、复制或不打开。
 /// index 为正文段落序号（按换行切分、去空段后从 0 计）。
@@ -21,7 +26,14 @@ import '../../core/content_block.dart';
 /// pill=〔数量条〕、plain=数量条、icon=💬、dot=●数量；
 /// 也认中文名 气泡/胶囊/纯文字/图标/圆点。未知值回退 bubble。
 
-enum ParagraphCommentOpenMode { unspecified, comments, browser, custom, none }
+enum ParagraphCommentOpenMode {
+  unspecified,
+  comments,
+  browser,
+  drawer,
+  custom,
+  none,
+}
 
 enum ParagraphCommentStyle { bubble, pill, plain, icon, dot }
 
@@ -57,8 +69,11 @@ ParagraphCommentOpenMode paragraphCommentOpenModeOf(dynamic raw) {
     'comments' ||
     'comment' ||
     'sheet' ||
-    'drawer' ||
     'native' => ParagraphCommentOpenMode.comments,
+    'drawer' ||
+    'websheet' ||
+    'sheetweb' ||
+    'webdrawer' => ParagraphCommentOpenMode.drawer,
     'browser' ||
     'webview' ||
     'openurl' ||
@@ -78,6 +93,7 @@ String? _paragraphCommentOpenModeName(ParagraphCommentOpenMode mode) =>
       ParagraphCommentOpenMode.unspecified => null,
       ParagraphCommentOpenMode.comments => 'comments',
       ParagraphCommentOpenMode.browser => 'browser',
+      ParagraphCommentOpenMode.drawer => 'drawer',
       ParagraphCommentOpenMode.custom => 'custom',
       ParagraphCommentOpenMode.none => 'none',
     };
@@ -158,6 +174,8 @@ class ParagraphCommentResult {
     this.message,
     this.copyText,
     this.handled = false,
+    this.openInDrawer = false,
+    this.drawerHtml,
   });
   final List<ParagraphComment> comments;
 
@@ -171,9 +189,16 @@ class ParagraphCommentResult {
   /// 扩展已接管点击但不要求软件再打开任何界面（如 preventDefault）。
   final bool handled;
 
+  /// openUrl 在阅读器抽屉里打开（段评/短评网页），不跳整页浏览器。
+  final bool openInDrawer;
+
+  /// 扩展自己控制的抽屉 HTML 内容，软件只提供抽屉容器渲染。
+  final String? drawerHtml;
+
   bool get hasAction =>
       comments.isNotEmpty ||
       (openUrl != null && openUrl!.isNotEmpty) ||
+      (drawerHtml != null && drawerHtml!.isNotEmpty) ||
       (message != null && message!.isNotEmpty) ||
       (copyText != null && copyText!.isNotEmpty) ||
       handled;
@@ -186,6 +211,8 @@ class ParagraphCommentResult {
     message: message,
     copyText: copyText,
     handled: handled,
+    openInDrawer: openInDrawer,
+    drawerHtml: drawerHtml,
   );
 }
 
@@ -263,6 +290,7 @@ String? _textOf(dynamic raw) {
   String? cookies,
   String? message,
   String? copyText,
+  String? html,
 })
 _paragraphCommentOpenFields(Map<dynamic, dynamic> m) {
   final openRaw = m['open'] ?? m['openMode'] ?? m['mode'];
@@ -277,7 +305,8 @@ _paragraphCommentOpenFields(Map<dynamic, dynamic> m) {
         m['browserUrl'] ??
         openMap?['openUrl'] ??
         openMap?['browserUrl'] ??
-        (mode == ParagraphCommentOpenMode.browser
+        (mode == ParagraphCommentOpenMode.browser ||
+                mode == ParagraphCommentOpenMode.drawer
             ? (openMap?['url'] ?? openMap?['href'] ?? m['url'] ?? m['href'])
             : null),
   );
@@ -293,6 +322,12 @@ _paragraphCommentOpenFields(Map<dynamic, dynamic> m) {
   return (
     mode: mode,
     openUrl: openUrl,
+    html: _textOf(
+      m['drawerHtml'] ??
+          m['html'] ??
+          openMap?['html'] ??
+          openMap?['drawerHtml'],
+    ),
     cookies: _textOf(
       m['cookies'] ?? m['cookie'] ?? openMap?['cookies'] ?? openMap?['cookie'],
     ),
@@ -320,18 +355,21 @@ ParagraphCommentResult? parseParagraphCommentResult(dynamic value) {
   final open = _paragraphCommentOpenFields(m);
   final handled =
       m['preventDefault'] == true || open.mode == ParagraphCommentOpenMode.none;
+  final opensPage =
+      open.mode == ParagraphCommentOpenMode.browser ||
+      open.mode == ParagraphCommentOpenMode.drawer ||
+      open.html != null;
   final result = ParagraphCommentResult(
-    // 扩展显式声明浏览器时以浏览器为准，不同时弹原生抽屉。
-    comments: open.mode == ParagraphCommentOpenMode.browser
-        ? const []
-        : comments,
-    openUrl: open.mode == ParagraphCommentOpenMode.browser
-        ? open.openUrl
-        : null,
+    // 扩展显式声明打开网页时以网页为准，不同时弹原生评论列表。
+    comments: opensPage ? const [] : comments,
+    openUrl: opensPage ? open.openUrl : null,
     cookies: open.cookies,
     message: open.message,
     copyText: open.copyText,
     handled: handled,
+    openInDrawer:
+        open.mode == ParagraphCommentOpenMode.drawer || open.html != null,
+    drawerHtml: open.html,
   );
   return result.hasAction ? result : null;
 }
@@ -347,6 +385,13 @@ ParagraphCommentResult? paragraphCommentDeclaredResult(
       cookies: ref.cookies,
       message: ref.message,
       copyText: ref.copyText,
+    ),
+    ParagraphCommentOpenMode.drawer => ParagraphCommentResult(
+      openUrl: ref.openUrl ?? ref.url,
+      cookies: ref.cookies,
+      message: ref.message,
+      copyText: ref.copyText,
+      openInDrawer: true,
     ),
     ParagraphCommentOpenMode.comments when ref.comments.isNotEmpty =>
       ParagraphCommentResult(
@@ -542,7 +587,9 @@ List<ContentBlock> extensionBlocksWithParagraphComments(
                   1 +
                   paragraphCommentBubbleLabel(ref).length,
               style: InlineStyle(
-                colorArgb: 0xFF2F7CF6,
+                colorArgb: ref.style == ParagraphCommentStyle.bubble
+                    ? 0xFF6B7280
+                    : 0xFF2F7CF6,
                 fontScale: 0.82,
                 linkHref: paragraphCommentHref(ref),
                 linkKind: paragraphCommentLinkKind,
@@ -592,7 +639,9 @@ List<ContentBlock> applyParagraphCommentsToBlocks(
             start: block.text.length + 1,
             end: block.text.length + 1 + bubble.length,
             style: InlineStyle(
-              colorArgb: 0xFF2F7CF6,
+              colorArgb: ref.style == ParagraphCommentStyle.bubble
+                  ? 0xFF6B7280
+                  : 0xFF2F7CF6,
               fontScale: 0.82,
               linkHref: paragraphCommentHref(ref),
               linkKind: paragraphCommentLinkKind,

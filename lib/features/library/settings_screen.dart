@@ -12,6 +12,7 @@ import '../browser/browser_screen.dart';
 import '../extensions/extension_screens.dart'
     show ExportTargetsPage, ExtensionManagePage;
 import '../extensions/extension_store.dart' show ExtensionStore;
+import '../reader/bubble_rule.dart' show BubbleRulesPage;
 import '../reader/dictionary_rule.dart' show DictionaryRulesPage;
 import 'backup_actions.dart';
 import 'about_screen.dart';
@@ -359,6 +360,20 @@ class _SettingsScreenState extends State<SettingsScreen> {
                         ),
                       ),
                       MoliActionRow(
+                        key: const ValueKey('settings-bubble-rules'),
+                        showChevron: true,
+                        icon: Icons.chat_bubble_outline_rounded,
+                        title: '气泡规则',
+                        subtitle: '段评气泡，默认开启压过扩展气泡',
+                        onTap: () => Navigator.of(context).push(
+                          MoliPageRoute<void>(
+                            builder: (_) => BubbleRulesPage(
+                              repository: widget.repository,
+                            ),
+                          ),
+                        ),
+                      ),
+                      MoliActionRow(
                         key: const ValueKey('settings-browser'),
                         showChevron: true,
                         icon: Icons.language_outlined,
@@ -377,25 +392,20 @@ class _SettingsScreenState extends State<SettingsScreen> {
                     title: '数据',
                     children: [
                       MoliActionRow(
-                        key: const ValueKey('settings-import-dir'),
                         showChevron: true,
-                        icon: Icons.folder_outlined,
-                        title: '第三方导入目录',
-                        subtitle: _importDirSubtitle,
-                        onTap: _pickImportDir,
-                      ),
-                      MoliActionRow(
-                        key: const ValueKey('settings-cache-manage'),
-                        showChevron: true,
-                        icon: Icons.storage_outlined,
-                        title: '缓存管理',
-                        subtitle: '按小说、漫画、音频、视频查看与清理缓存',
-                        onTap: () => Navigator.of(context).push(
-                          MoliPageRoute<void>(
-                            builder: (_) =>
-                                CacheManagePage(repository: widget.repository),
-                          ),
-                        ),
+                        icon: Icons.format_quote_rounded,
+                        title: '划线、笔记与书签',
+                        subtitle: '全部书籍的摘录与书签，可多选分享',
+                        onTap: () async {
+                          await Navigator.of(context).push(
+                            MoliPageRoute<void>(
+                              builder: (_) => HighlightsScreen(
+                                repository: widget.repository,
+                              ),
+                            ),
+                          );
+                          if (context.mounted) widget.onDataChanged?.call();
+                        },
                       ),
                       MoliActionRow(
                         showChevron: true,
@@ -412,20 +422,25 @@ class _SettingsScreenState extends State<SettingsScreen> {
                         ),
                       ),
                       MoliActionRow(
+                        key: const ValueKey('settings-cache-manage'),
                         showChevron: true,
-                        icon: Icons.format_quote_rounded,
-                        title: '划线、笔记与书签',
-                        subtitle: '全部书籍的摘录与书签，可多选分享',
-                        onTap: () async {
-                          await Navigator.of(context).push(
-                            MoliPageRoute<void>(
-                              builder: (_) => HighlightsScreen(
-                                repository: widget.repository,
-                              ),
-                            ),
-                          );
-                          if (context.mounted) widget.onDataChanged?.call();
-                        },
+                        icon: Icons.storage_outlined,
+                        title: '缓存管理',
+                        subtitle: '按小说、漫画、音频、视频查看与清理缓存',
+                        onTap: () => Navigator.of(context).push(
+                          MoliPageRoute<void>(
+                            builder: (_) =>
+                                CacheManagePage(repository: widget.repository),
+                          ),
+                        ),
+                      ),
+                      MoliActionRow(
+                        key: const ValueKey('settings-import-dir'),
+                        showChevron: true,
+                        icon: Icons.folder_outlined,
+                        title: '第三方导入目录',
+                        subtitle: _importDirSubtitle,
+                        onTap: _pickImportDir,
                       ),
                     ],
                   ),
