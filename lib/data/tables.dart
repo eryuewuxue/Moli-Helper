@@ -42,6 +42,10 @@ class Chapters extends Table {
   /// （卷扉页： one centred page, no body, not counted as a chapter).
   TextColumn get kind => text().withDefault(const Constant('chapter'))();
 
+  /// 目录小字（batch244）：扩展章节声明的 subtitle，或软件按
+  /// 字数/更新时间/时长拼出的小字；本地书为空，目录不显示。
+  TextColumn get subtitle => text().nullable()();
+
   @override
   List<Set<Column>> get uniqueKeys => [
     {bookId, idx},

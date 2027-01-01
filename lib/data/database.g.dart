@@ -763,6 +763,17 @@ class $ChaptersTable extends Chapters with TableInfo<$ChaptersTable, Chapter> {
     requiredDuringInsert: false,
     defaultValue: const Constant('chapter'),
   );
+  static const VerificationMeta _subtitleMeta = const VerificationMeta(
+    'subtitle',
+  );
+  @override
+  late final GeneratedColumn<String> subtitle = GeneratedColumn<String>(
+    'subtitle',
+    aliasedName,
+    true,
+    type: DriftSqlType.string,
+    requiredDuringInsert: false,
+  );
   @override
   List<GeneratedColumn> get $columns => [
     id,
@@ -773,6 +784,7 @@ class $ChaptersTable extends Chapters with TableInfo<$ChaptersTable, Chapter> {
     wordCount,
     locator,
     kind,
+    subtitle,
   ];
   @override
   String get aliasedName => _alias ?? actualTableName;
@@ -839,6 +851,12 @@ class $ChaptersTable extends Chapters with TableInfo<$ChaptersTable, Chapter> {
         kind.isAcceptableOrUnknown(data['kind']!, _kindMeta),
       );
     }
+    if (data.containsKey('subtitle')) {
+      context.handle(
+        _subtitleMeta,
+        subtitle.isAcceptableOrUnknown(data['subtitle']!, _subtitleMeta),
+      );
+    }
     return context;
   }
 
@@ -884,6 +902,10 @@ class $ChaptersTable extends Chapters with TableInfo<$ChaptersTable, Chapter> {
         DriftSqlType.string,
         data['${effectivePrefix}kind'],
       )!,
+      subtitle: attachedDatabase.typeMapping.read(
+        DriftSqlType.string,
+        data['${effectivePrefix}subtitle'],
+      ),
     );
   }
 
@@ -907,6 +929,10 @@ class Chapter extends DataClass implements Insertable<Chapter> {
   /// 'chapter' for a normal chapter, 'volume' for a volume title page
   /// （卷扉页： one centred page, no body, not counted as a chapter).
   final String kind;
+
+  /// 目录小字（batch244）：扩展章节声明的 subtitle，或软件按
+  /// 字数/更新时间/时长拼出的小字；本地书为空，目录不显示。
+  final String? subtitle;
   const Chapter({
     required this.id,
     required this.bookId,
@@ -916,6 +942,7 @@ class Chapter extends DataClass implements Insertable<Chapter> {
     required this.wordCount,
     this.locator,
     required this.kind,
+    this.subtitle,
   });
   @override
   Map<String, Expression> toColumns(bool nullToAbsent) {
@@ -930,6 +957,9 @@ class Chapter extends DataClass implements Insertable<Chapter> {
       map['locator'] = Variable<String>(locator);
     }
     map['kind'] = Variable<String>(kind);
+    if (!nullToAbsent || subtitle != null) {
+      map['subtitle'] = Variable<String>(subtitle);
+    }
     return map;
   }
 
@@ -945,6 +975,9 @@ class Chapter extends DataClass implements Insertable<Chapter> {
           ? const Value.absent()
           : Value(locator),
       kind: Value(kind),
+      subtitle: subtitle == null && nullToAbsent
+          ? const Value.absent()
+          : Value(subtitle),
     );
   }
 
@@ -962,6 +995,7 @@ class Chapter extends DataClass implements Insertable<Chapter> {
       wordCount: serializer.fromJson<int>(json['wordCount']),
       locator: serializer.fromJson<String?>(json['locator']),
       kind: serializer.fromJson<String>(json['kind']),
+      subtitle: serializer.fromJson<String?>(json['subtitle']),
     );
   }
   @override
@@ -976,6 +1010,7 @@ class Chapter extends DataClass implements Insertable<Chapter> {
       'wordCount': serializer.toJson<int>(wordCount),
       'locator': serializer.toJson<String?>(locator),
       'kind': serializer.toJson<String>(kind),
+      'subtitle': serializer.toJson<String?>(subtitle),
     };
   }
 
@@ -988,6 +1023,7 @@ class Chapter extends DataClass implements Insertable<Chapter> {
     int? wordCount,
     Value<String?> locator = const Value.absent(),
     String? kind,
+    Value<String?> subtitle = const Value.absent(),
   }) => Chapter(
     id: id ?? this.id,
     bookId: bookId ?? this.bookId,
@@ -997,6 +1033,7 @@ class Chapter extends DataClass implements Insertable<Chapter> {
     wordCount: wordCount ?? this.wordCount,
     locator: locator.present ? locator.value : this.locator,
     kind: kind ?? this.kind,
+    subtitle: subtitle.present ? subtitle.value : this.subtitle,
   );
   Chapter copyWithCompanion(ChaptersCompanion data) {
     return Chapter(
@@ -1010,6 +1047,7 @@ class Chapter extends DataClass implements Insertable<Chapter> {
       wordCount: data.wordCount.present ? data.wordCount.value : this.wordCount,
       locator: data.locator.present ? data.locator.value : this.locator,
       kind: data.kind.present ? data.kind.value : this.kind,
+      subtitle: data.subtitle.present ? data.subtitle.value : this.subtitle,
     );
   }
 
@@ -1023,14 +1061,24 @@ class Chapter extends DataClass implements Insertable<Chapter> {
           ..write('blocksJson: $blocksJson, ')
           ..write('wordCount: $wordCount, ')
           ..write('locator: $locator, ')
-          ..write('kind: $kind')
+          ..write('kind: $kind, ')
+          ..write('subtitle: $subtitle')
           ..write(')'))
         .toString();
   }
 
   @override
-  int get hashCode =>
-      Object.hash(id, bookId, idx, title, blocksJson, wordCount, locator, kind);
+  int get hashCode => Object.hash(
+    id,
+    bookId,
+    idx,
+    title,
+    blocksJson,
+    wordCount,
+    locator,
+    kind,
+    subtitle,
+  );
   @override
   bool operator ==(Object other) =>
       identical(this, other) ||
@@ -1042,7 +1090,8 @@ class Chapter extends DataClass implements Insertable<Chapter> {
           other.blocksJson == this.blocksJson &&
           other.wordCount == this.wordCount &&
           other.locator == this.locator &&
-          other.kind == this.kind);
+          other.kind == this.kind &&
+          other.subtitle == this.subtitle);
 }
 
 class ChaptersCompanion extends UpdateCompanion<Chapter> {
@@ -1054,6 +1103,7 @@ class ChaptersCompanion extends UpdateCompanion<Chapter> {
   final Value<int> wordCount;
   final Value<String?> locator;
   final Value<String> kind;
+  final Value<String?> subtitle;
   const ChaptersCompanion({
     this.id = const Value.absent(),
     this.bookId = const Value.absent(),
@@ -1063,6 +1113,7 @@ class ChaptersCompanion extends UpdateCompanion<Chapter> {
     this.wordCount = const Value.absent(),
     this.locator = const Value.absent(),
     this.kind = const Value.absent(),
+    this.subtitle = const Value.absent(),
   });
   ChaptersCompanion.insert({
     this.id = const Value.absent(),
@@ -1073,6 +1124,7 @@ class ChaptersCompanion extends UpdateCompanion<Chapter> {
     this.wordCount = const Value.absent(),
     this.locator = const Value.absent(),
     this.kind = const Value.absent(),
+    this.subtitle = const Value.absent(),
   }) : bookId = Value(bookId),
        idx = Value(idx),
        title = Value(title),
@@ -1086,6 +1138,7 @@ class ChaptersCompanion extends UpdateCompanion<Chapter> {
     Expression<int>? wordCount,
     Expression<String>? locator,
     Expression<String>? kind,
+    Expression<String>? subtitle,
   }) {
     return RawValuesInsertable({
       if (id != null) 'id': id,
@@ -1096,6 +1149,7 @@ class ChaptersCompanion extends UpdateCompanion<Chapter> {
       if (wordCount != null) 'word_count': wordCount,
       if (locator != null) 'locator': locator,
       if (kind != null) 'kind': kind,
+      if (subtitle != null) 'subtitle': subtitle,
     });
   }
 
@@ -1108,6 +1162,7 @@ class ChaptersCompanion extends UpdateCompanion<Chapter> {
     Value<int>? wordCount,
     Value<String?>? locator,
     Value<String>? kind,
+    Value<String?>? subtitle,
   }) {
     return ChaptersCompanion(
       id: id ?? this.id,
@@ -1118,6 +1173,7 @@ class ChaptersCompanion extends UpdateCompanion<Chapter> {
       wordCount: wordCount ?? this.wordCount,
       locator: locator ?? this.locator,
       kind: kind ?? this.kind,
+      subtitle: subtitle ?? this.subtitle,
     );
   }
 
@@ -1148,6 +1204,9 @@ class ChaptersCompanion extends UpdateCompanion<Chapter> {
     if (kind.present) {
       map['kind'] = Variable<String>(kind.value);
     }
+    if (subtitle.present) {
+      map['subtitle'] = Variable<String>(subtitle.value);
+    }
     return map;
   }
 
@@ -1161,7 +1220,8 @@ class ChaptersCompanion extends UpdateCompanion<Chapter> {
           ..write('blocksJson: $blocksJson, ')
           ..write('wordCount: $wordCount, ')
           ..write('locator: $locator, ')
-          ..write('kind: $kind')
+          ..write('kind: $kind, ')
+          ..write('subtitle: $subtitle')
           ..write(')'))
         .toString();
   }
@@ -4215,6 +4275,7 @@ typedef $$ChaptersTableCreateCompanionBuilder = ChaptersCompanion Function({
   Value<int> wordCount,
   Value<String?> locator,
   Value<String> kind,
+  Value<String?> subtitle,
 });
 typedef $$ChaptersTableUpdateCompanionBuilder = ChaptersCompanion Function({
   Value<int> id,
@@ -4225,6 +4286,7 @@ typedef $$ChaptersTableUpdateCompanionBuilder = ChaptersCompanion Function({
   Value<int> wordCount,
   Value<String?> locator,
   Value<String> kind,
+  Value<String?> subtitle,
 });
 
 final class $$ChaptersTableReferences
@@ -4290,6 +4352,11 @@ class $$ChaptersTableFilterComposer
 
   ColumnFilters<String> get kind => $composableBuilder(
     column: $table.kind,
+    builder: (column) => ColumnFilters(column),
+  );
+
+  ColumnFilters<String> get subtitle => $composableBuilder(
+    column: $table.subtitle,
     builder: (column) => ColumnFilters(column),
   );
 
@@ -4361,6 +4428,11 @@ class $$ChaptersTableOrderingComposer
     builder: (column) => ColumnOrderings(column),
   );
 
+  ColumnOrderings<String> get subtitle => $composableBuilder(
+    column: $table.subtitle,
+    builder: (column) => ColumnOrderings(column),
+  );
+
   $$BooksTableOrderingComposer get bookId {
     final $$BooksTableOrderingComposer composer = $composerBuilder(
       composer: this,
@@ -4416,6 +4488,9 @@ class $$ChaptersTableAnnotationComposer
 
   GeneratedColumn<String> get kind =>
       $composableBuilder(column: $table.kind, builder: (column) => column);
+
+  GeneratedColumn<String> get subtitle =>
+      $composableBuilder(column: $table.subtitle, builder: (column) => column);
 
   $$BooksTableAnnotationComposer get bookId {
     final $$BooksTableAnnotationComposer composer = $composerBuilder(
@@ -4477,6 +4552,7 @@ class $$ChaptersTableTableManager
                 Value<int> wordCount = const Value.absent(),
                 Value<String?> locator = const Value.absent(),
                 Value<String> kind = const Value.absent(),
+                Value<String?> subtitle = const Value.absent(),
               }) => ChaptersCompanion(
                 id: id,
                 bookId: bookId,
@@ -4486,6 +4562,7 @@ class $$ChaptersTableTableManager
                 wordCount: wordCount,
                 locator: locator,
                 kind: kind,
+                subtitle: subtitle,
               ),
           createCompanionCallback:
               ({
@@ -4497,6 +4574,7 @@ class $$ChaptersTableTableManager
                 Value<int> wordCount = const Value.absent(),
                 Value<String?> locator = const Value.absent(),
                 Value<String> kind = const Value.absent(),
+                Value<String?> subtitle = const Value.absent(),
               }) => ChaptersCompanion.insert(
                 id: id,
                 bookId: bookId,
@@ -4506,6 +4584,7 @@ class $$ChaptersTableTableManager
                 wordCount: wordCount,
                 locator: locator,
                 kind: kind,
+                subtitle: subtitle,
               ),
           withReferenceMapper: (p0) => p0
               .map(

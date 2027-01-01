@@ -1309,6 +1309,8 @@ class ExtensionChapter {
     this.isVolume = false,
     this.isVip = false,
     this.updateTime,
+    this.wordCount,
+    this.subtitle,
     this.duration,
     this.volumeName,
     this.volumeCover,
@@ -1319,6 +1321,14 @@ class ExtensionChapter {
   final bool isVolume;
   final bool isVip;
   final String? updateTime;
+
+  /// 章节字数（batch244）：顶层 wordCount 或 extra.wordCount，
+  /// 目录小字与阅读进度用；不拼进标题。
+  final int? wordCount;
+
+  /// 目录小字（batch244）：扩展自声明的标题下方小字，顶层
+  /// subtitle 或 extra.subtitle；未声明时软件按字数/时间/时长拼。
+  final String? subtitle;
 
   /// 所属卷名（batch106）：扩展在章节上声明 volumeName/volume
   /// （或 extra.volumeName）时，软件在卷名变化处自动插入卷行，
@@ -1334,6 +1344,35 @@ class ExtensionChapter {
   /// 音频章节时长（秒），目录显示用；extra.duration 亦可。
   final double? duration;
   final Map<String, dynamic> extra;
+
+  /// 目录小字（batch244）：自声明优先；否则字数 · 更新时间 ·
+  /// 时长按有的拼，无可拼返回 null（目录不占高）。
+  String? get tocSubtitle {
+    final own = subtitle?.trim();
+    if (own != null && own.isNotEmpty) return own;
+    final parts = <String>[
+      if (wordCount != null && wordCount! > 0) '$wordCount字',
+      if (updateTime != null && updateTime!.trim().isNotEmpty)
+        updateTime!.trim(),
+      if (duration != null && duration! > 0) _durationText(duration!),
+    ];
+    return parts.isEmpty ? null : parts.join(' · ');
+  }
+
+  static String _durationText(double seconds) {
+    final total = seconds.round();
+    final h = total ~/ 3600;
+    final m = (total % 3600) ~/ 60;
+    final s = total % 60;
+    String two(int v) => v.toString().padLeft(2, '0');
+    return h > 0 ? '$h:${two(m)}:${two(s)}' : '$m:${two(s)}';
+  }
+
+  static String? _scalarText(Object? value) {
+    if (value == null || value is Map || value is List) return null;
+    final text = '$value'.trim();
+    return text.isEmpty ? null : text;
+  }
 
   static ExtensionChapter? tryFromJson(Object? raw) {
     if (raw is! Map) return null;
@@ -1374,10 +1413,12 @@ class ExtensionChapter {
       volumeCover: (volumeCover == null || volumeCover.isEmpty)
           ? null
           : volumeCover,
-      updateTime: json['updateTime'] as String?,
-      duration:
-          (json['duration'] as num?)?.toDouble() ??
-          ((json['extra'] as Map?)?['duration'] as num?)?.toDouble(),
+      updateTime: _scalarText(json['updateTime'] ?? extraMap['updateTime']),
+      wordCount: extensionNumOrNull(json['wordCount'] ?? extraMap['wordCount'])
+          ?.toInt(),
+      subtitle: _scalarText(json['subtitle'] ?? extraMap['subtitle']),
+      duration: extensionNumOrNull(json['duration'] ?? extraMap['duration'])
+          ?.toDouble(),
       extra: json['extra'] is Map
           ? (json['extra'] as Map).cast<String, dynamic>()
           : const {},
@@ -1390,6 +1431,8 @@ class ExtensionChapter {
     'isVolume': isVolume,
     'isVip': isVip,
     if (updateTime != null) 'updateTime': updateTime,
+    if (wordCount != null) 'wordCount': wordCount,
+    if (subtitle != null) 'subtitle': subtitle,
     if (duration != null) 'duration': duration,
     if (volumeName != null) 'volumeName': volumeName,
     if (volumeCover != null) 'volumeCover': volumeCover,

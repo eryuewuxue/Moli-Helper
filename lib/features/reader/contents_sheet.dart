@@ -260,6 +260,9 @@ class TocChaptersView extends StatefulWidget {
 
   static const double itemExtent = 75;
 
+  /// 有目录小字时的行高（batch244）：标题两行 + 小字一行。
+  static const double subtitleItemExtent = 88;
+
   @override
   State<TocChaptersView> createState() => _TocChaptersViewState();
 }
@@ -293,18 +296,24 @@ class _TocChaptersViewState extends State<TocChaptersView> {
   int _chapterOf(int row) =>
       widget.descending ? widget.metas.length - 1 - row : row;
 
-  double _offsetForCurrent() => math.max(
-    0.0,
-    _rowOf(widget.currentIndex) * TocChaptersView.itemExtent - 150,
-  );
+  /// 任一章有小字整表统一行高（固定 extent 定位/拖动才准）；
+  /// 无小字保持原 75，本地书目录观感不变。
+  double get _itemExtent =>
+      widget.metas.any(
+        (m) => m.subtitle != null && m.subtitle!.trim().isNotEmpty,
+      )
+      ? TocChaptersView.subtitleItemExtent
+      : TocChaptersView.itemExtent;
+
+  double _offsetForCurrent() =>
+      math.max(0.0, _rowOf(widget.currentIndex) * _itemExtent - 150);
 
   void _updateCurrentVisibility() {
     if (!_controller.hasClients || widget.currentIndex < 0) return;
     final position = _controller.position;
     // List padding top is 12; rows are fixed-extent.
-    final itemTop =
-        12 + _rowOf(widget.currentIndex) * TocChaptersView.itemExtent;
-    final itemBottom = itemTop + TocChaptersView.itemExtent;
+    final itemTop = 12 + _rowOf(widget.currentIndex) * _itemExtent;
+    final itemBottom = itemTop + _itemExtent;
     final viewTop = position.pixels;
     final viewBottom = viewTop + position.viewportDimension;
     final offScreen = itemBottom <= viewTop || itemTop >= viewBottom;
@@ -396,7 +405,7 @@ class _TocChaptersViewState extends State<TocChaptersView> {
                     key: const ValueKey('toc-list'),
                     controller: _controller,
                     primary: false,
-                    itemExtent: TocChaptersView.itemExtent,
+                    itemExtent: _itemExtent,
                     // Generous cache so scrub frames build from cache
                     // instead of laying out cold items (1.0.6 ②).
                     scrollCacheExtent: const ScrollCacheExtent.pixels(1500),
@@ -467,22 +476,46 @@ class _TocChaptersViewState extends State<TocChaptersView> {
                                       ),
                                     ),
                                   Expanded(
-                                    child: Text(
-                                      meta.title.trim().isEmpty
-                                          ? widget.fallbackTitle
-                                          : meta.title.replaceAll('\n', ' · '),
-                                      maxLines: 2,
-                                      overflow: TextOverflow.ellipsis,
-                                      style: MoliType.serif(
-                                        fontSize: isVolume ? 16.5 : 15.5,
-                                        fontWeight: isVolume || selected
-                                            ? FontWeight.w700
-                                            : FontWeight.w500,
-                                        color: isVolume
-                                            ? scheme.onSurface
-                                            : scheme.onSurface,
-                                        height: 1.5,
-                                      ),
+                                    child: Column(
+                                      mainAxisSize: MainAxisSize.min,
+                                      crossAxisAlignment:
+                                          CrossAxisAlignment.start,
+                                      children: [
+                                        Text(
+                                          meta.title.trim().isEmpty
+                                              ? widget.fallbackTitle
+                                              : meta.title.replaceAll(
+                                                  '\n',
+                                                  ' · ',
+                                                ),
+                                          maxLines: 2,
+                                          overflow: TextOverflow.ellipsis,
+                                          style: MoliType.serif(
+                                            fontSize: isVolume ? 16.5 : 15.5,
+                                            fontWeight: isVolume || selected
+                                                ? FontWeight.w700
+                                                : FontWeight.w500,
+                                            color: scheme.onSurface,
+                                            height: 1.5,
+                                          ),
+                                        ),
+                                        if (meta.subtitle != null &&
+                                            meta.subtitle!
+                                                .trim()
+                                                .isNotEmpty) ...[
+                                          const SizedBox(height: 2),
+                                          Text(
+                                            meta.subtitle!.trim(),
+                                            maxLines: 1,
+                                            overflow: TextOverflow.ellipsis,
+                                            style: MoliType.sans(
+                                              fontSize: 11.5,
+                                              color: scheme.onSurfaceVariant,
+                                              height: 1.3,
+                                            ),
+                                          ),
+                                        ],
+                                      ],
                                     ),
                                   ),
                                   if (meta.isVip || meta.isPay) ...[

@@ -365,6 +365,8 @@ class ExtensionStore {
       mix(c.id);
       mix(c.title);
       mix(c.isVolume ? 'v' : 'c');
+      mix(c.tocSubtitle ?? '');
+      mix('${c.wordCount ?? 0}');
     }
     return '${chapters.length}:${hash.toRadixString(16)}';
   }
@@ -3090,7 +3092,12 @@ class ExtensionStore {
               idx: i,
               title: chapter.title,
               blocksJson: cached?.blocksJson ?? '',
-              wordCount: Value(cached?.wordCount ?? 0),
+              wordCount: Value(
+                (chapter.wordCount != null && chapter.wordCount! > 0)
+                    ? chapter.wordCount!
+                    : (cached?.wordCount ?? 0),
+              ),
+              subtitle: Value(chapter.tocSubtitle),
               locator: Value(chapter.id),
               kind: Value(chapter.isVolume ? 'volume' : 'chapter'),
             ),

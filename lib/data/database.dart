@@ -60,7 +60,7 @@ final class AppDatabase extends _$AppDatabase {
   /// [_removeBookSourceData]; local books are untouched. No table or
   /// column changes, so no code generation is involved.
   @override
-  int get schemaVersion => 7;
+  int get schemaVersion => 8;
 
   @override
   MigrationStrategy get migration => MigrationStrategy(
@@ -105,6 +105,10 @@ final class AppDatabase extends _$AppDatabase {
         // 1.0.5: indexes + unique constraints; duplicate bookmark /
         // highlight rows are merged first (see _ensureIndexes).
         await _ensureIndexes(this);
+      }
+      if (from < 8) {
+        // batch244: 目录小字列，纯新增可空列，旧书不受影响。
+        await _addColumnIfMissing(m, chapters, chapters.subtitle);
       }
       if (from < 7) {
         // Book sources removed: delete online books + their rows and

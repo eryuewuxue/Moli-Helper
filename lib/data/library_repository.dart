@@ -35,6 +35,7 @@ class ChapterMeta {
     this.kind = 'chapter',
     this.isVip = false,
     this.isPay = false,
+    this.subtitle,
   });
 
   bool get isVolume => kind == 'volume';
@@ -54,6 +55,9 @@ class ChapterMeta {
   /// so the contents sheet badge code compiles unchanged.
   final bool isVip;
   final bool isPay;
+
+  /// 目录标题下方小字（batch244）；为空不显示、不占高。
+  final String? subtitle;
 }
 
 class BookShelfItem {
@@ -323,6 +327,7 @@ class LibraryRepository {
         db.chapters.wordCount,
         db.chapters.locator,
         db.chapters.kind,
+        db.chapters.subtitle,
       ])
       ..where(db.chapters.bookId.equals(bookId))
       ..orderBy([OrderingTerm.asc(db.chapters.idx)]);
@@ -335,6 +340,7 @@ class LibraryRepository {
             wordCount: row.read(db.chapters.wordCount)!,
             locator: row.read(db.chapters.locator),
             kind: row.read(db.chapters.kind) ?? 'chapter',
+            subtitle: row.read(db.chapters.subtitle),
           ),
         )
         .toList(growable: false);
