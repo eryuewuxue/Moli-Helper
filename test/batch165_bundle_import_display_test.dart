@@ -122,6 +122,21 @@ void main() {
     await tester.tap(
       find.byKey(const ValueKey('extension-import-confirm-paste')),
     );
+    // batch228：导入先出勾选框（默认全选），确认后才导入。
+    for (var i = 0; i < 40; i++) {
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 100)),
+      );
+      await tester.pump(const Duration(milliseconds: 80));
+      if (find
+          .byKey(const ValueKey('extension-import-select-confirm'))
+          .evaluate()
+          .isNotEmpty)
+        break;
+    }
+    await tester.tap(
+      find.byKey(const ValueKey('extension-import-select-confirm')),
+    );
     var done = false;
     for (var i = 0; i < 40 && !done; i++) {
       await tester.runAsync(
@@ -131,9 +146,9 @@ void main() {
       done = find.textContaining('成功 3 / 3').evaluate().isNotEmpty;
     }
     expect(done, isTrue, reason: '合集三个都装好必须显示成功 3 / 3');
-    expect(find.textContaining('导入成功「甲扩展」'), findsOneWidget);
-    expect(find.textContaining('导入成功「乙扩展」'), findsOneWidget);
-    expect(find.textContaining('导入成功「丙扩展」'), findsOneWidget);
+    expect(find.textContaining('导入成功（扩展）「甲扩展」'), findsOneWidget);
+    expect(find.textContaining('导入成功（扩展）「乙扩展」'), findsOneWidget);
+    expect(find.textContaining('导入成功（扩展）「丙扩展」'), findsOneWidget);
     expect(tester.takeException(), isNull);
     await tester.dragFrom(const Offset(206, 760), const Offset(0, -260));
     await tester.pump(const Duration(milliseconds: 350));

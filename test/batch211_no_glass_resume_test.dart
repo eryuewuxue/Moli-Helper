@@ -217,7 +217,10 @@ void main() {
     tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
     await tester.pump();
     expect(duration(), Duration.zero, reason: '恢复首帧日夜翻转瞬间生效不闪');
-    await tester.pump();
+    // batch229: 淡入延后恢复，晚到的日夜翻转也不交叉淡入。
+    await tester.pump(const Duration(milliseconds: 300));
+    expect(duration(), Duration.zero);
+    await tester.pump(const Duration(milliseconds: 400));
     expect(duration(), MoliMotion.themeSwitch);
     await tester.pumpWidget(const SizedBox());
     await tester.pump(const Duration(seconds: 2));

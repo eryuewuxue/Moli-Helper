@@ -1,4 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <color name="ic_launcher_background">#FFFFFF</color>
+    <!-- batch229: window background matches the app paper
+         (#F4F8FF) so returning from background never flashes
+         pure white before the Flutter surface redraws. -->
+    <color name="moli_window_background">#F4F8FF</color>
 </resources>

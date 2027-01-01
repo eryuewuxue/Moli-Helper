@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -95,13 +97,26 @@ class MoliApp extends StatefulWidget {
 }
 
 class _MoliAppState extends State<MoliApp> with WidgetsBindingObserver {
-  /// batch211: while truly backgrounded (paused/hidden) the
-  /// theme cross-fade is off, so a system day/night flip that
-  /// lands while away applies instantly instead of resuming
-  /// mid-fade on return (偶尔闪一下）. Foreground toggles keep
-  /// the 250ms fade; a transient inactive (shade peek) does
-  /// not flip this, so nothing rebuilds for it.
+  /// batch211/229: while truly backgrounded (paused/hidden)
+  /// the theme cross-fade is off, so a system day/night flip
+  /// that lands while away applies instantly instead of
+  /// resuming mid-fade on return (偶尔闪一下）. batch229:
+  /// re-enabling after only the first resumed frame still
+  /// raced a late platform-brightness delivery — the flip
+  /// could land after the fade came back and cross-fade on
+  /// screen. The fade now stays off for a beat after resume
+  /// (and after any brightness change in that window), then
+  /// foreground toggles keep the 250ms fade. A transient
+  /// inactive (shade peek) does not flip this.
   final _themeFadeEnabled = ValueNotifier<bool>(true);
+  Timer? _themeFadeTimer;
+
+  void _scheduleThemeFadeRestore() {
+    _themeFadeTimer?.cancel();
+    _themeFadeTimer = Timer(const Duration(milliseconds: 600), () {
+      if (mounted) _themeFadeEnabled.value = true;
+    });
+  }
 
   @override
   void initState() {
@@ -113,6 +128,7 @@ class _MoliAppState extends State<MoliApp> with WidgetsBindingObserver {
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
+    _themeFadeTimer?.cancel();
     _themeFadeEnabled.dispose();
     super.dispose();
   }
@@ -121,15 +137,22 @@ class _MoliAppState extends State<MoliApp> with WidgetsBindingObserver {
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.paused ||
         state == AppLifecycleState.hidden) {
+      _themeFadeTimer?.cancel();
       _themeFadeEnabled.value = false;
     } else if (state == AppLifecycleState.resumed) {
-      // Keep the fade off through the first resumed frame:
-      // that frame is where a while-away day/night flip lands,
-      // and it must land instantly. Re-enable after it.
-      WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (mounted) _themeFadeEnabled.value = true;
-      });
+      // Keep the fade off past the resumed frames: a while-away
+      // day/night flip can be delivered a few frames late and
+      // must still land instantly, not cross-fade (batch229).
+      _scheduleThemeFadeRestore();
     }
+  }
+
+  @override
+  void didChangePlatformBrightness() {
+    // A brightness flip arriving while the fade is held off
+    // (backgrounded / just resumed) extends the hold so the
+    // flip itself never animates.
+    if (!_themeFadeEnabled.value) _scheduleThemeFadeRestore();
   }
 
   /// 外观三档（1.0.9）: restore the persisted choice from

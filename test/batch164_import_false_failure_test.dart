@@ -186,6 +186,21 @@ void main() {
     await tester.tap(
       find.byKey(const ValueKey('extension-import-confirm-paste')),
     );
+    // batch228：导入先出勾选框（默认全选），确认后才导入。
+    for (var i = 0; i < 40; i++) {
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 100)),
+      );
+      await tester.pump(const Duration(milliseconds: 80));
+      if (find
+          .byKey(const ValueKey('extension-import-select-confirm'))
+          .evaluate()
+          .isNotEmpty)
+        break;
+    }
+    await tester.tap(
+      find.byKey(const ValueKey('extension-import-select-confirm')),
+    );
     var done = false;
     for (var i = 0; i < 40 && !done; i++) {
       await tester.runAsync(

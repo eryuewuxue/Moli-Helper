@@ -773,8 +773,9 @@ class ExtensionStore {
   Future<InstalledExtension> importFromUrl(String url) async =>
       (await importFromUrlAll(url)).first;
 
-  /// 从链接导入并返回全部（合集链接含多个扩展时逐个返回）。
-  Future<List<InstalledExtension>> importFromUrlAll(String url) async {
+  /// 拉取链接的扩展脚本原文（不导入）：导入页先拉取再出
+  /// 勾选框，单个/合集一致（batch228）。
+  Future<String> fetchExtensionScript(String url) async {
     final uri = Uri.tryParse(url.trim());
     if (uri == null || (uri.scheme != 'http' && uri.scheme != 'https')) {
       throw FormatException('链接不是 http/https 地址：$url');
@@ -783,8 +784,12 @@ class ExtensionStore {
     if (response.status != 200) {
       throw FormatException('下载扩展失败：HTTP ${response.status}（$url）');
     }
-    return importScriptAll(utf8.decode(response.bodyBytes));
+    return utf8.decode(response.bodyBytes);
   }
+
+  /// 从链接导入并返回全部（合集链接含多个扩展时逐个返回）。
+  Future<List<InstalledExtension>> importFromUrlAll(String url) async =>
+      importScriptAll(await fetchExtensionScript(url));
 
   /// 扩展更新（batch174）：按 config.updateUrl 拉新版脚本，
   /// 核对 id 一致、版本变化后覆盖导入（保位、清章节缓存，

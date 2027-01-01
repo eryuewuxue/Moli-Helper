@@ -113,18 +113,164 @@ Future<bool> showMoliImportDrawer(
   return imported == true;
 }
 
+/// 拆合集（单个就是一条）并逐个沙盒校验 config。
+Future<({List<String> scripts, List<ExtensionConfig> configs})>
+decodeAndExtractExtensions(String script) async {
+  final scripts = decodeExtensionBundle(script) ?? [script];
+  return (
+    scripts: scripts,
+    configs: [
+      for (final item in scripts) await ExtensionRuntime.extractConfig(item),
+    ],
+  );
+}
+
+/// 只导入勾选的几条（逆序导入保住合集内原顺序在列表最前），
+/// 返回按勾选原顺序排列的已装扩展。
+Future<List<InstalledExtension>> importSelectedExtensionScripts(
+  ExtensionStore store,
+  List<String> scripts,
+  List<int> selected,
+) async {
+  final byIndex = <int, InstalledExtension>{};
+  for (final i in selected.reversed) {
+    byIndex[i] = (await store.importScriptAll(scripts[i])).first;
+  }
+  return [for (final i in selected) byIndex[i]!];
+}
+
+/// 导入确认勾选框（batch228）：单个与合集一致，默认全选，
+/// 取消勾选的不导入；「全选」勾点击变全不选、再点击全选。
+/// 返回勾选下标（原顺序），取消返回 null。
+Future<List<int>?> showExtensionImportSelectDialog(
+  BuildContext context, {
+  required List<ExtensionConfig> configs,
+  String? fileName,
+}) {
+  final selected = {for (var i = 0; i < configs.length; i++) i};
+  final isBundle = configs.length > 1;
+  return showMoliDialog<List<int>>(
+    context: context,
+    builder: (ctx) => StatefulBuilder(
+      builder: (ctx, setState) {
+        final allSelected = selected.length == configs.length;
+        return AlertDialog(
+          title: Text(
+            isBundle ? '导入扩展合集？' : (configs.first.plus ? '导入扩展+？' : '导入扩展？'),
+          ),
+          content: SizedBox(
+            width: double.maxFinite,
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  isBundle ? '合集含 ${configs.length} 个扩展，勾选要导入的：' : '勾选要导入的扩展：',
+                  style: const TextStyle(
+                    fontSize: 15,
+                    fontWeight: FontWeight.w700,
+                  ),
+                ),
+                CheckboxListTile(
+                  key: const ValueKey('extension-import-select-all'),
+                  dense: true,
+                  contentPadding: EdgeInsets.zero,
+                  controlAffinity: ListTileControlAffinity.leading,
+                  tristate: true,
+                  tileColor: Colors.transparent,
+                  selectedTileColor: Colors.transparent,
+                  title: const Text('全选'),
+                  value: allSelected ? true : (selected.isEmpty ? false : null),
+                  onChanged: (_) => setState(() {
+                    if (allSelected) {
+                      selected.clear();
+                    } else {
+                      selected
+                        ..clear()
+                        ..addAll([for (var i = 0; i < configs.length; i++) i]);
+                    }
+                  }),
+                ),
+                const Divider(height: 1),
+                Flexible(
+                  child: SingleChildScrollView(
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        for (var i = 0; i < configs.length; i++)
+                          CheckboxListTile(
+                            key: ValueKey('extension-import-select-$i'),
+                            dense: true,
+                            contentPadding: EdgeInsets.zero,
+                            controlAffinity: ListTileControlAffinity.leading,
+                            tileColor: Colors.transparent,
+                            selectedTileColor: Colors.transparent,
+                            title: Text(
+                              '${configs[i].icon ?? '🧩'} ${configs[i].name}',
+                            ),
+                            subtitle: Text(
+                              '${configs[i].plus ? '扩展+' : '扩展'}'
+                              ' · 类型：${_extensionTypeLabel(configs[i].type)}'
+                              '${configs[i].sources.length > 1 ? '（${configs[i].sources.length} 个子源）' : ''}'
+                              ' · 版本 ${configs[i].versionDisplay}'
+                              '${configs[i].author != null && configs[i].author!.isNotEmpty ? '\n作者：${configs[i].author}' : ''}'
+                              '${!isBundle && configs[i].note != null && configs[i].note!.trim().isNotEmpty ? '\n${configs[i].note!.trim()}' : ''}',
+                            ),
+                            value: selected.contains(i),
+                            onChanged: (v) => setState(() {
+                              if (v == true) {
+                                selected.add(i);
+                              } else {
+                                selected.remove(i);
+                              }
+                            }),
+                          ),
+                      ],
+                    ),
+                  ),
+                ),
+                if (fileName != null) Text('文件：$fileName'),
+                const SizedBox(height: 12),
+                const Text('扩展会在茉莉内运行 JS 并可联网获取内容。只导入你信任来源的扩展。'),
+              ],
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx),
+              child: const Text('取消'),
+            ),
+            FilledButton(
+              key: const ValueKey('extension-import-select-confirm'),
+              onPressed: selected.isEmpty
+                  ? null
+                  : () {
+                      FocusManager.instance.primaryFocus?.unfocus();
+                      Navigator.pop(ctx, selected.toList()..sort());
+                    },
+              child: const Text('确认导入'),
+            ),
+          ],
+        );
+      },
+    ),
+  );
+}
+
 /// 第三方打开 .js/.mjs/.javascript 的导入确认：先沙盒校验 config（导入阶段
-/// 禁网络），展示名称/类型/作者/版本/注释，用户确认才安装；
-/// 取消或校验失败都不导入。返回 true 表示已导入。
+/// 禁网络），单个与合集都出勾选框（默认全选），用户确认才安装勾选的；
+/// 取消或校验失败都不导入。合集文件（batch227）先拆开逐个校验，
+/// 此前整包当单个扩展校验必然缺顶层 var config。
+/// 返回 true 表示已导入。
 Future<bool> showIncomingExtensionConfirm(
   BuildContext context, {
   required String fileName,
   required String script,
 }) async {
   final store = extensionStoreOf(context);
-  ExtensionConfig config;
+  final ({List<String> scripts, List<ExtensionConfig> configs}) decoded;
   try {
-    config = await ExtensionRuntime.extractConfig(script);
+    decoded = await decodeAndExtractExtensions(script);
   } catch (e) {
     if (context.mounted) {
       showMoliSnackBar(context, '扩展文件「$fileName」校验失败：$e');
@@ -132,64 +278,25 @@ Future<bool> showIncomingExtensionConfirm(
     return false;
   }
   if (!context.mounted) return false;
-  final typeLabel = switch (config.type) {
-    'comic' => '漫画',
-    'audio' => '音频',
-    'video' => '视频',
-    'aggregate' => '聚合',
-    _ => '书籍',
-  };
-  final confirmed = await showMoliDialog<bool>(
-    context: context,
-    builder: (ctx) => AlertDialog(
-      title: Text(config.plus ? '导入扩展+？' : '导入扩展？'),
-      content: Column(
-        mainAxisSize: MainAxisSize.min,
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Text(
-            '${config.icon ?? '🧩'} ${config.name}',
-            style: const TextStyle(fontSize: 17, fontWeight: FontWeight.w700),
-          ),
-          const SizedBox(height: 8),
-          Text(
-            '类别：${config.plus ? '扩展+' : '扩展'} · 类型：$typeLabel'
-            '${config.sources.length > 1 ? '（${config.sources.length} 个子源）' : ''}'
-            ' · 版本 ${config.versionDisplay}',
-          ),
-          if (config.author != null && config.author!.isNotEmpty)
-            Text('作者：${config.author}'),
-          Text('文件：$fileName'),
-          if (config.note != null && config.note!.trim().isNotEmpty) ...[
-            const SizedBox(height: 8),
-            Text(config.note!.trim()),
-          ],
-          const SizedBox(height: 12),
-          const Text('扩展会在茉莉内运行 JS 并可联网获取内容。只导入你信任来源的扩展。'),
-        ],
-      ),
-      actions: [
-        TextButton(
-          onPressed: () => Navigator.pop(ctx, false),
-          child: const Text('取消'),
-        ),
-        FilledButton(
-          onPressed: () {
-            FocusManager.instance.primaryFocus?.unfocus();
-            Navigator.pop(ctx, true);
-          },
-          child: const Text('确认导入'),
-        ),
-      ],
-    ),
+  final selected = await showExtensionImportSelectDialog(
+    context,
+    configs: decoded.configs,
+    fileName: fileName,
   );
-  if (confirmed != true || !context.mounted) return false;
+  if (selected == null || selected.isEmpty || !context.mounted) return false;
   try {
-    final ext = await store.importScript(script);
+    final installed = await importSelectedExtensionScripts(
+      store,
+      decoded.scripts,
+      selected,
+    );
     if (context.mounted) {
       showMoliSnackBar(
         context,
-        '已导入${ext.config.plus ? '扩展+' : '扩展'}「${ext.config.name}」',
+        decoded.configs.length > 1
+            ? '已导入成功 ${installed.length}/${selected.length} 个扩展'
+            : '已导入${installed.first.config.plus ? '扩展+' : '扩展'}'
+                  '「${installed.first.config.name}」',
       );
     }
     return true;
@@ -3700,6 +3807,18 @@ class _ExtensionImportPageState extends State<ExtensionImportPage> {
     });
   }
 
+  /// 勾选框取消导入的那条来源：撤掉 pending 行，不计成功失败。
+  void _removeResult(int index) {
+    if (!mounted) return;
+    setState(() {
+      _results = [
+        for (var i = 0; i < _results.length; i++)
+          if (i != index) _results[i],
+      ];
+      _totalCount = _results.length;
+    });
+  }
+
   void _end() {
     if (!mounted) return;
     setState(() {
@@ -3729,31 +3848,77 @@ class _ExtensionImportPageState extends State<ExtensionImportPage> {
     }
   }
 
-  /// 多个链接依次导入：逐条原位进度与成功/失败，用户自己返回。
+  /// 应用内导入（文件/粘贴代码）与第三方打开一致（batch228）：
+  /// 单个与合集都先出勾选框（默认全选、全选勾可全不选），
+  /// 只导入勾选的，结果计数按所选个数。
+  Future<void> _confirmAndImportScript(
+    String source,
+    String label,
+    String script,
+  ) async {
+    if (_busy) return;
+    FocusManager.instance.primaryFocus?.unfocus();
+    final ({List<String> scripts, List<ExtensionConfig> configs}) decoded;
+    try {
+      decoded = await decodeAndExtractExtensions(script);
+    } catch (e) {
+      _begin(source, [label]);
+      _finishOne(0, null, e);
+      _end();
+      return;
+    }
+    if (!mounted) return;
+    final selected = await showExtensionImportSelectDialog(
+      context,
+      configs: decoded.configs,
+      fileName: label,
+    );
+    if (selected == null || selected.isEmpty || !mounted) return;
+    await _doImport(
+      source,
+      label,
+      () => importSelectedExtensionScripts(_store, decoded.scripts, selected),
+    );
+  }
+
+  /// 链接依次导入：逐条拉取后出勾选框（单个/合集一致，
+  /// 默认全选），只导入勾选的；取消勾选框撤掉该条。
+  /// 逐条原位进度与成功/失败，用户自己返回。
   Future<void> _doImportLinks(String source, List<String> urls) async {
     if (_busy || urls.isEmpty) return;
     FocusManager.instance.primaryFocus?.unfocus();
-    if (urls.length == 1) {
-      await _doImport(
-        source,
-        urls.single,
-        () => _store.importFromUrlAll(urls.single),
-      );
-      return;
-    }
     _begin(source, urls);
-    // 合集链接展开成多行后，后续链接的行号整体后移。
+    // 合集展开成多行/取消撤行后，后续链接的行号整体移动。
     var rowShift = 0;
     try {
-      await _store.importFromUrls(
-        urls,
-        onResult: (index, result) {
-          _finishMany(index + rowShift, result.extensions, result.error);
-          if (result.extensions.length > 1) {
-            rowShift += result.extensions.length - 1;
+      for (var i = 0; i < urls.length; i++) {
+        final row = i + rowShift;
+        try {
+          final script = await _store.fetchExtensionScript(urls[i]);
+          final decoded = await decodeAndExtractExtensions(script);
+          if (!mounted) return;
+          final selected = await showExtensionImportSelectDialog(
+            context,
+            configs: decoded.configs,
+            fileName: urls[i],
+          );
+          if (!mounted) return;
+          if (selected == null || selected.isEmpty) {
+            _removeResult(row);
+            rowShift -= 1;
+            continue;
           }
-        },
-      );
+          final installed = await importSelectedExtensionScripts(
+            _store,
+            decoded.scripts,
+            selected,
+          );
+          _finishMany(row, installed, null);
+          rowShift += installed.length - 1;
+        } catch (e) {
+          _finishMany(row, const [], e);
+        }
+      }
     } finally {
       _end();
     }
@@ -3788,7 +3953,7 @@ class _ExtensionImportPageState extends State<ExtensionImportPage> {
       return;
     }
     final script = await file.readAsString();
-    await _doImport('file', file.name, () => _store.importScriptAll(script));
+    await _confirmAndImportScript('file', file.name, script);
   }
 
   /// 确认按钮：导入中显光圈+进度且不灰（onPressed 非空保色，
@@ -3976,7 +4141,7 @@ class _ExtensionImportPageState extends State<ExtensionImportPage> {
               if (ExtensionStore.isLinkList(text)) {
                 _doImportLinks('paste', ExtensionStore.parseImportLinks(text));
               } else {
-                _doImport('paste', '粘贴代码', () => _store.importScriptAll(text));
+                _confirmAndImportScript('paste', '粘贴代码', text);
               }
             }),
             _resultsSection('paste'),
