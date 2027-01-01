@@ -112,7 +112,16 @@ void main() {
     }
   });
   test('path patterns cover js/mjs and book formats, file scheme too', () {
-    for (final ext in ['js', 'mjs', 'md', 'mobi', 'azw3', 'txt', 'epub']) {
+    for (final ext in [
+      'js',
+      'mjs',
+      'javascript',
+      'md',
+      'mobi',
+      'azw3',
+      'txt',
+      'epub',
+    ]) {
       expect(manifest, contains(r'.*\\.' + ext), reason: ext);
     }
     expect(manifest, contains('android:scheme="file"'));

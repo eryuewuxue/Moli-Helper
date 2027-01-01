@@ -289,7 +289,7 @@ class _LibraryScreenState extends State<LibraryScreen> {
       return;
     }
     final controller = context.read<LibraryController>();
-    // .js/.mjs 走扩展导入确认（不自动安装），书籍照常导入并
+    // .js/.mjs/.javascript 走扩展导入确认（不自动安装），书籍照常导入并
     // 自动进入第一本；混合批次两路都处理。
     final extensionFiles = batch.files.where((f) => f.isExtension).toList();
     final bookFiles = batch.files.where((f) => !f.isExtension).toList();

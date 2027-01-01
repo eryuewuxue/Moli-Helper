@@ -147,6 +147,9 @@
                 <data android:pathPattern=".*\\.mjs"/>
                 <data android:pathPattern=".*.*\\.mjs"/>
                 <data android:pathPattern=".*.*.*\\.mjs"/>
+                <data android:pathPattern=".*\\.javascript"/>
+                <data android:pathPattern=".*.*\\.javascript"/>
+                <data android:pathPattern=".*.*.*\\.javascript"/>
                 <data android:pathPattern=".*\\.md"/>
                 <data android:pathPattern=".*.*\\.md"/>
                 <data android:pathPattern=".*.*.*\\.md"/>
@@ -166,6 +169,10 @@
                 <data android:pathPattern=".*.*\\.JS"/>
                 <data android:pathPattern=".*\\.MJS"/>
                 <data android:pathPattern=".*.*\\.MJS"/>
+                <data android:pathPattern=".*\\.JAVASCRIPT"/>
+                <data android:pathPattern=".*.*\\.JAVASCRIPT"/>
+                <data android:pathPattern=".*\\.JavaScript"/>
+                <data android:pathPattern=".*.*\\.JavaScript"/>
                 <data android:pathPattern=".*\\.MD"/>
                 <data android:pathPattern=".*.*\\.MD"/>
                 <data android:pathPattern=".*\\.MOBI"/>

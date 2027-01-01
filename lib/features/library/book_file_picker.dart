@@ -45,7 +45,7 @@ class PickedBookFile {
   /// need a long-lived URI grant.
   final bool referenceable;
 
-  /// 'book' | 'extension'（第三方打开 .js/.mjs 时为 extension，
+  /// 'book' | 'extension'（第三方打开 .js/.mjs/.javascript 时为 extension，
   /// path 指向应用内副本，Dart 确认后才导入）。
   final String kind;
   bool get isExtension => kind == 'extension';

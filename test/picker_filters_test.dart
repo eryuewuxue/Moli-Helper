@@ -19,8 +19,11 @@ void main() {
     }
   });
 
-  test('extension picker accepts js/mjs/txt', () {
-    expect(extensionPickerGroup.extensions, containsAll(['js', 'mjs']));
+  test('extension picker accepts js/mjs/javascript/txt', () {
+    expect(
+      extensionPickerGroup.extensions,
+      containsAll(['js', 'mjs', 'javascript']),
+    );
   });
 
   test('book picker covers all importable formats', () {

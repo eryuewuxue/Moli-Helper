@@ -73,7 +73,7 @@ const readerLayoutPackPickerGroup = XTypeGroup(
 
 const extensionPickerGroup = XTypeGroup(
   label: 'JS 扩展',
-  extensions: ['js', 'mjs', 'txt'],
+  extensions: ['js', 'mjs', 'javascript', 'txt'],
   mimeTypes: [pickerMimeAll],
 );
 

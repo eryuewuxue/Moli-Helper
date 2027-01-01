@@ -63,7 +63,7 @@ void main() {
           () => Future<void>.delayed(const Duration(milliseconds: 50)),
         );
         await tester.pump(const Duration(milliseconds: 100));
-        if (find.text('导入 JS 扩展？').evaluate().isNotEmpty) return;
+        if (find.text('导入扩展？').evaluate().isNotEmpty) return;
       }
     }
 
@@ -74,7 +74,7 @@ void main() {
       script: _script,
     );
     await waitConfirm();
-    expect(find.text('导入 JS 扩展？'), findsOneWidget);
+    expect(find.text('导入扩展？'), findsOneWidget);
     expect(find.textContaining('示例漫画'), findsOneWidget);
     expect(find.textContaining('类型：漫画'), findsOneWidget);
     final boundary = tester.renderObject<RenderRepaintBoundary>(
@@ -95,7 +95,7 @@ void main() {
     // 确认：导入
     final confirmed = showIncomingExtensionConfirm(
       ctx,
-      fileName: 'example-comic.js',
+      fileName: 'example-comic.javascript',
       script: _script,
     );
     await waitConfirm();

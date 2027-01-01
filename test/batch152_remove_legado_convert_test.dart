@@ -40,7 +40,7 @@ void main() {
       );
     }
     expect(extensionPickerGroup.label, 'JS 扩展');
-    expect(extensionPickerGroup.extensions, ['js', 'mjs', 'txt']);
+    expect(extensionPickerGroup.extensions, ['js', 'mjs', 'javascript', 'txt']);
   });
 
   testWidgets('导入页恢复原貌截图', (tester) async {

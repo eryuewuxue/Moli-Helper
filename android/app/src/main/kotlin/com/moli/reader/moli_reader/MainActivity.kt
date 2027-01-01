@@ -129,6 +129,7 @@ class MainActivity : FlutterActivity() {
         // Backup save picker (ACTION_CREATE_DOCUMENT): same
         // process-static rationale as pendingResult above.
         private var pendingCreateDocumentResult: MethodChannel.Result? = null
+        private var pendingCreateDocumentName: String? = null
 
         private const val TAG = "MoliImport"
         private const val maxPickCount = 50
@@ -1011,11 +1012,13 @@ class MainActivity : FlutterActivity() {
                             )
                         }
                         pendingCreateDocumentResult = result
+                        pendingCreateDocumentName = suggestedName
                         try {
                             startActivityForResult(intent, createDocumentRequest)
                         } catch (error: Exception) {
                             Log.w(TAG, "createDocument: picker launch failed", error)
                             pendingCreateDocumentResult = null
+                            pendingCreateDocumentName = null
                             result.error(
                                 "create_document_unavailable",
                                 error.message ?: error.javaClass.simpleName,
@@ -1383,10 +1386,11 @@ class MainActivity : FlutterActivity() {
                 ".mp4", ".m4v", ".webm", ".mkv", ".mov", ".ts", ".3gp"
             ).any { lower.endsWith(it) }
 
-    // .txt stays a book (ambiguous); only .js/.mjs route to the
-    // extension import confirmation, never auto-installed.
+    // .txt stays a book (ambiguous); only .js/.mjs/.javascript route
+    // to the extension import confirmation, never auto-installed.
     private fun isExtensionFileName(lower: String): Boolean =
-        lower.endsWith(".js") || lower.endsWith(".mjs")
+        lower.endsWith(".js") || lower.endsWith(".mjs") ||
+            lower.endsWith(".javascript")
 
     /**
      * Some share targets hand out a display name without a suffix while
@@ -1779,6 +1783,8 @@ class MainActivity : FlutterActivity() {
     private fun onCreateDocumentResult(resultCode: Int, data: Intent?) {
         val result = pendingCreateDocumentResult
         pendingCreateDocumentResult = null
+        val suggestedName = pendingCreateDocumentName
+        pendingCreateDocumentName = null
         if (resultCode != Activity.RESULT_OK) {
             result?.success(null)
             return
@@ -1805,7 +1811,27 @@ class MainActivity : FlutterActivity() {
         } catch (error: Exception) {
             Log.w(TAG, "createDocument persistable grant refused", error)
         }
-        result?.success(uri.toString())
+        // Some providers rewrite a suggested ".js" name to
+        // ".javascript" (canonical extension of text/javascript).
+        // Undo exactly that rewrite so exports stay .js; a name
+        // the user typed themselves is left alone.
+        var finalUri = uri
+        if (suggestedName != null &&
+            suggestedName.lowercase().endsWith(".js")) {
+            val displayName = queryDocumentDisplayName(uri)
+            val mangled = suggestedName.dropLast(3) + ".javascript"
+            if (displayName == mangled ||
+                displayName == "$suggestedName.javascript") {
+                try {
+                    DocumentsContract.renameDocument(
+                        contentResolver, uri, suggestedName
+                    )?.let { finalUri = it }
+                } catch (error: Exception) {
+                    Log.w(TAG, "createDocument rename to .js failed", error)
+                }
+            }
+        }
+        result?.success(finalUri.toString())
     }
 
     /** Streams [source] into [uri] in chunks; throws on short copy. */
@@ -2166,7 +2192,8 @@ class MainActivity : FlutterActivity() {
     private fun mimeForBookFileName(name: String): String {
         val lower = name.lowercase()
         return when {
-            lower.endsWith(".js") || lower.endsWith(".mjs") -> "text/javascript"
+            lower.endsWith(".js") || lower.endsWith(".mjs") ||
+                lower.endsWith(".javascript") -> "text/javascript"
             lower.endsWith(".epub") -> "application/epub+zip"
             lower.endsWith(".txt") -> "text/plain"
             lower.endsWith(".md") || lower.endsWith(".markdown") ||

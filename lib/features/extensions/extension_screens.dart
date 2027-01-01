@@ -112,7 +112,7 @@ Future<bool> showMoliImportDrawer(
   return imported == true;
 }
 
-/// 第三方打开 .js/.mjs 的导入确认：先沙盒校验 config（导入阶段
+/// 第三方打开 .js/.mjs/.javascript 的导入确认：先沙盒校验 config（导入阶段
 /// 禁网络），展示名称/类型/作者/版本/注释，用户确认才安装；
 /// 取消或校验失败都不导入。返回 true 表示已导入。
 Future<bool> showIncomingExtensionConfirm(
@@ -3668,6 +3668,7 @@ class _ExtensionImportPageState extends State<ExtensionImportPage> {
     final lower = file.name.toLowerCase();
     if (!lower.endsWith('.js') &&
         !lower.endsWith('.mjs') &&
+        !lower.endsWith('.javascript') &&
         !lower.endsWith('.txt')) {
       if (!mounted) return;
       setState(() {

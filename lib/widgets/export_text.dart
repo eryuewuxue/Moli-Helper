@@ -21,6 +21,26 @@ import 'moli_snackbar.dart';
 @visibleForTesting
 const exportSaveChannel = MethodChannel('com.moli.reader/native_files');
 
+/// MIME actually handed to the Android save picker. Exporting a
+/// `.js` file as `text/javascript` makes DocumentsUI (ColorOS
+/// included) rewrite the suggested name's suffix to
+/// `.javascript` — the canonical extension it maps that MIME to —
+/// so 「茉莉扩展+-一个APP.js」 landed as
+/// 「茉莉扩展+-一个APP.javascript」. `application/octet-stream`
+/// has no canonical extension, so the suggested `.js` name is
+/// kept verbatim. Covers every .js export (single/plus/bundle
+/// extensions, direct-link/dictionary/bubble rules) because they
+/// all save through [saveBytesViaNativeSavePicker].
+@visibleForTesting
+String exportSaveMimeType(String fileName, String mimeType) {
+  final lower = fileName.toLowerCase();
+  if ((lower.endsWith('.js') || lower.endsWith('.mjs')) &&
+      mimeType.toLowerCase().contains('javascript')) {
+    return 'application/octet-stream';
+  }
+  return mimeType;
+}
+
 /// Picks a save location natively and streams [bytes] into it via
 /// a temp file (native side copies in chunks). Returns false when
 /// the user cancels; on copy failure the empty document the system
@@ -34,7 +54,7 @@ Future<bool> saveBytesViaNativeSavePicker({
 }) async {
   final uri = await channel.invokeMethod<String>('createDocument', {
     'suggestedName': fileName,
-    'mimeType': mimeType,
+    'mimeType': exportSaveMimeType(fileName, mimeType),
   });
   if (uri == null) return false;
   final temp = File(
