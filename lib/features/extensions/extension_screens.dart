@@ -1154,6 +1154,99 @@ String? plusBridgeSave(Uri uri) {
   }
 }
 
+/// MoliPlusBridge 宝藏请求（batch232）：查询/加入/移除/
+/// 切换并回状态，详情页按钮据此同步、不重载页面。
+/// 正规写法 request({action:"shelf",op:"query|add|remove|
+/// toggle",item:Item})，item 缺省用详情网页当前条目，
+/// query/remove 可只给 itemId。兼容旧 postMessage 写法
+/// {fn:"isOnShelf|addToShelf|removeFromShelf|toggleShelf",
+/// args:[Item|itemId|op,Item],reqId}（软件此前从无此通道，
+/// 红果/one 详情页按此写法查询一直无回音）。纯函数，
+/// 非宝藏请求返回 null。
+({String op, ExtensionItem? item, String? itemId})? plusShelfBridgeRequest(
+  Map<String, dynamic> request, {
+  ExtensionItem? detailItem,
+}) {
+  const aliasOps = {
+    'isonshelf': 'query',
+    'shelfquery': 'query',
+    'queryshelf': 'query',
+    'getshelfstate': 'query',
+    'checkshelf': 'query',
+    'shelfstatus': 'query',
+    'addtoshelf': 'add',
+    'shelfadd': 'add',
+    'removefromshelf': 'remove',
+    'shelfremove': 'remove',
+    'toggleshelf': 'toggle',
+    'shelftoggle': 'toggle',
+  };
+  String normOp(String raw) => switch (raw.trim().toLowerCase()) {
+    'query' || 'check' || 'status' || 'get' || 'isonshelf' => 'query',
+    'add' || 'insert' => 'add',
+    'remove' || 'delete' => 'remove',
+    'toggle' => 'toggle',
+    _ => '',
+  };
+  final action = '${request['action'] ?? ''}'.trim();
+  final fn = '${request['fn'] ?? ''}'.trim();
+  final key = (fn.isNotEmpty ? fn : action).toLowerCase();
+  var op = aliasOps[key] ?? normOp('${request['op'] ?? ''}');
+  final isShelf =
+      op.isNotEmpty || key == 'shelf' || key == 'treasure' || action == 'shelf';
+  if (!isShelf) return null;
+
+  ExtensionItem? item;
+  String? itemId = '${request['itemId'] ?? ''}'.trim();
+  if (itemId.isEmpty) itemId = null;
+
+  void take(dynamic v) {
+    if (v == null) return;
+    if (v is String) {
+      final s = v.trim();
+      if (s.isEmpty) return;
+      final asOp = normOp(s);
+      if (asOp.isNotEmpty && op.isEmpty) {
+        op = asOp;
+        return;
+      }
+      if (s.startsWith('{')) {
+        try {
+          take(jsonDecode(s));
+          return;
+        } catch (_) {}
+      }
+      itemId ??= s;
+      return;
+    }
+    if (v is num) {
+      itemId ??= '$v';
+      return;
+    }
+    if (v is Map) {
+      final map = v.cast<String, dynamic>();
+      if (map['op'] != null && op.isEmpty) op = normOp('${map['op']}');
+      if (map['item'] != null || map['data'] != null) {
+        take(map['item'] ?? map['data']);
+      }
+      if (map['itemId'] != null) itemId ??= '${map['itemId']}';
+      item ??= ExtensionItem.tryFromJson(map);
+    }
+  }
+
+  take(request['item'] ?? request['data']);
+  final args = request['args'];
+  if (args is List) {
+    for (final arg in args) {
+      take(arg);
+    }
+  }
+  item ??= detailItem;
+  itemId ??= item?.id;
+  if (op.isEmpty) op = 'query';
+  return (op: op, item: item, itemId: itemId);
+}
+
 /// moli://open?data=<JSON>&chapter=<下标> -> 直达最终容器
 /// （扩展+详情网页的开始阅读/播放/选集，跳过软件详情页）。
 ({ExtensionItem item, int? chapter})? plusBridgeOpen(Uri uri) {
@@ -1493,6 +1586,13 @@ class _ExtensionPlusPageState extends State<ExtensionPlusPage> {
   Future<Map<String, dynamic>> _onPlusBridgeRequest(
     Map<String, dynamic> request,
   ) async {
+    // 宝藏查询/加入/移除（batch232）：不走局部片段、不
+    // 过期在途筛选/搜索，结果回网页同步按钮状态。
+    final shelf = plusShelfBridgeRequest(
+      request,
+      detailItem: widget.detailItem,
+    );
+    if (shelf != null) return _shelfBridge(shelf);
     final action = '${request['action']}';
     final keyword = '${request['keyword'] ?? ''}';
     if (action == 'next' && _partialNextBusy) {
@@ -1631,35 +1731,157 @@ class _ExtensionPlusPageState extends State<ExtensionPlusPage> {
   }
 
   Future<void> _addToShelf(ExtensionItem item) async {
+    await _addToShelfResult(item);
+  }
+
+  Future<void> _removeFromShelf(ExtensionItem item) async {
+    await _removeFromShelfResult(item.id);
+  }
+
+  /// 宝藏桥接（batch232）：回 {ok,action:"shelf",op,onShelf,
+  /// changed,message,itemId}，网页据 onShelf 同步按钮；
+  /// query 不弹提示，add/remove/toggle 与 moli://shelf
+  /// 同提示。失败 ok=false（Promise reject、旧写法回调）。
+  Future<Map<String, dynamic>> _shelfBridge(
+    ({String op, ExtensionItem? item, String? itemId}) shelf,
+  ) async {
+    Map<String, dynamic> fail(String error) => {
+      'ok': false,
+      'action': 'shelf',
+      'op': shelf.op,
+      'error': error,
+    };
+    try {
+      final itemId = shelf.itemId ?? shelf.item?.id;
+      if (itemId == null || itemId.isEmpty) return fail('缺少条目 item/itemId');
+      switch (shelf.op) {
+        case 'query':
+          final on = await widget.store.isOnShelf(
+            widget.extension.config.id,
+            itemId,
+          );
+          return {
+            'ok': true,
+            'action': 'shelf',
+            'op': 'query',
+            'onShelf': on,
+            'changed': false,
+            'message': on ? '已在宝藏' : '不在宝藏',
+            'itemId': itemId,
+          };
+        case 'add':
+          if (shelf.item == null) return fail('加入宝藏需要完整 Item');
+          return {
+            'action': 'shelf',
+            'op': 'add',
+            ...await _addToShelfResult(shelf.item!),
+          };
+        case 'remove':
+          return {
+            'action': 'shelf',
+            'op': 'remove',
+            ...await _removeFromShelfResult(itemId),
+          };
+        case 'toggle':
+          final on = await widget.store.isOnShelf(
+            widget.extension.config.id,
+            itemId,
+          );
+          if (on) {
+            return {
+              'action': 'shelf',
+              'op': 'toggle',
+              ...await _removeFromShelfResult(itemId),
+            };
+          }
+          if (shelf.item == null) return fail('加入宝藏需要完整 Item');
+          return {
+            'action': 'shelf',
+            'op': 'toggle',
+            ...await _addToShelfResult(shelf.item!),
+          };
+        default:
+          return fail('未知宝藏操作：${shelf.op}');
+      }
+    } catch (e) {
+      return fail('$e');
+    }
+  }
+
+  Future<Map<String, dynamic>> _addToShelfResult(ExtensionItem item) async {
     try {
       final ext = widget.extension;
       if (await widget.store.isOnShelf(ext.config.id, item.id)) {
         if (mounted) showMoliSnackBar(context, '已在宝藏');
-        return;
+        return {
+          'ok': true,
+          'onShelf': true,
+          'changed': false,
+          'message': '已在宝藏',
+          'itemId': item.id,
+        };
       }
       final chapters = await widget.store.getChapters(ext, item);
       await widget.store.addToShelf(ext, item, chapters);
-      if (!mounted) return;
-      await context.read<LibraryController>().reload();
-      if (mounted) showMoliSnackBar(context, '已加入宝藏');
+      if (mounted) {
+        await context.read<LibraryController>().reload();
+        if (mounted) showMoliSnackBar(context, '已加入宝藏');
+      }
+      return {
+        'ok': true,
+        'onShelf': true,
+        'changed': true,
+        'message': '已加入宝藏',
+        'itemId': item.id,
+      };
     } catch (e) {
       if (mounted) showMoliSnackBar(context, '加入宝藏失败：$e');
+      return {
+        'ok': false,
+        'onShelf': false,
+        'changed': false,
+        'error': '加入宝藏失败：$e',
+        'message': '加入宝藏失败：$e',
+        'itemId': item.id,
+      };
     }
   }
 
-  Future<void> _removeFromShelf(ExtensionItem item) async {
+  Future<Map<String, dynamic>> _removeFromShelfResult(String itemId) async {
     try {
       final ext = widget.extension;
-      if (!await widget.store.isOnShelf(ext.config.id, item.id)) {
+      if (!await widget.store.isOnShelf(ext.config.id, itemId)) {
         if (mounted) showMoliSnackBar(context, '不在宝藏');
-        return;
+        return {
+          'ok': true,
+          'onShelf': false,
+          'changed': false,
+          'message': '不在宝藏',
+          'itemId': itemId,
+        };
       }
-      await widget.store.removeFromShelf(ext.config.id, item.id);
-      if (!mounted) return;
-      await context.read<LibraryController>().reload();
-      if (mounted) showMoliSnackBar(context, '已移除宝藏');
+      await widget.store.removeFromShelf(ext.config.id, itemId);
+      if (mounted) {
+        await context.read<LibraryController>().reload();
+        if (mounted) showMoliSnackBar(context, '已移除宝藏');
+      }
+      return {
+        'ok': true,
+        'onShelf': false,
+        'changed': true,
+        'message': '已移除宝藏',
+        'itemId': itemId,
+      };
     } catch (e) {
       if (mounted) showMoliSnackBar(context, '移除宝藏失败：$e');
+      return {
+        'ok': false,
+        'onShelf': true,
+        'changed': false,
+        'error': '移除宝藏失败：$e',
+        'message': '移除宝藏失败：$e',
+        'itemId': itemId,
+      };
     }
   }
 

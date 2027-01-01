@@ -157,6 +157,9 @@ class EmbeddedWebPageState extends State<EmbeddedWebPage> {
       } catch (e) {
         payload = {'ok': false, 'error': '$e'};
       }
+      // 旧 postMessage(fn/args/reqId) 写法（batch232）：结果
+      // 带回原 reqId，网页侧无 Promise 时走回调/事件派发。
+      if (parsed.reqId != null) payload = {...payload, 'reqId': parsed.reqId};
     }
     if (!mounted || _controller == null || id.isEmpty) return;
     try {
@@ -398,7 +401,17 @@ String embeddedPlusBridgeHtml(String html) {
       'var raw=window.MoliPlusBridge;if(!raw||!raw.postMessage)return;'
       'var pending={},seq=0;'
       'window.__moliPlusResolve=function(id,payload){'
-      'var p=pending[id];if(!p)return;delete pending[id];'
+      'var p=pending[id];'
+      'if(!p){'
+      // 旧 postMessage(fn/args/reqId) 无 Promise（batch232）：
+      // 回调 + message 事件派发，payload 带原 reqId。
+      'var rid=payload&&payload.reqId!==undefined?payload.reqId:id;'
+      'try{if(window.__moliPlusCallback)window.__moliPlusCallback(rid,payload);}catch(e){}'
+      'try{if(window.__moliCallback)window.__moliCallback(rid,payload);}catch(e){}'
+      'try{window.dispatchEvent(new MessageEvent("message",{data:payload}));}catch(e){}'
+      'try{window.dispatchEvent(new CustomEvent("moliPlusBridge",{detail:payload}));}catch(e){}'
+      'return;}'
+      'delete pending[id];'
       'if(payload&&payload.ok===false){'
       'p.reject(new Error(payload.error||"MoliPlusBridge 请求失败"));}'
       'else{p.resolve(payload||{});}};'
@@ -424,31 +437,51 @@ String embeddedPlusBridgeHtml(String html) {
   return '$script$html';
 }
 
-/// MoliPlusBridge 请求校验（batch231）：消息大小封顶，
-/// action 必填，keyword/values/page 类型收紧。纯函数。
-({String id, Map<String, dynamic> request})? embeddedPlusBridgeRequest(
-  String message,
-) {
+/// MoliPlusBridge 请求校验（batch231，batch232 扩宝藏与
+/// 旧写法）：消息大小封顶，action 必填，keyword/values/
+/// page 类型收紧。旧 postMessage(fn/args/reqId) 归一：
+/// id 取 reqId、action 取 fn，args 原样透传给处理方解析
+/// （宝藏查询/加入/移除）。item/data/op/itemId 透传。纯函数。
+({String id, dynamic reqId, Map<String, dynamic> request})?
+embeddedPlusBridgeRequest(String message) {
   if (message.length > 256 * 1024) return null;
   try {
     final decoded = jsonDecode(message);
     if (decoded is! Map) return null;
     final map = decoded.cast<String, dynamic>();
-    final id = '${map['id'] ?? ''}';
-    final action = '${map['action'] ?? ''}'.trim();
+    final reqId = map['reqId'];
+    final id = '${map['id'] ?? reqId ?? ''}';
+    final fn = '${map['fn'] ?? ''}'.trim();
+    var action = '${map['action'] ?? ''}'.trim();
+    if (action.isEmpty) action = fn;
     if (id.isEmpty || id.length > 64) return null;
     if (action.isEmpty || action.length > 128) return null;
+    if (fn.length > 128) return null;
     final keyword = '${map['keyword'] ?? ''}';
     if (keyword.length > 500) return null;
     final values = map['values'];
     if (values != null && values is! Map) return null;
     final page = map['page'];
     if (page != null && page is! num) return null;
+    final args = map['args'];
+    if (args != null && args is! List) return null;
+    final op = '${map['op'] ?? ''}'.trim();
+    if (op.length > 32) return null;
+    final item = map['item'] ?? map['data'];
+    if (item != null && item is! Map && item is! String) return null;
+    final itemId = map['itemId'] ?? map['item_id'];
+    if (itemId != null && itemId is! String && itemId is! num) return null;
     return (
       id: id,
+      reqId: reqId,
       request: {
         'action': action,
         'keyword': keyword,
+        if (fn.isNotEmpty) 'fn': fn,
+        if (args is List) 'args': args,
+        if (op.isNotEmpty) 'op': op,
+        if (item != null) 'item': item,
+        if (itemId != null) 'itemId': '$itemId',
         if (values is Map) 'values': values.cast<String, dynamic>(),
         if (page is num) 'page': page.toInt(),
       },
