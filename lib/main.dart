@@ -11,6 +11,7 @@ import 'data/database.dart';
 import 'data/full_backup.dart';
 import 'data/library_repository.dart';
 import 'features/library/library_controller.dart';
+import 'features/library/root_nav.dart';
 import 'features/extensions/extension_store.dart';
 import 'features/library/search_history.dart';
 import 'features/onboarding/welcome_flow.dart';
@@ -74,6 +75,11 @@ Future<void> main() async {
       MoliColorStore.instance.load(repository),
       SearchHistoryStore.instance.load(repository),
       loadPlayerSettings(repository),
+      // 导航栏配置首帧前读好（batch188）：首帧后再读会让
+      // 底栏宽度/页签跳一下（冷启动闪动）。
+      repository.getSetting(RootNav.settingKey).then((v) {
+        RootNav.setConfig(RootNavConfig.decode(v));
+      }),
       repository.getSetting(onboardingCompletedKey).then((v) {
         onboardingDone = v == '1';
       }),

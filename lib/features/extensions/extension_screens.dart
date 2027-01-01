@@ -35,6 +35,7 @@ import '../reader/contents_sheet.dart';
 import '../reader/comic_reader_screen.dart';
 import 'extension_aggregate.dart';
 import 'extension_buttons.dart';
+import 'extension_cover_image.dart';
 import 'extension_export.dart';
 import 'extension_models.dart';
 import 'extension_open_url.dart';
@@ -957,6 +958,26 @@ class _ExtensionDiscoverPageState extends State<ExtensionDiscoverPage> {
   }
 }
 
+/// moli://item?data=<urlencoded JSON> -> 条目；不是则 null。
+ExtensionItem? plusBridgeItem(Uri uri) {
+  if (uri.scheme != 'moli' || uri.host != 'item') return null;
+  final data = uri.queryParameters['data'];
+  if (data == null || data.isEmpty) return null;
+  try {
+    return ExtensionItem.tryFromJson(jsonDecode(data));
+  } catch (_) {
+    return null;
+  }
+}
+
+/// moli://action?action=<页签|search|next>&keyword=<词>。
+({String action, String keyword})? plusBridgeAction(Uri uri) {
+  if (uri.scheme != 'moli' || uri.host != 'action') return null;
+  final action = uri.queryParameters['action'] ?? '';
+  if (action.isEmpty) return null;
+  return (action: action, keyword: uri.queryParameters['keyword'] ?? '');
+}
+
 /// 扩展+自定义页面（batch184）：扩展声明式 fields / HTML /
 /// JS getPlusPage 返回，软件统一排版；条目点开进详情，
 /// 按条目 type 进对应容器（小说/漫画/音频/视频），并记浏览记录。
@@ -1034,6 +1055,27 @@ class _ExtensionPlusPageState extends State<ExtensionPlusPage> {
         _loading = false;
       });
     }
+  }
+
+  /// 扩展+自有网页桥：moli://item?data=<JSON> 点条目进详情
+  /// （按 type 进对应容器、记浏览记录）；moli://action?action=..&
+  /// keyword=.. 页签/搜索/下一页回扩展 getPlusPage 重出网页。
+  void _onBridge(Uri uri) {
+    final item = plusBridgeItem(uri);
+    if (item != null) {
+      _openItem(item);
+      return;
+    }
+    final act = plusBridgeAction(uri);
+    if (act == null) return;
+    if (act.action == 'next') {
+      _page++;
+      _load(const {});
+      return;
+    }
+    _page = 1;
+    _values = {..._values, 'tab': act.action, 'keyword': act.keyword};
+    _load({'action': act.action, 'keyword': act.keyword});
   }
 
   void _openItem(ExtensionItem item) {
@@ -1124,7 +1166,7 @@ class _ExtensionPlusPageState extends State<ExtensionPlusPage> {
               padding: EdgeInsets.only(
                 top: MoliFloatingScaffold.topPadding(context),
               ),
-              child: EmbeddedWebPage(html: html),
+              child: EmbeddedWebPage(html: html, onBridge: _onBridge),
             )
           : ListView(
               padding: EdgeInsets.fromLTRB(
@@ -1152,22 +1194,24 @@ class _ExtensionPlusPageState extends State<ExtensionPlusPage> {
                   Card(
                     margin: const EdgeInsets.only(bottom: 12),
                     child: ListTile(
-                      leading: item.cover == null || item.cover!.isEmpty
-                          ? const Icon(
+                      leading: ClipRRect(
+                        borderRadius: BorderRadius.circular(8),
+                        child: ExtensionCoverImage(
+                          url: item.cover,
+                          width: 48,
+                          height: 64,
+                          cacheWidth: 144,
+                          cacheHeight: 192,
+                          fallback: const SizedBox(
+                            width: 48,
+                            height: 64,
+                            child: Icon(
                               Icons.bolt_rounded,
                               color: Color(0xFF16A34A),
-                            )
-                          : ClipRRect(
-                              borderRadius: BorderRadius.circular(8),
-                              child: Image.network(
-                                item.cover!,
-                                width: 48,
-                                height: 64,
-                                fit: BoxFit.cover,
-                                errorBuilder: (_, _, _) =>
-                                    const Icon(Icons.image_outlined),
-                              ),
                             ),
+                          ),
+                        ),
+                      ),
                       title: Text(item.title, maxLines: 2),
                       subtitle: Text(
                         [
@@ -3609,33 +3653,21 @@ class AggregateEntryTile extends StatelessWidget {
               SizedBox(
                 width: 44,
                 height: 60,
-                child: item.cover == null
-                    ? ColoredBox(
-                        color: Theme.of(context)
-                            .colorScheme
-                            .surfaceContainerHighest,
-                        child: Icon(
-                          Icons.menu_book_outlined,
-                          color: Theme.of(context).colorScheme.onSurfaceVariant,
-                        ),
-                      )
-                    : Image.network(
-                        item.cover!,
-                        fit: BoxFit.cover,
-                        // 44×60 显示位按 3x 限解码，免原图全尺寸解码掉帧/占内存。
-                        cacheWidth: 132,
-                        cacheHeight: 180,
-                        gaplessPlayback: true,
-                        errorBuilder: (ctx, _, _) => ColoredBox(
-                          color: Theme.of(ctx)
-                              .colorScheme
-                              .surfaceContainerHighest,
-                          child: Icon(
-                            Icons.menu_book_outlined,
-                            color: Theme.of(ctx).colorScheme.onSurfaceVariant,
-                          ),
-                        ),
-                      ),
+                child: ExtensionCoverImage(
+                  url: item.cover,
+                  // 44×60 显示位按 3x 限解码，免原图全尺寸解码掉帧/占内存。
+                  cacheWidth: 132,
+                  cacheHeight: 180,
+                  fallback: ColoredBox(
+                    color: Theme.of(context)
+                        .colorScheme
+                        .surfaceContainerHighest,
+                    child: Icon(
+                      Icons.menu_book_outlined,
+                      color: Theme.of(context).colorScheme.onSurfaceVariant,
+                    ),
+                  ),
+                ),
               ),
               const SizedBox(width: 12),
               Expanded(
@@ -3729,28 +3761,18 @@ class ExtensionItemTile extends StatelessWidget {
         leading: SizedBox(
           width: 44,
           height: 60,
-          child: item.cover == null
-              ? ColoredBox(
-                  color: Theme.of(context).colorScheme.surfaceContainerHighest,
-                  child: Icon(
-                    Icons.menu_book_outlined,
-                    color: Theme.of(context).colorScheme.onSurfaceVariant,
-                  ),
-                )
-              : Image.network(
-                  item.cover!,
-                  fit: BoxFit.cover,
-                  cacheWidth: 132,
-                  cacheHeight: 180,
-                  gaplessPlayback: true,
-                  errorBuilder: (ctx, _, _) => ColoredBox(
-                    color: Theme.of(ctx).colorScheme.surfaceContainerHighest,
-                    child: Icon(
-                      Icons.menu_book_outlined,
-                      color: Theme.of(ctx).colorScheme.onSurfaceVariant,
-                    ),
-                  ),
-                ),
+          child: ExtensionCoverImage(
+            url: item.cover,
+            cacheWidth: 132,
+            cacheHeight: 180,
+            fallback: ColoredBox(
+              color: Theme.of(context).colorScheme.surfaceContainerHighest,
+              child: Icon(
+                Icons.menu_book_outlined,
+                color: Theme.of(context).colorScheme.onSurfaceVariant,
+              ),
+            ),
+          ),
         ),
         title: Text(item.title, maxLines: 1, overflow: TextOverflow.ellipsis),
         subtitle: Text(
@@ -6542,27 +6564,18 @@ class _ExtensionDetailPageState extends State<ExtensionDetailPage> {
     // 扩展数据/动作与正文分区；目录不在详情页平铺，底栏目录
     // 按钮打开阅读器目录抽屉（见 _openToc）。
     return MoliBookDetailScaffold(
-      cover: _item.cover == null
-          ? BookCover(
-              title: _item.title,
-              author: _item.author ?? '',
-              seed: _item.id,
-              borderRadius: BorderRadius.circular(10),
-            )
-          : Image.network(
-              _item.cover!,
-              fit: BoxFit.cover,
-              // 详情封面 124×170，按 3x 限解码。
-              cacheWidth: 372,
-              cacheHeight: 510,
-              gaplessPlayback: true,
-              errorBuilder: (_, _, _) => BookCover(
-                title: _item.title,
-                author: _item.author ?? '',
-                seed: _item.id,
-                borderRadius: BorderRadius.circular(10),
-              ),
-            ),
+      cover: ExtensionCoverImage(
+        url: _item.cover,
+        // 详情封面 124×170，按 3x 限解码。
+        cacheWidth: 372,
+        cacheHeight: 510,
+        fallback: BookCover(
+          title: _item.title,
+          author: _item.author ?? '',
+          seed: _item.id,
+          borderRadius: BorderRadius.circular(10),
+        ),
+      ),
       title: _item.title,
       author: _item.author,
       tags: <String>{

@@ -10,7 +10,13 @@ import 'browser_url.dart';
 /// 不跳整页浏览器。带扩展登录 Cookie，外部 scheme 不放行。
 /// 平台 WebView 不可用（云端测试）时显示地址占位，不崩。
 class EmbeddedWebPage extends StatefulWidget {
-  const EmbeddedWebPage({super.key, this.url, this.cookies, this.html});
+  const EmbeddedWebPage({
+    super.key,
+    this.url,
+    this.cookies,
+    this.html,
+    this.onBridge,
+  });
 
   /// 网页地址；与 [html] 二选一。
   final String? url;
@@ -18,6 +24,10 @@ class EmbeddedWebPage extends StatefulWidget {
 
   /// 扩展自己控制的 HTML 内容（抽屉容器只负责渲染）。
   final String? html;
+
+  /// 网页内 `moli://` 链接的回调（扩展+自有网页点条目/搜索/页签
+  /// 回软件处理，不真的导航）。未传时 moli:// 一律拦截不放行。
+  final void Function(Uri uri)? onBridge;
 
   @override
   State<EmbeddedWebPage> createState() => _EmbeddedWebPageState();
@@ -55,6 +65,10 @@ class _EmbeddedWebPageState extends State<EmbeddedWebPage> {
             },
             onNavigationRequest: (request) {
               final target = Uri.tryParse(request.url);
+              if (target != null && target.scheme == 'moli') {
+                widget.onBridge?.call(target);
+                return NavigationDecision.prevent;
+              }
               return target != null && MoliBrowserUrl.isLoadable(target)
                   ? NavigationDecision.navigate
                   : NavigationDecision.prevent;

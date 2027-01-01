@@ -1,0 +1,264 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:typed_data';
+
+import 'package:flutter/material.dart';
+
+import 'extension_http.dart';
+import 'extension_runtime.dart';
+import 'system_proxy.dart';
+
+/// 扩展封面地址归一：去空白、空串当无封面、协议相对地址补
+/// https。相对路径没有基准无法解析，返回 null 走占位封面，
+/// 不拿坏地址去请求（旧 Image.network('')/相对地址直接报错
+/// 显示占位，看起来就是「封面不显示」）。
+String? normalizeExtensionCoverUrl(String? raw) {
+  final url = raw?.trim() ?? '';
+  if (url.isEmpty) return null;
+  if (url.startsWith('//')) return 'https:$url';
+  if (url.startsWith('data:image/')) return url;
+  final uri = Uri.tryParse(url);
+  if (uri == null || (uri.scheme != 'http' && uri.scheme != 'https')) {
+    return null;
+  }
+  if (uri.host.isEmpty) return null;
+  return url;
+}
+
+/// 扩展条目封面图（batch189）。
+///
+/// 旧实现各处直接 Image.network：Dart HttpClient 不走系统
+/// 代理、UA 是 Dart/x.y、TLS 指纹与扩展 fetch 不同，防盗链/
+/// WAF/需代理的图床整批 403 或超时，列表只剩占位图标——
+/// 扩展接口明明返回了封面却不显示。现与扩展 fetch 同一套
+/// 通道：原生 OkHttp 优先（通道不可用回退 Dart）、系统代理、
+/// 浏览器 UA；先带同源 Referer 请求，失败再无 Referer 重试
+/// 一次（两种防盗链策略都覆盖）。字节进内存 LRU 缓存，
+/// 列表滚动复用不重下；并发封顶防一屏封面抢带宽。
+class ExtensionCoverImage extends StatefulWidget {
+  const ExtensionCoverImage({
+    super.key,
+    required this.url,
+    required this.fallback,
+    this.width,
+    this.height,
+    this.cacheWidth,
+    this.cacheHeight,
+    this.fit = BoxFit.cover,
+  });
+
+  final String? url;
+
+  /// 加载中/无封面/失败时显示（生成封面或占位图标），不留白。
+  final Widget fallback;
+  final double? width;
+  final double? height;
+  final int? cacheWidth;
+  final int? cacheHeight;
+  final BoxFit fit;
+
+  /// 测试注入取图实现（返回图片字节，抛错算失败）。
+  @visibleForTesting
+  static Future<Uint8List> Function(String url)? debugFetcher;
+
+  @visibleForTesting
+  static void debugClearCache() {
+    _cache.clear();
+    _inFlight.clear();
+    _failedAt.clear();
+  }
+
+  static final _cache = <String, Uint8List>{};
+  static final _inFlight = <String, Future<Uint8List>>{};
+  static final _failedAt = <String, DateTime>{};
+  static const _maxCacheEntries = 120;
+  static const _failureCooldown = Duration(seconds: 30);
+
+  static int _active = 0;
+  static final _waiters = <Completer<void>>[];
+  static const _maxConcurrent = 4;
+
+  static Future<Uint8List> load(String url) {
+    final hit = _cache.remove(url);
+    if (hit != null) {
+      _cache[url] = hit; // LRU 触摸
+      return Future.value(hit);
+    }
+    final failed = _failedAt[url];
+    if (failed != null &&
+        DateTime.now().difference(failed) < _failureCooldown) {
+      return Future.error(StateError('封面刚失败过，冷却中：$url'));
+    }
+    return _inFlight.putIfAbsent(url, () async {
+      try {
+        final bytes = await _fetch(url);
+        _failedAt.remove(url);
+        _cache[url] = bytes;
+        while (_cache.length > _maxCacheEntries) {
+          _cache.remove(_cache.keys.first);
+        }
+        return bytes;
+      } catch (e) {
+        _failedAt[url] = DateTime.now();
+        rethrow;
+      } finally {
+        _inFlight.remove(url);
+      }
+    });
+  }
+
+  static Future<Uint8List> _fetch(String url) async {
+    final debug = debugFetcher;
+    if (debug != null) return debug(url);
+    if (url.startsWith('data:image/')) {
+      final comma = url.indexOf(',');
+      if (comma < 0) throw const FormatException('data 封面格式不对');
+      return base64Decode(url.substring(comma + 1));
+    }
+    final uri = Uri.parse(url);
+    await _acquire();
+    try {
+      Object? lastError;
+      // 先同源 Referer（防盗链认来源），失败再无 Referer
+      // （防盗链拒外站来源）重试一次。
+      for (final referer in ['${uri.origin}/', null]) {
+        try {
+          final bytes = await _fetchOnce(uri, referer: referer);
+          if (_looksLikeImage(bytes)) return bytes;
+          lastError = StateError('封面响应不是图片：$url');
+        } catch (e) {
+          lastError = e;
+        }
+      }
+      throw lastError ?? StateError('封面下载失败：$url');
+    } finally {
+      _release();
+    }
+  }
+
+  static Future<Uint8List> _fetchOnce(Uri uri, {String? referer}) async {
+    await SystemProxy.ensureFresh();
+    final proxy = proxyFromDirective(SystemProxy.routeFor(uri).directive);
+    final request = ExtensionHttpRequest(
+      method: 'GET',
+      url: uri,
+      headers: {
+        'User-Agent': ExtensionRuntime.defaultUserAgent,
+        'Accept': 'image/jpeg,image/png,image/webp,image/gif,image/*',
+        if (referer != null) 'Referer': referer,
+      },
+      timeoutMs: 20000,
+      proxyHost: proxy?.host,
+      proxyPort: proxy?.port,
+      proxyType: proxy == null ? null : 'http',
+    );
+    ExtensionHttpResponse response;
+    try {
+      response = await ExtensionHttp.requestViaNative(request);
+    } on ExtensionHttpUnavailable {
+      response = await ExtensionHttp.requestViaDart(
+        request,
+        defaultUserAgent: ExtensionRuntime.defaultUserAgent,
+      );
+    }
+    if (response.status != 200) {
+      throw StateError('封面 HTTP ${response.status}：$uri');
+    }
+    return Uint8List.fromList(response.bodyBytes);
+  }
+
+  static bool _looksLikeImage(Uint8List b) {
+    if (b.length < 12) return false;
+    bool starts(List<int> m) {
+      for (var i = 0; i < m.length; i++) {
+        if (b[i] != m[i]) return false;
+      }
+      return true;
+    }
+
+    return starts(const [0xFF, 0xD8, 0xFF]) || // jpeg
+        starts(const [0x89, 0x50, 0x4E, 0x47]) || // png
+        starts('GIF8'.codeUnits) ||
+        (starts('RIFF'.codeUnits) &&
+            String.fromCharCodes(b.sublist(8, 12)) == 'WEBP') ||
+        starts('BM'.codeUnits);
+  }
+
+  static Future<void> _acquire() {
+    if (_active < _maxConcurrent) {
+      _active++;
+      return Future.value();
+    }
+    final waiter = Completer<void>();
+    _waiters.add(waiter);
+    return waiter.future;
+  }
+
+  static void _release() {
+    if (_waiters.isNotEmpty) {
+      _waiters.removeAt(0).complete(); // 槽位直接转交，_active 不变
+    } else {
+      _active--;
+    }
+  }
+
+  @override
+  State<ExtensionCoverImage> createState() => _ExtensionCoverImageState();
+}
+
+class _ExtensionCoverImageState extends State<ExtensionCoverImage> {
+  Uint8List? _bytes;
+  String? _loadedUrl;
+
+  @override
+  void initState() {
+    super.initState();
+    _load();
+  }
+
+  @override
+  void didUpdateWidget(ExtensionCoverImage oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.url != widget.url) {
+      _bytes = null;
+      _load();
+    }
+  }
+
+  void _load() {
+    final url = normalizeExtensionCoverUrl(widget.url);
+    _loadedUrl = url;
+    if (url == null) return;
+    final cached = ExtensionCoverImage._cache[url];
+    if (cached != null) {
+      _bytes = cached;
+      return;
+    }
+    ExtensionCoverImage.load(url).then(
+      (bytes) {
+        if (mounted && _loadedUrl == url) {
+          setState(() => _bytes = bytes);
+        }
+      },
+      onError: (_) {
+        // 失败保留占位封面；冷却后滚动回来会重试。
+      },
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final bytes = _bytes;
+    if (bytes == null) return widget.fallback;
+    return Image.memory(
+      bytes,
+      width: widget.width,
+      height: widget.height,
+      fit: widget.fit,
+      cacheWidth: widget.cacheWidth,
+      cacheHeight: widget.cacheHeight,
+      gaplessPlayback: true,
+      errorBuilder: (_, _, _) => widget.fallback,
+    );
+  }
+}

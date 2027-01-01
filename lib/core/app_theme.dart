@@ -504,7 +504,8 @@ class MoliMotion {
   /// 250ms cross-fade let the shelf's continue card / toolbar ghost
   /// through the settings page; with the outgoing page gone in the
   /// first quarter there is nothing left to ghost.
-  static const rootSwitchIn = pageTransition;
+  // batch188：新页立即不透明，不再淡入露底色闪屏。
+  static const rootSwitchIn = Duration.zero;
   // A quarter of pageTransition (250ms / 4), as FadeForwards
   // fades the outgoing page over its first quarter.
   static const rootSwitchOut = Duration(milliseconds: 62);

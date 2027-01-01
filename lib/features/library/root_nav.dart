@@ -22,7 +22,8 @@ enum RootTab {
     canHide: true,
   ),
   // 扩展+（增强版板块，batch184）：设计与扩展页一样，导航栏
-  // 可显示、可排序，默认关闭。
+  // 可显示、可排序，默认开启（batch188），默认位置在扩展
+  // 右边、设置左边。
   extensionsPlus(
     'extensionsPlus',
     '扩展+',
@@ -76,7 +77,7 @@ class RootNavConfig {
 
   static const defaults = RootNavConfig(
     order: RootTab.values,
-    hidden: <RootTab>{RootTab.extensionsPlus},
+    hidden: <RootTab>{},
   );
 
   /// Every tab exactly once, in bar order.
@@ -119,6 +120,10 @@ class RootNavConfig {
   }
 
   String encode() => jsonEncode({
+    // v2（batch188）：扩展+改默认开启。旧版存量（无 v 或 v<2）
+    // 里扩展+的隐藏多半是旧默认而非用户主动关，解码时迁移
+    // 为开启；v2 之后用户主动关会原样保留。
+    'v': 2,
     'order': [for (final tab in order) tab.id],
     'hidden': [
       for (final tab in order)
@@ -142,9 +147,18 @@ class RootNavConfig {
           if (tab != null && !order.contains(tab)) order.add(tab);
         }
       }
-      final hadPlus = order.contains(RootTab.extensionsPlus);
       for (final tab in RootTab.values) {
-        if (!order.contains(tab)) order.add(tab);
+        if (order.contains(tab)) continue;
+        if (tab == RootTab.extensionsPlus) {
+          // 旧存量没有扩展+：插到扩展右边（设置左边），
+          // 不追加到设置后面。
+          final ext = order.indexOf(RootTab.extensions);
+          if (ext >= 0) {
+            order.insert(ext + 1, tab);
+            continue;
+          }
+        }
+        order.add(tab);
       }
       final hidden = <RootTab>{};
       final rawHidden = decoded['hidden'];
@@ -154,8 +168,12 @@ class RootNavConfig {
           if (tab != null && tab.canHide) hidden.add(tab);
         }
       }
-      // 旧存量没有扩展+：默认关闭，用户在导航栏打开才显示。
-      if (!hadPlus) hidden.add(RootTab.extensionsPlus);
+      // 旧版存量迁移（batch188）：扩展+默认开启，旧默认的
+      // 隐藏不算用户主动关；v2 存量尊重用户自己的开关。
+      final version = decoded['v'];
+      if (version is! num || version < 2) {
+        hidden.remove(RootTab.extensionsPlus);
+      }
       return RootNavConfig(order: order, hidden: hidden);
     } catch (_) {
       return defaults;

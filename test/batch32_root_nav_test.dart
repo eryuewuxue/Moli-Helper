@@ -79,11 +79,12 @@ void main() {
       RootTab.extensionsPlus,
       RootTab.settings,
     ]);
-    // 扩展+旧存量默认关闭（batch184）。
-    expect(decoded.hidden, {RootTab.extensions, RootTab.extensionsPlus});
+    // 扩展+默认开启（batch188）：旧存量迁移开启。
+    expect(decoded.hidden, {RootTab.extensions});
     expect(decoded.visibleTabs, [
       RootTab.stats,
       RootTab.mine,
+      RootTab.extensionsPlus,
       RootTab.settings,
     ]);
 
@@ -105,7 +106,7 @@ void main() {
           .encode(),
     );
     expect(roundTrip.order.first, RootTab.settings);
-    expect(roundTrip.hidden, {RootTab.stats, RootTab.extensionsPlus});
+    expect(roundTrip.hidden, {RootTab.stats});
     expect(roundTrip.fallbackFor(RootTab.stats), RootTab.settings);
     expect(roundTrip.fallbackFor(RootTab.mine), RootTab.mine);
   });
@@ -137,15 +138,9 @@ void main() {
     // 关闭统计 -> 配置与持久化同步。
     await tester.tap(find.byKey(const ValueKey('settings-nav-switch-stats')));
     await tester.pump(const Duration(milliseconds: 200));
-    expect(RootNav.config.value.hidden, {
-      RootTab.stats,
-      RootTab.extensionsPlus,
-    });
+    expect(RootNav.config.value.hidden, {RootTab.stats});
     final stored = await repo.getSetting(RootNav.settingKey);
-    expect(RootNavConfig.decode(stored).hidden, {
-      RootTab.stats,
-      RootTab.extensionsPlus,
-    });
+    expect(RootNavConfig.decode(stored).hidden, {RootTab.stats});
 
     // 拖设置手柄到最前 -> 顺序变更并持久化。
     final handle = find.descendant(
@@ -174,8 +169,8 @@ void main() {
     await tester.pumpWidget(app(const LibraryScreen()));
     await tester.pump(const Duration(milliseconds: 300));
 
-    // 默认四页签都在。
-    for (final label in ['我的', '扩展', '统计', '设置']) {
+    // 默认五页签都在（扩展+默认开启，batch188）。
+    for (final label in ['我的', '扩展', '扩展+', '统计', '设置']) {
       expect(
         find.byKey(ValueKey('moli-bottom-bar-item-$label')),
         findsOneWidget,

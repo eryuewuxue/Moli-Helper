@@ -245,7 +245,7 @@ void main() {
       // Root-tab fade: incoming = full page transition, outgoing =
       // first quarter only, so the shelf cannot ghost through.
       expect(MoliMotion.pageTransition, Durations.medium1);
-      expect(MoliMotion.rootSwitchIn, MoliMotion.pageTransition);
+      expect(MoliMotion.rootSwitchIn, Duration.zero); // batch188 不淡入露底
       expect(
         MoliMotion.rootSwitchOut.inMilliseconds,
         lessThanOrEqualTo(MoliMotion.pageTransition.inMilliseconds ~/ 4),

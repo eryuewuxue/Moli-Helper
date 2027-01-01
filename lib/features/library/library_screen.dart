@@ -64,6 +64,7 @@ class _LibraryScreenState extends State<LibraryScreen> {
   final _shelfScrolling = ValueNotifier<bool>(false);
   Timer? _blurReturnTimer;
   Timer? _routeBlurReturnTimer;
+  Timer? _rootSettleTimer;
   static const _blurReturnDelay = Duration(milliseconds: 140);
 
   /// True while a pushed page/sheet/dialog is transitioning over
@@ -164,6 +165,15 @@ class _LibraryScreenState extends State<LibraryScreen> {
   void _switchTab(RootTab tab) {
     if (tab == _tab) return;
     setState(() => _tab = tab);
+    // batch188：新页立即不透明（不再从全透明淡入 250ms 露出
+    // 底色闪屏），旧页 62ms 淡出后才算落定——模糊带等落定
+    // 才恢复，不与淡出同帧；快速连切只认最后一次。
+    _rootSettleTimer?.cancel();
+    _rootSettleTimer = Timer(MoliMotion.rootSwitchOut, () {
+      if (mounted && _tab == tab && _settledTab != tab) {
+        setState(() => _settledTab = tab);
+      }
+    });
   }
 
   void _onTabTap(RootTab tab) {
@@ -245,6 +255,7 @@ class _LibraryScreenState extends State<LibraryScreen> {
     _routeTransitioning.dispose();
     _blurReturnTimer?.cancel();
     _routeBlurReturnTimer?.cancel();
+    _rootSettleTimer?.cancel();
     _shelfScrolling.dispose();
     _scrollController.dispose();
     _statsScrollController.dispose();
@@ -665,18 +676,17 @@ class _LibraryScreenState extends State<LibraryScreen> {
               excluding: !active,
               child: AnimatedOpacity(
                 opacity: active ? 1 : 0,
-                // Incoming: full unified page-transition duration.
-                // Outgoing: first quarter only (FadeForwards'
-                // fade-out interval), so it cannot ghost through.
+                // batch188：新页零时长直接不透明——旧实现从
+                // 全透明淡入 250ms，中间整页露出底色（闪屏），
+                // 且两页同时走 opacity 合成层 250ms。旧页仍
+                // 62ms 淡出：新页在上层时直接盖住，在下层时
+                // 旧页淡出露出新页，两种方向都不露底色。
                 duration: active
                     ? MoliMotion.rootSwitchIn
                     : MoliMotion.rootSwitchOut,
                 curve: MoliMotion.rootSwitchCurve,
-                onEnd: () {
-                  if (mounted && _tab == index && _settledTab != index) {
-                    setState(() => _settledTab = index);
-                  }
-                },
+                // 落定由 _switchTab 的定时器统一判定；零时长
+                // 淡入的 onEnd 会在 build 中同步回调 setState。
                 child: TickerMode(
                   enabled: active,
                   child: RepaintBoundary(child: child),

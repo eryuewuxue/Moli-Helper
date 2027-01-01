@@ -12,6 +12,7 @@ import '../../widgets/moli_dialog.dart';
 import '../../widgets/moli_floating_page.dart';
 import '../../widgets/moli_page_route.dart';
 import '../../widgets/moli_snackbar.dart';
+import '../extensions/extension_cover_image.dart';
 import '../extensions/extension_models.dart';
 import '../extensions/extension_screens.dart' show ExtensionDetailPage;
 import '../extensions/extension_store.dart';
@@ -192,32 +193,20 @@ class _BrowseHistoryPageState extends State<BrowseHistoryPage> {
                           SizedBox(
                             width: 40,
                             height: 58,
-                            child:
-                                entry.coverUrl != null &&
-                                    entry.coverUrl!.isNotEmpty
-                                ? ClipRRect(
-                                    borderRadius: BorderRadius.circular(6),
-                                    child: Image.network(
-                                      entry.coverUrl!,
-                                      fit: BoxFit.cover,
-                                      // 按显示尺寸解码+无缝换图，
-                                      // 列表滚动不闪不重解码大图。
-                                      cacheWidth: 120,
-                                      gaplessPlayback: true,
-                                      errorBuilder: (_, _, _) => BookCover(
-                                        title: entry.title,
-                                        author: entry.author,
-                                        seed: entry.key,
-                                        borderRadius: BorderRadius.circular(6),
-                                      ),
-                                    ),
-                                  )
-                                : BookCover(
-                                    title: entry.title,
-                                    author: entry.author,
-                                    seed: entry.key,
-                                    borderRadius: BorderRadius.circular(6),
-                                  ),
+                            child: ClipRRect(
+                              borderRadius: BorderRadius.circular(6),
+                              child: ExtensionCoverImage(
+                                url: entry.coverUrl,
+                                // 按显示尺寸解码，列表滚动不重解码大图。
+                                cacheWidth: 120,
+                                fallback: BookCover(
+                                  title: entry.title,
+                                  author: entry.author,
+                                  seed: entry.key,
+                                  borderRadius: BorderRadius.circular(6),
+                                ),
+                              ),
+                            ),
                           ),
                           const SizedBox(width: 12),
                           Expanded(

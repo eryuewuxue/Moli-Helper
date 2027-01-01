@@ -61,6 +61,8 @@ class VideoPlayerView(
     private var videoHeight = 0
     private var bufferedPercent = 0
     private var playbackError = false
+    private var errorWhat: Int? = null
+    private var errorExtra: Int? = null
     private var buffering = false
     private var firstFrame = false
     private var currentUrl = ""
@@ -249,8 +251,10 @@ class VideoPlayerView(
             desiredPlaying = false
             AudioPlaybackService.notifyExternalStateChanged()
         }
-        mp.setOnErrorListener { _, _, _ ->
+        mp.setOnErrorListener { _, what, extra ->
             playbackError = true
+            errorWhat = what
+            errorExtra = extra
             prepared = false
             buffering = false
             desiredPlaying = false
@@ -265,6 +269,8 @@ class VideoPlayerView(
         prepared = false
         bufferedPercent = 0
         playbackError = false
+        errorWhat = null
+        errorExtra = null
         buffering = true
         firstFrame = false
         videoWidth = 0
@@ -335,6 +341,8 @@ class VideoPlayerView(
             } catch (_: Exception) { videoHeight }),
             "bufferedPercent" to bufferedPercent,
             "error" to playbackError,
+            "errorWhat" to errorWhat,
+            "errorExtra" to errorExtra,
             "buffering" to buffering,
             "firstFrame" to firstFrame,
             "prepared" to prepared,

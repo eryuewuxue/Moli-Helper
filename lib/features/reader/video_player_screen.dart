@@ -175,6 +175,42 @@ VideoFirstFrameAction videoFirstFrameAction({
   return retries < 1 ? VideoFirstFrameAction.retry : VideoFirstFrameAction.fail;
 }
 
+/// 缓冲看门狗动作（batch190）：首帧后中途缓冲且位置
+/// 15 秒不推进，先自动重播一次，再 15 秒仍不动明确报错
+/// 停圈——旧实现只有首帧看门狗，中途缓冲挂死无限转圈。
+enum VideoBufferingAction { wait, retry, fail }
+
+VideoBufferingAction videoBufferingAction({
+  required Duration elapsed,
+  required bool positionAdvanced,
+  required int retries,
+}) {
+  if (positionAdvanced || elapsed < const Duration(seconds: 15)) {
+    return VideoBufferingAction.wait;
+  }
+  return retries < 1 ? VideoBufferingAction.retry : VideoBufferingAction.fail;
+}
+
+/// 原生 MediaPlayer 错误码转明确文案（batch190）：旧实现
+/// 只回 error 布尔，界面只有一句「播放失败」看不出原因。
+String videoNativeErrorText(int? what, int? extra) {
+  final detail = switch (extra) {
+    -1004 => '网络读取失败（地址失效/防盗链/网络中断）',
+    -1007 => '视频数据损坏或不是有效视频',
+    -1010 => '不支持的视频编码/格式',
+    -110 => '网络超时',
+    _ => switch (what) {
+      100 => '播放服务中断',
+      _ => '原生播放器报错',
+    },
+  };
+  final codes = [
+    if (what != null) 'what=$what',
+    if (extra != null) 'extra=$extra',
+  ].join(' ');
+  return '视频播放失败：$detail${codes.isEmpty ? '' : '（$codes）'}，可重试或换源';
+}
+
 /// 邻集预取是否该启动：首帧已出且当前集缓冲/播放有余量
 /// 才预取，绝不与当前集首片抢带宽和扩展 worker 队列
 /// （旧实现加载完 500ms 就双邻集并发预取，当前集还没
@@ -285,7 +321,8 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
   }
 
   bool _showControls = true;
-  // 锁定（batch184）：竖屏横屏都有，锁定时只留锁定按钮。
+  // 锁定（batch184/188）：竖屏下一集下方、横屏右侧，
+  // 锁定时只留锁定按钮。
   bool _locked = false;
   String? _error;
   Duration _position = Duration.zero;
@@ -400,6 +437,18 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
   int _lastSubtitleIndex = -2;
   bool _buffering = false;
   int _bufferingPolls = 0;
+
+  /// 加载阶段文案（batch190）：转圈时明示在等什么
+  /// （取地址/嗅探/缓冲），不再只有一个圈。
+  String _loadStage = '加载中…';
+
+  /// 缓冲看门狗（batch190）：缓冲开始时刻/位置/已重播次数。
+  DateTime? _bufferingSince;
+  int _bufferingStartPositionMs = 0;
+  int _bufferingRetries = 0;
+
+  /// snapshot 连续失败次数：通道挂死时明确报错停圈。
+  int _snapshotFailures = 0;
   int _lastPolledPositionMs = 0;
   DateTime _lastSaveAt = DateTime.fromMillisecondsSinceEpoch(0);
   bool _prefetchedNext = false;
@@ -926,6 +975,10 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
     _prefetchTimer?.cancel();
     _buffering = false;
     _bufferingPolls = 0;
+    _bufferingSince = null;
+    _bufferingRetries = 0;
+    _snapshotFailures = 0;
+    _loadStage = '取播放地址中…';
     // 切集保画面：已有真画面时不清空内容/不亮全屏光圈，
     // 旧集最后一帧留屏（先暂停防旧集声音串集），新集地址
     // 就绪后在同一平台视图上换播——旧实现先 _content=null
@@ -955,11 +1008,20 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
       if (content == null) {
         final locator = _metas[_chapter].locator;
         if (locator == null) throw const ExtensionException('章节无标识');
-        content = await ExtensionStore(widget.repository).fetchChapterVideo(
-          widget.book.id,
-          locator,
-          forceRefresh: forceRefresh,
-        );
+        // 取址看门狗（batch190）：扩展 getContent 调用超时
+        // 上限 10 分钟，挂死时界面一直转圈。30 秒无地址
+        // 明确报错给重试（重试 forceRefresh 不复用挂死请求）。
+        content = await ExtensionStore(widget.repository)
+            .fetchChapterVideo(
+              widget.book.id,
+              locator,
+              forceRefresh: forceRefresh,
+            )
+            .timeout(
+              const Duration(seconds: 30),
+              onTimeout: () =>
+                  throw const ExtensionException('取播放地址超时（30 秒扩展无响应），可重试或换源'),
+            );
       }
       if (stale()) return;
       fetched = content;
@@ -979,6 +1041,7 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
       // 嗅探/兜底前先按声明尺寸定方向，进页不翻转。
       _onVideoSize(content.width, content.height);
       if (content.needsWebViewSniff) {
+        _loadStage = '嗅探播放地址中…';
         final page = content.webviewUrl ?? content.webviewHtml!;
         final found =
             widget.debugForceFallback ||
@@ -1017,7 +1080,12 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
       }
       // 首进：取址已与转场并行完成，建平台视图等转场播完
       // 再赋值触发，避免转场期建 AndroidView 抢帧。
-      if (firstLoad && _entranceDone != null) await _entranceDone;
+      if (firstLoad && _entranceDone != null) {
+        await _entranceDone!.timeout(
+          const Duration(seconds: 3),
+          onTimeout: () {},
+        );
+      }
       if (stale()) return;
       _content = content;
       // 不清旧尺寸：新集尺寸未到时 contain 盒保持旧比例，
@@ -1093,8 +1161,12 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
       }
       // 轮询先于 play 启动：首帧/缓冲/原生错误从下达那刻
       // 就被观察，不等 play 回包才开始看。
+      if (url == null || url.isEmpty) {
+        throw const ExtensionException('扩展没返回播放地址（url 为空），可重试或换源');
+      }
+      _loadStage = '缓冲中…';
       _startPoller();
-      if (url != null && _viewId >= 0) {
+      if (_viewId >= 0) {
         await _issuePlay(
           url: url,
           headers: content.headers,
@@ -1209,7 +1281,16 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
             decryptKey: _activeDecryptKey ?? _content?.decryptKey,
             decryptKid: _activeDecryptKid ?? _content?.decryptKid,
             force: true,
-          ).catchError((_) {}),
+          ).catchError((Object e) {
+            if (!mounted) return;
+            setState(() {
+              _error = '视频重播失败：${videoErrorText(e)}，可重试或换源';
+              _playing = false;
+              _buffering = false;
+              _showControls = true;
+            });
+            _spinnerTick.value++;
+          }),
         );
         return;
       }
@@ -1221,7 +1302,7 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
         return;
       }
       setState(() {
-        _error = '视频加载超时，可重试或换一集';
+        _error = '视频加载超时（30 秒无首帧）：地址可能失效或网络太慢，可重试、换画质或换源';
         _playing = false;
         _buffering = false;
         _showControls = true;
@@ -1514,10 +1595,12 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
       if (_pollInFlight) return;
       _pollInFlight = true;
       try {
-        final snap = await _channel.invokeMapMethod<String, dynamic>(
-          'snapshot',
-          {'viewId': _viewId},
-        );
+        // snapshot 防挂死（batch190）：通道无回包时旧实现
+        // _pollInFlight 永真、缓冲状态冻结一直转圈。
+        final snap = await _channel
+            .invokeMapMethod<String, dynamic>('snapshot', {'viewId': _viewId})
+            .timeout(const Duration(seconds: 3));
+        _snapshotFailures = 0;
         if (snap == null || !mounted) return;
         if (_backgrounded) {
           // 同一播放器后台继续播：只同步位置并节流落盘，
@@ -1570,6 +1653,54 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
         final bufferingChanged = buffering != _buffering;
         _buffering = buffering;
         if (bufferingChanged) _spinnerTick.value++;
+        // 缓冲看门狗（batch190）：位置不推进满 15 秒自动
+        // 重播一次，再 15 秒仍不动明确报错停圈。
+        if (buffering && !_backgrounded && _error == null) {
+          _loadStage = '缓冲中…';
+          _bufferingSince ??= DateTime.now();
+          if (_bufferingSince != null &&
+              _position.inMilliseconds <= _bufferingStartPositionMs) {
+            final action = videoBufferingAction(
+              elapsed: DateTime.now().difference(_bufferingSince!),
+              positionAdvanced: false,
+              retries: _bufferingRetries,
+            );
+            final url = _activeUrl ?? _content?.url;
+            if (action == VideoBufferingAction.retry && url != null) {
+              _bufferingRetries++;
+              _bufferingSince = DateTime.now();
+              _bufferingStartPositionMs = _position.inMilliseconds;
+              unawaited(
+                _issuePlay(
+                  url: url,
+                  headers: _content?.headers ?? const {},
+                  position: _position,
+                  decryptScheme:
+                      _activeDecryptScheme ?? _content?.decryptScheme,
+                  decryptKey: _activeDecryptKey ?? _content?.decryptKey,
+                  decryptKid: _activeDecryptKid ?? _content?.decryptKid,
+                  force: true,
+                ).catchError((_) {}),
+              );
+            } else if (action == VideoBufferingAction.fail) {
+              _buffering = false;
+              _bufferingSince = null;
+              setState(() {
+                _error = '视频缓冲超时（30 秒位置无推进）：网络太慢或地址失效，可重试或换源';
+                _playing = false;
+                _showControls = true;
+              });
+              _spinnerTick.value++;
+              return;
+            }
+          }
+        } else {
+          if (_position.inMilliseconds > _bufferingStartPositionMs) {
+            _bufferingRetries = 0;
+          }
+          _bufferingSince = null;
+          _bufferingStartPositionMs = _position.inMilliseconds;
+        }
         // 上下滑拖动中不刷新任何层：进度/字幕/整屏重建都会
         // 与 PageView 跟手动画抢帧（掉帧卡顿感）。光圈层
         // 拖动中隐藏、落位后由 ScrollEnd bump 恢复判定。
@@ -1593,10 +1724,15 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
             await _openFallbackHtml(_content!);
           } else {
             setState(() {
-              _error = '视频播放失败，可重试或换一集';
+              _error = videoNativeErrorText(
+                (snap['errorWhat'] as num?)?.toInt(),
+                (snap['errorExtra'] as num?)?.toInt(),
+              );
               _playing = false;
+              _buffering = false;
               _showControls = true;
             });
+            _spinnerTick.value++;
           }
         } else if (wasPlaying != _playing) {
           // 只有播放图标变化才整屏刷新；缓冲光圈走局部
@@ -1627,6 +1763,26 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
         }
         _maybePrefetchNext();
       } catch (_) {
+        // 通道连续无响应（batch190）：明确报错停圈，不冻结
+        // 在缓冲状态。测试环境无原生通道（debugContent）不介入。
+        if (mounted &&
+            widget.debugContent == null &&
+            _viewId >= 0 &&
+            _content?.url != null &&
+            _error == null &&
+            !_fallbackVisible &&
+            !_backgrounded) {
+          _snapshotFailures++;
+          if (_snapshotFailures >= 3) {
+            _buffering = false;
+            setState(() {
+              _error = '播放器无响应（原生通道连续超时），可重试或返回重进';
+              _playing = false;
+              _showControls = true;
+            });
+            _spinnerTick.value++;
+          }
+        }
       } finally {
         _pollInFlight = false;
       }
@@ -2408,6 +2564,16 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
     );
   }
 
+  Widget _lockButton() => _plainIconButton(
+    key: const ValueKey('video-lock'),
+    icon: _locked ? Icons.lock_rounded : Icons.lock_open_rounded,
+    tooltip: _locked ? '解锁' : '锁定',
+    onPressed: () => setState(() {
+      _locked = !_locked;
+      if (!_locked) _showControls = true;
+    }),
+  );
+
   /// 顶部书名+章节白字（长名可左右滑，短名居中）。
   Widget _titleBlock(String chapterTitle) {
     return Column(
@@ -2573,7 +2739,16 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
                                   _activeDecryptKey ?? _content!.decryptKey,
                               decryptKid:
                                   _activeDecryptKid ?? _content!.decryptKid,
-                            ).catchError((_) {}),
+                            ).catchError((Object e) {
+                              if (!mounted || _fallbackVisible) return;
+                              setState(() {
+                                _error = '视频播放失败：${videoErrorText(e)}，可重试或换源';
+                                _playing = false;
+                                _buffering = false;
+                                _showControls = true;
+                              });
+                              _spinnerTick.value++;
+                            }),
                           );
                         }
                       },
@@ -2856,10 +3031,7 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
                   if (!_spinnerVisible || chromeOpacity > 0) {
                     return const SizedBox.shrink();
                   }
-                  final showText =
-                      _loading &&
-                      _content?.url == null &&
-                      widget.debugContent == null;
+                  final showText = widget.debugContent == null;
                   return IgnorePointer(
                     child: Center(
                       child: Column(
@@ -2871,9 +3043,10 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
                           SizedBox(
                             height: 18,
                             child: showText
-                                ? const Text(
-                                    '加载中…',
-                                    style: TextStyle(
+                                ? Text(
+                                    _buffering ? '缓冲中…' : _loadStage,
+                                    key: const ValueKey('video-load-stage'),
+                                    style: const TextStyle(
                                       color: Colors.white,
                                       fontSize: 13,
                                     ),
@@ -2899,14 +3072,18 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
                           size: 52,
                         ),
                         const SizedBox(height: 12),
-                        Text(
-                          _error!,
-                          maxLines: 4,
-                          overflow: TextOverflow.ellipsis,
-                          textAlign: TextAlign.center,
-                          style: const TextStyle(
-                            color: Colors.white,
-                            fontSize: 15,
+                        SizedBox(
+                          width: 320,
+                          child: Text(
+                            _error!,
+                            key: const ValueKey('video-error-text'),
+                            maxLines: 4,
+                            overflow: TextOverflow.ellipsis,
+                            textAlign: TextAlign.center,
+                            style: const TextStyle(
+                              color: Colors.white,
+                              fontSize: 15,
+                            ),
                           ),
                         ),
                         const SizedBox(height: 18),
@@ -2941,27 +3118,25 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
                     ),
                   ),
                 ),
-              // 锁定按钮：左侧居中，竖屏横屏同位；菜单时点锁定，
-              // 锁定时只留此钮，再点击解锁。
+              // 锁定按钮（batch188）：竖屏放在下一集按钮正下方
+              // （左侧居中会和上一集重叠），横屏改到右侧居中；
+              // 菜单时点锁定，锁定时只留此钮，再点击解锁。
+              // 中央按钮排总宽 336、下一集中心在屏幕中心右侧
+              // 144 处，锁定钮（48）与它同中心线、下方 12。
               if (controlsVisible || _locked)
-                Positioned(
-                  left: 16,
-                  top: 0,
-                  bottom: 0,
-                  child: Center(
-                    child: _plainIconButton(
-                      key: const ValueKey('video-lock'),
-                      icon: _locked
-                          ? Icons.lock_rounded
-                          : Icons.lock_open_rounded,
-                      tooltip: _locked ? '解锁' : '锁定',
-                      onPressed: () => setState(() {
-                        _locked = !_locked;
-                        if (!_locked) _showControls = true;
-                      }),
-                    ),
+                if (_landscape)
+                  Positioned(
+                    right: 16,
+                    top: 0,
+                    bottom: 0,
+                    child: Center(child: _lockButton()),
+                  )
+                else
+                  Positioned(
+                    left: MediaQuery.sizeOf(context).width / 2 + 144 - 24,
+                    top: MediaQuery.sizeOf(context).height / 2 + 24 + 12,
+                    child: _lockButton(),
                   ),
-                ),
               if (_seekHint != null)
                 Positioned(
                   top: insets.top + 120,

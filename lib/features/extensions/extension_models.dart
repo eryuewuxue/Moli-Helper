@@ -1,5 +1,47 @@
 import 'dart:convert';
 
+/// 条目封面归一（batch189）：认 cover 及常见别名
+/// （coverUrl/image/poster/pic/thumbnail…，含 extra 里同名），
+/// 值可以是字符串或 {url/src} 对象；去空白、空串当无封面、
+/// 协议相对地址补 https。旧实现只认 cover 且空串原样保留，
+/// 扩展用别名字段或返回空串时列表整批无封面。
+String? extensionCoverOf(Map<String, dynamic> json) {
+  String? pick(Object? v) {
+    if (v is Map) {
+      return pick(v['url'] ?? v['src'] ?? v['href']);
+    }
+    final s = v?.toString().trim() ?? '';
+    if (s.isEmpty || s == 'null' || s == 'undefined') return null;
+    return s.startsWith('//') ? 'https:$s' : s;
+  }
+
+  const keys = [
+    'cover',
+    'coverUrl',
+    'cover_url',
+    'image',
+    'imageUrl',
+    'poster',
+    'pic',
+    'thumbnail',
+    'thumb',
+    'img',
+    'imgUrl',
+  ];
+  for (final key in keys) {
+    final v = pick(json[key]);
+    if (v != null) return v;
+  }
+  final extra = json['extra'];
+  if (extra is Map) {
+    for (final key in keys) {
+      final v = pick(extra[key]);
+      if (v != null) return v;
+    }
+  }
+  return null;
+}
+
 /// 茉莉扩展（纯 JS 小程序）数据模型。扩展只做数据层+声明，渲染全软件。
 /// 协议见设计文档：config 顶层声明 + 五函数（book 型第一期）。
 
@@ -986,7 +1028,7 @@ class ExtensionItem {
       id: '$id',
       title: '$title',
       author: json['author']?.toString(),
-      cover: json['cover']?.toString(),
+      cover: extensionCoverOf(json),
       intro: json['intro']?.toString(),
       kind: kind is List ? kind.join(' · ') : kind as String?,
       tags: tags,
@@ -1031,7 +1073,9 @@ class ExtensionItem {
     id: id,
     title: other.title.isEmpty ? title : other.title,
     author: other.author ?? author,
-    cover: other.cover ?? cover,
+    cover: (other.cover != null && other.cover!.trim().isNotEmpty)
+        ? other.cover
+        : cover,
     intro: other.intro ?? intro,
     kind: other.kind ?? kind,
     tags: other.tags.isNotEmpty ? other.tags : tags,

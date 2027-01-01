@@ -13,6 +13,7 @@ import '../../data/browse_history.dart';
 import '../../data/library_repository.dart';
 import '../extensions/extension_models.dart';
 import '../extensions/extension_buttons.dart';
+import '../extensions/extension_cover_image.dart';
 import '../extensions/extension_open_url.dart';
 import '../extensions/extension_store.dart';
 import '../reader/contents_sheet.dart';
@@ -1420,26 +1421,17 @@ class _ExtSectionRow extends StatelessWidget {
         leading: SizedBox(
           width: 44,
           height: 60,
-          child: entry.cover == null
-              ? BookCover(
-                  title: entry.title,
-                  author: entry.author ?? '',
-                  seed: entry.id,
-                  borderRadius: BorderRadius.circular(4),
-                )
-              : Image.network(
-                  entry.cover!,
-                  fit: BoxFit.cover,
-                  cacheWidth: 132,
-                  cacheHeight: 180,
-                  gaplessPlayback: true,
-                  errorBuilder: (_, _, _) => BookCover(
-                    title: entry.title,
-                    author: entry.author ?? '',
-                    seed: entry.id,
-                    borderRadius: BorderRadius.circular(4),
-                  ),
-                ),
+          child: ExtensionCoverImage(
+            url: entry.cover,
+            cacheWidth: 132,
+            cacheHeight: 180,
+            fallback: BookCover(
+              title: entry.title,
+              author: entry.author ?? '',
+              seed: entry.id,
+              borderRadius: BorderRadius.circular(4),
+            ),
+          ),
         ),
         title: Text(entry.title, maxLines: 1, overflow: TextOverflow.ellipsis),
         subtitle: subtitle.isEmpty

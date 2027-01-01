@@ -1,4 +1,4 @@
-// batch184：扩展+板块（增强版）——导航可显示默认关闭、可排序，
+// batch184：扩展+板块（增强版）——导航可显示默认开启、可排序，
 // 设计与扩展页一样，扩展+管理放在扩展管理下面，绿色增强图标。
 import 'dart:io';
 import 'dart:ui' as ui;
@@ -54,12 +54,12 @@ void main() {
     await db.close();
   });
 
-  test('导航默认关闭扩展+，旧存量也默认关闭，可打开可排序', () {
-    expect(RootNavConfig.defaults.isVisible(RootTab.extensionsPlus), isFalse);
+  test('导航默认开启扩展+（batch188 改），旧存量迁移开启，可排序', () {
+    expect(RootNavConfig.defaults.isVisible(RootTab.extensionsPlus), isTrue);
     final old = RootNavConfig.decode(
       '{"order":["mine","extensions","stats","settings"],"hidden":[]}',
     );
-    expect(old.isVisible(RootTab.extensionsPlus), isFalse);
+    expect(old.isVisible(RootTab.extensionsPlus), isTrue);
     expect(old.order, contains(RootTab.extensionsPlus));
     final shown = old.setHidden(RootTab.extensionsPlus, false);
     expect(shown.visibleTabs, contains(RootTab.extensionsPlus));

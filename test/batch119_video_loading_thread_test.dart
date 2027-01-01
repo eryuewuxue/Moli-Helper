@@ -89,14 +89,13 @@ void main() {
     expect(store, contains("emitEventLater(ctx.ext, 'chapter.open'"));
     // 字幕/弹幕延后串行、邻集串行且下一集优先。
     expect(video, contains('字幕/弹幕延后 3 秒串行取'));
-    expect(video, contains('[forChapter + 1, forChapter - 1]'));
-    expect(video, isNot(contains('[forChapter - 1, forChapter + 1]')));
+    expect(video, contains('precacheChapterIndices('));
     // 世代守卫、轮询防重叠、play 防挂死、base64 后台解码。
     expect(video, contains('bool stale()'));
     expect(video, contains('_pollInFlight'));
     expect(video, contains('.timeout(const Duration(seconds: 10))'));
     expect(video, contains('compute(base64Decode'));
-    expect(video, contains('视频加载超时，可重试或换一集'));
+    expect(video, contains('视频加载超时（30 秒无首帧）'));
   });
 
   testWidgets('视频页截图：加载优化后画面与控件正常', (tester) async {
