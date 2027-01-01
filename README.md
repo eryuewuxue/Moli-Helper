@@ -6,7 +6,7 @@
 
 <p align="center">欢迎大家使用的本地优先阅读器，小说、漫画、音频、视频都能装。</p>
 
-<p align="center">🌐 <a href="https://eryuewuxue.github.io/Moli-Helper/">宣传网页</a></p>
+<p align="center">🌐 <a href="https://eryuewuxue.github.io/Moli-Helper/">宣传网页</a> · 📄 <a href="docs/茉莉规则.md">茉莉规则</a></p>
 
 > 茉莉结契，愿君莫离。
 
