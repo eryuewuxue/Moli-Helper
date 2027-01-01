@@ -18,6 +18,7 @@ class EmbeddedWebPage extends StatefulWidget {
     this.html,
     this.onBridge,
     this.imageSrcReplacements = const {},
+    this.onPullRefresh,
   });
 
   /// 网页图懒加载（batch201）：原 src -> 已取图/解密的 data URI。
@@ -35,6 +36,12 @@ class EmbeddedWebPage extends StatefulWidget {
   /// 网页内 `moli://` 链接的回调（扩展+自有网页点条目/搜索/页签
   /// 回软件处理，不真的导航）。未传时 moli:// 一律拦截不放行。
   final void Function(Uri uri)? onBridge;
+
+  /// 下拉刷新（batch214，扩展+网页）：WebView 触摸不进
+  /// Flutter 手势竞技场，RefreshIndicator 套不上；页内
+  /// 注入触摸监听，滚动在顶部时下拉超阈值经 JS 通道
+  /// 回调这里。未传不注入、不建通道，其它内嵌网页不变。
+  final Future<void> Function()? onPullRefresh;
 
   @override
   State<EmbeddedWebPage> createState() => _EmbeddedWebPageState();
@@ -76,6 +83,13 @@ class _EmbeddedWebPageState extends State<EmbeddedWebPage> {
               if (mounted) setState(() => _loading = false);
               _pageReady = true;
               _applyImageReplacements();
+              if (widget.onPullRefresh != null) {
+                unawaited(
+                  _controller
+                      ?.runJavaScript(embeddedPullRefreshScript)
+                      .catchError((_) {}),
+                );
+              }
             },
             onWebResourceError: (error) {
               if (!mounted || error.isForMainFrame == false) return;
@@ -96,6 +110,15 @@ class _EmbeddedWebPageState extends State<EmbeddedWebPage> {
             },
           ),
         );
+      if (widget.onPullRefresh != null) {
+        _controller!.addJavaScriptChannel(
+          'MoliPullRefresh',
+          onMessageReceived: (_) {
+            final refresh = widget.onPullRefresh;
+            if (refresh != null) unawaited(refresh());
+          },
+        );
+      }
     } catch (_) {
       _controller = null;
       _loading = false;
@@ -242,3 +265,72 @@ Map<String, String> embeddedImageSwapDelta(
   for (final e in replacements.entries)
     if (!appliedSrcs.contains(e.key)) e.key: e.value,
 };
+
+/// 下拉刷新注入脚本（batch214）：滚动在顶部（主文档与
+/// 触摸所在的嵌套滚动容器都到顶）时下拉，指示圆钮跟手
+/// 下移+旋转，越过 72px 即触发一次（不等松手）经
+/// MoliPullRefresh
+/// 通道回调 Flutter 重拉网页。幂等：整页重载后重新注入，
+/// 同页重复注入直接返回。纯字符串，可单测关键契约。
+const embeddedPullRefreshScript = r'''
+(function(){
+  if (window.__moliPullRefresh) return;
+  window.__moliPullRefresh = true;
+  var THRESHOLD = 72;
+  var startX = 0, startY = 0, tracking = false, fired = false;
+  var badge = document.createElement('div');
+  badge.style.cssText = 'position:fixed;top:10px;left:50%;width:36px;height:36px;'
+    + 'margin-left:-18px;border-radius:50%;background:#fff;color:#333;'
+    + 'box-shadow:0 2px 10px rgba(0,0,0,.25);display:none;z-index:2147483647;'
+    + 'align-items:center;justify-content:center;font-size:18px;'
+    + 'pointer-events:none;font-family:sans-serif;';
+  badge.textContent = '↓';
+  function mount(){ if (document.body && !badge.parentNode) document.body.appendChild(badge); }
+  mount();
+  function docTop(){
+    var el = document.scrollingElement || document.documentElement;
+    return (el ? el.scrollTop : 0) <= 0 && (window.scrollY || 0) <= 0;
+  }
+  function nestedScrolled(node){
+    while (node && node !== document.body && node !== document.documentElement) {
+      if (node.scrollHeight > node.clientHeight + 4 && node.scrollTop > 0) return true;
+      node = node.parentElement;
+    }
+    return false;
+  }
+  function hide(){ badge.style.display = 'none'; badge.textContent = '↓'; }
+  document.addEventListener('touchstart', function(e){
+    if (e.touches.length !== 1) { tracking = false; return; }
+    tracking = docTop() && !nestedScrolled(e.target);
+    fired = false;
+    startX = e.touches[0].clientX;
+    startY = e.touches[0].clientY;
+  }, {passive: true});
+  document.addEventListener('touchmove', function(e){
+    if (!tracking || fired || e.touches.length !== 1) return;
+    var dx = e.touches[0].clientX - startX;
+    var dy = e.touches[0].clientY - startY;
+    if (dy <= 0 || Math.abs(dx) > dy * 0.8 || !docTop()) { hide(); return; }
+    mount();
+    var p = Math.min(dy / THRESHOLD, 1);
+    badge.style.display = 'flex';
+    badge.style.opacity = String(0.35 + p * 0.65);
+    badge.style.transform = 'translateY(' + Math.min(dy * 0.5, 52) + 'px) rotate(' + (p * 180) + 'deg)';
+    if (dy >= THRESHOLD) {
+      fired = true;
+      badge.textContent = '↻';
+      badge.style.transform = 'translateY(52px)';
+      if (window.MoliPullRefresh) MoliPullRefresh.postMessage('refresh');
+      setTimeout(hide, 900);
+    }
+  }, {passive: true});
+  document.addEventListener('touchend', function(){
+    tracking = false;
+    if (!fired) hide();
+  }, {passive: true});
+  document.addEventListener('touchcancel', function(){
+    tracking = false;
+    hide();
+  }, {passive: true});
+})();
+''';

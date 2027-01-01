@@ -212,13 +212,16 @@ void main() {
       home: StatsScreen(repository: repo, active: active),
     );
     await tester.pumpWidget(page(false));
+    // batch215: inactive 延迟 700ms 预载（避开书架首帧），
+    // pumpAndSettle 不推进 Timer，须先 pump 过预载延迟。
+    await tester.pump(const Duration(milliseconds: 900));
     await tester.pumpAndSettle();
-    expect(find.text('1小时'), findsOneWidget);
+    expect(find.text('累计浏览 1小时'), findsOneWidget);
     // A reading session happens while the stats page stays mounted.
     await repo.setSetting('stats_total_seconds', '7200');
     await tester.pumpWidget(page(true));
     await tester.pumpAndSettle();
-    expect(find.text('2小时'), findsOneWidget);
+    expect(find.text('累计浏览 2小时'), findsOneWidget);
   });
 
   testWidgets('ControllerOwner 在抽屉退出动画结束后才 dispose', (tester) async {

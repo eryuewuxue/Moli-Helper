@@ -212,8 +212,9 @@ void main() {
     await tester.pumpWidget(wrap(ExtensionHomePage(extension: ext)));
     await waitText(tester, '分类:hot');
 
-    // 分类胶囊只显分类名，右边只有登录，无单独筛选按钮。
-    expect(find.text('热门'), findsOneWidget);
+    // 分类胶囊显已选路径一行（batch213：分类+筛选已选标签，
+    // 不显分级标题、全部不拼），右边只有登录，无单独筛选按钮。
+    expect(find.text('热门·最新'), findsOneWidget);
     expect(find.textContaining('切换分类'), findsNothing);
     expect(find.textContaining('切换发现'), findsNothing);
     expect(find.byKey(const ValueKey('extension-home-filter')), findsNothing);
@@ -294,7 +295,7 @@ void main() {
     await tester.tap(find.byKey(const ValueKey('extension-filter-apply')));
     await waitText(tester, '分类:rank');
     await tester.pump(const Duration(milliseconds: 600));
-    expect(find.text('榜单'), findsOneWidget);
+    expect(find.text('榜单·日榜'), findsOneWidget);
   });
 
   test('同 id 覆盖更新保持原位置与启停状态', () async {

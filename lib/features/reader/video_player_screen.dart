@@ -152,6 +152,24 @@ double videoChromeOpacity({
   required bool rotating,
 }) => (controlsVisible && !pageDragging && !rotating) ? 1 : 0;
 
+/// 中央按钮是否只显示加载圈（batch214）：取址/缓冲中，
+/// 以及 play 已下达但首帧未出时都转圈——旧判定只看
+/// loading/buffering，play 下达瞬间 loading 变 false、
+/// 原生 onPrepared 又把 buffering 清掉，首帧出来前
+/// 暂停图标先闪一下才真播放。首帧就绪（或用户已暂停）
+/// 后才显示播放/暂停状态；出错/兜底不转圈。
+bool videoButtonSpinning({
+  required bool loading,
+  required bool buffering,
+  required bool firstFrameSeen,
+  required bool playing,
+  required bool hasError,
+  required bool fallbackVisible,
+}) =>
+    !hasError &&
+    !fallbackVisible &&
+    (loading || buffering || (playing && !firstFrameSeen));
+
 /// 首帧看门狗动作：play 已下达但长时间无首帧（原生卡在
 /// prepare/首片请求挂死）时先自动重播一次，仍无首帧就
 /// 明确报错给重试入口——不再无限转圈。慢网给足 15 秒，
@@ -308,6 +326,27 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
 
   /// 弹幕区域占画面区高度比例：1/4、1/3、1/2、全屏可选。
   double _danmakuArea = 1.0;
+
+  /// 弹幕稳定安全区缓存（batch214）：按横/竖屏各一份，
+  /// 只增不减。系统栏显隐会改 viewPadding 原始值，
+  /// 弹幕区域只认冻结值，呼出菜单不下移、不重排。
+  EdgeInsets? _danmakuPaddingPortrait;
+  EdgeInsets? _danmakuPaddingLandscape;
+
+  EdgeInsets _stableDanmakuPadding(BuildContext context, bool landscape) {
+    final current = MediaQuery.viewPaddingOf(context);
+    final stable = danmakuStableViewPadding(
+      landscape ? _danmakuPaddingLandscape : _danmakuPaddingPortrait,
+      current,
+    );
+    if (landscape) {
+      _danmakuPaddingLandscape = stable;
+    } else {
+      _danmakuPaddingPortrait = stable;
+    }
+    return stable;
+  }
+
   bool _loading = true;
   bool _playing = false;
 
@@ -395,13 +434,22 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
       _error == null &&
       !_fallbackVisible &&
       !_pageDragging &&
-      ((_loading && _loadingSpinnerDelayed) || _buffering);
+      (((_loading || (_playing && !_firstFrameSeen)) &&
+              _loadingSpinnerDelayed) ||
+          _buffering);
 
   /// 按钮处转圈不延时（batch98）：加载一开始暂停/播放
-  /// 按钮就转圈，加载完变暂停图标；延时只管独立光圈层
+  /// 按钮就转圈；batch214 首帧未出也只转圈，首帧就绪
+  /// 才变暂停图标，不闪暂停钮。延时只管独立光圈层
   /// 防缓存快切闪圈。
-  bool get _buttonSpinning =>
-      _error == null && !_fallbackVisible && (_loading || _buffering);
+  bool get _buttonSpinning => videoButtonSpinning(
+    loading: _loading,
+    buffering: _buffering,
+    firstFrameSeen: _firstFrameSeen,
+    playing: _playing,
+    hasError: _error != null,
+    fallbackVisible: _fallbackVisible,
+  );
 
   /// 入场转场完成 Future：数据/缓存/嗅探立即开始与转场
   /// 并行，只把建平台视图（赋值 _content 触发 AndroidView）
@@ -809,7 +857,9 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
     _loadingSpinnerTimer?.cancel();
     _loadingSpinnerDelayed = false;
     _loadingSpinnerTimer = Timer(const Duration(milliseconds: 450), () {
-      if (!mounted || !_loading) return;
+      // 首帧未出也算加载中（batch214）：play 已下达、
+      // loading 已 false 时独立光圈层同样要能亮。
+      if (!mounted || (!_loading && !(_playing && !_firstFrameSeen))) return;
       _loadingSpinnerDelayed = true;
       _spinnerTick.value++;
     });
@@ -1197,8 +1247,12 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
     } finally {
       // 旧世代收尾不碰新集的 loading/海报/预取。
       if (!stale()) {
-        _loadingSpinnerTimer?.cancel();
-        _loadingSpinnerDelayed = false;
+        // 首帧未出时保留延时光圈状态（batch214），首帧
+        // 到达由 poller 清除；已出首帧/出错/兜底才在这里清。
+        if (_firstFrameSeen || _error != null || _fallbackVisible) {
+          _loadingSpinnerTimer?.cancel();
+          _loadingSpinnerDelayed = false;
+        }
         // 出错/兜底/测试环境海报立即撤，不盖错误页与截图画面；
         // 正常播放等首帧信号（poller）淡出。
         if (_error != null || _fallbackVisible || debugContent != null) {
@@ -1486,29 +1540,58 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
                           ),
                         ),
                         Expanded(
-                          child: Wrap(
-                            spacing: 8,
+                          // batch214：四个区域胶囊等宽等高、
+                          // 两个一行（旧 Wrap 按字数定宽，
+                          // 四分之一比半屏宽一截且挤一行）。
+                          child: Column(
                             children: [
-                              for (final (label, value) in const [
-                                ('四分之一', 0.25),
-                                ('三分之一', 1 / 3),
-                                ('半屏', 0.5),
-                                ('全屏', 1.0),
-                              ])
-                                ChoiceChip(
-                                  key: ValueKey('danmaku-area-$value'),
-                                  label: Text(label),
-                                  selected: (_danmakuArea - value).abs() < 0.01,
-                                  onSelected: (_) {
-                                    apply(() => _danmakuArea = value);
-                                    unawaited(
-                                      widget.repository.setSetting(
-                                        'video_danmaku_area',
-                                        value.toString(),
+                              for (final row in const [
+                                [('四分之一', 0.25), ('三分之一', 1 / 3)],
+                                [('半屏', 0.5), ('全屏', 1.0)],
+                              ]) ...[
+                                if (row.first.$2 != 0.25)
+                                  const SizedBox(height: 8),
+                                Row(
+                                  children: [
+                                    for (final (label, value) in row) ...[
+                                      if (value != row.first.$2)
+                                        const SizedBox(width: 8),
+                                      Expanded(
+                                        child: SizedBox(
+                                          height: 40,
+                                          child: ChoiceChip(
+                                            key: ValueKey(
+                                              'danmaku-area-$value',
+                                            ),
+                                            // 选中靠底色区分，不带勾，
+                                            // 四个胶囊文字都正居中。
+                                            showCheckmark: false,
+                                            label: SizedBox(
+                                              width: double.infinity,
+                                              child: Text(
+                                                label,
+                                                textAlign: TextAlign.center,
+                                              ),
+                                            ),
+                                            selected:
+                                                (_danmakuArea - value).abs() <
+                                                0.01,
+                                            onSelected: (_) {
+                                              apply(() => _danmakuArea = value);
+                                              unawaited(
+                                                widget.repository.setSetting(
+                                                  'video_danmaku_area',
+                                                  value.toString(),
+                                                ),
+                                              );
+                                            },
+                                          ),
+                                        ),
                                       ),
-                                    );
-                                  },
+                                    ],
+                                  ],
                                 ),
+                              ],
                             ],
                           ),
                         ),
@@ -1648,6 +1731,11 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
         if (firstFrame && !_firstFrameSeen) {
           _firstFrameSeen = true;
           _firstFrameTimer?.cancel();
+          _loadingSpinnerTimer?.cancel();
+          _loadingSpinnerDelayed = false;
+          // 按钮从加载圈切到暂停图标（batch214）：按钮层
+          // 只听 _spinnerTick，首帧到达必须 bump 一次。
+          _spinnerTick.value++;
         }
         if (_posterVisible && firstFrame && !rawBuffering) _hidePoster();
         final bufferingChanged = buffering != _buffering;
@@ -3159,17 +3247,25 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
                 ),
               if (_danmakuOn && _danmaku.isNotEmpty && !_fallbackVisible)
                 Positioned.fromRect(
-                  // batch129：区域只按物理安全区与整屏可用
-                  // 高度算（见 danmakuAreaRect），不读随菜单/
-                  // 系统栏显隐变化的 insets，横屏呼出菜单
-                  // 弹幕不下移；1/4、1/3、1/2、全屏为可用
-                  // 高度的真实比例，不再扣顶/底控件压缩。
+                  // batch214：区域按冻结的稳定安全区算（见
+                  // danmakuAreaRect/_stableDanmakuPadding），
+                  // 菜单/系统栏显隐改的 padding 与
+                  // viewPadding 原始值都不读，横屏呼出菜单
+                  // 弹幕不下移、轨道不重排；竖屏另预留顶部
+                  // 菜单高，弹幕从菜单下方起不重叠，横屏
+                  // 预留 0 保持原样。方向按实际画面宽高判，
+                  // 转屏途中与菜单设置不一致也不跳。
                   key: const ValueKey('video-danmaku-area'),
-                  rect: danmakuAreaRect(
-                    screenSize: MediaQuery.sizeOf(context),
-                    viewPadding: MediaQuery.viewPaddingOf(context),
-                    areaFraction: _danmakuArea,
-                  ),
+                  rect: () {
+                    final size = MediaQuery.sizeOf(context);
+                    final landscape = size.width > size.height;
+                    return danmakuAreaRect(
+                      screenSize: size,
+                      viewPadding: _stableDanmakuPadding(context, landscape),
+                      areaFraction: _danmakuArea,
+                      topReserve: landscape ? 0 : danmakuTopMenuReserve,
+                    );
+                  }(),
                   child: IgnorePointer(
                     child: AnimatedOpacity(
                       opacity: (_pageDragging || _rotating) ? 0 : 1,

@@ -9,6 +9,7 @@ import '../../widgets/moli_floating_page.dart';
 import '../../widgets/moli_page_route.dart';
 import '../../widgets/moli_sheet.dart';
 import '../../widgets/moli_snackbar.dart';
+import 'extension_config_patch.dart';
 import 'extension_models.dart';
 import 'extension_store.dart';
 
@@ -78,6 +79,28 @@ class _ExtensionTerminalPageState extends State<ExtensionTerminalPage> {
     );
   }
 
+  /// 编辑名称和注释（batch213，扩展/扩展+同一终端页）：
+  /// 保存把 config.name/config.note 写回源码并持久化，
+  /// 返回后从 store 重读，终端与列表同步新名/新注释。
+  Future<void> _openEditNameNote() async {
+    await Navigator.of(context).push(
+      MoliPageRoute<void>(
+        builder: (_) => ExtensionNameNoteEditPage(
+          extension: _extension,
+          store: widget.store,
+        ),
+      ),
+    );
+    final items = await widget.store.list();
+    if (!mounted) return;
+    for (final e in items) {
+      if (e.config.id == _extension.config.id) {
+        setState(() => _extension = e);
+        break;
+      }
+    }
+  }
+
   Future<void> _openEdit() async {
     await Navigator.of(context).push(
       MoliPageRoute<void>(
@@ -143,7 +166,9 @@ class _ExtensionTerminalPageState extends State<ExtensionTerminalPage> {
         ),
         children: [
           Text(
-            '${config.name} · v${config.version}',
+            config.version.isEmpty
+                ? config.name
+                : '${config.name} · v${config.version}',
             style: MoliType.serif(
               fontSize: 22,
               fontWeight: FontWeight.w700,
@@ -162,6 +187,12 @@ class _ExtensionTerminalPageState extends State<ExtensionTerminalPage> {
             icon: Icons.code_rounded,
             title: '编辑源码',
             onTap: _openEdit,
+          ),
+          entry(
+            key: const ValueKey('extension-terminal-open-name-note'),
+            icon: Icons.edit_note_rounded,
+            title: '编辑名称和注释',
+            onTap: _openEditNameNote,
           ),
           // 作者注释板块：config.note（兼容 comment）填了才显示。
           if (config.note != null)
@@ -766,7 +797,10 @@ class _ExtensionSourceEditPageState extends State<ExtensionSourceEditPage> {
                 Row(
                   children: [
                     Text(
-                      '${_extension.config.name} · v${_extension.config.version}',
+                      _extension.config.version.isEmpty
+                          ? _extension.config.name
+                          : '${_extension.config.name} · '
+                                'v${_extension.config.version}',
                       style: MoliType.serif(
                         fontSize: 16,
                         fontWeight: FontWeight.w700,
@@ -989,6 +1023,161 @@ class _ExtensionSourceEditPageState extends State<ExtensionSourceEditPage> {
             },
           );
         },
+      ),
+    );
+  }
+}
+
+/// 编辑名称和注释二级页（batch213）：名称单行、注释多行，
+/// 保存时把 config.name/config.note 写回扩展源码
+/// （[patchExtensionConfigSource]）再走 store.updateScript
+/// 沙盒校验+持久化；校验失败报错不落库。注释清空即删除
+/// 注释（源码 note 置空，终端不再显示注释板块）。
+class ExtensionNameNoteEditPage extends StatefulWidget {
+  const ExtensionNameNoteEditPage({
+    super.key,
+    required this.extension,
+    required this.store,
+  });
+
+  final InstalledExtension extension;
+  final ExtensionStore store;
+
+  @override
+  State<ExtensionNameNoteEditPage> createState() =>
+      _ExtensionNameNoteEditPageState();
+}
+
+class _ExtensionNameNoteEditPageState extends State<ExtensionNameNoteEditPage> {
+  late final TextEditingController _nameController;
+  late final TextEditingController _noteController;
+  bool _saving = false;
+  String? _saveError;
+
+  @override
+  void initState() {
+    super.initState();
+    _nameController = TextEditingController(text: widget.extension.config.name);
+    _noteController = TextEditingController(
+      text: widget.extension.config.note ?? '',
+    );
+  }
+
+  @override
+  void dispose() {
+    _nameController.dispose();
+    _noteController.dispose();
+    super.dispose();
+  }
+
+  Future<void> _save() async {
+    if (_saving) return;
+    final name = _nameController.text.trim();
+    if (name.isEmpty) {
+      setState(() => _saveError = '扩展名称不能为空');
+      return;
+    }
+    setState(() {
+      _saving = true;
+      _saveError = null;
+    });
+    try {
+      final patched = patchExtensionConfigSource(
+        widget.extension.script,
+        name: name,
+        note: _noteController.text,
+      );
+      await widget.store.updateScript(widget.extension.config.id, patched);
+      if (!mounted) return;
+      showMoliSnackBar(context, '名称和注释已保存，源码已同步');
+      Navigator.of(context).pop();
+    } catch (e) {
+      if (mounted) setState(() => _saveError = '$e');
+    } finally {
+      if (mounted) setState(() => _saving = false);
+    }
+  }
+
+  InputDecoration _decoration(String label, {String? hint}) {
+    final scheme = Theme.of(context).colorScheme;
+    return InputDecoration(
+      labelText: label,
+      hintText: hint,
+      alignLabelWithHint: true,
+      filled: true,
+      fillColor: scheme.surfaceContainerLow.withValues(alpha: 0.9),
+      border: OutlineInputBorder(
+        borderRadius: BorderRadius.circular(14),
+        borderSide: BorderSide(
+          color: scheme.outlineVariant.withValues(alpha: 0.6),
+        ),
+      ),
+      enabledBorder: OutlineInputBorder(
+        borderRadius: BorderRadius.circular(14),
+        borderSide: BorderSide(
+          color: scheme.outlineVariant.withValues(alpha: 0.6),
+        ),
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    return MoliFloatingScaffold(
+      title: '编辑名称和注释',
+      trailing: [
+        MoliFloatingButton(
+          key: const ValueKey('extension-name-note-save'),
+          icon: Icons.save_rounded,
+          tooltip: '保存名称和注释',
+          label: _saving ? '保存中' : '保存',
+          background: scheme.primary,
+          foreground: scheme.onPrimary,
+          onPressed: _saving ? null : _save,
+        ),
+      ],
+      body: ListView(
+        padding: EdgeInsets.fromLTRB(
+          18,
+          MoliFloatingScaffold.topPadding(context) + 8,
+          18,
+          MoliFloatingScaffold.bottomPadding(context),
+        ),
+        children: [
+          TextField(
+            key: const ValueKey('extension-name-note-name'),
+            controller: _nameController,
+            textInputAction: TextInputAction.next,
+            decoration: _decoration('扩展名称'),
+          ),
+          const SizedBox(height: 16),
+          TextField(
+            key: const ValueKey('extension-name-note-note'),
+            controller: _noteController,
+            minLines: 5,
+            maxLines: null,
+            textAlignVertical: TextAlignVertical.top,
+            decoration: _decoration('注释', hint: '写给自己的说明，可多行；清空则删除注释'),
+          ),
+          if (_saveError != null) ...[
+            const SizedBox(height: 12),
+            Text(
+              _saveError!,
+              key: const ValueKey('extension-name-note-error'),
+              style: MoliType.sans(fontSize: 13, color: scheme.error),
+            ),
+          ],
+          const SizedBox(height: 16),
+          Text(
+            '保存后扩展源码里的 config.name / config.note 随之改变，列表同步显示新名称。',
+            style: MoliType.sans(
+              fontSize: 13,
+              height: 1.55,
+              color: scheme.onSurfaceVariant,
+            ),
+          ),
+        ],
       ),
     );
   }

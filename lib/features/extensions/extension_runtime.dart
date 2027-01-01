@@ -649,7 +649,9 @@ class ExtensionRuntime {
       }
       _loaded = true;
       _touch();
-      _log('扩展已加载 v${extension.config.version}（后台 isolate）');
+      _log(
+        '扩展已加载 ${extension.config.version.isEmpty ? '未标版本' : 'v${extension.config.version}'}（后台 isolate）',
+      );
     } catch (e) {
       _teardownWorker();
       rethrow;

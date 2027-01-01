@@ -154,7 +154,7 @@ Future<bool> showIncomingExtensionConfirm(
           Text(
             '类别：${config.plus ? '扩展+' : '扩展'} · 类型：$typeLabel'
             '${config.sources.length > 1 ? '（${config.sources.length} 个子源）' : ''}'
-            ' · 版本 ${config.version}',
+            ' · 版本 ${config.versionDisplay}',
           ),
           if (config.author != null && config.author!.isNotEmpty)
             Text('作者：${config.author}'),
@@ -1093,6 +1093,15 @@ class _ExtensionPlusPageState extends State<ExtensionPlusPage> {
   int _page = 1;
   bool _opening = false;
 
+  /// 全屏（batch214）：右上角全屏钮进入，顶部那一行
+  /// （返回/标题/全屏钮）整行不显示、网页占满；侧滑
+  /// 返回先退出全屏，再侧滑才退页（PopScope 拦截）。
+  bool _fullscreen = false;
+
+  /// 下拉刷新中（batch214）：保留当前网页/列表不闪
+  /// 加载页，顶部小光圈提示，拉完原位换新内容。
+  bool _refreshing = false;
+
   /// 网页图懒加载（batch201）：页面先渲染，图片逐张取图+
   /// 解密后换 src。_loadGen 防旧页图片串到新页。
   int _loadGen = 0;
@@ -1125,15 +1134,25 @@ class _ExtensionPlusPageState extends State<ExtensionPlusPage> {
     super.dispose();
   }
 
-  Future<void> _load(Map<String, dynamic> ctx) async {
+  /// [keepContent] 下拉刷新用：已有内容时不切加载页、
+  /// 不清已换图，失败保留旧页只弹提示；无内容时同普通
+  /// 加载。语义同旧刷新按钮：当前页/筛选原样重拉。
+  Future<void> _load(
+    Map<String, dynamic> ctx, {
+    bool keepContent = false,
+  }) async {
     final gen = ++_loadGen;
     _imgFlushTimer?.cancel();
     _pendingImgBytes.clear();
     _pendingCachedImgs.clear();
+    final refreshing = keepContent && _result != null && !_loading;
     setState(() {
-      _loading = true;
-      _error = null;
-      _imgReplacements = const {};
+      _refreshing = refreshing;
+      if (!refreshing) {
+        _loading = true;
+        _error = null;
+        _imgReplacements = const {};
+      }
     });
     try {
       final result = await widget.store.plusPage(widget.extension, {
@@ -1146,9 +1165,16 @@ class _ExtensionPlusPageState extends State<ExtensionPlusPage> {
       // 页面先出（不再等全部图片内嵌完才渲染，batch201）；
       // 图片后台逐张取图+解密，就绪一张换一张。
       await _apply(result);
+      if (mounted && gen == _loadGen && _refreshing) {
+        setState(() => _refreshing = false);
+      }
       unawaited(_inlineHtmlImages(result, gen));
     } catch (e) {
-      if (mounted) {
+      if (!mounted || gen != _loadGen) return;
+      if (refreshing) {
+        setState(() => _refreshing = false);
+        showMoliSnackBar(context, '刷新失败：$e');
+      } else {
         setState(() {
           _loading = false;
           _error = '$e';
@@ -1156,6 +1182,8 @@ class _ExtensionPlusPageState extends State<ExtensionPlusPage> {
       }
     }
   }
+
+  Future<void> _pullRefresh() => _load(const {}, keepContent: true);
 
   /// 扩展+网页封面/图片（batch194，batch201 改懒加载）：
   /// 网页里 <img> 直连取图不走系统代理/UA，防盗链图床整批
@@ -1456,116 +1484,161 @@ class _ExtensionPlusPageState extends State<ExtensionPlusPage> {
         ? ExtensionPanelField.parseList(fieldsRaw)
         : const <ExtensionPanelField>[];
     final items = _itemsOf(result);
-    return MoliFloatingScaffold(
-      title: title,
-      // batch207：网页 body 上停边缘模糊带 backdrop（见
-      // MoliFloatingScaffold.edgeBlurEnabled），防滚动掉帧。
-      edgeBlurEnabled: html == null || html.isEmpty,
-      trailing: [
-        MoliFloatingButton(
-          key: const ValueKey('extension-plus-refresh'),
-          icon: Icons.refresh_rounded,
-          tooltip: '刷新',
-          onPressed: () => _load(const {}),
-        ),
-      ],
-      body: _loading
-          ? const Center(child: MoliSpinner())
-          : _error != null
-          ? Center(
-              child: Padding(
-                padding: const EdgeInsets.all(24),
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    Text('真实错误：$_error', textAlign: TextAlign.center),
-                    const SizedBox(height: 16),
-                    FilledButton(
-                      onPressed: () => _load(const {}),
-                      child: const Text('重试'),
-                    ),
-                  ],
-                ),
-              ),
-            )
-          : html != null && html.isNotEmpty
-          ? Padding(
-              padding: EdgeInsets.only(
-                top: MoliFloatingScaffold.topPadding(context),
-              ),
-              child: EmbeddedWebPage(
-                html: html,
-                onBridge: _onBridge,
-                imageSrcReplacements: _imgReplacements,
-              ),
-            )
-          : ListView(
-              padding: EdgeInsets.fromLTRB(
-                18,
-                MoliFloatingScaffold.topPadding(context),
-                18,
-                120,
-              ),
-              children: [
-                if (result is String && result.isNotEmpty) Text(result),
-                if (fields.isNotEmpty)
-                  ExtensionPanelGrid(
-                    fields: fields,
-                    values: _values,
-                    keyPrefix: 'plus-page',
-                    onValueChanged: (field, value) {
-                      setState(() => _values = {..._values, field.id: value});
-                      _load({'action': field.id, 'value': value});
-                    },
-                    onButton: (field) => _load({'action': field.id}),
-                  ),
-                if (fields.isNotEmpty && items.isNotEmpty)
-                  const SizedBox(height: 16),
-                for (final item in items)
-                  Card(
-                    margin: const EdgeInsets.only(bottom: 12),
-                    child: ListTile(
-                      leading: ClipRRect(
-                        borderRadius: BorderRadius.circular(8),
-                        child: ExtensionCoverImage(
-                          url: item.cover,
-                          decrypt:
-                              item.coverDecrypt ??
-                              widget.extension.config.imageDecrypt,
-                          width: 48,
-                          height: 64,
-                          cacheWidth: 144,
-                          cacheHeight: 192,
-                          fallback: const SizedBox(
-                            width: 48,
-                            height: 64,
-                            child: Icon(Icons.extension_outlined),
-                          ),
+    // 全屏时内容顶到屏幕顶；非全屏避开悬浮头。
+    final contentTop = _fullscreen
+        ? MediaQuery.paddingOf(context).top
+        : MoliFloatingScaffold.topPadding(context);
+    return PopScope(
+      // batch214：全屏时侧滑/系统返回先退全屏不退页，
+      // 退出全屏后再侧滑才正常退页。
+      canPop: !_fullscreen,
+      onPopInvokedWithResult: (didPop, _) {
+        if (!didPop && _fullscreen) {
+          setState(() => _fullscreen = false);
+        }
+      },
+      child: MoliFloatingScaffold(
+        title: title,
+        // batch207：网页 body 上停边缘模糊带 backdrop（见
+        // MoliFloatingScaffold.edgeBlurEnabled），防滚动掉帧。
+        edgeBlurEnabled: html == null || html.isEmpty,
+        // batch214：全屏不显示顶部那一行（返回/标题/全屏
+        // 钮）与边缘模糊带，body 不重建、网页不重载。
+        chromeVisible: !_fullscreen,
+        trailing: [
+          MoliFloatingButton(
+            key: const ValueKey('extension-plus-fullscreen'),
+            icon: Icons.fullscreen_rounded,
+            tooltip: '全屏',
+            onPressed: () => setState(() => _fullscreen = true),
+          ),
+        ],
+        body: Stack(
+          children: [
+            Positioned.fill(
+              child: _loading
+                  ? const Center(child: MoliSpinner())
+                  : _error != null
+                  ? Center(
+                      child: Padding(
+                        padding: const EdgeInsets.all(24),
+                        child: Column(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Text('真实错误：$_error', textAlign: TextAlign.center),
+                            const SizedBox(height: 16),
+                            FilledButton(
+                              onPressed: () => _load(const {}),
+                              child: const Text('重试'),
+                            ),
+                          ],
                         ),
                       ),
-                      title: Text(item.title, maxLines: 2),
-                      subtitle: Text(
-                        [
-                          if (item.author != null) item.author!,
-                          if (item.intro != null) item.intro!,
-                        ].join(' · '),
-                        maxLines: 2,
-                        overflow: TextOverflow.ellipsis,
+                    )
+                  : html != null && html.isNotEmpty
+                  ? Padding(
+                      padding: EdgeInsets.only(top: contentTop),
+                      child: EmbeddedWebPage(
+                        html: html,
+                        onBridge: _onBridge,
+                        imageSrcReplacements: _imgReplacements,
+                        // batch214：刷新按钮已删，网页顶部下拉刷新
+                        // （页内触摸监听经 JS 通道回调）。
+                        onPullRefresh: _pullRefresh,
                       ),
-                      trailing: const Icon(Icons.chevron_right_rounded),
-                      onTap: () => _openItem(item),
+                    )
+                  : MoliRefreshIndicator(
+                      // batch214：声明式列表同样顶部下拉刷新。
+                      onRefresh: _pullRefresh,
+                      displacement: contentTop + 8,
+                      child: ListView(
+                        physics: const AlwaysScrollableScrollPhysics(),
+                        padding: EdgeInsets.fromLTRB(18, contentTop, 18, 120),
+                        children: [
+                          if (result is String && result.isNotEmpty)
+                            Text(result),
+                          if (fields.isNotEmpty)
+                            ExtensionPanelGrid(
+                              fields: fields,
+                              values: _values,
+                              keyPrefix: 'plus-page',
+                              onValueChanged: (field, value) {
+                                setState(
+                                  () => _values = {..._values, field.id: value},
+                                );
+                                _load({'action': field.id, 'value': value});
+                              },
+                              onButton: (field) => _load({'action': field.id}),
+                            ),
+                          if (fields.isNotEmpty && items.isNotEmpty)
+                            const SizedBox(height: 16),
+                          for (final item in items)
+                            Card(
+                              margin: const EdgeInsets.only(bottom: 12),
+                              child: ListTile(
+                                leading: ClipRRect(
+                                  borderRadius: BorderRadius.circular(8),
+                                  child: ExtensionCoverImage(
+                                    url: item.cover,
+                                    decrypt:
+                                        item.coverDecrypt ??
+                                        widget.extension.config.imageDecrypt,
+                                    width: 48,
+                                    height: 64,
+                                    cacheWidth: 144,
+                                    cacheHeight: 192,
+                                    fallback: const SizedBox(
+                                      width: 48,
+                                      height: 64,
+                                      child: Icon(Icons.extension_outlined),
+                                    ),
+                                  ),
+                                ),
+                                title: Text(item.title, maxLines: 2),
+                                subtitle: Text(
+                                  [
+                                    if (item.author != null) item.author!,
+                                    if (item.intro != null) item.intro!,
+                                  ].join(' · '),
+                                  maxLines: 2,
+                                  overflow: TextOverflow.ellipsis,
+                                ),
+                                trailing: const Icon(
+                                  Icons.chevron_right_rounded,
+                                ),
+                                onTap: () => _openItem(item),
+                              ),
+                            ),
+                          if (items.isNotEmpty)
+                            FilledButton(
+                              onPressed: () {
+                                _page++;
+                                _load(const {});
+                              },
+                              child: const Text('下一页'),
+                            ),
+                        ],
+                      ),
+                    ),
+            ),
+            // 下拉刷新中：顶部小光圈（列表分支自带指示，
+            // 网页分支靠这层；两处同现也只叠一个位置）。
+            if (_refreshing)
+              Positioned(
+                top: contentTop + 8,
+                left: 0,
+                right: 0,
+                child: const IgnorePointer(
+                  child: Center(
+                    child: MoliPageSpinner(
+                      key: ValueKey('extension-plus-refreshing'),
                     ),
                   ),
-                if (items.isNotEmpty)
-                  FilledButton(
-                    onPressed: () {
-                      _page++;
-                      _load(const {});
-                    },
-                    child: const Text('下一页'),
-                  ),
-              ],
-            ),
+                ),
+              ),
+          ],
+        ),
+      ),
     );
   }
 }
@@ -4207,6 +4280,47 @@ class AutoLoadFooter extends StatelessWidget {
 bool nearScrollBottom(ScrollController c) =>
     c.hasClients && c.position.pixels >= c.position.maxScrollExtent - 320;
 
+/// 分类胶囊已选路径一行（batch213）：只显所选标签
+/// 「短剧·最新·男频·重生」——分类路径段 + 筛选已选值标签，
+/// 不显分级/字段标题（如「频道」「题材」），不显「发现」
+/// 外层分组；与路径段重复的已选标签不重复拼。
+String extensionCategoryPathLabel({
+  required String path,
+  required List<ExtensionPanelField> fields,
+  required Map<String, dynamic> values,
+}) {
+  final segments = <String>[
+    for (final s in path.split('·'))
+      if (s.trim().isNotEmpty) s.trim(),
+  ];
+  final picked = <String>[];
+  for (final field in fields) {
+    if (!field.isSelect && !field.isDropdown) continue;
+    final raw = values[field.id];
+    final selected = raw is List
+        ? [for (final e in raw) '$e']
+        : (raw == null || '$raw'.isEmpty ? const <String>[] : ['$raw']);
+    for (final value in selected) {
+      for (final option in field.options) {
+        if (option.value == value && option.label.trim().isNotEmpty) {
+          final label = option.label.trim();
+          // 「全部/不限」是未选状态，不进已选路径行。
+          if (label == '全部' || label == '不限') break;
+          if (!segments.contains(label) && !picked.contains(label)) {
+            picked.add(label);
+          }
+          break;
+        }
+      }
+    }
+  }
+  // 「发现」只是外层分组名：有其它段/已选标签时不显示。
+  if (segments.length + picked.length > 1) {
+    segments.removeWhere((s) => s == '发现');
+  }
+  return [...segments, ...picked].join('·');
+}
+
 /// 扩展首页：分类浏览（explore）+ 搜索入口。
 class ExtensionHomePage extends StatefulWidget {
   const ExtensionHomePage({super.key, required this.extension});
@@ -4220,12 +4334,24 @@ class _ExtensionHomePageState extends State<ExtensionHomePage> {
   List<ExtensionItem> _items = const [];
   bool _loading = true;
 
+  /// 上拉加载下一页中（batch213）：与切分类/刷新共用 _loading
+  /// 时顶部悬浮圈与底部页脚圈同显（往下滑动加载上下都有圈）。
+  /// 分开标记：上拉只显底部页脚圈，切分类/刷新只显顶部一处。
+  bool _loadingMore = false;
+
+  /// 下拉刷新中：刷新指示器已在顶部显示，顶部悬浮圈不再叠加。
+  bool _refreshing = false;
+
   /// 代次守卫：快速切分类/筛选时旧请求结果直接丢弃，不串页。
   int _loadGeneration = 0;
   String? _error;
   int _page = 1;
   bool _hasMore = true;
   final _scrollController = ScrollController();
+
+  /// 顶部名字药丸横滑（batch213）：长名左右滑动看全，
+  /// 同其它页标题药丸，不省略号截断。
+  final _titleScrollController = ScrollController();
 
   /// 发现页搜索输入（batch174）：输入关键词回车跳单扩展搜索页。
   final _discoverSearchController = TextEditingController();
@@ -4320,6 +4446,7 @@ class _ExtensionHomePageState extends State<ExtensionHomePage> {
   void dispose() {
     _scrollController.removeListener(_onScroll);
     _scrollController.dispose();
+    _titleScrollController.dispose();
     _discoverSearchController.dispose();
     _scrolling.dispose();
     _showBackToTop.dispose();
@@ -4358,6 +4485,7 @@ class _ExtensionHomePageState extends State<ExtensionHomePage> {
     // 原位替换；只有首次进入（无旧列表）才整页加载圈。
     setState(() {
       _loading = true;
+      _loadingMore = !reset;
       _error = null;
     });
     try {
@@ -4380,11 +4508,13 @@ class _ExtensionHomePageState extends State<ExtensionHomePage> {
         _items = reset ? items : [..._items, ...items];
         _hasMore = items.isNotEmpty;
         _loading = false;
+        _loadingMore = false;
       });
     } catch (e) {
       if (!mounted || generation != _loadGeneration) return;
       setState(() {
         _loading = false;
+        _loadingMore = false;
         _error = '$e';
       });
     }
@@ -4564,6 +4694,44 @@ class _ExtensionHomePageState extends State<ExtensionHomePage> {
     }
   }
 
+  /// 顶部名字药丸（batch213）：短名按内容收缩居中，长名
+  /// 药丸封顶（两侧按钮之间）且名字在药丸内左右滑动看全，
+  /// 同其它页标题药丸，不省略号截断。
+  Widget _titlePill(BuildContext context) {
+    const style = TextStyle(fontSize: 15, fontWeight: FontWeight.w700);
+    final maxContent = MediaQuery.sizeOf(context).width - 32 - 112 - 40;
+    final painter = TextPainter(
+      text: TextSpan(text: ext.config.name, style: style),
+      maxLines: 1,
+      textDirection: Directionality.of(context),
+      textScaler: MediaQuery.textScalerOf(context),
+    )..layout();
+    final contentWidth = painter.width.clamp(0.0, maxContent);
+    return Container(
+      key: const ValueKey('extension-home-title-pill'),
+      height: 48,
+      alignment: Alignment.center,
+      padding: const EdgeInsets.symmetric(horizontal: 20),
+      decoration: _pillDecoration(context),
+      child: SizedBox(
+        width: contentWidth,
+        child: SingleChildScrollView(
+          key: const ValueKey('extension-home-title-scroll'),
+          controller: _titleScrollController,
+          scrollDirection: Axis.horizontal,
+          physics: const BouncingScrollPhysics(),
+          child: Text(
+            ext.config.name,
+            maxLines: 1,
+            softWrap: false,
+            textAlign: TextAlign.center,
+            style: style,
+          ),
+        ),
+      ),
+    );
+  }
+
   /// 悬浮块统一外观：卡面 + 发丝边 + 悬浮阴影（与 MoliFloatingButton 一致）。
   BoxDecoration _pillDecoration(BuildContext context) {
     final semantic = MoliSemanticColors.of(context);
@@ -4596,9 +4764,11 @@ class _ExtensionHomePageState extends State<ExtensionHomePage> {
               child: _buildList(topOffset),
             ),
           ),
-          // 切换/刷新加载中：固定位置小光圈，不占布局、
-          // 不推列表（batch211 防上下闪）。
-          if (_loading && _items.isNotEmpty)
+          // 切分类加载中：固定位置小光圈，不占布局、
+          // 不推列表（batch211 防上下闪）。上拉加载下一页
+          // 只显底部页脚圈、下拉刷新只显刷新圈（batch213），
+          // 同一时刻只留一处圈。
+          if (_loading && !_loadingMore && !_refreshing && _items.isNotEmpty)
             Positioned(
               top: topOffset + 8,
               left: 0,
@@ -4665,31 +4835,15 @@ class _ExtensionHomePageState extends State<ExtensionHomePage> {
                       child: Stack(
                         alignment: Alignment.center,
                         children: [
-                          // 标题药丸居中按内容收缩（两侧留返回钮宽度防重叠）。
+                          // 标题药丸居中（两侧留返回钮宽度防重叠）：
+                          // 短名按内容收缩，长名左右滑动看全。
                           Padding(
                             padding: const EdgeInsets.symmetric(horizontal: 56),
                             child: Align(
                               alignment: Alignment.center,
                               widthFactor: 1,
                               heightFactor: 1,
-                              child: Container(
-                                height: 48,
-                                alignment: Alignment.center,
-                                padding: const EdgeInsets.symmetric(
-                                  horizontal: 20,
-                                ),
-                                decoration: _pillDecoration(context),
-                                child: Text(
-                                  ext.config.name,
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                  textAlign: TextAlign.center,
-                                  style: const TextStyle(
-                                    fontSize: 15,
-                                    fontWeight: FontWeight.w700,
-                                  ),
-                                ),
-                              ),
+                              child: _titlePill(context),
                             ),
                           ),
                           Positioned(
@@ -4813,34 +4967,19 @@ class _ExtensionHomePageState extends State<ExtensionHomePage> {
     );
   }
 
-  /// 分类胶囊显示名（batch173）：分类本身叫「发现」、频道/分类
-  /// 在筛选字段里的扩展（如番茄男频/女频分级筛选），筛选后
-  /// 显示已选值拼名「男频·都市」，不显示「发现」。
-  String get _categoryDisplayLabel {
-    final path = (_selected?.path ?? '').replaceAll(' · ', '·');
-    final parts = <String>[];
-    for (final field in _filterFields) {
-      if (!field.isSelect || field.isMulti) continue;
-      final value = _filterValues[field.id]?.toString();
-      if (value == null || value.isEmpty) continue;
-      for (final option in field.options) {
-        if (option.value == value && option.label.isNotEmpty) {
-          parts.add(option.label);
-          break;
-        }
-      }
-    }
-    if (parts.isNotEmpty &&
-        (path == '发现' || path.startsWith('发现·') || path.isEmpty)) {
-      return parts.join('·');
-    }
-    return path;
-  }
+  /// 分类胶囊显示名（batch213）：已选路径一行
+  /// 「短剧·最新·男频·重生」，只显所选标签、不显分级标题，
+  /// 长了在胶囊内左右滑动（见 _categoryRow）。
+  String get _categoryDisplayLabel => extensionCategoryPathLabel(
+    path: _selected?.path ?? '',
+    fields: _filterFields,
+    values: _filterValues,
+  );
 
   /// 分类/登录行：列表首项，随页面移动不固定。分类胶囊
-  /// Expanded 文字居中截断（只显分类名，点开分类+筛选同面板，
-  /// 无单独筛选按钮），登录蓝块同高 40 在其右侧；
-  /// 无分类但有登录时右对齐只放登录块。
+  /// Expanded 已选路径一行居中、长了左右滑动不截断（点开
+  /// 分类+筛选同面板，无单独筛选按钮），登录蓝块同高 40
+  /// 在其右侧；无分类但有登录时右对齐只放登录块。
   Widget _categoryRow() {
     final scheme = Theme.of(context).colorScheme;
     final hasCategories = _visibleLeaves.isNotEmpty;
@@ -4862,18 +5001,37 @@ class _ExtensionHomePageState extends State<ExtensionHomePage> {
                     padding: const EdgeInsets.symmetric(horizontal: 18),
                     decoration: _pillDecoration(context),
                     child: Row(
-                      mainAxisAlignment: MainAxisAlignment.center,
                       children: [
-                        Flexible(
-                          child: Text(
-                            _categoryDisplayLabel,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            textAlign: TextAlign.center,
-                            style: const TextStyle(
-                              fontSize: 13.5,
-                              fontWeight: FontWeight.w600,
-                            ),
+                        // 已选路径一行：短时居中，长时胶囊内左右
+                        // 滑动看全，不省略号截断；箭头固定右侧。
+                        Expanded(
+                          child: LayoutBuilder(
+                            builder: (context, constraints) =>
+                                SingleChildScrollView(
+                                  key: const ValueKey(
+                                    'extension-home-category-scroll',
+                                  ),
+                                  scrollDirection: Axis.horizontal,
+                                  physics: const BouncingScrollPhysics(),
+                                  child: ConstrainedBox(
+                                    constraints: BoxConstraints(
+                                      minWidth: constraints.maxWidth,
+                                    ),
+                                    child: Text(
+                                      _categoryDisplayLabel,
+                                      key: const ValueKey(
+                                        'extension-home-category-label',
+                                      ),
+                                      maxLines: 1,
+                                      softWrap: false,
+                                      textAlign: TextAlign.center,
+                                      style: const TextStyle(
+                                        fontSize: 13.5,
+                                        fontWeight: FontWeight.w600,
+                                      ),
+                                    ),
+                                  ),
+                                ),
                           ),
                         ),
                         const Icon(Icons.keyboard_arrow_down_rounded, size: 20),
@@ -5177,7 +5335,15 @@ class _ExtensionHomePageState extends State<ExtensionHomePage> {
     }
     const headerCount = 1;
     return MoliRefreshIndicator(
-      onRefresh: () => _load(reset: true),
+      onRefresh: () async {
+        // 刷新圈已在顶部停靠显示，顶部悬浮圈让位不叠加。
+        setState(() => _refreshing = true);
+        try {
+          await _load(reset: true);
+        } finally {
+          if (mounted) setState(() => _refreshing = false);
+        }
+      },
       // 列表全幅后刷新指示器默认停在顶部 40 处会被悬浮层盖住，
       // 下移到悬浮层下方停靠。
       displacement: topOffset + 8,
@@ -5204,7 +5370,8 @@ class _ExtensionHomePageState extends State<ExtensionHomePage> {
           }
           final index = i - headerCount;
           if (index == _items.length) {
-            return AutoLoadFooter(loading: _loading, hasMore: _hasMore);
+            // 页脚圈只跟上拉加载走，切分类/刷新不在底部转圈。
+            return AutoLoadFooter(loading: _loadingMore, hasMore: _hasMore);
           }
           final item = _items[index];
           return ExtensionItemTile(

@@ -818,14 +818,14 @@ class ExtensionStore {
     if (config.version == ext.config.version && script == ext.script) {
       return (
         updated: false,
-        message: '「${ext.config.name}」已是最新版 ${config.version}',
+        message: '「${ext.config.name}」已是最新版 ${config.versionDisplay}',
       );
     }
     await importScript(script);
     return (
       updated: true,
       message:
-          '「${ext.config.name}」已更新 ${ext.config.version} → ${config.version}',
+          '「${ext.config.name}」已更新 ${ext.config.versionDisplay} → ${config.versionDisplay}',
     );
   }
 
@@ -2513,7 +2513,7 @@ class ExtensionStore {
     var total = 0;
     final overall = Stopwatch()..start();
     onLine(
-      '开始调试《${ext.config.name}》v${ext.config.version}'
+      '开始调试《${ext.config.name}》${ext.config.version.isEmpty ? '未标版本' : 'v${ext.config.version}'}'
       '（${ext.config.id}），关键词「$keyword」',
     );
 

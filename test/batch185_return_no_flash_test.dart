@@ -118,6 +118,7 @@ void main() {
     expect('endOfFrame'.allMatches(route).length, greaterThanOrEqualTo(2));
     final opener = File('lib/features/library/book_detail_opener.dart')
         .readAsStringSync();
-    expect('reload(coalesce: true)'.allMatches(opener).length, 2);
+    // batch216：扩展+自有详情返回同样合并刷新，共三处。
+    expect('reload(coalesce: true)'.allMatches(opener).length, 3);
   });
 }

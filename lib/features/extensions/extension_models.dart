@@ -135,7 +135,7 @@ class ExtensionConfig {
   const ExtensionConfig({
     required this.id,
     required this.name,
-    required this.version,
+    this.version = '',
     required this.type,
     this.author,
     this.description,
@@ -163,7 +163,13 @@ class ExtensionConfig {
   /// 未写 id 的脚本沿用原 id，不因改名漂移。
   final bool idGenerated;
   final String name;
+
+  /// 版本号非必填（batch213）：config.version 未写/空白为空串，
+  /// 导入与校验不拦截；数字写法（1 / 1.0）转字符串收下。
   final String version;
+
+  /// 显示用版本号：未标版本时兜底文案，不显空白/裸 v。
+  String get versionDisplay => version.isEmpty ? '未标版本' : version;
 
   /// book | comic | audio | video | aggregate。
   /// aggregate（别名 mixed/all/multi）：聚合扩展，一个扩展内
@@ -331,7 +337,8 @@ class ExtensionConfig {
             ),
       idGenerated: explicitId.isEmpty,
       name: name,
-      version: req('version'),
+      // 版本号非必填：缺省/空白/数字都放行（见 version 注释）。
+      version: _versionText(json['version']),
       type: type,
       author: json['author'] as String?,
       description: json['description'] as String?,
@@ -405,7 +412,7 @@ class ExtensionConfig {
       : {
           'id': id,
           'name': name,
-          'version': version,
+          if (version.isNotEmpty) 'version': version,
           'type': type,
           if (author != null) 'author': author,
           if (description != null) 'description': description,
@@ -626,6 +633,14 @@ String generateExtensionId({
   final tail = hash.toRadixString(16).padLeft(8, '0');
   return readable.isEmpty ? 'ext.$tail' : 'ext.$readable.$tail';
 }
+
+/// 版本号归一化：非必填，缺省/空白为空串；数字（1 / 1.0）
+/// 转字符串，整数值不带 .0 尾巴（1.0 显示 1，与作者写法无关）。
+String _versionText(Object? v) => switch (v) {
+  null => '',
+  num n => n == n.roundToDouble() ? '${n.toInt()}' : '$n',
+  _ => '$v'.trim(),
+};
 
 /// 作者注释归一化：字符串原样（去首尾空白），字符串数组按行拼接；
 /// 空白/其它类型视为未填写返回 null，终端不显示注释板块。
@@ -1835,7 +1850,11 @@ class DanmakuItem {
   static DanmakuItem? tryFromJson(Object? raw) {
     if (raw is! Map) return null;
     final j = raw.cast<String, dynamic>();
-    final text = '${j['text'] ?? j['content'] ?? j['message'] ?? ''}'.trim();
+    // batch214 解析优化：常见形态 text 已是 String、mode 已是
+    // 小写枚举，免字符串插值与 toLowerCase 分配；非标准
+    // 类型仍走原插值路径，结果与旧实现一致。
+    final rawText = j['text'] ?? j['content'] ?? j['message'] ?? '';
+    final text = (rawText is String ? rawText : '$rawText').trim();
     if (text.isEmpty) return null;
     final timeMs = j['timeMs'] ?? j['time_ms'];
     final timeSec = j['time'] ?? j['at'] ?? j['second'] ?? j['seconds'];
@@ -1854,11 +1873,16 @@ class DanmakuItem {
       final v = int.tryParse(hex, radix: 16);
       if (v != null) color = hex.length <= 6 ? 0xFF000000 | v : v;
     }
-    final modeRaw = '${j['mode'] ?? j['type'] ?? 'scroll'}'.toLowerCase();
-    final mode = switch (modeRaw) {
+    final rawMode = j['mode'] ?? j['type'] ?? 'scroll';
+    final mode = switch (rawMode) {
       'top' || '5' => 'top',
       'bottom' || '4' => 'bottom',
-      _ => 'scroll',
+      'scroll' || '1' => 'scroll',
+      _ => switch ('$rawMode'.toLowerCase()) {
+        'top' || '5' => 'top',
+        'bottom' || '4' => 'bottom',
+        _ => 'scroll',
+      },
     };
     return DanmakuItem(
       time: Duration(milliseconds: ms < 0 ? 0 : ms),
@@ -1874,10 +1898,21 @@ class DanmakuItem {
 /// 上限 20000 条防恶意大包拖垮渲染。
 List<DanmakuItem> parseDanmaku(Object? value) {
   final items = <DanmakuItem>[];
+  // batch214：弹幕包绝大多数已按时间升序，跟踪单调性，
+  // 已有序跳过整表 sort（乱序仍排序，结果不变）。
+  var ordered = true;
+  var lastMs = -1;
+  void add(DanmakuItem item) {
+    final ms = item.time.inMilliseconds;
+    if (ms < lastMs) ordered = false;
+    lastMs = ms;
+    items.add(item);
+  }
+
   void addAll(Iterable<Object?> list) {
     for (final e in list) {
       final item = DanmakuItem.tryFromJson(e);
-      if (item != null) items.add(item);
+      if (item != null) add(item);
       if (items.length >= 20000) return;
     }
   }
@@ -1900,21 +1935,44 @@ List<DanmakuItem> parseDanmaku(Object? value) {
         return const [];
       }
     }
-    // B站 XML 弹幕。
+    // B站 XML 弹幕。batch214：只取秒/模式/颜色三段，
+    // 手工切逗号免 split 整表分配；无实体时免三次
+    // replaceAll 全文扫描。字段缺失语义与旧 split 一致。
     final re = RegExp(r'<d\s+p="([^"]*)"[^>]*>([^<]*)</d>');
     for (final m in re.allMatches(text)) {
-      final parts = m.group(1)!.split(',');
-      final sec = double.tryParse(parts.isEmpty ? '' : parts[0]) ?? 0;
-      final modeNum = parts.length > 1 ? parts[1].trim() : '1';
-      final colorNum = parts.length > 3 ? int.tryParse(parts[3].trim()) : null;
-      final content = m
-          .group(2)!
-          .replaceAll('&lt;', '<')
-          .replaceAll('&gt;', '>')
-          .replaceAll('&amp;', '&')
-          .trim();
+      final attrs = m.group(1)!;
+      final c1 = attrs.indexOf(',');
+      final sec =
+          double.tryParse(c1 < 0 ? attrs : attrs.substring(0, c1)) ?? 0;
+      var modeNum = '1';
+      int? colorNum;
+      if (c1 >= 0) {
+        final c2 = attrs.indexOf(',', c1 + 1);
+        modeNum = (c2 < 0
+                ? attrs.substring(c1 + 1)
+                : attrs.substring(c1 + 1, c2))
+            .trim();
+        if (c2 >= 0) {
+          final c3 = attrs.indexOf(',', c2 + 1);
+          if (c3 >= 0) {
+            final c4 = attrs.indexOf(',', c3 + 1);
+            colorNum = int.tryParse(
+              (c4 < 0 ? attrs.substring(c3 + 1) : attrs.substring(c3 + 1, c4))
+                  .trim(),
+            );
+          }
+        }
+      }
+      var content = m.group(2)!;
+      if (content.contains('&')) {
+        content = content
+            .replaceAll('&lt;', '<')
+            .replaceAll('&gt;', '>')
+            .replaceAll('&amp;', '&');
+      }
+      content = content.trim();
       if (content.isEmpty) continue;
-      items.add(
+      add(
         DanmakuItem(
           time: Duration(milliseconds: (sec * 1000).round()),
           text: content,
@@ -1931,7 +1989,7 @@ List<DanmakuItem> parseDanmaku(Object? value) {
       if (items.length >= 20000) break;
     }
   }
-  items.sort((a, b) => a.time.compareTo(b.time));
+  if (!ordered) items.sort((a, b) => a.time.compareTo(b.time));
   return items;
 }
 

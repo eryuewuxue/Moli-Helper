@@ -21,6 +21,7 @@ class MoliFloatingScaffold extends StatefulWidget {
     this.backgroundColor,
     this.center,
     this.edgeBlurEnabled = true,
+    this.chromeVisible = true,
   });
 
   final String title;
@@ -44,6 +45,12 @@ class MoliFloatingScaffold extends StatefulWidget {
   /// 在平台视图上每帧重模糊——扩展+滚动掉帧主因之一。关后
   /// 只留色调渐变，悬浮按钮/标题胶囊不变。
   final bool edgeBlurEnabled;
+
+  /// batch214：全屏态隐藏顶部那一行（返回/标题/右上按钮）
+  /// 与上下边缘模糊带、底部悬浮栏，body 槽位与 key 不变，
+  /// 切换不重建 body（扩展+网页 WebView 不重载、不丢
+  /// 滚动位置）。默认显示，其它页面不受影响。
+  final bool chromeVisible;
 
   /// 正文顶部留白：状态栏 + 悬浮头高。
   static double topPadding(BuildContext context) =>
@@ -93,26 +100,27 @@ class _MoliFloatingScaffoldState extends State<MoliFloatingScaffold> {
               child: widget.body,
             ),
           ),
-          Positioned(
-            key: const ValueKey('floating-top-band'),
-            top: 0,
-            left: 0,
-            right: 0,
-            height: insets.top + 150,
-            child: IgnorePointer(
-              child: ValueListenableBuilder<bool>(
-                valueListenable: _scrolling,
-                builder: (context, scrolling, _) => EdgeBlurBand(
-                  fromTop: true,
-                  tint: bg,
-                  isDark: isDark,
-                  blurEnabled: widget.edgeBlurEnabled && !scrolling,
+          if (widget.chromeVisible)
+            Positioned(
+              key: const ValueKey('floating-top-band'),
+              top: 0,
+              left: 0,
+              right: 0,
+              height: insets.top + 150,
+              child: IgnorePointer(
+                child: ValueListenableBuilder<bool>(
+                  valueListenable: _scrolling,
+                  builder: (context, scrolling, _) => EdgeBlurBand(
+                    fromTop: true,
+                    tint: bg,
+                    isDark: isDark,
+                    blurEnabled: widget.edgeBlurEnabled && !scrolling,
+                  ),
                 ),
               ),
             ),
-          ),
           // 键盘弹起时隐藏底模糊带，避免糊住键盘上方内容。
-          if (!keyboardOpen)
+          if (widget.chromeVisible && !keyboardOpen)
             Positioned(
               key: const ValueKey('floating-bottom-band'),
               left: 0,
@@ -134,51 +142,53 @@ class _MoliFloatingScaffoldState extends State<MoliFloatingScaffold> {
           // 稳定 key：底模糊带随键盘增删时，无 key 的 Stack
           // 按位置对齐会把悬浮头（含搜索框）整棵销毁重建，
           // 致聚合搜索键盘自关、单扩展搜索 autofocus 死循环。
-          Positioned(
-            key: const ValueKey('floating-header'),
-            top: insets.top + 8,
-            left: 14,
-            right: 14,
-            child: Row(
-              children: [
-                if (widget.showBack)
-                  MoliFloatingButton(
-                    icon: Icons.arrow_back_rounded,
-                    tooltip: '返回',
-                    onPressed:
-                        widget.onBack ?? () => Navigator.of(context).maybePop(),
-                  )
-                else
-                  const SizedBox(width: 48),
-                const SizedBox(width: 10),
-                Expanded(
-                  child:
-                      widget.center ??
-                      MoliFloatingCapsule(
-                        alignment: Alignment.center,
-                        child: _ScrollableTitle(
-                          title: widget.title,
-                          color: scheme.onSurface,
+          if (widget.chromeVisible)
+            Positioned(
+              key: const ValueKey('floating-header'),
+              top: insets.top + 8,
+              left: 14,
+              right: 14,
+              child: Row(
+                children: [
+                  if (widget.showBack)
+                    MoliFloatingButton(
+                      icon: Icons.arrow_back_rounded,
+                      tooltip: '返回',
+                      onPressed:
+                          widget.onBack ??
+                          () => Navigator.of(context).maybePop(),
+                    )
+                  else
+                    const SizedBox(width: 48),
+                  const SizedBox(width: 10),
+                  Expanded(
+                    child:
+                        widget.center ??
+                        MoliFloatingCapsule(
+                          alignment: Alignment.center,
+                          child: _ScrollableTitle(
+                            title: widget.title,
+                            color: scheme.onSurface,
+                          ),
                         ),
-                      ),
-                ),
-                const SizedBox(width: 10),
-                if (widget.trailing.isEmpty)
-                  const SizedBox(width: 48)
-                else
-                  Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      for (var i = 0; i < widget.trailing.length; i++) ...[
-                        if (i > 0) const SizedBox(width: 10),
-                        widget.trailing[i],
-                      ],
-                    ],
                   ),
-              ],
+                  const SizedBox(width: 10),
+                  if (widget.trailing.isEmpty)
+                    const SizedBox(width: 48)
+                  else
+                    Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        for (var i = 0; i < widget.trailing.length; i++) ...[
+                          if (i > 0) const SizedBox(width: 10),
+                          widget.trailing[i],
+                        ],
+                      ],
+                    ),
+                ],
+              ),
             ),
-          ),
-          if (widget.bottomBar != null)
+          if (widget.chromeVisible && widget.bottomBar != null)
             Positioned(
               key: const ValueKey('floating-bottom-bar'),
               left: 18,

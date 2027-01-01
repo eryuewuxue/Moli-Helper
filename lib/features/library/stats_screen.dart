@@ -80,6 +80,62 @@ class _BookDuration {
   final Uint8List? coverBytes;
 }
 
+/// Value equality for the silent re-check (batch215): a fresh
+/// snapshot object with the same numbers must not repaint the
+/// fixed page.
+bool _statsSnapshotEquals(ReadingStatsSnapshot a, ReadingStatsSnapshot b) {
+  if (identical(a, b)) return true;
+  if (a.totalSeconds != b.totalSeconds ||
+      a.finishedBooks != b.finishedBooks ||
+      a.finishedComics != b.finishedComics ||
+      a.finishedAudios != b.finishedAudios ||
+      a.finishedVideos != b.finishedVideos ||
+      a.highlightCount != b.highlightCount ||
+      a.noteCount != b.noteCount ||
+      a.bookmarkCount != b.bookmarkCount ||
+      a.byDay.length != b.byDay.length ||
+      a.byBook.length != b.byBook.length ||
+      a.books.length != b.books.length) {
+    return false;
+  }
+  for (final entry in a.byDay.entries) {
+    if (b.byDay[entry.key] != entry.value) return false;
+  }
+  for (final entry in a.byBook.entries) {
+    if (b.byBook[entry.key] != entry.value) return false;
+  }
+  for (final entry in a.books.entries) {
+    final other = b.books[entry.key];
+    final book = entry.value;
+    if (other == null ||
+        other.title != book.title ||
+        other.author != book.author ||
+        other.coverAssetId != book.coverAssetId ||
+        other.type != book.type ||
+        other.finished != book.finished) {
+      return false;
+    }
+  }
+  return true;
+}
+
+bool _statsProfileEquals(StatsProfile a, StatsProfile b) =>
+    a.name == b.name &&
+    a.avatarId == b.avatarId &&
+    a.avatarImageBase64 == b.avatarImageBase64;
+
+bool _bookDurationsEqual(List<_BookDuration> a, List<_BookDuration> b) {
+  if (a.length != b.length) return false;
+  for (var i = 0; i < a.length; i++) {
+    if (a[i].book.id != b[i].book.id ||
+        a[i].seconds != b[i].seconds ||
+        !identical(a[i].coverBytes, b[i].coverBytes)) {
+      return false;
+    }
+  }
+  return true;
+}
+
 class _StatsScreenState extends State<StatsScreen> with WidgetsBindingObserver {
   ScrollController? _ownScrollController;
   ScrollController get _scrollController =>
@@ -111,6 +167,43 @@ class _StatsScreenState extends State<StatsScreen> with WidgetsBindingObserver {
   bool _loading = true;
   bool _failed = false;
   int _loadGeneration = 0;
+  Future<void>? _inFlightLoad;
+  Timer? _preloadTimer;
+
+  // batch215: process-wide last-good stats, keyed by repository
+  // identity (the app has one repository for the process; a
+  // different instance -- tests, a rebound database -- must not
+  // paint another database's numbers). Seeding from this cache
+  // makes the first frame real content even if this State is
+  // recreated, instead of the skeleton placeholder flashing
+  // until the aggregate query lands.
+  static LibraryRepository? _cacheRepository;
+  static ReadingStatsSnapshot? _cachedSnapshot;
+  static StatsProfile? _cachedProfile;
+  static List<_BookDuration> _cachedDurations = const [];
+  static Map<int, Uint8List> _cachedCovers = const {};
+  static DateTime? _cachedAt;
+
+  void _seedFromCache() {
+    if (!identical(_cacheRepository, widget.repository)) return;
+    final snapshot = _cachedSnapshot;
+    if (snapshot == null) return;
+    _snapshot = snapshot;
+    _profile = _cachedProfile ?? _profile;
+    _bookDurations = _cachedDurations;
+    _coverBytesCache.addAll(_cachedCovers);
+    _lastLoadedAt = _cachedAt;
+    _loading = false;
+  }
+
+  void _storeCache() {
+    _cacheRepository = widget.repository;
+    _cachedSnapshot = _snapshot;
+    _cachedProfile = _profile;
+    _cachedDurations = _bookDurations;
+    _cachedCovers = Map.of(_coverBytesCache);
+    _cachedAt = _lastLoadedAt;
+  }
 
   _StatsTab _tab = _StatsTab.overview;
   String? _durationType;
@@ -121,17 +214,35 @@ class _StatsScreenState extends State<StatsScreen> with WidgetsBindingObserver {
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
-    // batch142: inactive roots stay mounted but must not load
-    // at cold start / under another page -- the aggregate query
-    // and its setState competed with the shelf's first frames.
-    // Becoming active loads (didUpdateWidget below).
-    if (widget.active) _load();
+    _seedFromCache();
+    if (widget.active) {
+      // Cache paints first; this only silently re-checks (see
+      // _load: unchanged data never repaints).
+      unawaited(_load());
+    } else if (_snapshot == null) {
+      // batch142 kept the aggregate query off the shelf's first
+      // frames, but that made the first tap on 统计 always land
+      // on the skeleton placeholder -- the "闪一下像加载" flash.
+      // batch215: preload once the cold start has settled, while
+      // still inactive/offstage, so the first entry already has
+      // real content. Becoming active earlier cancels the timer
+      // and loads immediately (didUpdateWidget below).
+      _preloadTimer = Timer(const Duration(milliseconds: 700), () {
+        if (mounted && _snapshot == null) unawaited(_load());
+      });
+    }
   }
 
   @override
   void didUpdateWidget(StatsScreen oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (widget.active && !oldWidget.active) _load();
+    if (widget.active && !oldWidget.active) {
+      _preloadTimer?.cancel();
+      // Entering paints the cached page as-is (no placeholder,
+      // no spinner); the silent re-check only repaints if a
+      // reading session actually changed the numbers.
+      unawaited(_load());
+    }
   }
 
   DateTime? _lastLoadedAt;
@@ -149,36 +260,76 @@ class _StatsScreenState extends State<StatsScreen> with WidgetsBindingObserver {
         DateTime.now().difference(last) < const Duration(seconds: 60)) {
       return;
     }
-    _load();
+    unawaited(_load());
   }
 
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
+    _preloadTimer?.cancel();
     _blurReturnTimer?.cancel();
     _scrolling.dispose();
     _ownScrollController?.dispose();
     super.dispose();
   }
 
-  Future<void> _load() async {
+  /// Loads (or silently re-checks) the stats.
+  ///
+  /// batch215 root cause of the intermittent flash: every entry
+  /// and every resume past 60s re-ran the aggregate query and
+  /// unconditionally setState-swapped a fresh snapshot, so the
+  /// whole fixed page repainted -- and on the first entry (or a
+  /// recreated State) the skeleton placeholder showed until the
+  /// sequential queries landed. Now: cached content paints
+  /// first, concurrent callers share one in-flight load, the
+  /// snapshot/profile queries run in parallel, and a re-check
+  /// whose data is unchanged performs no setState at all (zero
+  /// repaint, no placeholder, no spinner). Changed data swaps
+  /// in with a single setState, keeping the tapped trend bar.
+  /// [force] (retry / after deleting a duration row) bypasses
+  /// the in-flight share so it never reuses a pre-change load.
+  Future<void> _load({bool force = false}) {
+    final inFlight = _inFlightLoad;
+    if (inFlight != null && !force) return inFlight;
     final generation = ++_loadGeneration;
+    final future = _loadOnce(generation);
+    _inFlightLoad = future;
+    unawaited(
+      future.whenComplete(() {
+        if (identical(_inFlightLoad, future)) _inFlightLoad = null;
+      }),
+    );
+    return future;
+  }
+
+  Future<void> _loadOnce(int generation) async {
     try {
-      final snapshot = await widget.repository.readingStats();
-      final profile = await loadStatsProfile(widget.repository);
+      final snapshotFuture = widget.repository.readingStats();
+      final profileFuture = loadStatsProfile(widget.repository);
+      final snapshot = await snapshotFuture;
+      final profile = await profileFuture;
       final durations = await _loadBookDurations(snapshot);
       if (!mounted || generation != _loadGeneration) return;
       _lastLoadedAt = DateTime.now();
+      final unchanged =
+          _snapshot != null &&
+          _statsSnapshotEquals(_snapshot!, snapshot) &&
+          _statsProfileEquals(_profile, profile) &&
+          _bookDurationsEqual(_bookDurations, durations);
+      if (unchanged) {
+        // Keep the exact widget inputs already on screen; only
+        // the freshness timestamp moves.
+        _storeCache();
+        return;
+      }
       setState(() {
         _snapshot = snapshot;
         _profile = profile;
         _bookDurations = durations;
         _loading = false;
         _failed = false;
-        // Keep the tapped trend bar across a resume reload;
-        // only a fresh entry starts unselected.
-        if (_snapshot == null) _selectedBar = null;
       });
+      _storeCache();
     } catch (_) {
       if (!mounted || generation != _loadGeneration) return;
       if (_snapshot == null) {
@@ -239,13 +390,14 @@ class _StatsScreenState extends State<StatsScreen> with WidgetsBindingObserver {
     );
     if (updated == null || !mounted) return;
     setState(() => _profile = updated);
+    _storeCache();
     try {
       await saveStatsProfile(widget.repository, updated);
     } catch (_) {
       if (!mounted) return;
       ScaffoldMessenger.of(context)
           .showSnackBar(const SnackBar(content: Text('资料保存失败，请稍后再试。')));
-      unawaited(_load());
+      unawaited(_load(force: true));
     }
   }
 
@@ -349,7 +501,7 @@ class _StatsScreenState extends State<StatsScreen> with WidgetsBindingObserver {
         if (_loading && snapshot == null)
           const _LoadingPlaceholder()
         else if (_failed && snapshot == null)
-          _ErrorCard(onRetry: _load)
+          _ErrorCard(onRetry: () => unawaited(_load(force: true)))
         else if (snapshot != null) ...[
           _LevelCard(
             profile: _profile,
@@ -563,7 +715,7 @@ class _StatsScreenState extends State<StatsScreen> with WidgetsBindingObserver {
     if (ok != true || !mounted) return;
     final repo = widget.repository;
     await repo.deleteSetting(statsBookSecondsKey(item.book.id));
-    if (mounted) await _load();
+    if (mounted) await _load(force: true);
   }
 
   Widget _durationTab(BuildContext context, ReadingStatsSnapshot snapshot) {

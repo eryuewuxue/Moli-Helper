@@ -6,32 +6,52 @@ import 'package:flutter/scheduler.dart';
 
 import '../extensions/extension_models.dart';
 
-/// 弹幕区域矩形（batch129）：只按稳定的物理安全区
-/// [viewPadding]（刘海/状态栏/手势条实际占用）与整屏可用
-/// 高度算，绝不读随系统栏显隐变化的 padding——旧实现
-/// top = padding.top + 64，横屏呼出菜单时状态栏出现、
-/// padding.top 由 0 变状态栏高，整片弹幕跟着下移；且
-/// 区域比例乘的是扣掉顶栏 64 + 底部控件 118 后的剩余
-/// 高度，横屏高仅约 412 时「半屏」实际只有约 28% 屏高、
-/// 「全屏」只有约 56%，分布被压在上半截。现 1/4、1/3、
-/// 1/2、全屏即占可用高度的对应比例，菜单只是浮在弹幕
-/// 之上，呼出/隐藏不挪动弹幕；左右避开横屏刘海。
+/// 竖屏顶部菜单预留高（batch214）：顶栏距安全区顶 10 +
+/// 按钮行高 48 + 与弹幕间隔 8。竖屏弹幕区从菜单下方起，
+/// 不再压在返回/书名/更多那一行上。
+const danmakuTopMenuReserve = 10.0 + 48.0 + 8.0;
+
+/// 稳定安全区（batch214）：Android 隐藏状态栏时
+/// viewPadding.top 本身也会跟着变小（batch129 只避开了
+/// padding，没避开这一层），横屏呼出菜单状态栏回来、
+/// viewPadding.top 变大，整片弹幕仍整体下移、轨道数
+/// 变化还会重排。现按方向缓存见过的最大值只增不减：
+/// 菜单/系统栏显隐只会让当前值变小，区域纹丝不动。
+EdgeInsets danmakuStableViewPadding(EdgeInsets? cached, EdgeInsets current) {
+  if (cached == null) return current;
+  double maxOf(double a, double b) => a > b ? a : b;
+  return EdgeInsets.fromLTRB(
+    maxOf(cached.left, current.left),
+    maxOf(cached.top, current.top),
+    maxOf(cached.right, current.right),
+    maxOf(cached.bottom, current.bottom),
+  );
+}
+
+/// 弹幕区域矩形（batch129，batch214 修订）：只按稳定的
+/// 物理安全区 [viewPadding]（调用方传
+/// [danmakuStableViewPadding] 冻结后的值）与整屏可用
+/// 高度算，绝不读随系统栏显隐变化的 padding/viewPadding
+/// 原始值，呼出/隐藏菜单弹幕不挪动、不重排；左右避开
+/// 横屏刘海。[topReserve] 为顶部菜单预留（竖屏传
+/// [danmakuTopMenuReserve]，横屏传 0 保持原样）：区域
+/// 从菜单下方起，1/4、1/3、1/2、全屏为菜单下方可用
+/// 高度的对应比例，全屏正好到手势条上方为止。
 Rect danmakuAreaRect({
   required Size screenSize,
   required EdgeInsets viewPadding,
   required double areaFraction,
+  double topReserve = 0,
 }) {
   final fraction = areaFraction.clamp(0.0, 1.0);
   final usableHeight =
-      (screenSize.height - viewPadding.top - viewPadding.bottom).clamp(
-        0.0,
-        double.infinity,
-      );
+      (screenSize.height - viewPadding.top - viewPadding.bottom - topReserve)
+          .clamp(0.0, double.infinity);
   final usableWidth = (screenSize.width - viewPadding.left - viewPadding.right)
       .clamp(0.0, double.infinity);
   return Rect.fromLTWH(
     viewPadding.left,
-    viewPadding.top,
+    viewPadding.top + topReserve,
     usableWidth,
     usableHeight * fraction,
   );
@@ -173,13 +193,16 @@ class _DanmakuOverlayState extends State<DanmakuOverlay>
 }
 
 /// 一条弹幕的轨道分配结果。[lane] 为轨道号（固定弹幕为槽位号），
-/// [startMs] 为实际入场时刻（可能因全轨忙被短暂延迟）。
+/// [startMs] 为实际入场时刻（可能因全轨忙被短暂延迟），
+/// [width] 为分配时已测的文本宽（滚动弹幕）：绘制时凭它
+/// 先判是否已离场，屏外条目不再逐帧查文本缓存（batch214）。
 @visibleForTesting
 class DanmakuPlacement {
-  const DanmakuPlacement(this.item, this.lane, this.startMs);
+  const DanmakuPlacement(this.item, this.lane, this.startMs, [this.width = 0]);
   final DanmakuItem item;
   final int lane;
   final int startMs;
+  final double width;
 }
 
 /// 滚动弹幕头部横穿屏幕宽度用时；全体同速 = 屏宽 / 该时长。
@@ -200,8 +223,11 @@ const danmakuLaneGapPx = 28.0;
 
 /// 轨道缓存一次预分配覆盖的未来时长：窗口内每帧直接复用
 /// 分配结果，越过窗口（或 seek/参数变化）才重算。
+/// batch214 由 1s 拉长到 4s：分配只依赖前任、预分配未来
+/// 条目不改变已入场条目的轨道（绘制按时刻过滤未入场），
+/// 重算频率降为四分之一，防叠结果与逐帧分配一致。
 @visibleForTesting
-const danmakuLaneCacheHorizonMs = 1000;
+const danmakuLaneCacheHorizonMs = 4000;
 
 /// 按出现顺序给时间窗内弹幕分轨。[items] 须按时间升序，
 /// 只处理 startMs <= [posMs] 的条目；[widthOf] 给文本像素宽。
@@ -286,9 +312,10 @@ List<DanmakuPlacement> _allocateRange({
       entryMs = laneFreeAt[earliest];
     }
     // 同速下只需保证尾部完全入场并留间隙，之后永不追尾。
-    final entryDurationMs = ((widthOf(item) + danmakuLaneGapPx) / speed).ceil();
+    final width = widthOf(item);
+    final entryDurationMs = ((width + danmakuLaneGapPx) / speed).ceil();
     laneFreeAt[lane] = entryMs + entryDurationMs;
-    result.add(DanmakuPlacement(item, lane, entryMs));
+    result.add(DanmakuPlacement(item, lane, entryMs, width));
   }
   return result;
 }
@@ -503,9 +530,11 @@ class DanmakuPainter extends CustomPainter {
       if (p.item.time.inMilliseconds < windowStart) continue;
       final elapsed = posMs - p.startMs;
       if (elapsed < 0) continue; // 被延迟入场/未到点，还没入场
-      final tp = DanmakuTextCache.shared.painterFor(p.item, fontSize, opacity);
       final x = size.width - speed * elapsed;
-      if (x + tp.width < 0) continue; // 已完全离场
+      // 已完全离场先凭分配时存的宽度跳过（batch214），
+      // 不再为屏外条目逐帧查/刷新文本 LRU 缓存。
+      if (x + p.width < 0) continue;
+      final tp = DanmakuTextCache.shared.painterFor(p.item, fontSize, opacity);
       tp.paint(canvas, Offset(x, 6 + p.lane * laneHeight));
     }
   }

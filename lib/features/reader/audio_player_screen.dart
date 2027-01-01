@@ -2338,7 +2338,9 @@ class _AudioMiniPlayerState extends State<AudioMiniPlayer> {
     final semantic = MoliSemanticColors.of(context);
     final scheme = Theme.of(context).colorScheme;
     final playing = c.isPlaying;
-    final preparing = c.state == 'preparing';
+    // 与播放页一致（batch214）：取址 loading 期间也只
+    // 显示加载圈，不先闪播放/暂停按钮。
+    final preparing = c.state == 'preparing' || c.loading;
     return TweenAnimationBuilder<double>(
       tween: Tween(begin: 0, end: 1),
       duration: MoliMotion.normal,

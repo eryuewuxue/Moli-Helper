@@ -116,6 +116,11 @@ class AudioPlaybackService : Service() {
     private var volume = 1.0f
     private var error = ""
     private var prepared = false
+    // batch214：缓冲中只报 preparing（界面只转圈），真出声
+    // 才报 playing。旧实现无缓冲监听，onPrepared seek+start
+    // 立刻报 playing，缓冲未到时暂停按钮先闪一下才出声。
+    private var buffering = false
+    private var wantPlaying = false
     private var bufferedPercent = 0
     private var pendingSeekMs = 0
     private var focusRequest: AudioFocusRequest? = null
@@ -301,6 +306,8 @@ class AudioPlaybackService : Service() {
         state = "preparing"
         error = ""
         prepared = false
+        buffering = false
+        wantPlaying = true
         bufferedPercent = 0
         val mp = MediaPlayer()
         player = mp
@@ -315,24 +322,50 @@ class AudioPlaybackService : Service() {
         mp.setOnBufferingUpdateListener { _, percent ->
             bufferedPercent = percent
         }
+        mp.setOnInfoListener { infoPlayer, what, _ ->
+            if (player === infoPlayer) {
+                when (what) {
+                    MediaPlayer.MEDIA_INFO_BUFFERING_START -> {
+                        buffering = true
+                        if (wantPlaying && prepared) state = "preparing"
+                    }
+                    MediaPlayer.MEDIA_INFO_BUFFERING_END -> {
+                        buffering = false
+                        if (wantPlaying && prepared) state = "playing"
+                    }
+                }
+                try { updateSession(); notifyUpdate() } catch (_: Exception) {}
+            }
+            false
+        }
         mp.setOnPreparedListener {
             try {
                 prepared = true
                 if (pendingSeekMs > 0) it.seekTo(pendingSeekMs)
                 applySpeed()
                 it.setVolume(volume, volume)
-                it.start()
-                state = "playing"
+                if (wantPlaying) {
+                    it.start()
+                    // seek 后还要缓冲时先报 preparing 转圈，
+                    // 缓冲结束监听再切 playing。
+                    state = if (buffering) "preparing" else "playing"
+                } else {
+                    state = "paused"
+                }
             } catch (e: Exception) {
                 state = "error"; error = "播放失败：${e.message}"
             }
             try { updateSession(); notifyUpdate() } catch (_: Exception) {}
         }
         mp.setOnCompletionListener {
+            wantPlaying = false
+            buffering = false
             state = "completed"
             try { updateSession(); notifyUpdate() } catch (_: Exception) {}
         }
         mp.setOnErrorListener { _, what, extra ->
+            wantPlaying = false
+            buffering = false
             state = "error"
             error = "播放失败（$what/$extra），地址可能已过期或格式不支持"
             try { updateSession(); notifyUpdate() } catch (_: Exception) {}
@@ -400,11 +433,16 @@ class AudioPlaybackService : Service() {
             try { updateSession(); notifyUpdate() } catch (_: Exception) {}
             return
         }
+        wantPlaying = false
         try {
             if (player?.isPlaying == true) player?.pause()
         } catch (_: Exception) {
         }
-        if (state == "playing") state = "paused"
+        // 缓冲中暂停也落 paused，缓冲结束监听凭 wantPlaying
+        // 不再把状态冲回 playing。
+        if (prepared && (state == "playing" || state == "preparing")) {
+            state = "paused"
+        }
         try { updateSession(); notifyUpdate() } catch (_: Exception) {}
     }
 
@@ -416,9 +454,10 @@ class AudioPlaybackService : Service() {
             try { updateSession(); notifyUpdate() } catch (_: Exception) {}
             return
         }
+        wantPlaying = true
         try {
             player?.start()
-            if (prepared) state = "playing"
+            if (prepared) state = if (buffering) "preparing" else "playing"
         } catch (_: Exception) {
         }
         try { updateSession(); notifyUpdate() } catch (_: Exception) {}
@@ -458,6 +497,8 @@ class AudioPlaybackService : Service() {
         try { player?.release() } catch (_: Exception) {}
         player = null
         prepared = false
+        buffering = false
+        wantPlaying = false
         // 注意：playInternal 先 releasePlayer 再起新代理，顺序安全；
         // stop/onDestroy 经此停代理不泄漏本地端口。
         try { cencProxy?.stop() } catch (_: Exception) {}

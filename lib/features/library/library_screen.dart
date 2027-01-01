@@ -24,6 +24,7 @@ import '../extensions/extension_screens.dart';
 import '../reader/comic_reader_screen.dart';
 import '../reader/tts_mini_player.dart';
 import '../reader/audio_player_screen.dart';
+import 'book_detail_opener.dart' show resolvePlusShelfDetailPage;
 import 'book_detail_screen.dart';
 import 'browse_history_screen.dart';
 import 'book_file_picker.dart';
@@ -455,6 +456,23 @@ class _LibraryScreenState extends State<LibraryScreen> {
   /// enter / pop / predictive-back use the one framework
   /// transition from the theme.
   Future<void> _openDetail(BookShelfItem item) async {
+    // batch216：扩展+的东西加入宝藏后，打开详情是扩展+
+    // 自己的详情页；扩展+没设计页面才走软件默认详情。
+    final plusPage = await resolvePlusShelfDetailPage(
+      context,
+      book: item.book,
+      repository: context.read<LibraryController>().repository,
+    );
+    if (!mounted) return;
+    if (plusPage != null) {
+      await Navigator.of(context)
+          .push<void>(MoliPageRoute<void>(builder: (_) => plusPage));
+      if (!mounted) return;
+      await waitForRouteReturn(context);
+      if (!mounted) return;
+      await context.read<LibraryController>().reload(coalesce: true);
+      return;
+    }
     final deleted = await Navigator.of(context).push<bool>(
       MoliPageRoute<bool>(
         builder: (_) => BookDetailScreen(
