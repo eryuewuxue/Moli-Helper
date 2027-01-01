@@ -1,3 +1,6 @@
+import 'dart:convert';
+import 'dart:io';
+
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
@@ -6,7 +9,9 @@ import '../../widgets/moli_action_row.dart';
 import '../../widgets/moli_dialog.dart';
 import '../../widgets/moli_floating_page.dart';
 import '../../widgets/moli_mark.dart';
+import '../../widgets/moli_page_route.dart';
 import '../../widgets/moli_snackbar.dart';
+import '../browser/browser_screen.dart';
 
 /// 关于茉莉（batch173）：设置列表选项点击进入的新页面。
 /// 版本号实时读安装包，作者/联系方式/反馈与免责声明、
@@ -20,6 +25,7 @@ class AboutMoliPage extends StatefulWidget {
 
 class _AboutMoliPageState extends State<AboutMoliPage> {
   String? _appVersion;
+  bool _checkingUpdate = false;
 
   @override
   void initState() {
@@ -29,12 +35,98 @@ class _AboutMoliPageState extends State<AboutMoliPage> {
         final version = await const MethodChannel('com.moli.reader/app_info')
             .invokeMethod<String>('getVersion');
         if (mounted && version != null && version.isNotEmpty) {
-          setState(() => _appVersion = version);
+          setState(() => _appVersion = stripVersionCode(version));
         }
       } catch (_) {
         // 通道缺失时保留兜底版本字样。
       }
     }();
+  }
+
+  String get _versionText {
+    final v = stripVersionCode(_appVersion ?? MoliAppInfo.versionLabel);
+    return v.startsWith('v') ? v : 'v$v';
+  }
+
+  /// 点击版本号检测更新（batch187）：查 GitHub 最新 Release，
+  /// 有新版弹窗去下载（内置浏览器打开 APK 直链），
+  /// 已是最新/失败如实提示。
+  Future<void> _checkUpdate() async {
+    if (_checkingUpdate) return;
+    setState(() => _checkingUpdate = true);
+    try {
+      final client = HttpClient();
+      try {
+        final request = await client
+            .getUrl(
+              Uri.parse(
+                'https://api.github.com/repos/eryuewuxue/Moli-Helper/releases/latest',
+              ),
+            )
+            .timeout(const Duration(seconds: 20));
+        request.headers.set(
+          HttpHeaders.acceptHeader,
+          'application/vnd.github+json',
+        );
+        request.headers.set(HttpHeaders.userAgentHeader, 'Moli-Helper');
+        final response = await request.close().timeout(
+          const Duration(seconds: 20),
+        );
+        final body = await response.transform(utf8.decoder).join();
+        if (response.statusCode != 200) {
+          throw HttpException('HTTP ${response.statusCode}');
+        }
+        final json = (jsonDecode(body) as Map).cast<String, dynamic>();
+        final tag = '${json['tag_name'] ?? ''}'.trim();
+        if (tag.isEmpty) throw const FormatException('没有版本号');
+        if (!mounted) return;
+        if (!isNewerVersion(tag, _versionText)) {
+          showMoliSnackBar(context, '已是最新版本 $_versionText');
+          return;
+        }
+        var downloadUrl = '${json['html_url'] ?? ''}';
+        final assets = json['assets'];
+        if (assets is List) {
+          for (final asset in assets) {
+            if (asset is Map &&
+                '${asset['name']}'.toLowerCase().endsWith('.apk')) {
+              downloadUrl = '${asset['browser_download_url']}';
+              break;
+            }
+          }
+        }
+        final go = await showMoliDialog<bool>(
+          context: context,
+          builder: (ctx) => AlertDialog(
+            title: const Text('有新版本'),
+            content: Text('最新版本 $tag，当前 $_versionText。'),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(ctx, false),
+                child: const Text('以后再说'),
+              ),
+              FilledButton(
+                onPressed: () => Navigator.pop(ctx, true),
+                child: const Text('去下载'),
+              ),
+            ],
+          ),
+        );
+        if (go == true && mounted && downloadUrl.isNotEmpty) {
+          await Navigator.of(context).push(
+            MoliPageRoute<void>(
+              builder: (_) => BrowserScreen(initialUrl: downloadUrl),
+            ),
+          );
+        }
+      } finally {
+        client.close(force: true);
+      }
+    } catch (e) {
+      if (mounted) showMoliSnackBar(context, '检测更新失败：$e');
+    } finally {
+      if (mounted) setState(() => _checkingUpdate = false);
+    }
   }
 
   Future<void> _copy(String text, String message) async {
@@ -109,7 +201,28 @@ class _AboutMoliPageState extends State<AboutMoliPage> {
                     color: scheme.onSurface,
                   ),
                 ),
-                const SizedBox(height: 8),
+                const SizedBox(height: 6),
+                // 版本号在「茉莉助手」下面，点击检测更新
+                // （batch187）；不带括号里的 versionCode。
+                InkWell(
+                  key: const ValueKey('about-version'),
+                  borderRadius: BorderRadius.circular(999),
+                  onTap: _checkUpdate,
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 10,
+                      vertical: 4,
+                    ),
+                    child: Text(
+                      _checkingUpdate ? '检测更新中…' : '$_versionText · 检测更新',
+                      style: MoliType.sans(
+                        fontSize: 12.5,
+                        color: scheme.primary,
+                      ),
+                    ),
+                  ),
+                ),
+                const SizedBox(height: 6),
                 Text(
                   '欢迎大家使用的本地优先阅读器，小说、漫画、音频、视频都能装。'
                   '本地书导入就能看，在线内容靠纯 JS 扩展，软件自动用对应的容器打开。'
@@ -136,19 +249,6 @@ class _AboutMoliPageState extends State<AboutMoliPage> {
               borderRadius: MoliRadius.mediumBorder,
               child: Column(
                 children: [
-                  MoliActionRow(
-                    key: const ValueKey('about-version'),
-                    icon: Icons.info_outline_rounded,
-                    title: '版本号',
-                    subtitle: _appVersion ?? MoliAppInfo.versionLabel,
-                    onTap: null,
-                  ),
-                  Divider(
-                    height: 1,
-                    indent: MoliSpace.lg,
-                    endIndent: MoliSpace.lg,
-                    color: semantic.hairline,
-                  ),
                   const MoliActionRow(
                     key: ValueKey('about-author'),
                     icon: Icons.person_outline_rounded,
@@ -258,4 +358,26 @@ class _AboutMoliPageState extends State<AboutMoliPage> {
       ),
     );
   }
+}
+
+/// 去掉版本号后面括号里的数字（versionCode）：`0.0.87 (114)` -> `0.0.87`。
+String stripVersionCode(String version) =>
+    version.replaceAll(RegExp(r'\s*\([^)]*\)\s*$'), '').trim();
+
+/// [latest] 是否比 [current] 新（数字段逐段比，容忍 v 前缀）。
+bool isNewerVersion(String latest, String current) {
+  List<int> parts(String v) => [
+    for (final p in stripVersionCode(
+      v,
+    ).replaceFirst(RegExp(r'^v'), '').split('.'))
+      int.tryParse(p.replaceAll(RegExp(r'[^0-9]'), '')) ?? 0,
+  ];
+  final a = parts(latest);
+  final b = parts(current);
+  for (var i = 0; i < a.length || i < b.length; i++) {
+    final x = i < a.length ? a[i] : 0;
+    final y = i < b.length ? b[i] : 0;
+    if (x != y) return x > y;
+  }
+  return false;
 }

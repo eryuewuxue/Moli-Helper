@@ -18,12 +18,16 @@ class MoliBottomBarItem {
     required this.label,
     required this.onTap,
     this.selected = false,
+    this.iconColor,
   });
 
   final IconData icon;
   final String label;
   final VoidCallback onTap;
   final bool selected;
+
+  /// 扩展+绿色增强图标（batch184）；null 用主题色。
+  final Color? iconColor;
 }
 
 /// Solid floating capsule bottom bar. [items] share the width evenly;
@@ -147,9 +151,11 @@ class MoliBottomBar extends StatelessWidget {
                                             child:
                                                 TweenAnimationBuilder<Color?>(
                                                   tween: ColorTween(
-                                                    end: item.selected
-                                                        ? accent
-                                                        : muted,
+                                                    end:
+                                                        item.iconColor ??
+                                                        (item.selected
+                                                            ? accent
+                                                            : muted),
                                                   ),
                                                   duration: MoliMotion.fast,
                                                   curve: MoliMotion.curve,

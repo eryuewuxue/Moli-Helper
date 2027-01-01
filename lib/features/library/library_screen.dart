@@ -63,6 +63,7 @@ class _LibraryScreenState extends State<LibraryScreen> {
   /// rebuilds only the two bands, never the grid.
   final _shelfScrolling = ValueNotifier<bool>(false);
   Timer? _blurReturnTimer;
+  Timer? _routeBlurReturnTimer;
   static const _blurReturnDelay = Duration(milliseconds: 140);
 
   /// True while a pushed page/sheet/dialog is transitioning over
@@ -97,8 +98,20 @@ class _LibraryScreenState extends State<LibraryScreen> {
         animation != null &&
         (animation.status == AnimationStatus.forward ||
             animation.status == AnimationStatus.reverse);
-    _routeTransitioning.value =
+    final transitioning =
         animating(_routeAnimation) || animating(_routeSecondaryAnimation);
+    if (transitioning) {
+      _routeBlurReturnTimer?.cancel();
+      _routeTransitioning.value = true;
+    } else if (_routeTransitioning.value &&
+        !(_routeBlurReturnTimer?.isActive ?? false)) {
+      // batch185: blur returns a beat after the exit settles, so
+      // its fade-in never lands on the same frame as the return
+      // reload repaint (the occasional treasure-page flash).
+      _routeBlurReturnTimer = Timer(const Duration(milliseconds: 160), () {
+        if (mounted) _routeTransitioning.value = false;
+      });
+    }
   }
 
   @override
@@ -231,6 +244,7 @@ class _LibraryScreenState extends State<LibraryScreen> {
     _routeSecondaryAnimation?.removeListener(_onRouteAnimation);
     _routeTransitioning.dispose();
     _blurReturnTimer?.cancel();
+    _routeBlurReturnTimer?.cancel();
     _shelfScrolling.dispose();
     _scrollController.dispose();
     _statsScrollController.dispose();
@@ -417,7 +431,8 @@ class _LibraryScreenState extends State<LibraryScreen> {
     // mid-exit (push future completes at pop start).
     await waitForRouteReturn(context);
     if (!mounted) return;
-    await controller.reload();
+    // batch185: one coalesced paint on return, no flash chain.
+    await controller.reload(coalesce: true);
   }
 
   /// Detail page entry (1.0.10): long-pressing a book. A plain tap
@@ -442,7 +457,7 @@ class _LibraryScreenState extends State<LibraryScreen> {
     if (deleted == true) {
       showMoliSnackBar(context, '已移除《${item.book.title}》');
     }
-    await context.read<LibraryController>().reload();
+    await context.read<LibraryController>().reload(coalesce: true);
   }
 
   @override
@@ -491,6 +506,10 @@ class _LibraryScreenState extends State<LibraryScreen> {
                     for (final tab in nav.visibleTabs)
                       MoliBottomBarItem(
                         icon: _tab == tab ? tab.selectedIcon : tab.icon,
+                        // 扩展+绿色增强图标。
+                        iconColor: tab == RootTab.extensionsPlus
+                            ? const Color(0xFF16A34A)
+                            : null,
                         label: tab.label,
                         selected: _tab == tab,
                         onTap: () => _onTabTap(tab),
@@ -553,6 +572,26 @@ class _LibraryScreenState extends State<LibraryScreen> {
                   blurEnabled:
                       _tab == RootTab.extensions &&
                       _settledTab == RootTab.extensions &&
+                      !_routeTransitioning.value,
+                  onSearch: () async => _openShelfSearch(context),
+                  onPlus: _openImportSheet,
+                ),
+              ),
+            ),
+          ),
+          _rootPage(
+            RootTab.extensionsPlus,
+            KeyedSubtree(
+              key: const ValueKey('root-extensions-plus'),
+              // 扩展+板块：设计与扩展页一样，只显增强扩展。
+              child: ListenableBuilder(
+                listenable: _routeTransitioning,
+                builder: (context, _) => ExtensionDiscoverPage(
+                  plusOnly: true,
+                  active: _tab == RootTab.extensionsPlus,
+                  blurEnabled:
+                      _tab == RootTab.extensionsPlus &&
+                      _settledTab == RootTab.extensionsPlus &&
                       !_routeTransitioning.value,
                   onSearch: () async => _openShelfSearch(context),
                   onPlus: _openImportSheet,

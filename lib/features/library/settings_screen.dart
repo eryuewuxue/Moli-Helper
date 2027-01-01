@@ -333,6 +333,22 @@ class _SettingsScreenState extends State<SettingsScreen> {
                         ),
                       ),
                       MoliActionRow(
+                        key: const ValueKey('settings-extension-plus-manage'),
+                        showChevron: true,
+                        icon: Icons.bolt_rounded,
+                        iconColor: const Color(0xFF16A34A),
+                        title: '扩展+管理',
+                        subtitle: '增强版扩展，多选、分组与导出',
+                        onTap: () => Navigator.of(context).push(
+                          MoliPageRoute<void>(
+                            builder: (_) => ExtensionManagePage(
+                              store: ExtensionStore(widget.repository),
+                              plusOnly: true,
+                            ),
+                          ),
+                        ),
+                      ),
+                      MoliActionRow(
                         key: const ValueKey('settings-export-targets'),
                         showChevron: true,
                         icon: Icons.link_rounded,
@@ -375,6 +391,18 @@ class _SettingsScreenState extends State<SettingsScreen> {
                         ),
                       ),
                       MoliActionRow(
+                        key: const ValueKey('settings-browser'),
+                        showChevron: true,
+                        icon: Icons.language_outlined,
+                        title: '内置浏览器',
+                        subtitle: '必应搜索 · 微软 Bing',
+                        onTap: () => Navigator.of(context).push(
+                          MoliPageRoute<void>(
+                            builder: (_) => const BrowserScreen(),
+                          ),
+                        ),
+                      ),
+                      MoliActionRow(
                         key: const ValueKey('settings-other'),
                         showChevron: true,
                         icon: Icons.tune_outlined,
@@ -385,18 +413,6 @@ class _SettingsScreenState extends State<SettingsScreen> {
                             builder: (_) => OtherSettingsPage(
                               repository: widget.repository,
                             ),
-                          ),
-                        ),
-                      ),
-                      MoliActionRow(
-                        key: const ValueKey('settings-browser'),
-                        showChevron: true,
-                        icon: Icons.language_outlined,
-                        title: '内置浏览器',
-                        subtitle: '必应搜索 · 微软 Bing',
-                        onTap: () => Navigator.of(context).push(
-                          MoliPageRoute<void>(
-                            builder: (_) => const BrowserScreen(),
                           ),
                         ),
                       ),

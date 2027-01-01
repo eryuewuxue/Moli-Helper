@@ -63,7 +63,7 @@ Future<void> openBookDetailPage(
       ),
     );
     try {
-      await controller.reload();
+      await controller.reload(coalesce: true);
     } catch (_) {
       // 书架刷新失败不挡返回阅读。
     }
@@ -120,6 +120,6 @@ Future<void> openBookDetailPage(
     ),
   );
   try {
-    await controller?.reload();
+    await controller?.reload(coalesce: true);
   } catch (_) {}
 }

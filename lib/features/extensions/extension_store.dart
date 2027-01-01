@@ -166,6 +166,7 @@ class ExtensionStore {
   static const groupMembersSettingKey = 'extension_group_members_v1';
   static const groupRowSettingKey = 'extension_group_row_v1';
   static const validationSettingKey = 'extension_validation_v1';
+  static const plusIdsSettingKey = 'extension_plus_ids_v1';
   static const exportTargetsSettingKey = 'extension_export_targets_v1';
 
   /// 导出指向（batch163）：从未设置过时默认知秋网盘一条；
@@ -181,6 +182,37 @@ class ExtensionStore {
     } catch (_) {}
     return const [ExportTarget.defaultTarget];
   }
+
+  /// 用户手动移入扩展+的扩展 id（batch184）；config.plus 声明
+  /// 的扩展不靠此表也进扩展+板块。
+  Future<Set<String>> plusIds() async {
+    try {
+      final decoded = jsonDecode(
+        await repository.getSetting(plusIdsSettingKey) ?? '[]',
+      );
+      if (decoded is List) {
+        return {
+          for (final e in decoded)
+            if (e is String) e,
+        };
+      }
+    } catch (_) {}
+    return {};
+  }
+
+  Future<void> setPlus(String id, bool plus) async {
+    final ids = await plusIds();
+    if (plus) {
+      ids.add(id);
+    } else {
+      ids.remove(id);
+    }
+    await repository.setSetting(plusIdsSettingKey, jsonEncode(ids.toList()));
+    listRevision.value++;
+  }
+
+  static bool isPlus(InstalledExtension ext, Set<String> plusIds) =>
+      ext.config.plus || plusIds.contains(ext.config.id);
 
   Future<void> saveExportTargets(List<ExportTarget> targets) =>
       repository.setSetting(
@@ -1275,6 +1307,27 @@ class ExtensionStore {
     }
     return updated;
   }
+
+  /// 扩展+自定义页面（batch184）：JS `getPlusPage(ctx)` 返回
+  /// 声明式 {fields,values,items} / {html} / HTML 字符串 / 条目数组；
+  /// 未实现时用 config.plusPage/customPage 声明。按钮动作同入口
+  /// 带 ctx.action/values，返回新页面或 {toast|openUrl|item}。
+  Future<dynamic> plusPage(
+    InstalledExtension ext,
+    Map<String, dynamic> ctx,
+  ) async {
+    if (ext.script.contains('getPlusPage')) {
+      return runtimeFor(ext).call('getPlusPage', [ctx]);
+    }
+    final declared = ext.config.raw['plusPage'] ?? ext.config.raw['customPage'];
+    if (declared != null) return declared;
+    throw ExtensionException('扩展未声明自定义页面');
+  }
+
+  static bool hasPlusPage(InstalledExtension ext) =>
+      ext.script.contains('getPlusPage') ||
+      ext.config.raw['plusPage'] != null ||
+      ext.config.raw['customPage'] != null;
 
   /// 自定义事件统一出口：handler 异常只记日志不阻断主流程；
   /// 返回 handler 结果（{preventDefault:true} 等由调用方判读）。

@@ -18,6 +18,7 @@ class ExtensionConfig {
     this.categories = const [],
     this.searchPlaceholder,
     this.discoverSearch = false,
+    this.plus = false,
     this.hotKeywords = const [],
     this.login,
     this.filters = const [],
@@ -126,6 +127,11 @@ class ExtensionConfig {
   /// 每个都有。`config.discoverSearch:true` 或
   /// `config.search:{discover:true}`；只写 placeholder 不算声明。
   final bool discoverSearch;
+
+  /// 扩展+（增强版，batch184）：`config.plus:true`（兼容
+  /// enhanced/extensionPlus）的扩展进「扩展+」板块，不进普通
+  /// 扩展页；用户也可在长按菜单手动移入/移出。
+  final bool plus;
   final List<String> hotKeywords;
 
   /// 登录面板声明：{title, fields:[{id,type,label,...}], submitText}
@@ -211,6 +217,10 @@ class ExtensionConfig {
           json['searchInput'] == true ||
           (search is Map &&
               (search['discover'] == true || search['input'] == true)),
+      plus:
+          json['plus'] == true ||
+          json['enhanced'] == true ||
+          json['extensionPlus'] == true,
       hotKeywords: search is Map
           ? _stringList(search['hotKeywords'])
           : const [],
@@ -245,6 +255,7 @@ class ExtensionConfig {
     categories: categories,
     searchPlaceholder: searchPlaceholder,
     discoverSearch: discoverSearch,
+    plus: plus,
     hotKeywords: hotKeywords,
     login: login,
     filters: filters,

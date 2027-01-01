@@ -426,7 +426,10 @@ class LibraryController extends ChangeNotifier {
 
   /// Fill [_extensionContentTypes] for the current shelf. Runs
   /// after the shelf paints; counts/filtering update in place.
-  Future<void> _loadExtensionContentTypes(int generation) async {
+  Future<void> _loadExtensionContentTypes(
+    int generation, {
+    bool notify = true,
+  }) async {
     final ids = [
       for (final item in _items)
         if (item.book.format == 'extension') item.book.id,
@@ -435,7 +438,7 @@ class LibraryController extends ChangeNotifier {
       if (_extensionContentTypes.isNotEmpty && _isCurrent(generation)) {
         _extensionContentTypes = const {};
         _invalidateDerived();
-        notifyListeners();
+        if (notify) notifyListeners();
       }
       return;
     }
@@ -452,7 +455,7 @@ class LibraryController extends ChangeNotifier {
       if (mapEquals(next, _extensionContentTypes)) return;
       _extensionContentTypes = next;
       _invalidateDerived();
-      notifyListeners();
+      if (notify) notifyListeners();
     } catch (_) {
       // Type lookup is decorative filtering; 全部 keeps working.
     }
@@ -879,25 +882,28 @@ class LibraryController extends ChangeNotifier {
 
   /// Loads the continue card's chapter title in the background;
   /// the card renders without it until this lands.
-  Future<void> _loadContinueChapter() async {
+  Future<void> _loadContinueChapter({
+    bool notify = true,
+    int? generation,
+  }) async {
     final item = continueItem;
     if (item == null) {
       _continueChapterTitle = null;
       _continueChapterBookId = null;
       return;
     }
-    if (_continueChapterBookId == item.book.id &&
-        _continueChapterTitle != null) {
-      return;
-    }
     try {
       final stats = await repository.bookDetailStats(item.book.id);
       if (_disposed) return;
+      if (generation != null && !_isCurrent(generation)) return;
       // Only publish if the continue book is still the same one.
       if (continueItem?.book.id != item.book.id) return;
+      final changed =
+          _continueChapterBookId != item.book.id ||
+          _continueChapterTitle != stats.currentChapterTitle;
       _continueChapterBookId = item.book.id;
       _continueChapterTitle = stats.currentChapterTitle;
-      notifyListeners();
+      if (notify && changed) notifyListeners();
     } catch (_) {
       // Decorative line; the card works without it.
     }
@@ -1022,7 +1028,16 @@ class LibraryController extends ChangeNotifier {
     }
   }
 
-  Future<void> reload({bool showSpinner = false, int? coverLimit}) async {
+  /// [coalesce] (batch185, container -> treasure return): when the
+  /// shelf already has items, hold the single notify until items,
+  /// continue-chapter, content types and missing covers are all
+  /// in, so the return paints once instead of flashing through
+  /// 3-4 successive rebuilds (list, then card title, then covers).
+  Future<void> reload({
+    bool showSpinner = false,
+    int? coverLimit,
+    bool coalesce = false,
+  }) async {
     await _loadShelfPrefs();
     final generation = ++_reloadGeneration;
     if (showSpinner) {
@@ -1033,11 +1048,22 @@ class LibraryController extends ChangeNotifier {
     try {
       final items = await repository.listShelf();
       if (!_isCurrent(generation)) return;
+      final hadItems = __items.isNotEmpty;
       _items = items;
       _invalidateDerived();
       _pruneCoversToShelf();
       _loadError = null;
       _loading = false;
+      if (coalesce && hadItems) {
+        await Future.wait([
+          _loadContinueChapter(notify: false, generation: generation),
+          _loadExtensionContentTypes(generation, notify: false),
+          _loadMissingCovers(generation, limit: coverLimit, notify: false),
+        ]);
+        if (!_isCurrent(generation)) return;
+        notifyListeners();
+        return;
+      }
       // Shelf first: books appear immediately (with generated covers
       // where artwork is still missing) and covers fill in afterwards.
       notifyListeners();
@@ -1054,7 +1080,7 @@ class LibraryController extends ChangeNotifier {
       notifyListeners();
       return;
     }
-    unawaited(_loadContinueChapter());
+    unawaited(_loadContinueChapter(generation: generation));
     unawaited(_loadExtensionContentTypes(generation));
     await _loadMissingCovers(generation, limit: coverLimit);
   }
@@ -1394,7 +1420,7 @@ class LibraryController extends ChangeNotifier {
     _loading = false;
     _loadError = null;
     notifyListeners();
-    unawaited(_loadContinueChapter());
+    unawaited(_loadContinueChapter(generation: generation));
     await _loadMissingCovers(generation);
   }
 
@@ -1754,7 +1780,11 @@ class LibraryController extends ChangeNotifier {
   /// after each chunk so artwork fills in progressively. A stale
   /// [generation] (a newer reload/refresh started meanwhile) abandons
   /// the load without touching the newer state.
-  Future<void> _loadMissingCovers(int generation, {int? limit}) async {
+  Future<void> _loadMissingCovers(
+    int generation, {
+    int? limit,
+    bool notify = true,
+  }) async {
     var wanted = <int>[
       for (final item in _items)
         if (item.book.coverAssetId != null &&
@@ -1797,7 +1827,7 @@ class LibraryController extends ChangeNotifier {
       }
       if (changed) {
         _reorderCoversToShelf();
-        notifyListeners();
+        if (notify) notifyListeners();
       }
     }
   }

@@ -122,7 +122,14 @@ Future<void> waitForRouteTransition(BuildContext context) async {
 /// 再刷新，刷新结果在落定后的第一帧出现。
 Future<void> waitForRouteReturn(BuildContext context) async {
   final animation = ModalRoute.of(context)?.secondaryAnimation;
-  if (animation == null || animation.value <= 0.001) return;
+  if (animation == null) return;
+  if (animation.value <= 0.001) {
+    // Predictive-back commit can complete the push future with
+    // the exit already at 0 but its last frame not yet painted;
+    // refreshing then still lands mid-exit. One frame of grace.
+    await WidgetsBinding.instance.endOfFrame;
+    return;
+  }
   final done = Completer<void>();
   void listener() {
     if (animation.value <= 0.001 && !done.isCompleted) {
@@ -138,4 +145,5 @@ Future<void> waitForRouteReturn(BuildContext context) async {
   } finally {
     animation.removeListener(listener);
   }
+  await WidgetsBinding.instance.endOfFrame;
 }

@@ -30,10 +30,17 @@ class ExtensionExportPayload {
 
 String _safeFileStem(String raw) {
   final cleaned = raw
-      .replaceAll(RegExp(r'[\\/:*?"<>|\s]+'), '-')
+      .replaceAll(RegExp(r'[\\/:*?"<>|]+'), '-')
+      .replaceAll(RegExp(r'\s+'), '')
       .replaceAll(RegExp(r'^-+|-+$'), '');
-  return cleaned.isEmpty ? 'extension' : cleaned;
+  return cleaned.isEmpty ? '未命名' : cleaned;
 }
+
+/// 导出本地文件默认名（batch186）：对应规则前缀 + 名字，
+/// 如「茉莉扩展-光遇聚合.js」「茉莉直链规则-知秋网盘.js」
+/// 「茉莉字典规则-必应.js」「茉莉气泡规则-默认气泡.js」。
+String moliRuleExportFileName(String kind, String name) =>
+    '$kind-${_safeFileStem(name)}.js';
 
 /// 所选扩展（调用方已按列表顺序排好）→ 导出文件内容。
 ExtensionExportPayload buildExtensionExport(
@@ -45,7 +52,10 @@ ExtensionExportPayload buildExtensionExport(
   if (extensions.length == 1) {
     final ext = extensions.single;
     return ExtensionExportPayload(
-      fileName: '${_safeFileStem(ext.config.id)}.js',
+      fileName: moliRuleExportFileName(
+        ext.config.plus ? '茉莉扩展+' : '茉莉扩展',
+        ext.config.name,
+      ),
       script: ext.script,
       count: 1,
     );
@@ -54,7 +64,8 @@ ExtensionExportPayload buildExtensionExport(
     for (final ext in extensions) base64Encode(utf8.encode(ext.script)),
   ];
   return ExtensionExportPayload(
-    fileName: 'moli-extensions-${extensions.length}.js',
+    fileName:
+        '${extensions.every((e) => e.config.plus) ? '茉莉扩展+合集' : '茉莉扩展合集'}-${extensions.length}个.js',
     script:
         '$extensionBundleMarker\n'
         '// 茉莉扩展合集（${extensions.length} 个），导入茉莉自动拆开安装。\n'

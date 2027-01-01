@@ -64,7 +64,7 @@ void main() {
 
   test('单个原样导出；多选合集可拆回且导入保序', () async {
     final single = buildExtensionExport([_ext('t.one', '甲扩展')]);
-    expect(single.fileName, 't.one.js');
+    expect(single.fileName, '茉莉扩展-甲扩展.js');
     expect(single.script, _script('t.one', '甲扩展'));
     expect(decodeExtensionBundle(single.script), isNull);
 
@@ -72,7 +72,7 @@ void main() {
       _ext('t.one', '甲扩展'),
       _ext('t.two', '乙扩展'),
     ]);
-    expect(bundle.fileName, 'moli-extensions-2.js');
+    expect(bundle.fileName, '茉莉扩展合集-2个.js');
     expect(decodeExtensionBundle(bundle.script), [
       _script('t.one', '甲扩展'),
       _script('t.two', '乙扩展'),
@@ -106,7 +106,7 @@ void main() {
     expect(link, 'https://sy.vv9v.cn/download/AbCd.js');
     expect(userAgent, contains('Moli-Helper'));
     expect(received, contains('name="file"'));
-    expect(received, contains('filename="t.one.js"'));
+    expect(received, contains('filename="茉莉扩展-甲扩展.js"'));
     expect(received, contains('甲扩展'));
   });
 

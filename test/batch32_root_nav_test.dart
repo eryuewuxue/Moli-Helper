@@ -76,9 +76,11 @@ void main() {
       RootTab.stats,
       RootTab.mine,
       RootTab.extensions,
+      RootTab.extensionsPlus,
       RootTab.settings,
     ]);
-    expect(decoded.hidden, {RootTab.extensions});
+    // 扩展+旧存量默认关闭（batch184）。
+    expect(decoded.hidden, {RootTab.extensions, RootTab.extensionsPlus});
     expect(decoded.visibleTabs, [
       RootTab.stats,
       RootTab.mine,
@@ -98,12 +100,12 @@ void main() {
 
     final roundTrip = RootNavConfig.decode(
       RootNavConfig.defaults
-          .reorder(3, 0)
+          .reorder(4, 0)
           .setHidden(RootTab.stats, true)
           .encode(),
     );
     expect(roundTrip.order.first, RootTab.settings);
-    expect(roundTrip.hidden, {RootTab.stats});
+    expect(roundTrip.hidden, {RootTab.stats, RootTab.extensionsPlus});
     expect(roundTrip.fallbackFor(RootTab.stats), RootTab.settings);
     expect(roundTrip.fallbackFor(RootTab.mine), RootTab.mine);
   });
@@ -135,9 +137,15 @@ void main() {
     // 关闭统计 -> 配置与持久化同步。
     await tester.tap(find.byKey(const ValueKey('settings-nav-switch-stats')));
     await tester.pump(const Duration(milliseconds: 200));
-    expect(RootNav.config.value.hidden, {RootTab.stats});
+    expect(RootNav.config.value.hidden, {
+      RootTab.stats,
+      RootTab.extensionsPlus,
+    });
     final stored = await repo.getSetting(RootNav.settingKey);
-    expect(RootNavConfig.decode(stored).hidden, {RootTab.stats});
+    expect(RootNavConfig.decode(stored).hidden, {
+      RootTab.stats,
+      RootTab.extensionsPlus,
+    });
 
     // 拖设置手柄到最前 -> 顺序变更并持久化。
     final handle = find.descendant(
@@ -189,7 +197,7 @@ void main() {
     // 重排：设置到最前、隐藏扩展 -> 底栏只剩设置/我的且设置在左。
     RootNav.setConfig(
       RootNavConfig.defaults
-          .reorder(3, 0)
+          .reorder(4, 0)
           .setHidden(RootTab.extensions, true)
           .setHidden(RootTab.stats, true),
     );

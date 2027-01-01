@@ -670,13 +670,7 @@ class MainActivity : FlutterActivity() {
                 if (call.method == "getVersion") {
                     try {
                         val info = packageManager.getPackageInfo(packageName, 0)
-                        @Suppress("DEPRECATION")
-                        val code = if (Build.VERSION.SDK_INT >= 28) {
-                            info.longVersionCode
-                        } else {
-                            info.versionCode.toLong()
-                        }
-                        result.success("${info.versionName} ($code)")
+                        result.success(info.versionName)
                     } catch (error: Exception) {
                         result.success(null)
                     }

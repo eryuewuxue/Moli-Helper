@@ -29,6 +29,7 @@ import '../../widgets/moli_loading.dart';
 import '../../widgets/moli_page_route.dart';
 import '../../widgets/moli_sheet.dart';
 import '../../widgets/moli_snackbar.dart';
+import '../browser/embedded_web_page.dart';
 import '../reader/change_source.dart';
 import '../reader/contents_sheet.dart';
 import '../reader/comic_reader_screen.dart';
@@ -217,8 +218,13 @@ class ExtensionDiscoverPage extends StatefulWidget {
     this.blurEnabled = true,
     this.onSearch,
     this.onPlus,
+    this.plusOnly = false,
   });
   final bool active;
+
+  /// 扩展+板块（batch184）：设计与扩展页一样，只显增强扩展
+  /// （config.plus 声明或用户手动移入）；普通扩展页不显它们。
+  final bool plusOnly;
 
   /// Shell blur gate (batch142), same contract as stats/settings:
   /// false while another root shows, the root fade runs, or a
@@ -237,6 +243,7 @@ class ExtensionDiscoverPage extends StatefulWidget {
 
 class _ExtensionDiscoverPageState extends State<ExtensionDiscoverPage> {
   List<InstalledExtension> _extensions = const [];
+  Set<String> _plusIds = const {};
   bool _loading = true;
   String? _error;
 
@@ -268,7 +275,16 @@ class _ExtensionDiscoverPageState extends State<ExtensionDiscoverPage> {
     };
   }
 
+  bool _inBoard(InstalledExtension ext) =>
+      ExtensionStore.isPlus(ext, _plusIds) == widget.plusOnly;
+
+  List<InstalledExtension> get _boardExtensions => [
+    for (final e in _extensions)
+      if (_inBoard(e)) e,
+  ];
+
   bool _isVisible(InstalledExtension ext) {
+    if (!_inBoard(ext)) return false;
     final key = _selectedGroupKey;
     if (key.startsWith('custom:')) {
       return _extensionGroupIds[ext.config.id] == key.substring(7);
@@ -300,7 +316,9 @@ class _ExtensionDiscoverPageState extends State<ExtensionDiscoverPage> {
           return MoliGroupEntry(
             key: key,
             label: label,
-            count: _extensions.where((e) => _inFixedGroup(e, group)).length,
+            count: _boardExtensions
+                .where((e) => _inFixedGroup(e, group))
+                .length,
             icon: icon,
             fixed: true,
             visible: !_groupRowHidden.contains(key),
@@ -321,7 +339,7 @@ class _ExtensionDiscoverPageState extends State<ExtensionDiscoverPage> {
       if (_isVisible(e)) e,
   ];
 
-  int _customGroupCount(String groupId) => _extensions
+  int _customGroupCount(String groupId) => _boardExtensions
       .where((e) => _extensionGroupIds[e.config.id] == groupId)
       .length;
   final _scrollController = ScrollController();
@@ -514,10 +532,13 @@ class _ExtensionDiscoverPageState extends State<ExtensionDiscoverPage> {
           final groups = await _store.groups();
           final members = await _store.extensionGroupIds();
           final row = await _store.groupRow();
+          final plusIds = await _store.plusIds();
           if (!mounted) return;
           // 内容没变不重建（排序落库广播等），防列表闪动。
           if (!_loading &&
               _error == null &&
+              plusIds.length == _plusIds.length &&
+              plusIds.containsAll(_plusIds) &&
               _listSignature(items, groups, members, row) ==
                   _listSignature(
                     _extensions,
@@ -533,6 +554,7 @@ class _ExtensionDiscoverPageState extends State<ExtensionDiscoverPage> {
             _extensionGroupIds = members;
             _groupRowOrder = row.$1;
             _groupRowHidden = row.$2;
+            _plusIds = plusIds;
             // Selection stays on a visible entry.
             final visible = _visibleGroupEntries;
             if (!visible.any((e) => e.key == _selectedGroupKey)) {
@@ -575,6 +597,11 @@ class _ExtensionDiscoverPageState extends State<ExtensionDiscoverPage> {
             onTap: () => Navigator.pop(sheetContext, 'manage'),
           ),
           MoliMenuItem(
+            icon: Icons.bolt_rounded,
+            label: '扩展+管理',
+            onTap: () => Navigator.pop(sheetContext, 'plusManage'),
+          ),
+          MoliMenuItem(
             icon: Icons.folder_outlined,
             label: '扩展分组',
             onTap: () => Navigator.pop(sheetContext, 'groups'),
@@ -583,9 +610,14 @@ class _ExtensionDiscoverPageState extends State<ExtensionDiscoverPage> {
       ),
     );
     if (tool == null || !mounted) return;
-    if (tool == 'manage') {
+    if (tool == 'manage' || tool == 'plusManage') {
       await Navigator.of(context).push(
-        MoliPageRoute<void>(builder: (_) => ExtensionManagePage(store: _store)),
+        MoliPageRoute<void>(
+          builder: (_) => ExtensionManagePage(
+            store: _store,
+            plusOnly: tool == 'plusManage',
+          ),
+        ),
       );
     } else {
       await Navigator.of(context).push(
@@ -665,15 +697,28 @@ class _ExtensionDiscoverPageState extends State<ExtensionDiscoverPage> {
                             children: [
                               Semantics(
                                 header: true,
-                                child: Text(
-                                  '我的扩展',
-                                  style: MoliType.serif(
-                                    fontSize: width < 560 ? 31 : 36,
-                                    fontWeight: FontWeight.w700,
-                                    height: 1.2,
-                                    letterSpacing: 1.2,
-                                    color: scheme.onSurface,
-                                  ),
+                                child: Row(
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: [
+                                    if (widget.plusOnly) ...[
+                                      const Icon(
+                                        Icons.bolt_rounded,
+                                        color: Color(0xFF16A34A),
+                                        size: 30,
+                                      ),
+                                      const SizedBox(width: 4),
+                                    ],
+                                    Text(
+                                      widget.plusOnly ? '扩展+' : '我的扩展',
+                                      style: MoliType.serif(
+                                        fontSize: width < 560 ? 31 : 36,
+                                        fontWeight: FontWeight.w700,
+                                        height: 1.2,
+                                        letterSpacing: 1.2,
+                                        color: scheme.onSurface,
+                                      ),
+                                    ),
+                                  ],
                                 ),
                               ),
                               const Spacer(),
@@ -689,7 +734,9 @@ class _ExtensionDiscoverPageState extends State<ExtensionDiscoverPage> {
                           ),
                         ),
                       ),
-                      if (!_loading && _error == null && _extensions.isNotEmpty)
+                      if (!_loading &&
+                          _error == null &&
+                          _boardExtensions.isNotEmpty)
                         SliverToBoxAdapter(
                           child: Padding(
                             padding: const EdgeInsets.only(bottom: 14),
@@ -762,7 +809,7 @@ class _ExtensionDiscoverPageState extends State<ExtensionDiscoverPage> {
         child: _ErrorState(message: _error!, onRetry: _reload),
       );
     }
-    if (_extensions.isEmpty) {
+    if (_boardExtensions.isEmpty) {
       return SliverToBoxAdapter(
         child: Center(
           child: Padding(
@@ -773,15 +820,17 @@ class _ExtensionDiscoverPageState extends State<ExtensionDiscoverPage> {
                 const Icon(Icons.extension_outlined, size: 56),
                 const SizedBox(height: 16),
                 Text(
-                  '还没有扩展',
+                  widget.plusOnly ? '还没有扩展+' : '还没有扩展',
                   style: MoliType.serif(
                     fontSize: 18,
                     fontWeight: FontWeight.w700,
                   ),
                 ),
                 const SizedBox(height: 8),
-                const Text(
-                  '导入一个纯 JS 扩展文件，书籍内容会出现在这里。',
+                Text(
+                  widget.plusOnly
+                      ? '增强版扩展会出现在这里，长按普通扩展可移入。'
+                      : '导入一个纯 JS 扩展文件，书籍内容会出现在这里。',
                   textAlign: TextAlign.center,
                 ),
                 const SizedBox(height: 20),
@@ -828,8 +877,15 @@ class _ExtensionDiscoverPageState extends State<ExtensionDiscoverPage> {
 
   void _openExtension(InstalledExtension ext) {
     if (!ext.enabled) return;
+    // 扩展+自定义页面：声明了 plusPage/getPlusPage 的进自定义页，
+    // 否则同扩展页进发现首页。
+    final plusPage = widget.plusOnly && ExtensionStore.hasPlusPage(ext);
     Navigator.of(context).push(
-      MoliPageRoute<void>(builder: (_) => ExtensionHomePage(extension: ext)),
+      MoliPageRoute<void>(
+        builder: (_) => plusPage
+            ? ExtensionPlusPage(store: _store, extension: ext)
+            : ExtensionHomePage(extension: ext),
+      ),
     );
   }
 
@@ -897,6 +953,244 @@ class _ExtensionDiscoverPageState extends State<ExtensionDiscoverPage> {
     return KeyedSubtree(
       key: ValueKey('extension-card-${config.id}'),
       child: card,
+    );
+  }
+}
+
+/// 扩展+自定义页面（batch184）：扩展声明式 fields / HTML /
+/// JS getPlusPage 返回，软件统一排版；条目点开进详情，
+/// 按条目 type 进对应容器（小说/漫画/音频/视频），并记浏览记录。
+class ExtensionPlusPage extends StatefulWidget {
+  const ExtensionPlusPage({
+    super.key,
+    required this.store,
+    required this.extension,
+  });
+  final ExtensionStore store;
+  final InstalledExtension extension;
+  @override
+  State<ExtensionPlusPage> createState() => _ExtensionPlusPageState();
+}
+
+class _ExtensionPlusPageState extends State<ExtensionPlusPage> {
+  dynamic _result;
+  String? _error;
+  bool _loading = true;
+  Map<String, dynamic> _values = {};
+  int _page = 1;
+
+  @override
+  void initState() {
+    super.initState();
+    _load(const {});
+  }
+
+  Future<void> _load(Map<String, dynamic> ctx) async {
+    setState(() {
+      _loading = true;
+      _error = null;
+    });
+    try {
+      final result = await widget.store.plusPage(widget.extension, {
+        'page': _page,
+        'values': _values,
+        ...ctx,
+      });
+      if (!mounted) return;
+      await _apply(result);
+    } catch (e) {
+      if (mounted) {
+        setState(() {
+          _loading = false;
+          _error = '$e';
+        });
+      }
+    }
+  }
+
+  Future<void> _apply(dynamic result) async {
+    if (result is Map) {
+      final map = result.cast<String, dynamic>();
+      if (map['toast'] != null) {
+        showMoliSnackBar(context, '${map['toast']}');
+      }
+      if (map['openUrl'] != null) {
+        await openExtensionUrl(
+          context,
+          ExtensionOpenUrlRequest(url: '${map['openUrl']}'),
+        );
+      }
+      if (map['item'] is Map) {
+        final item = ExtensionItem.tryFromJson(map['item']);
+        if (item != null) _openItem(item);
+      }
+      if (map['values'] is Map) {
+        _values = (map['values'] as Map).cast<String, dynamic>();
+      }
+    }
+    if (mounted) {
+      setState(() {
+        _result = result;
+        _loading = false;
+      });
+    }
+  }
+
+  void _openItem(ExtensionItem item) {
+    // 扩展+看过的进浏览记录（详情页也会记，60 秒内去重）。
+    unawaited(
+      BrowseHistoryStore(widget.store.repository).record(
+        BrowseHistoryEntry(
+          key: ExtensionStore.shelfBookId(widget.extension.config.id, item.id),
+          title: item.title,
+          author: item.author ?? '佚名',
+          lastAt: DateTime.now().millisecondsSinceEpoch,
+          coverUrl: item.cover,
+          type: item.type ?? widget.extension.config.type,
+          sourceName: item.sourceName ?? widget.extension.config.name,
+          extensionId: widget.extension.config.id,
+          itemJson: item.toJson(),
+        ),
+      ),
+    );
+    Navigator.of(context).push(
+      MoliPageRoute<void>(
+        builder: (_) =>
+            ExtensionDetailPage(extension: widget.extension, item: item),
+      ),
+    );
+  }
+
+  List<ExtensionItem> _itemsOf(dynamic result) {
+    final raw = result is List
+        ? result
+        : result is Map
+        ? (result['items'] ?? result['list'] ?? const [])
+        : const [];
+    if (raw is! List) return const [];
+    return [
+      for (final e in raw)
+        if (ExtensionItem.tryFromJson(e) case final item?) item,
+    ];
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final result = _result;
+    final title = result is Map && result['title'] != null
+        ? '${result['title']}'
+        : widget.extension.config.name;
+    final html = result is String && result.contains('<')
+        ? result
+        : result is Map
+        ? result['html'] as String?
+        : null;
+    final fieldsRaw = result is Map ? result['fields'] : null;
+    final fields = fieldsRaw is List
+        ? ExtensionPanelField.parseList(fieldsRaw)
+        : const <ExtensionPanelField>[];
+    final items = _itemsOf(result);
+    return MoliFloatingScaffold(
+      title: title,
+      trailing: [
+        MoliFloatingButton(
+          key: const ValueKey('extension-plus-refresh'),
+          icon: Icons.refresh_rounded,
+          tooltip: '刷新',
+          onPressed: () => _load(const {}),
+        ),
+      ],
+      body: _loading
+          ? const Center(child: MoliSpinner())
+          : _error != null
+          ? Center(
+              child: Padding(
+                padding: const EdgeInsets.all(24),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Text('真实错误：$_error', textAlign: TextAlign.center),
+                    const SizedBox(height: 16),
+                    FilledButton(
+                      onPressed: () => _load(const {}),
+                      child: const Text('重试'),
+                    ),
+                  ],
+                ),
+              ),
+            )
+          : html != null && html.isNotEmpty
+          ? Padding(
+              padding: EdgeInsets.only(
+                top: MoliFloatingScaffold.topPadding(context),
+              ),
+              child: EmbeddedWebPage(html: html),
+            )
+          : ListView(
+              padding: EdgeInsets.fromLTRB(
+                18,
+                MoliFloatingScaffold.topPadding(context),
+                18,
+                120,
+              ),
+              children: [
+                if (result is String && result.isNotEmpty) Text(result),
+                if (fields.isNotEmpty)
+                  ExtensionPanelGrid(
+                    fields: fields,
+                    values: _values,
+                    keyPrefix: 'plus-page',
+                    onValueChanged: (field, value) {
+                      setState(() => _values = {..._values, field.id: value});
+                      _load({'action': field.id, 'value': value});
+                    },
+                    onButton: (field) => _load({'action': field.id}),
+                  ),
+                if (fields.isNotEmpty && items.isNotEmpty)
+                  const SizedBox(height: 16),
+                for (final item in items)
+                  Card(
+                    margin: const EdgeInsets.only(bottom: 12),
+                    child: ListTile(
+                      leading: item.cover == null || item.cover!.isEmpty
+                          ? const Icon(
+                              Icons.bolt_rounded,
+                              color: Color(0xFF16A34A),
+                            )
+                          : ClipRRect(
+                              borderRadius: BorderRadius.circular(8),
+                              child: Image.network(
+                                item.cover!,
+                                width: 48,
+                                height: 64,
+                                fit: BoxFit.cover,
+                                errorBuilder: (_, _, _) =>
+                                    const Icon(Icons.image_outlined),
+                              ),
+                            ),
+                      title: Text(item.title, maxLines: 2),
+                      subtitle: Text(
+                        [
+                          if (item.author != null) item.author!,
+                          if (item.intro != null) item.intro!,
+                        ].join(' · '),
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                      trailing: const Icon(Icons.chevron_right_rounded),
+                      onTap: () => _openItem(item),
+                    ),
+                  ),
+                if (items.isNotEmpty)
+                  FilledButton(
+                    onPressed: () {
+                      _page++;
+                      _load(const {});
+                    },
+                    child: const Text('下一页'),
+                  ),
+              ],
+            ),
     );
   }
 }
@@ -1596,7 +1890,7 @@ class _ExportTargetsPageState extends State<ExportTargetsPage> {
     if (action == 'file') {
       final message = await saveTextFile(
         context,
-        fileName: 'export-target.js',
+        fileName: moliRuleExportFileName('茉莉直链规则', target.name),
         text: target.toJsRule(),
         mimeType: 'text/javascript',
       );
@@ -1606,7 +1900,7 @@ class _ExportTargetsPageState extends State<ExportTargetsPage> {
     try {
       final link = await uploadExtensionExport(
         ExtensionExportPayload(
-          fileName: 'export-target.js',
+          fileName: moliRuleExportFileName('茉莉直链规则', target.name),
           script: target.toJsRule(),
           count: 1,
         ),
@@ -1736,9 +2030,16 @@ class _ExportTargetsPageState extends State<ExportTargetsPage> {
 /// 校验全链跑搜索→发现→详情→目录→正文，行内红绿标记失效。
 /// 点行选中/取消，底部悬浮栏执行批量动作。
 class ExtensionManagePage extends StatefulWidget {
-  const ExtensionManagePage({super.key, required this.store});
+  const ExtensionManagePage({
+    super.key,
+    required this.store,
+    this.plusOnly = false,
+  });
 
   final ExtensionStore store;
+
+  /// 扩展+管理（batch184）：设计与扩展管理一样，只管增强扩展。
+  final bool plusOnly;
 
   @override
   State<ExtensionManagePage> createState() => _ExtensionManagePageState();
@@ -1792,7 +2093,14 @@ class _ExtensionManagePageState extends State<ExtensionManagePage> {
       do {
         _reloadQueued = false;
         try {
-          final extensions = await widget.store.list();
+          var extensions = await widget.store.list();
+          if (widget.plusOnly) {
+            final plusIds = await widget.store.plusIds();
+            extensions = [
+              for (final e in extensions)
+                if (ExtensionStore.isPlus(e, plusIds)) e,
+            ];
+          }
           final groups = await widget.store.groups();
           final members = await widget.store.extensionGroupIds();
           final validation = await widget.store.validationResults(extensions);
@@ -2426,7 +2734,7 @@ class _ExtensionManagePageState extends State<ExtensionManagePage> {
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
     return MoliFloatingScaffold(
-      title: '扩展管理',
+      title: widget.plusOnly ? '扩展+管理' : '扩展管理',
       trailing: [
         MoliFloatingButton(
           key: const ValueKey('extension-manage-more'),
@@ -2721,6 +3029,9 @@ Future<void> showExtensionMenu(
   InstalledExtension ext,
   Future<void> Function() onChanged,
 ) async {
+  final plusIds = await store.plusIds();
+  final isPlus = ExtensionStore.isPlus(ext, plusIds);
+  if (!context.mounted) return;
   final action = await showMoliSheet<String>(
     context: context,
     builder: (ctx) => MoliMenuSheet(
@@ -2732,6 +3043,11 @@ Future<void> showExtensionMenu(
           onTap: () => Navigator.pop(ctx, 'log'),
         ),
         MoliMenuItem(
+          icon: Icons.bolt_rounded,
+          label: isPlus ? '移出扩展+' : '移入扩展+',
+          onTap: () => Navigator.pop(ctx, 'plus'),
+        ),
+        MoliMenuItem(
           icon: Icons.delete_outline,
           label: '删除扩展',
           onTap: () => Navigator.pop(ctx, 'delete'),
@@ -2740,7 +3056,10 @@ Future<void> showExtensionMenu(
     ),
   );
   if (!context.mounted) return;
-  if (action == 'delete') {
+  if (action == 'plus') {
+    await store.setPlus(ext.config.id, !isPlus);
+    await onChanged();
+  } else if (action == 'delete') {
     await store.remove(ext.config.id);
     await onChanged();
   } else if (action == 'log') {

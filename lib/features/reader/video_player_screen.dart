@@ -285,6 +285,8 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
   }
 
   bool _showControls = true;
+  // 锁定（batch184）：竖屏横屏都有，锁定时只留锁定按钮。
+  bool _locked = false;
   String? _error;
   Duration _position = Duration.zero;
   Duration _duration = Duration.zero;
@@ -2393,11 +2395,13 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
 
   /// 黑底白图标按钮（不用胶囊白蓝）。
   Widget _plainIconButton({
+    Key? key,
     required IconData icon,
     required String tooltip,
     required VoidCallback onPressed,
   }) {
     return IconButton(
+      key: key,
       icon: Icon(icon, color: Colors.white),
       tooltip: tooltip,
       onPressed: onPressed,
@@ -2408,8 +2412,11 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
   Widget _titleBlock(String chapterTitle) {
     return Column(
       mainAxisSize: MainAxisSize.min,
+      // 名字和集数靠左不居中（batch184）。
+      crossAxisAlignment: CrossAxisAlignment.start,
       children: [
         _ScrollText(
+          alignLeft: true,
           text: widget.book.title,
           style: const TextStyle(
             color: Colors.white,
@@ -2419,6 +2426,7 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
           ),
         ),
         _ScrollText(
+          alignLeft: true,
           text: chapterTitle,
           style: const TextStyle(
             color: Colors.white70,
@@ -2435,6 +2443,7 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
   /// 双击超时，竖横屏都跟手灵敏）；320ms 内第二下视为
   /// 双击暂停/播放。
   void _handleTapUp(Offset position) {
+    if (_locked) return;
     final downPos = _tapDownPos;
     final downAt = _tapDownAt;
     _tapDownPos = null;
@@ -2489,12 +2498,14 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
       child: GestureDetector(
         key: const ValueKey('video-gesture-layer'),
         behavior: HitTestBehavior.translucent,
-        onLongPressStart: (_) => _setBoost(true),
+        onLongPressStart: (_) {
+          if (!_locked) _setBoost(true);
+        },
         onLongPressEnd: (_) => _setBoost(false),
         onLongPressCancel: () => _setBoost(false),
         onHorizontalDragEnd: (details) {
           final v = details.primaryVelocity ?? 0;
-          if (v.abs() > 200) _seekBy(v > 0 ? 15 : -15);
+          if (!_locked && v.abs() > 200) _seekBy(v > 0 ? 15 : -15);
         },
         child: child,
       ),
@@ -2678,7 +2689,7 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
         _content?.url ??
         _content?.webviewUrl ??
         (_content?.webviewHtml != null ? '自定义播放器页' : '');
-    final controlsVisible = _showControls || !_playing;
+    final controlsVisible = !_locked && (_showControls || !_playing);
     // 拖动切集/转屏期间控件与渐变淡出，落位/转完淡回。
     final chromeOpacity = videoChromeOpacity(
       controlsVisible: controlsVisible,
@@ -2770,6 +2781,9 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
                   // 预建上下邻集页：拖动首帧不再现建海报页
                   // （解码/布局抢帧，上下滑掉帧）。
                   allowImplicitScrolling: true,
+                  physics: _locked
+                      ? const NeverScrollableScrollPhysics()
+                      : null,
                   itemCount: _metas.isEmpty ? 1 : _metas.length,
                   onPageChanged: (index) {
                     if (index != _chapter) unawaited(_loadChapter(index));
@@ -2927,6 +2941,27 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
                     ),
                   ),
                 ),
+              // 锁定按钮：左侧居中，竖屏横屏同位；菜单时点锁定，
+              // 锁定时只留此钮，再点击解锁。
+              if (controlsVisible || _locked)
+                Positioned(
+                  left: 16,
+                  top: 0,
+                  bottom: 0,
+                  child: Center(
+                    child: _plainIconButton(
+                      key: const ValueKey('video-lock'),
+                      icon: _locked
+                          ? Icons.lock_rounded
+                          : Icons.lock_open_rounded,
+                      tooltip: _locked ? '解锁' : '锁定',
+                      onPressed: () => setState(() {
+                        _locked = !_locked;
+                        if (!_locked) _showControls = true;
+                      }),
+                    ),
+                  ),
+                ),
               if (_seekHint != null)
                 Positioned(
                   top: insets.top + 120,
@@ -3001,7 +3036,8 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
                       AnimatedPositioned(
                         duration: const Duration(milliseconds: 320),
                         curve: Curves.easeOutCubic,
-                        top: insets.top + 10,
+                        // 横屏菜单往上移的往上（batch184）：顶栏贴顶。
+                        top: insets.top + (_landscape ? 2 : 10),
                         left: 16,
                         right: 16,
                         child: Row(
@@ -3092,7 +3128,8 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
                         curve: Curves.easeOutCubic,
                         left: 16,
                         right: 16,
-                        bottom: insets.bottom + 14,
+                        // 横屏往下移的往下：底栏贴底，上下拉开不拥挤。
+                        bottom: insets.bottom + (_landscape ? 2 : 14),
                         child: Column(
                           mainAxisSize: MainAxisSize.min,
                           children: [
@@ -3180,7 +3217,7 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
                                 ],
                               ),
                             ),
-                            const SizedBox(height: 6),
+                            SizedBox(height: _landscape ? 2 : 6),
                             SizedBox(
                               key: const ValueKey('video-function-row'),
                               height: 56,
@@ -3227,9 +3264,14 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
 }
 
 class _ScrollText extends StatelessWidget {
-  const _ScrollText({required this.text, required this.style});
+  const _ScrollText({
+    required this.text,
+    required this.style,
+    this.alignLeft = false,
+  });
   final String text;
   final TextStyle style;
+  final bool alignLeft;
   @override
   Widget build(BuildContext context) {
     return LayoutBuilder(
@@ -3240,7 +3282,7 @@ class _ScrollText extends StatelessWidget {
           child: Text(
             text,
             maxLines: 1,
-            textAlign: TextAlign.center,
+            textAlign: alignLeft ? TextAlign.left : TextAlign.center,
             style: style,
           ),
         ),

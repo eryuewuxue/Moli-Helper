@@ -18,6 +18,7 @@ class MoliActionRow extends StatelessWidget {
     required this.onTap,
     this.destructive = false,
     this.showChevron = false,
+    this.iconColor,
   });
 
   final IconData icon;
@@ -26,6 +27,7 @@ class MoliActionRow extends StatelessWidget {
   final VoidCallback? onTap;
   final bool destructive;
   final bool showChevron;
+  final Color? iconColor;
 
   @override
   Widget build(BuildContext context) {
@@ -49,7 +51,9 @@ class MoliActionRow extends StatelessWidget {
                 Icon(
                   icon,
                   size: 22,
-                  color: destructive ? scheme.error : scheme.onSurfaceVariant,
+                  color:
+                      iconColor ??
+                      (destructive ? scheme.error : scheme.onSurfaceVariant),
                 ),
                 const SizedBox(width: MoliSpace.md),
                 Expanded(

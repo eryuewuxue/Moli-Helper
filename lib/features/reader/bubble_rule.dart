@@ -927,7 +927,7 @@ class _BubbleRulesPageState extends State<BubbleRulesPage> {
     if (action == 'file') {
       final message = await saveTextFile(
         context,
-        fileName: 'bubble-rule.js',
+        fileName: moliRuleExportFileName('茉莉气泡规则', rule.name),
         text: rule.toJsRule(),
         mimeType: 'text/javascript',
       );
@@ -937,7 +937,7 @@ class _BubbleRulesPageState extends State<BubbleRulesPage> {
     try {
       final link = await uploadExtensionExport(
         ExtensionExportPayload(
-          fileName: 'bubble-rule.js',
+          fileName: moliRuleExportFileName('茉莉气泡规则', rule.name),
           script: rule.toJsRule(),
           count: 1,
         ),

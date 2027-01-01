@@ -21,6 +21,15 @@ enum RootTab {
     Icons.extension_outlined,
     canHide: true,
   ),
+  // 扩展+（增强版板块，batch184）：设计与扩展页一样，导航栏
+  // 可显示、可排序，默认关闭。
+  extensionsPlus(
+    'extensionsPlus',
+    '扩展+',
+    Icons.bolt_rounded,
+    Icons.bolt_outlined,
+    canHide: true,
+  ),
   stats(
     'stats',
     '统计',
@@ -67,7 +76,7 @@ class RootNavConfig {
 
   static const defaults = RootNavConfig(
     order: RootTab.values,
-    hidden: <RootTab>{},
+    hidden: <RootTab>{RootTab.extensionsPlus},
   );
 
   /// Every tab exactly once, in bar order.
@@ -133,6 +142,7 @@ class RootNavConfig {
           if (tab != null && !order.contains(tab)) order.add(tab);
         }
       }
+      final hadPlus = order.contains(RootTab.extensionsPlus);
       for (final tab in RootTab.values) {
         if (!order.contains(tab)) order.add(tab);
       }
@@ -144,6 +154,8 @@ class RootNavConfig {
           if (tab != null && tab.canHide) hidden.add(tab);
         }
       }
+      // 旧存量没有扩展+：默认关闭，用户在导航栏打开才显示。
+      if (!hadPlus) hidden.add(RootTab.extensionsPlus);
       return RootNavConfig(order: order, hidden: hidden);
     } catch (_) {
       return defaults;

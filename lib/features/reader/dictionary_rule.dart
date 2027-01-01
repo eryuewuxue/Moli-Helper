@@ -689,7 +689,7 @@ class _DictionaryRulesPageState extends State<DictionaryRulesPage> {
     if (action == 'file') {
       final message = await saveTextFile(
         context,
-        fileName: 'dictionary-rule.js',
+        fileName: moliRuleExportFileName('茉莉字典规则', rule.name),
         text: rule.toJsRule(),
         mimeType: 'text/javascript',
       );
@@ -699,7 +699,7 @@ class _DictionaryRulesPageState extends State<DictionaryRulesPage> {
     try {
       final link = await uploadExtensionExport(
         ExtensionExportPayload(
-          fileName: 'dictionary-rule.js',
+          fileName: moliRuleExportFileName('茉莉字典规则', rule.name),
           script: rule.toJsRule(),
           count: 1,
         ),
