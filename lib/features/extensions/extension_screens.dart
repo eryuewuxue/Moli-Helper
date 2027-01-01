@@ -1975,6 +1975,50 @@ class _ExtensionManagePageState extends State<ExtensionManagePage> {
     );
   }
 
+  bool _updating = false;
+
+  /// 批量更新（batch174）：已选更所选、没选更全部；只更声明了
+  /// config.updateUrl 的扩展，未声明的计入说明不报错中断。
+  Future<void> _updateSelected() async {
+    if (_updating || _validating || _busy || _extensions.isEmpty) return;
+    final targets = _selected.isEmpty
+        ? List.of(_extensions)
+        : [
+            for (final e in _extensions)
+              if (_selected.contains(e.config.id)) e,
+          ];
+    if (targets.isEmpty) return;
+    setState(() => _updating = true);
+    var updated = 0;
+    var latest = 0;
+    var noUrl = 0;
+    String? firstError;
+    for (final ext in targets) {
+      try {
+        final r = await widget.store.updateExtension(ext);
+        if (r.updated) {
+          updated++;
+        } else if (ext.config.updateUrl == null) {
+          noUrl++;
+        } else {
+          latest++;
+        }
+      } catch (e) {
+        firstError ??= '「${ext.config.name}」更新失败：$e';
+      }
+    }
+    if (!mounted) return;
+    setState(() => _updating = false);
+    await _reload();
+    if (!mounted) return;
+    showMoliSnackBar(
+      context,
+      firstError ??
+          '更新完成：已更新 $updated 个 · 已是最新 $latest 个'
+              '${noUrl > 0 ? ' · 未声明更新地址 $noUrl 个' : ''}',
+    );
+  }
+
   void _selectAll() {
     final ids = _extensions.map((e) => e.config.id).toSet();
     setState(() {
@@ -2394,6 +2438,16 @@ class _ExtensionManagePageState extends State<ExtensionManagePage> {
                       onPressed: _extensions.isEmpty || _validating
                           ? null
                           : _validateSelected,
+                    ),
+                    const SizedBox(width: 7),
+                    action(
+                      key: const ValueKey('extension-multi-update'),
+                      width: width,
+                      icon: Icons.system_update_alt_rounded,
+                      label: _updating ? '更新中' : '更新',
+                      onPressed: _extensions.isEmpty || _updating || _validating
+                          ? null
+                          : _updateSelected,
                     ),
                     const SizedBox(width: 7),
                     action(
@@ -3536,6 +3590,9 @@ class _ExtensionHomePageState extends State<ExtensionHomePage> {
   int _page = 1;
   bool _hasMore = true;
   final _scrollController = ScrollController();
+
+  /// 发现页搜索输入（batch174）：输入关键词回车跳单扩展搜索页。
+  final _discoverSearchController = TextEditingController();
   ({ExtensionCategory category, String path})? _selected;
 
   /// 聚合子源选择：'' = 全部聚合，其余为子源 id（持久化）。
@@ -3627,6 +3684,7 @@ class _ExtensionHomePageState extends State<ExtensionHomePage> {
   void dispose() {
     _scrollController.removeListener(_onScroll);
     _scrollController.dispose();
+    _discoverSearchController.dispose();
     _scrolling.dispose();
     _showBackToTop.dispose();
     super.dispose();
@@ -3802,9 +3860,57 @@ class _ExtensionHomePageState extends State<ExtensionHomePage> {
     }
   }
 
-  void _openSearch() => Navigator.of(context).push(
-    MoliPageRoute<void>(builder: (_) => ExtensionSearchPage(extension: ext)),
+  void _openSearch([String keyword = '']) => Navigator.of(context).push(
+    MoliPageRoute<void>(
+      builder: (_) =>
+          ExtensionSearchPage(extension: ext, initialKeyword: keyword),
+    ),
   );
+
+  /// 发现页顶部搜索框（batch174）：输入关键词回车/点搜索图标，
+  /// 跳转本扩展搜索页并带词直接搜索。
+  Widget _discoverSearchRow() {
+    final scheme = Theme.of(context).colorScheme;
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 12),
+      child: Container(
+        height: 44,
+        decoration: _pillDecoration(context),
+        child: TextField(
+          key: const ValueKey('extension-discover-search-input'),
+          controller: _discoverSearchController,
+          textInputAction: TextInputAction.search,
+          onSubmitted: (value) {
+            final keyword = value.trim();
+            if (keyword.isNotEmpty) _openSearch(keyword);
+          },
+          decoration: InputDecoration(
+            hintText: ext.config.searchPlaceholder ?? '搜书名或作者',
+            hintStyle: TextStyle(
+              fontSize: 13.5,
+              color: scheme.onSurfaceVariant,
+            ),
+            prefixIcon: Icon(
+              Icons.search_rounded,
+              size: 20,
+              color: scheme.onSurfaceVariant,
+            ),
+            suffixIcon: IconButton(
+              key: const ValueKey('extension-discover-search-submit'),
+              icon: const Icon(Icons.arrow_forward_rounded, size: 20),
+              tooltip: '搜索',
+              onPressed: () {
+                final keyword = _discoverSearchController.text.trim();
+                if (keyword.isNotEmpty) _openSearch(keyword);
+              },
+            ),
+            border: InputBorder.none,
+            contentPadding: const EdgeInsets.symmetric(vertical: 12),
+          ),
+        ),
+      ),
+    );
+  }
 
   Future<void> _openLogin() async {
     final submitted = await showMoliSheet<bool>(
@@ -4048,6 +4154,30 @@ class _ExtensionHomePageState extends State<ExtensionHomePage> {
     );
   }
 
+  /// 分类胶囊显示名（batch173）：分类本身叫「发现」、频道/分类
+  /// 在筛选字段里的扩展（如番茄男频/女频分级筛选），筛选后
+  /// 显示已选值拼名「男频·都市」，不显示「发现」。
+  String get _categoryDisplayLabel {
+    final path = (_selected?.path ?? '').replaceAll(' · ', '·');
+    final parts = <String>[];
+    for (final field in _filterFields) {
+      if (!field.isSelect || field.isMulti) continue;
+      final value = _filterValues[field.id]?.toString();
+      if (value == null || value.isEmpty) continue;
+      for (final option in field.options) {
+        if (option.value == value && option.label.isNotEmpty) {
+          parts.add(option.label);
+          break;
+        }
+      }
+    }
+    if (parts.isNotEmpty &&
+        (path == '发现' || path.startsWith('发现·') || path.isEmpty)) {
+      return parts.join('·');
+    }
+    return path;
+  }
+
   /// 分类/登录行：列表首项，随页面移动不固定。分类胶囊
   /// Expanded 文字居中截断（只显分类名，点开分类+筛选同面板，
   /// 无单独筛选按钮），登录蓝块同高 40 在其右侧；
@@ -4077,7 +4207,7 @@ class _ExtensionHomePageState extends State<ExtensionHomePage> {
                       children: [
                         Flexible(
                           child: Text(
-                            _selected?.path ?? '',
+                            _categoryDisplayLabel,
                             maxLines: 1,
                             overflow: TextOverflow.ellipsis,
                             textAlign: TextAlign.center,
@@ -4336,22 +4466,21 @@ class _ExtensionHomePageState extends State<ExtensionHomePage> {
   }
 
   Widget _buildList(double topOffset) {
-    final hasHeader =
-        _visibleLeaves.isNotEmpty || _hasLogin || ext.config.sources.length > 1;
+    // 发现搜索框恒在列表首项（batch174），header 恒存在。
     final bottomPad = MediaQuery.paddingOf(context).bottom + 40;
     // 非列表态：分类行仍为列表首项随滚，状态块在其下。
     Widget stateList(Widget child) => ListView(
       controller: _scrollController,
       padding: EdgeInsets.fromLTRB(16, topOffset, 16, bottomPad),
       children: [
-        if (hasHeader)
-          Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              if (ext.config.sources.length > 1) _sourceRow(),
-              if (_visibleLeaves.isNotEmpty || _hasLogin) _categoryRow(),
-            ],
-          ),
+        Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            _discoverSearchRow(),
+            if (ext.config.sources.length > 1) _sourceRow(),
+            if (_visibleLeaves.isNotEmpty || _hasLogin) _categoryRow(),
+          ],
+        ),
         SizedBox(height: 320, child: Center(child: child)),
       ],
     );
@@ -4360,20 +4489,20 @@ class _ExtensionHomePageState extends State<ExtensionHomePage> {
         controller: _scrollController,
         padding: EdgeInsets.fromLTRB(16, topOffset, 16, bottomPad),
         children: [
-          if (hasHeader)
-            Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                if (ext.config.sources.length > 1) _sourceRow(),
-                if (_visibleLeaves.isNotEmpty || _hasLogin) _categoryRow(),
-                ExtensionButtonChips(
-                  store: _store,
-                  extension: ext,
-                  place: 'home.toolbar',
-                  onRefresh: () => _load(reset: true),
-                ),
-              ],
-            ),
+          Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              _discoverSearchRow(),
+              if (ext.config.sources.length > 1) _sourceRow(),
+              if (_visibleLeaves.isNotEmpty || _hasLogin) _categoryRow(),
+              ExtensionButtonChips(
+                store: _store,
+                extension: ext,
+                place: 'home.toolbar',
+                onRefresh: () => _load(reset: true),
+              ),
+            ],
+          ),
           const SizedBox(
             height: 560,
             child: MoliSkeletonList(rows: 6, padding: EdgeInsets.zero),
@@ -4389,7 +4518,7 @@ class _ExtensionHomePageState extends State<ExtensionHomePage> {
     if (_items.isEmpty) {
       return stateList(const Text('该分类暂无内容'));
     }
-    final headerCount = hasHeader ? 1 : 0;
+    const headerCount = 1;
     return MoliRefreshIndicator(
       onRefresh: () => _load(reset: true),
       // 列表全幅后刷新指示器默认停在顶部 40 处会被悬浮层盖住，
@@ -4400,10 +4529,11 @@ class _ExtensionHomePageState extends State<ExtensionHomePage> {
         padding: EdgeInsets.fromLTRB(16, topOffset, 16, bottomPad),
         itemCount: headerCount + _items.length + 1,
         itemBuilder: (context, i) {
-          if (hasHeader && i == 0) {
+          if (i == 0) {
             return Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
+                _discoverSearchRow(),
                 if (ext.config.sources.length > 1) _sourceRow(),
                 if (_visibleLeaves.isNotEmpty || _hasLogin) _categoryRow(),
                 ExtensionButtonChips(
@@ -5120,8 +5250,15 @@ class _ExtensionLoginSheetState extends State<_ExtensionLoginSheet> {
 /// 单扩展搜索页。历史搜索与全部搜索共用同一存储与删除逻辑：
 /// 普通点击直接搜索，长按进入多选删除，另有清空全部。
 class ExtensionSearchPage extends StatefulWidget {
-  const ExtensionSearchPage({super.key, required this.extension});
+  const ExtensionSearchPage({
+    super.key,
+    required this.extension,
+    this.initialKeyword = '',
+  });
   final InstalledExtension extension;
+
+  /// 发现页搜索框带入的关键词（batch174）：非空时进页直接搜。
+  final String initialKeyword;
 
   @override
   State<ExtensionSearchPage> createState() => _ExtensionSearchPageState();
@@ -5156,7 +5293,13 @@ class _ExtensionSearchPageState extends State<ExtensionSearchPage> {
     // batch142: keyboard waits for the entrance to settle.
     WidgetsBinding.instance.addPostFrameCallback((_) async {
       await waitForRouteTransition(context);
-      if (mounted) _focusNode.requestFocus();
+      if (!mounted) return;
+      final keyword = widget.initialKeyword.trim();
+      if (keyword.isNotEmpty) {
+        _searchTerm(keyword);
+      } else {
+        _focusNode.requestFocus();
+      }
     });
   }
 

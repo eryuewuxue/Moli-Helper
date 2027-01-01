@@ -134,6 +134,15 @@ class ExtensionConfig {
   final List<ExtensionButton> buttons;
   final Map<String, dynamic> raw;
 
+  /// 扩展更新地址（config.updateUrl，兼容 update_url）：指向新版
+  /// JS 脚本直链。声明后扩展管理「更新」可拉取覆盖导入（保位、
+  /// 清章节缓存）；未声明的扩展更新时明确提示无更新地址。
+  String? get updateUrl {
+    final v = raw['updateUrl'] ?? raw['update_url'];
+    final text = v?.toString().trim() ?? '';
+    return text.isEmpty ? null : text;
+  }
+
   static ExtensionConfig fromJson(Map<String, dynamic> json) {
     String req(String key) {
       final v = json[key];

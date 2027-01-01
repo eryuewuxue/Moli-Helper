@@ -75,7 +75,9 @@ void main() {
     final db = AppDatabase(NativeDatabase.memory());
     addTearDown(db.close);
     final store = ExtensionStore(LibraryRepository(db));
-    final ext = await store.importScript('''
+    late final InstalledExtension ext;
+    await tester.runAsync(() async {
+      ext = await store.importScript('''
 var config = { id: "com.demo.fanqie", name: "番茄小说", version: "1", type: "book",
   categories: [{ id: "discover", title: "发现" }] };
 async function search(k, p) { return []; }
@@ -83,6 +85,7 @@ async function explore(c, f, p) { return []; }
 async function getChapters(i) { return []; }
 async function getContent(c, i) { return ""; }
 ''');
+    });
     const names = [
       '都市',
       '都市生活',

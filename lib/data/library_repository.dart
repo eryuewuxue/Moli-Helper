@@ -846,6 +846,59 @@ class LibraryRepository {
     );
   }
 
+  /// 缓存管理统计（batch172）：每本书目录章数、已缓存章数与
+  /// 章节缓存字节（blocks_json 长度合计）。只统计，不解码正文。
+  Future<List<({Book book, int total, int cached, int bytes})>>
+  bookCacheStats() async {
+    final books = await db.select(db.books).get();
+    final rows = await db
+        .customSelect(
+          'SELECT book_id AS bid, COUNT(*) AS total, '
+          "SUM(CASE WHEN blocks_json <> '' THEN 1 ELSE 0 END) AS cached, "
+          'COALESCE(SUM(LENGTH(blocks_json)), 0) AS bytes '
+          'FROM chapters GROUP BY book_id',
+        )
+        .get();
+    final byId = {
+      for (final row in rows)
+        row.read<String>('bid'): (
+          total: row.read<int>('total'),
+          cached: row.read<int>('cached'),
+          bytes: row.read<int>('bytes'),
+        ),
+    };
+    return [
+      for (final book in books)
+        (
+          book: book,
+          total: byId[book.id]?.total ?? 0,
+          cached: byId[book.id]?.cached ?? 0,
+          bytes: byId[book.id]?.bytes ?? 0,
+        ),
+    ];
+  }
+
+  /// 某本书已缓存的章节目录（batch172 缓存管理展开查看）。
+  Future<List<({int idx, String title, int bytes})>> cachedChapters(
+    String bookId,
+  ) async {
+    final rows = await db
+        .customSelect(
+          'SELECT idx, title, LENGTH(blocks_json) AS bytes FROM chapters '
+          "WHERE book_id = ? AND blocks_json <> '' ORDER BY idx",
+          variables: [Variable.withString(bookId)],
+        )
+        .get();
+    return [
+      for (final row in rows)
+        (
+          idx: row.read<int>('idx'),
+          title: row.read<String>('title'),
+          bytes: row.read<int>('bytes'),
+        ),
+    ];
+  }
+
   /// 扩展覆盖更新后清掉该扩展全部书籍的章节缓存（batch113）：
   /// 新版扩展的正文形态（html 样式/卷首图/段评等）必须重新
   /// 拉取才生效，旧缓存不清会一直顶着旧形态（图没了/样式

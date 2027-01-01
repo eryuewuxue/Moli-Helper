@@ -14,6 +14,8 @@ import '../extensions/extension_screens.dart'
 import '../extensions/extension_store.dart' show ExtensionStore;
 import '../reader/dictionary_rule.dart' show DictionaryRulesPage;
 import 'backup_actions.dart';
+import 'about_screen.dart';
+import 'cache_manage_screen.dart';
 import 'import_dir.dart';
 import 'highlights_screen.dart';
 import 'root_nav.dart';
@@ -76,6 +78,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
 
   /// 第三方导入目录（原生持有）；null = 未设置/平台缺失。
   ImportDirInfo? _importDir;
+
   bool _pickingImportDir = false;
 
   /// True while a 导航栏 row is being dragged: the page scroll
@@ -224,7 +227,6 @@ class _SettingsScreenState extends State<SettingsScreen> {
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
-    final semantic = MoliSemanticColors.of(context);
     final isDark = Theme.of(context).brightness == Brightness.dark;
     final insets = MediaQuery.paddingOf(context);
     final width = MediaQuery.sizeOf(context).width;
@@ -383,6 +385,19 @@ class _SettingsScreenState extends State<SettingsScreen> {
                         onTap: _pickImportDir,
                       ),
                       MoliActionRow(
+                        key: const ValueKey('settings-cache-manage'),
+                        showChevron: true,
+                        icon: Icons.storage_outlined,
+                        title: '缓存管理',
+                        subtitle: '按小说、漫画、音频、视频查看与清理缓存',
+                        onTap: () => Navigator.of(context).push(
+                          MoliPageRoute<void>(
+                            builder: (_) =>
+                                CacheManagePage(repository: widget.repository),
+                          ),
+                        ),
+                      ),
+                      MoliActionRow(
                         showChevron: true,
                         icon: Icons.backup_outlined,
                         title: '数据备份与恢复',
@@ -416,46 +431,18 @@ class _SettingsScreenState extends State<SettingsScreen> {
                   ),
                   const SizedBox(height: MoliSpace.xl),
                   _Group(
-                    title: '关于茉莉阅读',
+                    title: '关于',
                     children: [
-                      Padding(
-                        padding: const EdgeInsets.fromLTRB(
-                          MoliSpace.lg,
-                          MoliSpace.md,
-                          MoliSpace.lg,
-                          MoliSpace.lg,
-                        ),
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            Text(
-                              '版本 ${MoliAppInfo.versionLabel}',
-                              style: MoliType.sans(
-                                fontSize: 13.5,
-                                fontWeight: FontWeight.w600,
-                                color: semantic.accent,
-                              ),
-                            ),
-                            const SizedBox(height: MoliSpace.sm),
-                            Text(
-                              '本地优先离线阅读，茉莉结契，愿君莫离。',
-                              style: MoliType.serif(
-                                fontSize: 15,
-                                height: 1.6,
-                                color: scheme.onSurface,
-                              ),
-                            ),
-                            const SizedBox(height: MoliSpace.sm),
-                            Text(
-                              '书籍、进度、书签与划线只保存在本机，系统云备份已关闭：'
-                              '换机或卸载后不会自动恢复，请用上方「数据备份与恢复」导出备份。',
-                              style: MoliType.sans(
-                                fontSize: 13,
-                                height: 1.65,
-                                color: scheme.onSurfaceVariant,
-                              ),
-                            ),
-                          ],
+                      MoliActionRow(
+                        key: const ValueKey('settings-about'),
+                        showChevron: true,
+                        icon: Icons.local_florist_outlined,
+                        title: '关于茉莉',
+                        subtitle: '版本、作者与声明',
+                        onTap: () => Navigator.of(context).push(
+                          MoliPageRoute<void>(
+                            builder: (_) => const AboutMoliPage(),
+                          ),
                         ),
                       ),
                     ],

@@ -17,8 +17,39 @@ import '../../core/content_block.dart';
 /// - 扩展也可返回 `{toast|message}`、`{copyText,message?}` 或
 ///   `{preventDefault:true}`/`open:"none"`，分别提示、复制或不打开。
 /// index 为正文段落序号（按换行切分、去空段后从 0 计）。
+/// 气泡样式由扩展声明 `style`（batch174）：bubble=💬数量（默认）、
+/// pill=〔数量条〕、plain=数量条、icon=💬、dot=●数量；
+/// 也认中文名 气泡/胶囊/纯文字/图标/圆点。未知值回退 bubble。
 
 enum ParagraphCommentOpenMode { unspecified, comments, browser, custom, none }
+
+enum ParagraphCommentStyle { bubble, pill, plain, icon, dot }
+
+ParagraphCommentStyle paragraphCommentStyleOf(dynamic raw) {
+  final value = '${raw ?? ''}'.trim().toLowerCase();
+  return switch (value) {
+    'pill' || 'capsule' || '胶囊' => ParagraphCommentStyle.pill,
+    'plain' || 'text' || '纯文字' || '文字' => ParagraphCommentStyle.plain,
+    'icon' || '图标' => ParagraphCommentStyle.icon,
+    'dot' || '圆点' => ParagraphCommentStyle.dot,
+    _ => ParagraphCommentStyle.bubble,
+  };
+}
+
+String? _paragraphCommentStyleName(ParagraphCommentStyle style) =>
+    style == ParagraphCommentStyle.bubble ? null : style.name;
+
+/// 气泡后缀文字（样式由扩展声明，软件只渲染）。
+String paragraphCommentBubbleLabel(ParagraphCommentRef ref) {
+  final count = formatParagraphCommentCount(ref.count);
+  return switch (ref.style) {
+    ParagraphCommentStyle.bubble => '💬$count',
+    ParagraphCommentStyle.pill => '〔$count条〕',
+    ParagraphCommentStyle.plain => '$count条',
+    ParagraphCommentStyle.icon => '💬',
+    ParagraphCommentStyle.dot => '●$count',
+  };
+}
 
 ParagraphCommentOpenMode paragraphCommentOpenModeOf(dynamic raw) {
   final value = '${raw ?? ''}'.trim().toLowerCase();
@@ -86,6 +117,7 @@ class ParagraphCommentRef {
     this.cookies,
     this.message,
     this.copyText,
+    this.style = ParagraphCommentStyle.bubble,
   });
   final int index;
   final int count;
@@ -103,12 +135,15 @@ class ParagraphCommentRef {
   final String? cookies;
   final String? message;
   final String? copyText;
+  final ParagraphCommentStyle style;
 
   Map<String, dynamic> toJson() => {
     'index': index,
     'count': count,
     if (id != null) 'id': id,
     if (url != null) 'url': url,
+    if (_paragraphCommentStyleName(style) case final styleName?)
+      'style': styleName,
     if (_paragraphCommentOpenModeName(openMode) case final mode?) 'open': mode,
     if (openUrl != null) 'openUrl': openUrl,
   };
@@ -376,6 +411,7 @@ List<ParagraphCommentRef> parseParagraphCommentRefs(dynamic value) {
         cookies: open.cookies,
         message: open.message,
         copyText: open.copyText,
+        style: paragraphCommentStyleOf(m['style'] ?? m['bubbleStyle']),
       ),
     );
   }
@@ -425,6 +461,8 @@ String paragraphCommentHref(ParagraphCommentRef ref) {
     if (ref.message != null && ref.message!.isNotEmpty) 'message': ref.message!,
     if (ref.copyText != null && ref.copyText!.isNotEmpty)
       'copyText': ref.copyText!,
+    if (_paragraphCommentStyleName(ref.style) case final styleName?)
+      'style': styleName,
     if (encodedComments != null) 'comments': encodedComments,
   };
   return Uri(
@@ -461,10 +499,13 @@ ParagraphCommentRef? paragraphCommentRefFromHref(String href) {
     cookies: uri.queryParameters['cookies'],
     message: uri.queryParameters['message'],
     copyText: uri.queryParameters['copyText'],
+    style: paragraphCommentStyleOf(uri.queryParameters['style']),
   );
 }
 
-final _bubbleSuffix = RegExp(r'\s*💬[\d.]+万?\s*$');
+final _bubbleSuffix = RegExp(
+  r'\s*(💬[\d.]+万?|💬|〔[\d.]+万?条〕|[\d.]+万?条|●[\d.]+万?)\s*$',
+);
 
 /// 去掉段末气泡后缀（TTS/复制等纯文本场景）。
 String stripParagraphCommentBubble(String text) =>
@@ -492,14 +533,14 @@ List<ContentBlock> extensionBlocksWithParagraphComments(
         ...blocks
       else if (byIndex[i] case final ref?)
         ContentBlock.paragraph(
-          '${paragraphs[i]} 💬${formatParagraphCommentCount(ref.count)}',
+          '${paragraphs[i]} ${paragraphCommentBubbleLabel(ref)}',
           spans: [
             InlineSpanData(
               start: paragraphs[i].length + 1,
               end:
                   paragraphs[i].length +
                   1 +
-                  '💬${formatParagraphCommentCount(ref.count)}'.length,
+                  paragraphCommentBubbleLabel(ref).length,
               style: InlineStyle(
                 colorArgb: 0xFF2F7CF6,
                 fontScale: 0.82,
@@ -541,7 +582,7 @@ List<ContentBlock> applyParagraphCommentsToBlocks(
       out.add(block);
       continue;
     }
-    final bubble = '💬${formatParagraphCommentCount(ref.count)}';
+    final bubble = paragraphCommentBubbleLabel(ref);
     out.add(
       block.copyWith(
         text: '${block.text} $bubble',

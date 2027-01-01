@@ -663,6 +663,27 @@ class MainActivity : FlutterActivity() {
                     result.notImplemented()
                 }
             }
+        // App version for 设置 · 关于茉莉 (batch173): real
+        // versionName/versionCode of the installed package.
+        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "com.moli.reader/app_info")
+            .setMethodCallHandler { call, result ->
+                if (call.method == "getVersion") {
+                    try {
+                        val info = packageManager.getPackageInfo(packageName, 0)
+                        @Suppress("DEPRECATION")
+                        val code = if (Build.VERSION.SDK_INT >= 28) {
+                            info.longVersionCode
+                        } else {
+                            info.versionCode.toLong()
+                        }
+                        result.success("${info.versionName} ($code)")
+                    } catch (error: Exception) {
+                        result.success(null)
+                    }
+                } else {
+                    result.notImplemented()
+                }
+            }
         // System share sheet for highlights/notes/bookmarks (1.0.4).
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "com.moli.reader/share")
             .setMethodCallHandler { call, result ->

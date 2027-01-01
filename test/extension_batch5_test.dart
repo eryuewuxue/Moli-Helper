@@ -111,11 +111,14 @@ void main() {
     expect(find.byKey(const ValueKey('extension-tools')), findsOneWidget);
     expect(find.byKey(const ValueKey('extension-multi-select')), findsNothing);
 
-    // 扩展首页：搜索右上圆钮，无输入框行。
+    // 扩展首页：搜索右上圆钮 + 发现搜索输入框（batch174）。
     await tester.pumpWidget(wrap(ExtensionHomePage(extension: ext)));
     await tester.pump(const Duration(milliseconds: 500));
     expect(find.byKey(const ValueKey('extension-home-search')), findsOneWidget);
-    expect(find.byType(TextField), findsNothing);
+    expect(
+      find.byKey(const ValueKey('extension-discover-search-input')),
+      findsOneWidget,
+    );
     await _shoot(tester, 'batch5-extension-home.png');
 
     // 详情页：目录底栏 + 圆形书架键 + 多功能键；3000 章只构建可见行。

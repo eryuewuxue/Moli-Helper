@@ -1207,6 +1207,14 @@ class _ReaderScreenState extends State<ReaderScreen>
   bool _selectionPageTurning = false;
   Offset _selectionDragGrabOffset = Offset.zero;
 
+  /// Last drag point actually processed (batch171): the same
+  /// pointer move reaches _dragSelectionHandle twice — once via
+  /// the handle's own raw Listener and once via the reading
+  /// Listener's cross-page route — so an identical repeat is
+  /// dropped instead of redoing anchor/magnifier work per move.
+  Offset? _lastSelectionDragPoint;
+  bool _lastSelectionDragStart = false;
+
   /// Selection read-aloud state: the span being spoken, its
   /// chunks (offsets in the selection text) and the chunk index
   /// currently painted as the stronger progress block.
@@ -7952,6 +7960,17 @@ class _ReaderScreenState extends State<ReaderScreen>
     if (range.end <= range.start) return;
     HapticFeedback.mediumImpact();
     _setDraggingSelection(true);
+    // Route raw pointer moves into the drag immediately
+    // (batch171): the long-press recognizer only reports move
+    // updates after its post-accept slop, which left the first
+    // stretch of finger movement unanswered （不跟手）.
+    _selectionDragPoint = local;
+    _selectionDragMovingStart = false;
+    _selectionDragGrabOffset = Offset(
+      0,
+      _settings.fontSize * _settings.lineHeight / 2,
+    );
+    _selectionDragLayout = layout;
     _updateSelectionMagnifier(anchor, layout, local);
     _setSelection(
       SelectionSpan(
@@ -7995,15 +8014,13 @@ class _ReaderScreenState extends State<ReaderScreen>
       return;
     }
     if (_selection == null) return;
-    final anchor = _anchorAt(
-      _clampToContent(local, layout),
+    // Same path as handle drags (batch171): finger position is
+    // the line centre, the drag point is the caret top.
+    _dragSelectionHandle(
+      local - Offset(0, _settings.fontSize * _settings.lineHeight / 2),
       layout,
-      clampToNearest: true,
+      startHandle: false,
     );
-    if (anchor == null) return;
-    _queueSelectionMove(anchor, false);
-    _updateSelectionMagnifier(anchor, layout, local);
-    _armSelectionEdgeTurn(local, layout, movingStart: false);
   }
 
   void _handleLongPressEnd() {
@@ -8061,10 +8078,24 @@ class _ReaderScreenState extends State<ReaderScreen>
     required bool startHandle,
   }) {
     if (_selection == null) return;
+    // Same move delivered twice (handle Listener + reading
+    // Listener cross-page route): process it once (batch171).
+    if (_lastSelectionDragPoint == point &&
+        _lastSelectionDragStart == startHandle &&
+        _draggingSelectionNotifier.value) {
+      return;
+    }
+    _lastSelectionDragPoint = point;
+    _lastSelectionDragStart = startHandle;
     // [point] is already grab-offset corrected by the handle, so the
     // endpoint tracks the caret, not where the finger landed (1.0.5).
+    // Sample half a line below the caret top (batch171): the top
+    // edge itself hit-tests as the previous line, so the endpoint
+    // lagged a line behind and jumped when crossing boundaries.
+    final sample =
+        point + Offset(0, _settings.fontSize * _settings.lineHeight / 2);
     final anchor = _anchorAt(
-      _clampToContent(point, layout),
+      _clampToContent(sample, layout),
       layout,
       clampToNearest: true,
     );
@@ -15188,21 +15219,44 @@ class _SelectionHandle extends StatefulWidget {
 
 class _SelectionHandleState extends State<_SelectionHandle> {
   Offset _grabOffset = Offset.zero;
+  int? _pointerId;
 
   @override
   Widget build(BuildContext context) {
     return Semantics(
       label: widget.isStart ? '选区起点手柄' : '选区终点手柄',
-      child: GestureDetector(
+      // Raw pointer events, not a pan recognizer (batch171): a
+      // pan only starts after the finger crosses the touch slop,
+      // and the grab offset was captured at that late position,
+      // so the endpoint trailed the finger by the whole slop
+      // distance for the entire drag （不跟手）. A Listener
+      // reports down/move immediately, so the caret tracks the
+      // finger 1:1 from the first pixel. Selection already
+      // blocks page-turn gestures, so no arena contest is lost.
+      child: Listener(
         behavior: HitTestBehavior.opaque,
-        onPanStart: (details) {
-          _grabOffset = details.globalPosition - widget.caret;
+        onPointerDown: (event) {
+          if (_pointerId != null) return;
+          _pointerId = event.pointer;
+          _grabOffset = event.position - widget.caret;
           widget.onDragStart(_grabOffset);
+          // Show the magnifier on touch, endpoint unmoved.
+          widget.onDrag(widget.caret);
         },
-        onPanUpdate: (details) =>
-            widget.onDrag(details.globalPosition - _grabOffset),
-        onPanEnd: (_) => widget.onDragEnd(),
-        onPanCancel: widget.onDragEnd,
+        onPointerMove: (event) {
+          if (event.pointer != _pointerId) return;
+          widget.onDrag(event.position - _grabOffset);
+        },
+        onPointerUp: (event) {
+          if (event.pointer != _pointerId) return;
+          _pointerId = null;
+          widget.onDragEnd();
+        },
+        onPointerCancel: (event) {
+          if (event.pointer != _pointerId) return;
+          _pointerId = null;
+          widget.onDragEnd();
+        },
         child: CustomPaint(
           painter: _SelectionHandlePainter(
             isStart: widget.isStart,

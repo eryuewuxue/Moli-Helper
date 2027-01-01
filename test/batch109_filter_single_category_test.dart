@@ -23,7 +23,11 @@ Future<({ExtensionStore store, InstalledExtension ext})> _setup(
   final db = AppDatabase(NativeDatabase.memory());
   addTearDown(db.close);
   final store = ExtensionStore(LibraryRepository(db));
-  final ext = await store.importScript('''
+  // importScript 走 QuickJS worker isolate，须在 runAsync 真时钟区跑，
+  // 否则假时钟区挂起超时（batch174 排查时修复测试写法）。
+  late final InstalledExtension ext;
+  await tester.runAsync(() async {
+    ext = await store.importScript('''
 var config = { id: "com.demo.fanqie109", name: "番茄小说", version: "1", type: "book",
   categories: [{ id: "discover", title: "发现" }] };
 async function search(k, p) { return []; }
@@ -31,6 +35,7 @@ async function explore(c, f, p) { return []; }
 async function getChapters(i) { return []; }
 async function getContent(c, i) { return ""; }
 ''');
+  });
   return (store: store, ext: ext);
 }
 

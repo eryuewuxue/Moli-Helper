@@ -715,6 +715,49 @@ class ExtensionStore {
     return importScriptAll(utf8.decode(response.bodyBytes));
   }
 
+  /// 扩展更新（batch174）：按 config.updateUrl 拉新版脚本，
+  /// 核对 id 一致、版本变化后覆盖导入（保位、清章节缓存，
+  /// 同 importScript）。未声明更新地址/已是最新版不导入，
+  /// 返回说明文字；拉取或校验失败抛错由界面显示真实原因。
+  Future<({bool updated, String message})> updateExtension(
+    InstalledExtension ext,
+  ) async {
+    final url = ext.config.updateUrl;
+    if (url == null) {
+      return (
+        updated: false,
+        message: '「${ext.config.name}」未声明更新地址（config.updateUrl）',
+      );
+    }
+    final uri = Uri.tryParse(url);
+    if (uri == null || (uri.scheme != 'http' && uri.scheme != 'https')) {
+      throw FormatException('更新地址不是 http/https：$url');
+    }
+    final response = await _fetchBytes(uri, timeoutMs: 60000);
+    if (response.status != 200) {
+      throw FormatException('下载更新失败：HTTP ${response.status}（$url）');
+    }
+    final script = utf8.decode(response.bodyBytes);
+    final config = await ExtensionRuntime.extractConfig(script);
+    if (config.id != ext.config.id) {
+      throw FormatException(
+        '更新脚本 id（${config.id}）与已装扩展（${ext.config.id}）不一致，已取消',
+      );
+    }
+    if (config.version == ext.config.version && script == ext.script) {
+      return (
+        updated: false,
+        message: '「${ext.config.name}」已是最新版 ${config.version}',
+      );
+    }
+    await importScript(script);
+    return (
+      updated: true,
+      message:
+          '「${ext.config.name}」已更新 ${ext.config.version} → ${config.version}',
+    );
+  }
+
   /// 多行链接拆分：每行一个链接，空行忽略。
   static List<String> parseImportLinks(String text) => [
     for (final line in text.split(RegExp(r'\r?\n')))
@@ -4051,6 +4094,33 @@ class ExtensionStore {
       hash = (hash * 0x01000193) & 0xffffffff;
     }
     return hash.toRadixString(16).padLeft(8, '0');
+  }
+
+  /// 某本书漫画落盘图缓存字节（batch172 缓存管理）。
+  Future<int> comicCacheBytesFor(String bookId) async {
+    try {
+      final root = await _comicCacheRoot().timeout(const Duration(seconds: 3));
+      final dir = Directory('${root.path}/${_cacheHash(bookId)}');
+      if (!await dir.exists()) return 0;
+      var total = 0;
+      await for (final entity in dir.list()) {
+        if (entity is File) total += await entity.length();
+      }
+      return total;
+    } catch (_) {
+      return 0;
+    }
+  }
+
+  /// 清掉某本书漫画落盘图缓存（batch172 缓存管理）。
+  Future<void> clearComicCacheFor(String bookId) async {
+    try {
+      final root = await _comicCacheRoot();
+      final dir = Directory('${root.path}/${_cacheHash(bookId)}');
+      if (await dir.exists()) await dir.delete(recursive: true);
+    } catch (_) {
+      // 清理失败不阻断章节缓存清理，残留文件靠容量修剪回收。
+    }
   }
 
   Future<Directory> _comicCacheRoot() async {
