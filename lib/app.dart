@@ -5,6 +5,7 @@ import 'package:flutter_localizations/flutter_localizations.dart';
 import 'package:provider/provider.dart';
 
 import 'core/app_theme.dart';
+import 'core/liquid_glass.dart';
 import 'features/library/library_controller.dart';
 import 'features/library/library_screen.dart';
 import 'features/onboarding/welcome_flow.dart';
@@ -56,6 +57,7 @@ class MoliScrollBehavior extends MaterialScrollBehavior {
 /// themes, theme-switch timing, locale and delegates.
 MaterialApp _moliMaterialApp({
   required ThemeMode themeMode,
+  MoliGlassConfig glass = const MoliGlassConfig(),
   required Widget home,
   ScrollBehavior? scrollBehavior,
   TransitionBuilder? builder,
@@ -64,8 +66,8 @@ MaterialApp _moliMaterialApp({
     navigatorKey: moliNavigatorKey,
     title: '茉莉',
     debugShowCheckedModeBanner: false,
-    theme: MoliTheme.light(),
-    darkTheme: MoliTheme.dark(),
+    theme: MoliTheme.light(glass: glass),
+    darkTheme: MoliTheme.dark(glass: glass),
     themeMode: themeMode,
     scrollBehavior: scrollBehavior,
     // 250ms framework AnimatedTheme cross-fade (1.0.9): both
@@ -125,12 +127,21 @@ class _MoliAppState extends State<MoliApp> {
     // (settings / reader toggle) while this read is in flight,
     // the stale stored value must not overwrite their choice.
     final generation = MoliAppearance.generation;
+    final glassGeneration = MoliLiquidGlass.generation;
     try {
       final stored = await controller.repository.getSetting(
         MoliAppearance.settingKey,
       );
       if (!mounted) return;
       MoliAppearance.applyLoaded(MoliAppearanceMode.fromId(stored), generation);
+      final glassStored = await controller.repository.getSetting(
+        MoliLiquidGlass.settingKey,
+      );
+      if (!mounted) return;
+      MoliLiquidGlass.applyLoaded(
+        MoliGlassConfig.decode(glassStored),
+        glassGeneration,
+      );
     } catch (_) {
       // A broken settings read must never block the shelf; the
       // settings page re-reads and can still change the choice.
@@ -144,31 +155,35 @@ class _MoliAppState extends State<MoliApp> {
     return ValueListenableBuilder<MoliAppearanceMode>(
       valueListenable: MoliAppearance.mode,
       builder: (context, appearance, _) {
-        return _moliMaterialApp(
-          themeMode: appearance.themeMode,
-          scrollBehavior: const MoliScrollBehavior(),
-          builder: (context, child) {
-            // Status-bar icons follow the effective theme even on
-            // pages without an AppBar (the whole shell).
-            final brightness = switch (appearance) {
-              MoliAppearanceMode.light => Brightness.light,
-              MoliAppearanceMode.dark => Brightness.dark,
-              MoliAppearanceMode.system => MediaQuery.platformBrightnessOf(
-                context,
-              ),
-            };
-            return AnnotatedRegion<SystemUiOverlayStyle>(
-              value: MoliTheme.systemOverlayStyle(brightness),
-              child: child ?? const SizedBox.shrink(),
-            );
-          },
-          home: (read != null && write != null)
-              ? OnboardingGate(
-                  isCompleted: read,
-                  markCompleted: write,
-                  child: const LibraryScreen(),
-                )
-              : const LibraryScreen(),
+        return ValueListenableBuilder<MoliGlassConfig>(
+          valueListenable: MoliLiquidGlass.config,
+          builder: (context, glass, _) => _moliMaterialApp(
+            themeMode: appearance.themeMode,
+            glass: glass,
+            scrollBehavior: const MoliScrollBehavior(),
+            builder: (context, child) {
+              // Status-bar icons follow the effective theme even on
+              // pages without an AppBar (the whole shell).
+              final brightness = switch (appearance) {
+                MoliAppearanceMode.light => Brightness.light,
+                MoliAppearanceMode.dark => Brightness.dark,
+                MoliAppearanceMode.system => MediaQuery.platformBrightnessOf(
+                  context,
+                ),
+              };
+              return AnnotatedRegion<SystemUiOverlayStyle>(
+                value: MoliTheme.systemOverlayStyle(brightness),
+                child: child ?? const SizedBox.shrink(),
+              );
+            },
+            home: (read != null && write != null)
+                ? OnboardingGate(
+                    isCompleted: read,
+                    markCompleted: write,
+                    child: const LibraryScreen(),
+                  )
+                : const LibraryScreen(),
+          ),
         );
       },
     );

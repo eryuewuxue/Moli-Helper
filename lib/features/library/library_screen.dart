@@ -11,6 +11,7 @@ import 'package:flutter/services.dart';
 import 'package:provider/provider.dart';
 
 import '../../core/app_theme.dart';
+import '../../core/liquid_glass.dart';
 import '../../data/library_repository.dart';
 import '../../import/import_service.dart';
 import '../../import/incoming_save_flow.dart';
@@ -1030,17 +1031,15 @@ class _ImportProgressCapsule extends StatelessWidget {
                   child: ExcludeSemantics(
                     child: DecoratedBox(
                       key: const ValueKey('import-progress'),
-                      decoration: BoxDecoration(
-                        color: isLight ? semantic.card : scheme.inverseSurface,
+                      decoration: MoliGlassTheme.resolve(context).decorationFor(
+                        MoliGlassStrength.overlay,
                         borderRadius: BorderRadius.circular(MoliRadius.large),
-                        border: isLight
-                            ? Border.all(
-                                color: scheme.outlineVariant.withValues(
-                                  alpha: 0.8,
-                                ),
-                              )
+                        fallbackColor: isLight
+                            ? semantic.card
+                            : scheme.inverseSurface,
+                        fallbackBorder: isLight
+                            ? scheme.outlineVariant.withValues(alpha: 0.8)
                             : null,
-                        boxShadow: MoliShadow.floating(brightness),
                       ),
                       child: Padding(
                         padding: const EdgeInsets.symmetric(

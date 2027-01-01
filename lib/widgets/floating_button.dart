@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 
 import '../core/app_theme.dart';
+import '../core/liquid_glass.dart';
 
 /// One standalone floating button: the 1.0.3 top-bar rule.
 ///
@@ -65,16 +66,17 @@ class MoliFloatingButton extends StatelessWidget {
       label: tooltip,
       child: Tooltip(
         message: tooltip,
-        child: DecoratedBox(
-          decoration: BoxDecoration(
-            borderRadius: MoliRadius.pillBorder,
-            boxShadow: MoliShadow.floating(Theme.of(context).brightness),
-          ),
+        child: MoliGlassSurface(
+          strength: MoliGlassStrength.floating,
+          borderRadius: MoliRadius.pillBorder,
+          fallbackColor: bg,
+          fallbackBorder: border,
+          baseColor: background,
+          interactive: onPressed != null,
           child: Material(
-            color: bg,
-            shape: RoundedRectangleBorder(
+            color: Colors.transparent,
+            shape: const RoundedRectangleBorder(
               borderRadius: MoliRadius.pillBorder,
-              side: BorderSide(color: border, width: 0.8),
             ),
             clipBehavior: Clip.antiAlias,
             child: InkWell(
@@ -129,20 +131,14 @@ class MoliFloatingCapsule extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final semantic = MoliSemanticColors.of(context);
-    return DecoratedBox(
-      decoration: BoxDecoration(
-        borderRadius: MoliRadius.pillBorder,
-        boxShadow: MoliShadow.floating(Theme.of(context).brightness),
-      ),
+    return MoliGlassSurface(
+      strength: MoliGlassStrength.floating,
+      borderRadius: MoliRadius.pillBorder,
+      fallbackColor: background ?? semantic.card,
+      fallbackBorder: borderColor ?? semantic.hairline,
+      baseColor: background,
       child: DecoratedBox(
-        decoration: BoxDecoration(
-          color: background ?? semantic.card,
-          borderRadius: MoliRadius.pillBorder,
-          border: Border.all(
-            color: borderColor ?? semantic.hairline,
-            width: 0.8,
-          ),
-        ),
+        decoration: const BoxDecoration(),
         child: ConstrainedBox(
           constraints: BoxConstraints(minHeight: height),
           child: Padding(

@@ -4,6 +4,8 @@ import 'dart:ui' as ui;
 import 'package:flutter/material.dart' show Easing;
 import 'package:flutter/widgets.dart';
 
+import '../core/liquid_glass.dart';
+
 /// Full-width progressive background blur at a screen edge (behind the
 /// status bar at the top, behind the gesture/navigation bar at the
 /// bottom), in the style of the Muse / Apple / Google edge fades.
@@ -499,7 +501,11 @@ class _EdgeBlurBandState extends State<EdgeBlurBand>
   final ValueNotifier<bool> _routeResting = ValueNotifier<bool>(true);
   bool _lastEffectiveBlur = false;
 
-  bool get _effectiveBlurEnabled => widget.blurEnabled && _routeResting.value;
+  // Liquid Glass (batch202): clear material forbids large-area
+  // blur, so while glass is on the bands paint tint only and
+  // the small glass surfaces own the (capped) backdrop blur.
+  bool get _effectiveBlurEnabled =>
+      widget.blurEnabled && _routeResting.value && !MoliLiquidGlass.enabled;
 
   bool _computeRouteResting() {
     bool animating(Animation<double>? a) =>
@@ -645,6 +651,7 @@ class _EdgeBlurBandState extends State<EdgeBlurBand>
 
   @override
   void dispose() {
+    MoliLiquidGlass.config.removeListener(_syncEffectiveBlur);
     _settleTimer?.cancel();
     _routeAnimation?.removeListener(_onRouteAnimation);
     _routeSecondaryAnimation?.removeListener(_onRouteAnimation);

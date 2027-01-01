@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 
 import '../core/app_theme.dart';
+import '../core/liquid_glass.dart';
 
 /// Shared bottom floating-bar spec (1.0.4): shelf and reader use the
 /// same width class (title-capsule scale, not the old narrow pill),
@@ -78,13 +79,11 @@ class MoliBottomBar extends StatelessWidget {
               maxWidth: width,
               minHeight: MoliBottomBarSpec.height,
             ),
-            child: DecoratedBox(
-              decoration: BoxDecoration(
-                color: background,
-                borderRadius: BorderRadius.circular(MoliBottomBarSpec.radius),
-                border: Border.all(color: borderColor, width: 0.8),
-                boxShadow: MoliShadow.floating(Theme.of(context).brightness),
-              ),
+            child: MoliGlassSurface(
+              strength: MoliGlassStrength.floating,
+              borderRadius: BorderRadius.circular(MoliBottomBarSpec.radius),
+              fallbackColor: background,
+              fallbackBorder: borderColor,
               child: Padding(
                 padding: const EdgeInsets.symmetric(horizontal: MoliSpace.sm),
                 child: Row(
@@ -108,21 +107,19 @@ class MoliBottomBar extends StatelessWidget {
                               padding: const EdgeInsets.symmetric(
                                 horizontal: MoliSpace.xs,
                               ),
-                              child: AnimatedContainer(
+                              child: MoliGlassSurface(
                                 key: ValueKey(
                                   'moli-bottom-bar-item-${item.label}',
                                 ),
-                                duration: MoliMotion.fast,
-                                curve: MoliMotion.curve,
-                                constraints: const BoxConstraints(
-                                  minHeight: MoliSpace.touchTarget,
-                                ),
-                                decoration: BoxDecoration(
-                                  color: item.selected
-                                      ? accentSoft
-                                      : Colors.transparent,
-                                  borderRadius: BorderRadius.circular(24),
-                                ),
+                                strength: MoliGlassStrength.accent,
+                                borderRadius: BorderRadius.circular(24),
+                                fallbackColor: item.selected
+                                    ? accentSoft
+                                    : Colors.transparent,
+                                baseColor: item.selected ? accentSoft : null,
+                                shadow: false,
+                                interactive: true,
+                                glassEnabled: item.selected,
                                 child: Material(
                                   type: MaterialType.transparency,
                                   child: InkWell(

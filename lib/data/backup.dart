@@ -203,6 +203,7 @@ const backupSettingsWhitelist = <String>{
   'reader_settings',
   'onboarding_completed_v1',
   'appearance_mode',
+  'liquid_glass_v1',
   // Reader menu/session prefs (system bars, keep-screen-on, volume
   // keys, progress-bar mode, auto-turn seconds): stored outside
   // reader_settings, so without this entry a restore silently

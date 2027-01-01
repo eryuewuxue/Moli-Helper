@@ -1,5 +1,7 @@
 import 'package:flutter/material.dart';
 
+import '../core/liquid_glass.dart';
+
 /// The one short-message surface for the whole app (1.0.17):
 /// the framework [SnackBar] through [ScaffoldMessenger],
 /// floating, themed by SnackBarThemeData (day/night palette,
@@ -37,6 +39,15 @@ void showMoliSnackBar(BuildContext context, String message, {bool? isError}) {
       content: Text(message),
       behavior: SnackBarBehavior.floating,
       duration: const Duration(milliseconds: 1200),
+      shape: MoliLiquidGlass.enabled
+          ? RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(30),
+              side: BorderSide(
+                color: MoliGlassTheme.resolve(context).edgeColor(),
+                width: 0.8,
+              ),
+            )
+          : null,
     ),
   );
 }

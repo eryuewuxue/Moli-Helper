@@ -7,6 +7,7 @@ import 'package:flutter/services.dart';
 import 'package:provider/provider.dart';
 
 import '../../core/app_theme.dart';
+import '../../core/liquid_glass.dart';
 import '../../core/picker_filters.dart';
 import '../../core/reader_settings.dart';
 import '../../data/browse_history.dart';
@@ -4355,11 +4356,11 @@ class _ExtensionHomePageState extends State<ExtensionHomePage> {
   /// 悬浮块统一外观：卡面 + 发丝边 + 悬浮阴影（与 MoliFloatingButton 一致）。
   BoxDecoration _pillDecoration(BuildContext context) {
     final semantic = MoliSemanticColors.of(context);
-    return BoxDecoration(
-      color: semantic.card,
+    return MoliGlassTheme.resolve(context).decorationFor(
+      MoliGlassStrength.floating,
       borderRadius: MoliRadius.pillBorder,
-      border: Border.all(color: semantic.hairline, width: 0.8),
-      boxShadow: MoliShadow.floating(Theme.of(context).brightness),
+      fallbackColor: semantic.card,
+      fallbackBorder: semantic.hairline,
     );
   }
 

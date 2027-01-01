@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:moli_reader/core/app_theme.dart';
+import 'package:moli_reader/core/liquid_glass.dart';
 import 'package:moli_reader/data/database.dart';
 import 'package:moli_reader/data/library_repository.dart';
 import 'package:moli_reader/features/library/settings_screen.dart';
@@ -74,7 +75,18 @@ void main() {
     await tester.pump(const Duration(milliseconds: 300));
   }
 
-  Material pill(WidgetTester tester, String label) {
+  // batch202: pill material moved to MoliGlassSurface
+  // (fallback = original solid colours when glass is off);
+  // the inner Material stays transparent with no shape tween.
+  MoliGlassSurface pill(WidgetTester tester, String label) {
+    final finder = find.ancestor(
+      of: find.text(label),
+      matching: find.byType(MoliGlassSurface),
+    );
+    return tester.widget<MoliGlassSurface>(finder.first);
+  }
+
+  Material pillMaterial(WidgetTester tester, String label) {
     final finder = find.ancestor(
       of: find.text(label),
       matching: find.byType(Material),
@@ -83,21 +95,21 @@ void main() {
   }
 
   Color borderOf(WidgetTester tester, String label) =>
-      (pill(tester, label).shape! as StadiumBorder).side.color;
+      pill(tester, label).fallbackBorder!;
 
   /// The appearance group card's border colour — the surface the
   /// pills sit on, itself riding the AnimatedTheme cross-fade.
   Color cardBorderOf(WidgetTester tester) {
+    // Ancestor glass surfaces: pill first, group card second.
     final finder = find.ancestor(
       of: find.text('白天'),
-      matching: find.byType(DecoratedBox),
+      matching: find.byType(MoliGlassSurface),
     );
-    for (final element in finder.evaluate()) {
-      final decoration = (element.widget as DecoratedBox).decoration;
-      if (decoration is BoxDecoration && decoration.border != null) {
-        return decoration.border!.top.color;
-      }
-    }
+    final surfaces = finder
+        .evaluate()
+        .map((e) => e.widget as MoliGlassSurface)
+        .toList();
+    if (surfaces.length >= 2) return surfaces[1].fallbackBorder!;
     fail('appearance group card not found');
   }
 
@@ -115,12 +127,12 @@ void main() {
         reason: '$label 边框应与环境语义色同步',
       );
       expect(
-        pill(tester, label).animationDuration,
+        pillMaterial(tester, label).animationDuration,
         Duration.zero,
         reason: '$label 不应有 Material 形状补间动画',
       );
     }
-    expect(pill(tester, selected).color, semantic.accentSoft);
+    expect(pill(tester, selected).fallbackColor, semantic.accentSoft);
     if (selected != '白天') {
       expect(
         borderOf(tester, '白天'),

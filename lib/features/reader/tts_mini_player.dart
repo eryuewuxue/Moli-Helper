@@ -7,6 +7,7 @@ import 'package:flutter/material.dart';
 import '../../widgets/moli_spinner.dart';
 
 import '../../core/app_theme.dart';
+import '../../core/liquid_glass.dart';
 import '../../data/library_repository.dart';
 import '../../widgets/book_cover.dart';
 import '../../widgets/moli_page_route.dart';
@@ -234,11 +235,11 @@ class _TtsMiniPlayerState extends State<TtsMiniPlayer> {
         child: Container(
           height: _barHeight,
           padding: const EdgeInsets.fromLTRB(6, 6, 2, 6),
-          decoration: BoxDecoration(
-            color: semantic.card,
+          decoration: MoliGlassTheme.resolve(context).decorationFor(
+            MoliGlassStrength.floating,
             borderRadius: BorderRadius.circular(28),
-            border: Border.all(color: semantic.hairline),
-            boxShadow: MoliShadow.floating(Theme.of(context).brightness),
+            fallbackColor: semantic.card,
+            fallbackBorder: semantic.hairline,
           ),
           child: Row(
             children: [

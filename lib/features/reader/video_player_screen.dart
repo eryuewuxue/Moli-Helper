@@ -11,6 +11,7 @@ import 'package:path_provider/path_provider.dart';
 import 'package:provider/provider.dart';
 import 'package:webview_flutter/webview_flutter.dart';
 
+import '../../core/liquid_glass.dart';
 import '../../data/library_repository.dart';
 import '../../widgets/moli_page_route.dart';
 import '../../widgets/moli_sheet.dart';
@@ -1411,7 +1412,7 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
           }
 
           return Container(
-            color: Colors.black,
+            color: MoliLiquidGlass.enabled ? Colors.transparent : Colors.black,
             child: SafeArea(
               child: SingleChildScrollView(
                 padding: const EdgeInsets.fromLTRB(20, 4, 20, 16),
@@ -3146,13 +3147,29 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
                   left: 0,
                   right: 0,
                   child: Center(
-                    child: Text(
-                      _seekHint!,
-                      style: const TextStyle(
-                        color: Colors.white,
-                        fontSize: 16,
-                        fontWeight: FontWeight.w700,
-                        shadows: [Shadow(color: Colors.black, blurRadius: 8)],
+                    child: MoliGlassSurface(
+                      strength: MoliGlassStrength.floating,
+                      borderRadius: BorderRadius.circular(999),
+                      fallbackColor: Colors.transparent,
+                      baseColor: Colors.black,
+                      darkOverride: true,
+                      shadow: false,
+                      child: Padding(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 16,
+                          vertical: 7,
+                        ),
+                        child: Text(
+                          _seekHint!,
+                          style: const TextStyle(
+                            color: Colors.white,
+                            fontSize: 16,
+                            fontWeight: FontWeight.w700,
+                            shadows: [
+                              Shadow(color: Colors.black, blurRadius: 8),
+                            ],
+                          ),
+                        ),
                       ),
                     ),
                   ),

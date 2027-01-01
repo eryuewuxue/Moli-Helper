@@ -17,6 +17,7 @@ import '../../data/database.dart' show Bookmark;
 import '../../data/browse_history.dart';
 import '../../data/library_repository.dart';
 import '../../core/app_theme.dart';
+import '../../core/liquid_glass.dart';
 import '../../core/reader_settings.dart';
 import '../../widgets/moli_spinner.dart';
 import '../../widgets/floating_button.dart';
@@ -3103,7 +3104,9 @@ class _ComicReaderScreenState extends State<ComicReaderScreen>
                       padding: EdgeInsets.zero,
                       child: Material(
                         key: const ValueKey('comic-chapter-url'),
-                        color: semantic.card,
+                        color: MoliGlassTheme.resolve(
+                          context,
+                        ).tintColor(MoliGlassStrength.floating, semantic.card),
                         shape: StadiumBorder(
                           side: BorderSide(
                             color: semantic.hairline,
@@ -3266,11 +3269,11 @@ class _ComicReaderScreenState extends State<ComicReaderScreen>
           // 边框不占高）：同高 102。
           return DecoratedBox(
             key: const ValueKey('comic-menu-controls'),
-            decoration: BoxDecoration(
-              color: semantic.card,
+            decoration: MoliGlassTheme.resolve(context).decorationFor(
+              MoliGlassStrength.floating,
               borderRadius: BorderRadius.circular(22),
-              border: Border.all(color: semantic.hairline, width: 0.8),
-              boxShadow: MoliShadow.floating(Theme.of(context).brightness),
+              fallbackColor: semantic.card,
+              fallbackBorder: semantic.hairline,
             ),
             child: Padding(
               padding: const EdgeInsets.fromLTRB(10, 4, 10, 2),
@@ -3590,17 +3593,13 @@ class _ComicReaderScreenState extends State<ComicReaderScreen>
                           horizontal: 6,
                           vertical: 4,
                         ),
-                        decoration: BoxDecoration(
-                          color: semantic.card,
-                          borderRadius: BorderRadius.circular(999),
-                          border: Border.all(
-                            color: semantic.hairline,
-                            width: 0.8,
-                          ),
-                          boxShadow: MoliShadow.floating(
-                            Theme.of(context).brightness,
-                          ),
-                        ),
+                        decoration: MoliGlassTheme.resolve(context)
+                            .decorationFor(
+                              MoliGlassStrength.floating,
+                              borderRadius: BorderRadius.circular(999),
+                              fallbackColor: semantic.card,
+                              fallbackBorder: semantic.hairline,
+                            ),
                         child: Row(
                           children: [
                             bottomAction(

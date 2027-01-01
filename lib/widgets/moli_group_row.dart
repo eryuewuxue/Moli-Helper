@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 
 import '../core/app_theme.dart';
+import '../core/liquid_glass.dart';
 
 /// One entry in the unified group row shared by 我的宝藏 and
 /// 我的扩展 (batch135): fixed categories first by default, user
@@ -201,28 +202,36 @@ class MoliGroupRow extends StatelessWidget {
     final scheme = Theme.of(context).colorScheme;
     final selected = entry.key == selectedKey;
     final foreground = selected ? scheme.onPrimary : scheme.onSurfaceVariant;
-    return Material(
-      color: selected
+    return MoliGlassSurface(
+      strength: selected ? MoliGlassStrength.accent : MoliGlassStrength.control,
+      borderRadius: BorderRadius.circular(999),
+      fallbackColor: selected
           ? scheme.primary
           : scheme.surfaceContainerHighest.withValues(alpha: 0.58),
-      borderRadius: BorderRadius.circular(999),
-      clipBehavior: Clip.antiAlias,
-      child: InkWell(
-        key: pillKeyOf(entry),
-        onTap: () => onSelect(entry.key),
-        child: Padding(
-          // No icon in the pill: five fixed categories fit one
-          // screen width and the first custom group peeks in
-          // behind them, inviting the scroll.
-          padding: const EdgeInsets.symmetric(horizontal: 13),
-          child: Center(
-            child: Text(
-              '${entry.label} ${entry.count}',
-              maxLines: 1,
-              style: MoliType.sans(
-                fontSize: 13,
-                fontWeight: selected ? FontWeight.w700 : FontWeight.w600,
-                color: foreground,
+      baseColor: selected ? scheme.primary : null,
+      shadow: false,
+      interactive: true,
+      child: Material(
+        color: Colors.transparent,
+        borderRadius: BorderRadius.circular(999),
+        clipBehavior: Clip.antiAlias,
+        child: InkWell(
+          key: pillKeyOf(entry),
+          onTap: () => onSelect(entry.key),
+          child: Padding(
+            // No icon in the pill: five fixed categories fit one
+            // screen width and the first custom group peeks in
+            // behind them, inviting the scroll.
+            padding: const EdgeInsets.symmetric(horizontal: 13),
+            child: Center(
+              child: Text(
+                '${entry.label} ${entry.count}',
+                maxLines: 1,
+                style: MoliType.sans(
+                  fontSize: 13,
+                  fontWeight: selected ? FontWeight.w700 : FontWeight.w600,
+                  color: foreground,
+                ),
               ),
             ),
           ),
