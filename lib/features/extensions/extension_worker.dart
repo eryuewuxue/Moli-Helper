@@ -87,10 +87,9 @@ class _ExtensionWorkerManager {
         _sessions[extensionId] = session;
         session.load(
           script: message[2] as String,
-          version: message[3] as String,
-          allowNetwork: message[4] as bool,
-          seed: (message[5] as Map).cast<String, dynamic>(),
-          executionTimeoutMs: message[6] as int,
+          allowNetwork: message[3] as bool,
+          seed: (message[4] as Map).cast<String, dynamic>(),
+          executionTimeoutMs: message[5] as int,
         );
       case 'call':
         final session = _sessions[extensionId];
@@ -178,7 +177,6 @@ class _ExtensionSession {
 
   void load({
     required String script,
-    required String version,
     required bool allowNetwork,
     required Map<String, dynamic> seed,
     required int executionTimeoutMs,
@@ -258,7 +256,6 @@ class _ExtensionSession {
       // localStorage 种子必须在扩展脚本执行前预载：脚本顶层同步
       // getItem 要能读到上次的值（主侧 load 前已 await 存储）。
       js.evaluate(
-        'moli.env.extensionVersion = ${jsonEncode(version)};'
         '${allowNetwork ? '' : '__moliNoNetwork = true;'}'
         '__moliLocalStorageSeed(${jsonEncode(seed)});',
       );

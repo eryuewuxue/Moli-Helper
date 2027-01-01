@@ -634,7 +634,6 @@ class ExtensionRuntime {
         'load',
         id,
         extension.script,
-        extension.config.version,
         allowNetwork,
         seed is Map ? seed.cast<String, dynamic>() : <String, dynamic>{},
         executionTimeoutMs,

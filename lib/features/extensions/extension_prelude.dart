@@ -934,6 +934,6 @@ var moli = {
   log: function () {
     __hostSync('log', Array.prototype.map.call(arguments, __moliFmt).join(' '));
   },
-  env: { platform: 'android', appVersion: '', extensionVersion: '' }
+  env: { platform: 'android', appVersion: '' }
 };
 ''';
