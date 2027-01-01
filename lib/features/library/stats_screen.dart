@@ -6,7 +6,6 @@ import 'package:flutter/material.dart';
 
 import '../../core/app_theme.dart';
 import '../../core/duration_format.dart';
-import '../../core/liquid_glass.dart';
 import '../../data/library_repository.dart';
 import '../../data/reading_stats.dart';
 import '../../widgets/book_cover.dart';
@@ -108,6 +107,7 @@ class _StatsScreenState extends State<StatsScreen> with WidgetsBindingObserver {
   // re-entering the page does not flash the default avatar.
   StatsProfile _profile = cachedStatsProfile ?? const StatsProfile();
   List<_BookDuration> _bookDurations = const [];
+  final _coverBytesCache = <int, Uint8List>{};
   bool _loading = true;
   bool _failed = false;
   int _loadGeneration = 0;
@@ -134,9 +134,22 @@ class _StatsScreenState extends State<StatsScreen> with WidgetsBindingObserver {
     if (widget.active && !oldWidget.active) _load();
   }
 
+  DateTime? _lastLoadedAt;
+
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    if (state == AppLifecycleState.resumed && widget.active) _load();
+    if (state != AppLifecycleState.resumed || !widget.active) return;
+    // batch211: a shade peek / quick switch back must not
+    // reload and repaint the whole page (闪）. Data banked by
+    // other pages only matters after a real absence; becoming
+    // active again (didUpdateWidget) still loads immediately.
+    final last = _lastLoadedAt;
+    if (_snapshot != null &&
+        last != null &&
+        DateTime.now().difference(last) < const Duration(seconds: 60)) {
+      return;
+    }
+    _load();
   }
 
   @override
@@ -155,13 +168,16 @@ class _StatsScreenState extends State<StatsScreen> with WidgetsBindingObserver {
       final profile = await loadStatsProfile(widget.repository);
       final durations = await _loadBookDurations(snapshot);
       if (!mounted || generation != _loadGeneration) return;
+      _lastLoadedAt = DateTime.now();
       setState(() {
         _snapshot = snapshot;
         _profile = profile;
         _bookDurations = durations;
         _loading = false;
         _failed = false;
-        _selectedBar = null;
+        // Keep the tapped trend bar across a resume reload;
+        // only a fresh entry starts unselected.
+        if (_snapshot == null) _selectedBar = null;
       });
     } catch (_) {
       if (!mounted || generation != _loadGeneration) return;
@@ -193,9 +209,19 @@ class _StatsScreenState extends State<StatsScreen> with WidgetsBindingObserver {
         if (byId[entry.key]!.coverAssetId != null)
           byId[entry.key]!.coverAssetId!,
     ];
-    final covers = coverIds.isEmpty
+    final fetched = coverIds.isEmpty
         ? const <int, Uint8List>{}
         : await widget.repository.getAssetBytesForIds(coverIds);
+    // batch211: reuse the previous Uint8List instance per asset
+    // so Image.memory sees the same bytes and does not
+    // re-decode (cover flash) on a resume reload.
+    final covers = <int, Uint8List>{
+      for (final e in fetched.entries)
+        e.key: _coverBytesCache[e.key] ?? e.value,
+    };
+    _coverBytesCache
+      ..clear()
+      ..addAll(covers);
     return [
       for (final entry in entries)
         _BookDuration(
@@ -636,9 +662,7 @@ class _StatsScreenState extends State<StatsScreen> with WidgetsBindingObserver {
 /// Weekday labels, Monday first.
 const _weekdayLabels = ['一', '二', '三', '四', '五', '六', '日'];
 
-/// Card surface: original solid white/night-card when glass
-/// is off; clear liquid glass (tint+optics, no per-card
-/// backdrop layer) when on (batch204 — stats was missed).
+/// Card surface: solid white / night card.
 class _Card extends StatelessWidget {
   const _Card({required this.child, this.padding});
 
@@ -649,11 +673,11 @@ class _Card extends StatelessWidget {
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
     final isDark = Theme.of(context).brightness == Brightness.dark;
-    return MoliGlassSurface(
-      strength: MoliGlassStrength.overlay,
-      backdrop: false,
-      borderRadius: BorderRadius.circular(24),
-      fallbackColor: isDark ? scheme.surfaceContainerLow : Colors.white,
+    return DecoratedBox(
+      decoration: BoxDecoration(
+        color: isDark ? scheme.surfaceContainerLow : Colors.white,
+        borderRadius: BorderRadius.circular(24),
+      ),
       child: Padding(
         padding: padding ?? const EdgeInsets.all(MoliSpace.lg),
         child: child,
@@ -828,16 +852,15 @@ class _DurationCategoryRow extends StatelessWidget {
               selected: selected == category.$1,
               label: category.$2,
               child: ExcludeSemantics(
-                child: MoliGlassSurface(
-                  strength: selected == category.$1
-                      ? MoliGlassStrength.accent
-                      : MoliGlassStrength.control,
-                  interactive: true,
-                  fallbackColor: selected == category.$1
-                      ? scheme.primary
-                      : (isDark
-                            ? scheme.surfaceContainerHigh
-                            : const Color(0xFFDCE7F5)),
+                child: DecoratedBox(
+                  decoration: BoxDecoration(
+                    color: selected == category.$1
+                        ? scheme.primary
+                        : (isDark
+                              ? scheme.surfaceContainerHigh
+                              : const Color(0xFFDCE7F5)),
+                    borderRadius: BorderRadius.circular(999),
+                  ),
                   child: Material(
                     color: Colors.transparent,
                     borderRadius: BorderRadius.circular(999),
@@ -900,16 +923,15 @@ class _TabRow extends StatelessWidget {
               selected: tab == entry.key,
               label: entry.value,
               child: ExcludeSemantics(
-                child: MoliGlassSurface(
-                  strength: tab == entry.key
-                      ? MoliGlassStrength.accent
-                      : MoliGlassStrength.control,
-                  interactive: true,
-                  fallbackColor: tab == entry.key
-                      ? scheme.primary
-                      : (isDark
-                            ? scheme.surfaceContainerHigh
-                            : const Color(0xFFDCE7F5)),
+                child: DecoratedBox(
+                  decoration: BoxDecoration(
+                    color: tab == entry.key
+                        ? scheme.primary
+                        : (isDark
+                              ? scheme.surfaceContainerHigh
+                              : const Color(0xFFDCE7F5)),
+                    borderRadius: BorderRadius.circular(999),
+                  ),
                   child: Material(
                     color: Colors.transparent,
                     borderRadius: BorderRadius.circular(999),

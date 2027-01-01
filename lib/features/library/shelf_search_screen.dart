@@ -911,10 +911,7 @@ class _ShelfSearchScreenState extends State<ShelfSearchScreen> {
                 ),
               )
             else if (_extSearching && _extEntries.isEmpty)
-              const SizedBox(
-                height: 420,
-                child: MoliSkeletonList(rows: 4, padding: EdgeInsets.zero),
-              )
+              const MoliSpinnerSlot(height: 420)
             else if (filteredEntries.isEmpty)
               Padding(
                 padding: const EdgeInsets.only(bottom: 16),

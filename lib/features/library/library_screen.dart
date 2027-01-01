@@ -11,7 +11,6 @@ import 'package:flutter/services.dart';
 import 'package:provider/provider.dart';
 
 import '../../core/app_theme.dart';
-import '../../core/liquid_glass.dart';
 import '../../data/library_repository.dart';
 import '../../import/import_service.dart';
 import '../../import/incoming_save_flow.dart';
@@ -1043,15 +1042,17 @@ class _ImportProgressCapsule extends StatelessWidget {
                   child: ExcludeSemantics(
                     child: DecoratedBox(
                       key: const ValueKey('import-progress'),
-                      decoration: MoliGlassTheme.resolve(context).decorationFor(
-                        MoliGlassStrength.overlay,
+                      decoration: BoxDecoration(
+                        color: isLight ? semantic.card : scheme.inverseSurface,
                         borderRadius: BorderRadius.circular(MoliRadius.large),
-                        fallbackColor: isLight
-                            ? semantic.card
-                            : scheme.inverseSurface,
-                        fallbackBorder: isLight
-                            ? scheme.outlineVariant.withValues(alpha: 0.8)
+                        border: isLight
+                            ? Border.all(
+                                color: scheme.outlineVariant.withValues(
+                                  alpha: 0.8,
+                                ),
+                              )
                             : null,
+                        boxShadow: MoliShadow.floating(brightness),
                       ),
                       child: Padding(
                         padding: const EdgeInsets.symmetric(
@@ -2413,12 +2414,9 @@ class _LoadingView extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    // 冷启动已预热，正常不走这里；兜底时骨架网格占位，
+    // 冷启动已预热，正常不走这里；兜底时加载圈占位，
     // 不整页空白等数据。
-    return const SizedBox(
-      height: 640,
-      child: MoliSkeletonList(rows: 6, padding: EdgeInsets.only(top: 24)),
-    );
+    return const MoliSpinnerSlot(height: 640);
   }
 }
 

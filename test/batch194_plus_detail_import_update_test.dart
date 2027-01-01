@@ -1,6 +1,6 @@
 // batch194：导入显示扩展/扩展+；扩展+详情是扩展自己的网页
 // （只有最终容器是软件的，moli://open 直达容器）；
-// 检测更新 403 兜底解析；段评 html 原格式（扩展文件断言）。
+// 段评 html 原格式（扩展文件断言）。
 import 'dart:convert';
 import 'dart:io';
 import 'dart:ui' as ui;
@@ -16,7 +16,6 @@ import 'package:moli_reader/data/library_repository.dart';
 import 'package:moli_reader/features/extensions/extension_models.dart';
 import 'package:moli_reader/features/extensions/extension_screens.dart';
 import 'package:moli_reader/features/extensions/extension_store.dart';
-import 'package:moli_reader/features/library/about_screen.dart';
 import 'package:moli_reader/features/library/library_controller.dart';
 import 'package:moli_reader/import/import_service.dart';
 import 'package:provider/provider.dart';
@@ -33,21 +32,6 @@ void main() {
     expect(open!.item.id, '9');
     expect(open.chapter, 2);
     expect(plusBridgeOpen(Uri.parse('moli://item?data=$data')), isNull);
-  });
-
-  test('检测更新 403 兜底：Location 解析 tag', () {
-    expect(
-      releaseTagFromLocation(
-        'https://github.com/eryuewuxue/Moli-Helper/releases/tag/v0.0.89',
-      ),
-      'v0.0.89',
-    );
-    expect(releaseTagFromLocation(null), isNull);
-    expect(releaseTagFromLocation('https://example.com/'), isNull);
-    final about = File('lib/features/library/about_screen.dart')
-        .readAsStringSync();
-    expect(about, contains('SystemProxy.findProxy'));
-    expect(about, contains('_latestTagViaRedirect'));
   });
 
   test('导入显示扩展还是扩展+（确认框与结果行）', () {

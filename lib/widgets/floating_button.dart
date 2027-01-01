@@ -1,7 +1,6 @@
 import 'package:flutter/material.dart';
 
 import '../core/app_theme.dart';
-import '../core/liquid_glass.dart';
 
 /// One standalone floating button: the 1.0.3 top-bar rule.
 ///
@@ -66,17 +65,16 @@ class MoliFloatingButton extends StatelessWidget {
       label: tooltip,
       child: Tooltip(
         message: tooltip,
-        child: MoliGlassSurface(
-          strength: MoliGlassStrength.floating,
-          borderRadius: MoliRadius.pillBorder,
-          fallbackColor: bg,
-          fallbackBorder: border,
-          baseColor: background,
-          interactive: onPressed != null,
+        child: DecoratedBox(
+          decoration: BoxDecoration(
+            borderRadius: MoliRadius.pillBorder,
+            boxShadow: MoliShadow.floating(Theme.of(context).brightness),
+          ),
           child: Material(
-            color: Colors.transparent,
-            shape: const RoundedRectangleBorder(
+            color: bg,
+            shape: RoundedRectangleBorder(
               borderRadius: MoliRadius.pillBorder,
+              side: BorderSide(color: border, width: 0.8),
             ),
             clipBehavior: Clip.antiAlias,
             child: InkWell(
@@ -131,14 +129,20 @@ class MoliFloatingCapsule extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final semantic = MoliSemanticColors.of(context);
-    return MoliGlassSurface(
-      strength: MoliGlassStrength.floating,
-      borderRadius: MoliRadius.pillBorder,
-      fallbackColor: background ?? semantic.card,
-      fallbackBorder: borderColor ?? semantic.hairline,
-      baseColor: background,
+    return DecoratedBox(
+      decoration: BoxDecoration(
+        borderRadius: MoliRadius.pillBorder,
+        boxShadow: MoliShadow.floating(Theme.of(context).brightness),
+      ),
       child: DecoratedBox(
-        decoration: const BoxDecoration(),
+        decoration: BoxDecoration(
+          color: background ?? semantic.card,
+          borderRadius: MoliRadius.pillBorder,
+          border: Border.all(
+            color: borderColor ?? semantic.hairline,
+            width: 0.8,
+          ),
+        ),
         child: ConstrainedBox(
           constraints: BoxConstraints(minHeight: height),
           child: Padding(

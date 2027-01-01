@@ -6,26 +6,26 @@ import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 
 import '../../core/app_theme.dart';
-import '../../core/liquid_glass.dart';
 import '../../data/browse_history.dart';
 import '../../data/library_repository.dart';
 import '../../widgets/book_cover.dart';
 import '../../widgets/floating_button.dart';
 import '../../widgets/moli_dialog.dart';
 import '../../widgets/moli_floating_page.dart';
+import '../../widgets/moli_loading.dart';
 import '../../widgets/moli_page_route.dart';
 import '../../widgets/moli_snackbar.dart';
 import '../extensions/extension_cover_image.dart';
 import '../extensions/extension_models.dart';
-import '../extensions/extension_screens.dart' show ExtensionDetailPage;
 import '../extensions/extension_store.dart';
-import 'book_detail_opener.dart';
+import '../reader/comic_reader_screen.dart' show ReaderContainer;
 import 'library_controller.dart';
 
 /// 浏览记录（batch170）：所有浏览都在，包括未加入宝藏的
-/// 扩展预览。入口在我的页工具图标左边。点按回详情（扩展内容
-/// 即使预览缓存已被每日清理删掉，也能凭记录里的条目
-/// 重新打开），长按删除单条，右上角清空全部。
+/// 扩展预览。入口在我的页工具图标左边。点按直接进容器
+/// （batch211：按进度章节续读/续播，无进度进第一章/集，
+/// 不经详情页；扩展预览缓存已被每日清理删掉时凭记录条目
+/// 重建后进容器），长按删除单条，右上角清空全部。
 class BrowseHistoryPage extends StatefulWidget {
   const BrowseHistoryPage({super.key, required this.controller});
 
@@ -143,6 +143,15 @@ class _BrowseHistoryPageState extends State<BrowseHistoryPage> {
   }
 
   Future<void> _open(BrowseHistoryEntry entry) async {
+    final book = await _repository.getBook(entry.key);
+    if (!mounted) return;
+    if (book != null) {
+      await _openContainer(book);
+      await _load();
+      return;
+    }
+    // 记录已清（每日清理预览）：凭条目重建预览记录后进容器，
+    // 占位页加载圈等待，不卡在浏览记录页。
     if (entry.isExtension && entry.itemJson != null) {
       ExtensionStore store;
       try {
@@ -163,23 +172,55 @@ class _BrowseHistoryPageState extends State<BrowseHistoryPage> {
         showMoliSnackBar(context, '扩展已卸载，无法打开');
         return;
       }
+      final ext = installed;
       await Navigator.of(context).push<void>(
         MoliPageRoute<void>(
-          builder: (_) =>
-              ExtensionDetailPage(extension: installed!, item: item),
+          builder: (_) => MoliPendingLoaderPage(
+            title: entry.title,
+            load: () async {
+              final chapters = await store.getChaptersLazy(ext, item);
+              if (chapters.isEmpty) throw StateError('目录还没加载出来');
+              final bookId = await store.ensurePreviewBook(ext, item, chapters);
+              final rebuilt = await _repository.getBook(bookId);
+              if (rebuilt == null) throw StateError('打开失败');
+              final progress = await _repository.getProgress(bookId);
+              return ReaderContainer(
+                book: rebuilt,
+                repository: _repository,
+                initialChapter: progress?.chapterIndex ?? 0,
+                initialBlock: progress?.blockIndex,
+                initialOffset: progress?.charOffset,
+              );
+            },
+          ),
         ),
       );
       await _load();
       return;
     }
-    final book = await _repository.getBook(entry.key);
+    showMoliSnackBar(context, '内容已删除，无法打开');
+  }
+
+  /// 按进度进对应容器（小说/漫画/音频/视频由容器分发）；
+  /// 无进度进第一章/集。
+  Future<void> _openContainer(Book book) async {
+    final progress = await _repository.getProgress(book.id);
     if (!mounted) return;
-    if (book == null) {
-      showMoliSnackBar(context, '内容已删除，无法打开');
-      return;
-    }
-    await openBookDetailPage(context, book: book, repository: _repository);
-    await _load();
+    await Navigator.of(context).push<void>(
+      MoliPageRoute<void>(
+        builder: (_) => ReaderContainer(
+          book: book,
+          repository: _repository,
+          initialChapter: progress?.chapterIndex ?? 0,
+          initialBlock: progress?.blockIndex,
+          initialOffset: progress?.charOffset,
+          onReselectSource: () => widget.controller.rebindBookSource(book.id),
+        ),
+      ),
+    );
+    try {
+      await widget.controller.reload(coalesce: true);
+    } catch (_) {}
   }
 
   Future<void> _remove(BrowseHistoryEntry entry) async {
@@ -308,11 +349,11 @@ class _BrowseHistoryPageState extends State<BrowseHistoryPage> {
               itemBuilder: (context, index) {
                 final entry = entries[index];
                 final onShelf = _onShelfKeys.contains(entry.key);
-                return MoliGlassSurface(
-                  strength: MoliGlassStrength.overlay,
-                  backdrop: false,
-                  borderRadius: BorderRadius.circular(18),
-                  fallbackColor: scheme.surfaceContainerLow,
+                return DecoratedBox(
+                  decoration: BoxDecoration(
+                    color: scheme.surfaceContainerLow,
+                    borderRadius: BorderRadius.circular(18),
+                  ),
                   child: Material(
                     color: Colors.transparent,
                     borderRadius: BorderRadius.circular(18),

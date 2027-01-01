@@ -1,7 +1,6 @@
 import 'package:flutter/material.dart';
 
 import '../core/app_theme.dart';
-import '../core/liquid_glass.dart';
 
 /// Shared bottom floating-bar spec (1.0.4): shelf and reader use the
 /// same width class (title-capsule scale, not the old narrow pill),
@@ -82,11 +81,13 @@ class MoliBottomBar extends StatelessWidget {
               maxWidth: width,
               minHeight: MoliBottomBarSpec.height,
             ),
-            child: MoliGlassSurface(
-              strength: MoliGlassStrength.floating,
-              borderRadius: BorderRadius.circular(MoliBottomBarSpec.radius),
-              fallbackColor: background,
-              fallbackBorder: borderColor,
+            child: DecoratedBox(
+              decoration: BoxDecoration(
+                color: background,
+                borderRadius: BorderRadius.circular(MoliBottomBarSpec.radius),
+                border: Border.all(color: borderColor, width: 0.8),
+                boxShadow: MoliShadow.floating(Theme.of(context).brightness),
+              ),
               child: Padding(
                 padding: const EdgeInsets.symmetric(horizontal: MoliSpace.sm),
                 child: Row(
@@ -110,19 +111,21 @@ class MoliBottomBar extends StatelessWidget {
                               padding: const EdgeInsets.symmetric(
                                 horizontal: MoliSpace.xs,
                               ),
-                              child: MoliGlassSurface(
+                              child: AnimatedContainer(
                                 key: ValueKey(
                                   'moli-bottom-bar-item-${item.label}',
                                 ),
-                                strength: MoliGlassStrength.accent,
-                                borderRadius: BorderRadius.circular(24),
-                                fallbackColor: item.selected
-                                    ? accentSoft
-                                    : Colors.transparent,
-                                baseColor: item.selected ? accentSoft : null,
-                                shadow: false,
-                                interactive: true,
-                                glassEnabled: item.selected,
+                                duration: MoliMotion.fast,
+                                curve: MoliMotion.curve,
+                                constraints: const BoxConstraints(
+                                  minHeight: MoliSpace.touchTarget,
+                                ),
+                                decoration: BoxDecoration(
+                                  color: item.selected
+                                      ? accentSoft
+                                      : Colors.transparent,
+                                  borderRadius: BorderRadius.circular(24),
+                                ),
                                 child: Material(
                                   type: MaterialType.transparency,
                                   child: InkWell(
@@ -135,6 +138,8 @@ class MoliBottomBar extends StatelessWidget {
                                       child: Column(
                                         mainAxisAlignment:
                                             MainAxisAlignment.center,
+                                        crossAxisAlignment:
+                                            CrossAxisAlignment.center,
                                         mainAxisSize: MainAxisSize.min,
                                         children: [
                                           // Framework implicit animations
@@ -184,30 +189,50 @@ class MoliBottomBar extends StatelessWidget {
                                                 ),
                                           ),
                                           const SizedBox(height: MoliSpace.xs),
-                                          AnimatedDefaultTextStyle(
-                                            duration: MoliMotion.fast,
-                                            curve: MoliMotion.curve,
-                                            style: TextStyle(
-                                              fontSize: 10.5,
-                                              // Explicit line height: the
-                                              // animated default style
-                                              // replaces the inherited
-                                              // one, and without it
-                                              // large-font scaling no
-                                              // longer grows the bar
-                                              // (1.0.5 contract).
-                                              height: 1.45,
-                                              fontWeight: item.selected
-                                                  ? FontWeight.w700
-                                                  : FontWeight.w500,
-                                              color: item.selected
-                                                  ? accent
-                                                  : muted,
+                                          // Vertical padding scales
+                                          // with the font so the bar
+                                          // still grows at large
+                                          // text scales (1.0.5)
+                                          // without a tall line box
+                                          // pushing the glyph high.
+                                          Padding(
+                                            padding: EdgeInsets.symmetric(
+                                              vertical:
+                                                  2 *
+                                                  MediaQuery.textScalerOf(
+                                                    context,
+                                                  ).scale(1),
                                             ),
-                                            child: Text(
-                                              item.label,
-                                              maxLines: 1,
-                                              overflow: TextOverflow.ellipsis,
+                                            child: AnimatedDefaultTextStyle(
+                                              duration: MoliMotion.fast,
+                                              curve: MoliMotion.curve,
+                                              style: TextStyle(
+                                                fontSize: 10.5,
+                                                // Explicit line height: the
+                                                // animated default style
+                                                // replaces the inherited
+                                                // one, and without it
+                                                // large-font scaling no
+                                                // longer grows the bar
+                                                // (1.0.5 contract).
+                                                // 1.1, not 1.45: the
+                                                // tall line box left
+                                                // the glyph sitting
+                                                // high in the capsule
+                                                // （字偏上）.
+                                                height: 1.1,
+                                                fontWeight: item.selected
+                                                    ? FontWeight.w700
+                                                    : FontWeight.w500,
+                                                color: item.selected
+                                                    ? accent
+                                                    : muted,
+                                              ),
+                                              child: Text(
+                                                item.label,
+                                                maxLines: 1,
+                                                overflow: TextOverflow.ellipsis,
+                                              ),
                                             ),
                                           ),
                                         ],

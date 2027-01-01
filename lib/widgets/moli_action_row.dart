@@ -47,6 +47,9 @@ class MoliActionRow extends StatelessWidget {
               vertical: MoliSpace.md,
             ),
             child: Row(
+              // Name sits left, vertically centred in the row
+              // (高低居中, not length-centred).
+              crossAxisAlignment: CrossAxisAlignment.center,
               children: [
                 Icon(
                   icon,
@@ -58,11 +61,11 @@ class MoliActionRow extends StatelessWidget {
                 const SizedBox(width: MoliSpace.md),
                 Expanded(
                   child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.center,
+                    mainAxisAlignment: MainAxisAlignment.center,
+                    crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
                       Text(
                         title,
-                        textAlign: TextAlign.center,
                         maxLines: subtitle == null ? 1 : null,
                         overflow: subtitle == null
                             ? TextOverflow.ellipsis
@@ -77,7 +80,6 @@ class MoliActionRow extends StatelessWidget {
                         const SizedBox(height: MoliSpace.xs),
                         Text(
                           subtitle!,
-                          textAlign: TextAlign.center,
                           style: MoliType.sans(
                             fontSize: 12.5,
                             height: 1.45,

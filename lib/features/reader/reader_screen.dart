@@ -18,7 +18,6 @@ import 'package:flutter_svg/flutter_svg.dart';
 import 'package:provider/provider.dart';
 
 import '../../core/app_theme.dart';
-import '../../core/liquid_glass.dart';
 import '../../core/content_block.dart';
 import '../../core/highlight_colors.dart';
 import '../../core/moli_date.dart';
@@ -770,7 +769,15 @@ final _readerDarkTheme = MoliTheme.dark();
 
 class _ReaderScreenState extends State<ReaderScreen>
     with WidgetsBindingObserver, TickerProviderStateMixin {
-  ReaderSettings _settings = const ReaderSettings();
+  /// Last known reader settings in this process (batch210):
+  /// re-entering the reader paints the real palette / custom
+  /// background tone on the very first frame instead of the
+  /// default white palette while the settings row re-reads.
+  /// Bootstrap still re-reads and overwrites, so a stale cache
+  /// can only tint the loading frames, never the session.
+  static ReaderSettings? _lastSettingsCache;
+
+  ReaderSettings _settings = _lastSettingsCache ?? const ReaderSettings();
 
   /// Scaffold key so sheets/dialogs/toasts can be opened from a
   /// context under the reader's local Theme (night sheets/toast
@@ -1783,6 +1790,16 @@ class _ReaderScreenState extends State<ReaderScreen>
         _brightnessPendingPush = null;
       }
     } else if (state == AppLifecycleState.resumed) {
+      // batch211: only inactive (shade / switcher peek) — the
+      // page never left, so re-pushing system bars, brightness
+      // and the info clock only flashes. Just resume counting.
+      if (!_backgrounded) {
+        if (_statsActive && _statsSince == null) {
+          _statsSince = DateTime.now();
+        }
+        _armStatsTimer();
+        return;
+      }
       _backgrounded = false;
       if (_statsActive && _statsSince == null) {
         _statsSince = DateTime.now();
@@ -1844,6 +1861,20 @@ class _ReaderScreenState extends State<ReaderScreen>
       if (migrateLegacyKeepOn) {
         _settings = _settings.copyWith(keepScreenOn: true);
       }
+      _lastSettingsCache = _settings;
+      // batch210: pre-resolve + pre-decode the imported
+      // background image in parallel with the chapter load
+      // below, and repaint now so the loading frames already
+      // sit on the image's tone instead of flashing the plain
+      // palette first. The wait is capped further down.
+      final backgroundPreload = mounted
+          ? preloadReaderBackground(
+              context,
+              settings: _settings,
+              dark: Theme.of(context).brightness == Brightness.dark,
+            )
+          : Future<void>.value();
+      if (mounted) setState(() {});
       if (firstMenuPrefs || migrateLegacyKeepOn) {
         // Persist the migration marker + new defaults so the user's
         // later switch choices are respected from here on.
@@ -1892,6 +1923,14 @@ class _ReaderScreenState extends State<ReaderScreen>
         });
       }
       await cacheFuture;
+      if (!mounted) return;
+      // batch210: first content frame waits for the background
+      // decode only up to a cap — past it the tone placeholder
+      // covers the remainder and reading never stalls on it.
+      await backgroundPreload.timeout(
+        const Duration(milliseconds: 450),
+        onTimeout: () {},
+      );
       if (!mounted) return;
       // Deferred past the first content frame (1.0.19): none of
       // these decide what the first page looks like.
@@ -1995,6 +2034,7 @@ class _ReaderScreenState extends State<ReaderScreen>
     final sleepChanged = next.sleepTimerMinutes != _settings.sleepTimerMinutes;
     setState(() {
       _settings = next;
+      _lastSettingsCache = next;
       if (sleepChanged) {
         _sleepFired = false;
         _sleepDimAlpha = 0;
@@ -3524,6 +3564,7 @@ class _ReaderScreenState extends State<ReaderScreen>
         next.footerRight != _settings.footerRight;
     setState(() {
       _settings = next;
+      _lastSettingsCache = next;
       if (layoutChanged) _paginatedSignature = null;
       if (sleepChanged) {
         _sleepFired = false;
@@ -9339,78 +9380,71 @@ class _ReaderScreenState extends State<ReaderScreen>
                 // 高 36，与刷新钮同高。
                 child: Padding(
                   padding: EdgeInsets.zero,
-                  child: MoliGlassSurface(
-                    strength: MoliGlassStrength.floating,
-                    borderRadius: MoliRadius.pillBorder,
-                    fallbackColor: palette.surface,
-                    fallbackBorder: border,
-                    baseColor: palette.surface,
-                    darkOverride: palette.isDark,
-                    child: Material(
-                      key: const ValueKey('reader-chapter-url'),
-                      color: Colors.transparent,
-                      shape: const StadiumBorder(),
-                      clipBehavior: Clip.antiAlias,
-                      child: SizedBox(
-                        height: 36,
-                        child: Row(
-                          children: [
-                            const SizedBox(width: 4),
-                            Semantics(
-                              button: true,
-                              label: '复制原文地址',
-                              child: InkWell(
-                                key: const ValueKey('reader-copy-url'),
-                                onTap: () => unawaited(_copyChapterUrl(url)),
-                                splashColor: palette.text.withValues(
-                                  alpha: 0.08,
-                                ),
-                                highlightColor: palette.text.withValues(
-                                  alpha: 0.05,
-                                ),
-                                customBorder: const CircleBorder(),
-                                child: SizedBox(
-                                  width: 38,
-                                  height: 36,
-                                  child: Icon(
-                                    Icons.content_copy_rounded,
-                                    size: 16,
-                                    color: palette.secondary,
-                                  ),
+                  child: Material(
+                    key: const ValueKey('reader-chapter-url'),
+                    color: palette.surface,
+                    shape: StadiumBorder(
+                      side: BorderSide(color: border, width: 0.8),
+                    ),
+                    elevation: light ? 2 : 0,
+                    shadowColor: Colors.black.withValues(alpha: 0.24),
+                    clipBehavior: Clip.antiAlias,
+                    child: SizedBox(
+                      height: 36,
+                      child: Row(
+                        children: [
+                          const SizedBox(width: 4),
+                          Semantics(
+                            button: true,
+                            label: '复制原文地址',
+                            child: InkWell(
+                              key: const ValueKey('reader-copy-url'),
+                              onTap: () => unawaited(_copyChapterUrl(url)),
+                              splashColor: palette.text.withValues(alpha: 0.08),
+                              highlightColor: palette.text.withValues(
+                                alpha: 0.05,
+                              ),
+                              customBorder: const CircleBorder(),
+                              child: SizedBox(
+                                width: 38,
+                                height: 36,
+                                child: Icon(
+                                  Icons.content_copy_rounded,
+                                  size: 16,
+                                  color: palette.secondary,
                                 ),
                               ),
                             ),
-                            Expanded(
-                              // 点网址框不复制（吸收点击不关菜单），
-                              // 左右滑动看长地址。
-                              child: GestureDetector(
-                                behavior: HitTestBehavior.opaque,
-                                onTap: () {},
-                                child: SingleChildScrollView(
-                                  key: const ValueKey(
-                                    'reader-chapter-url-scroll',
-                                  ),
-                                  scrollDirection: Axis.horizontal,
-                                  child: Padding(
-                                    padding: const EdgeInsets.only(right: 14),
-                                    child: SizedBox(
-                                      height: 36,
-                                      child: Align(
-                                        alignment: Alignment.centerLeft,
-                                        child: Text(
-                                          hasUrl
-                                              ? url
-                                              : widget.book.format ==
-                                                    'extension'
-                                              ? '原文网址'
-                                              : '本地书籍',
-                                          maxLines: 1,
-                                          softWrap: false,
-                                          style: MoliType.sans(
-                                            fontSize: 11.5,
-                                            color: palette.secondary,
-                                            height: 1.15,
-                                          ),
+                          ),
+                          Expanded(
+                            // 点网址框不复制（吸收点击不关菜单），
+                            // 左右滑动看长地址。
+                            child: GestureDetector(
+                              behavior: HitTestBehavior.opaque,
+                              onTap: () {},
+                              child: SingleChildScrollView(
+                                key: const ValueKey(
+                                  'reader-chapter-url-scroll',
+                                ),
+                                scrollDirection: Axis.horizontal,
+                                child: Padding(
+                                  padding: const EdgeInsets.only(right: 14),
+                                  child: SizedBox(
+                                    height: 36,
+                                    child: Align(
+                                      alignment: Alignment.centerLeft,
+                                      child: Text(
+                                        hasUrl
+                                            ? url
+                                            : widget.book.format == 'extension'
+                                            ? '原文网址'
+                                            : '本地书籍',
+                                        maxLines: 1,
+                                        softWrap: false,
+                                        style: MoliType.sans(
+                                          fontSize: 11.5,
+                                          color: palette.secondary,
+                                          height: 1.15,
                                         ),
                                       ),
                                     ),
@@ -9418,33 +9452,31 @@ class _ReaderScreenState extends State<ReaderScreen>
                                 ),
                               ),
                             ),
-                            Semantics(
-                              button: true,
-                              label: '刷新页面',
-                              child: InkWell(
-                                key: const ValueKey('reader-refresh'),
-                                onTap: _refreshCurrentPage,
-                                splashColor: palette.text.withValues(
-                                  alpha: 0.08,
-                                ),
-                                highlightColor: palette.text.withValues(
-                                  alpha: 0.05,
-                                ),
-                                customBorder: const CircleBorder(),
-                                child: SizedBox(
-                                  width: 38,
-                                  height: 36,
-                                  child: Icon(
-                                    Icons.refresh_rounded,
-                                    size: 18,
-                                    color: palette.secondary,
-                                  ),
+                          ),
+                          Semantics(
+                            button: true,
+                            label: '刷新页面',
+                            child: InkWell(
+                              key: const ValueKey('reader-refresh'),
+                              onTap: _refreshCurrentPage,
+                              splashColor: palette.text.withValues(alpha: 0.08),
+                              highlightColor: palette.text.withValues(
+                                alpha: 0.05,
+                              ),
+                              customBorder: const CircleBorder(),
+                              child: SizedBox(
+                                width: 38,
+                                height: 36,
+                                child: Icon(
+                                  Icons.refresh_rounded,
+                                  size: 18,
+                                  color: palette.secondary,
                                 ),
                               ),
                             ),
-                            const SizedBox(width: 4),
-                          ],
-                        ),
+                          ),
+                          const SizedBox(width: 4),
+                        ],
                       ),
                     ),
                   ),
@@ -15483,16 +15515,17 @@ class _SelectionToolbar extends StatelessWidget {
                 ),
               ],
             ),
-            child: MoliGlassSurface(
-              strength: MoliGlassStrength.overlay,
-              borderRadius: BorderRadius.circular(26),
-              fallbackColor: palette.surface,
-              fallbackBorder: light
-                  ? palette.divider
-                  : Colors.white.withValues(alpha: 0.16),
-              baseColor: palette.surface,
-              darkOverride: palette.isDark,
-              shadow: false,
+            child: DecoratedBox(
+              decoration: BoxDecoration(
+                color: palette.surface,
+                borderRadius: BorderRadius.circular(26),
+                border: Border.all(
+                  color: light
+                      ? palette.divider
+                      : Colors.white.withValues(alpha: 0.16),
+                  width: 0.8,
+                ),
+              ),
               child: Padding(
                 padding: const EdgeInsets.fromLTRB(14, 8, 14, 8),
                 child: Column(
@@ -15660,17 +15693,16 @@ class ReaderPageRefreshIndicator extends StatelessWidget {
   Widget build(BuildContext context) {
     return Semantics(
       label: '正在刷新正文',
-      child: MoliGlassSurface(
-        strength: MoliGlassStrength.floating,
-        borderRadius: MoliRadius.pillBorder,
-        fallbackColor: palette.surface,
-        fallbackBorder: palette.divider,
-        baseColor: palette.surface,
-        darkOverride: palette.isDark,
+      child: DecoratedBox(
+        decoration: BoxDecoration(
+          borderRadius: MoliRadius.pillBorder,
+          boxShadow: MoliShadow.floating(Theme.of(context).brightness),
+        ),
         child: Material(
-          color: Colors.transparent,
-          shape: const RoundedRectangleBorder(
+          color: palette.surface,
+          shape: RoundedRectangleBorder(
             borderRadius: MoliRadius.pillBorder,
+            side: BorderSide(color: palette.divider, width: 0.8),
           ),
           clipBehavior: Clip.antiAlias,
           child: const SizedBox(
@@ -15834,44 +15866,42 @@ class _ReaderQuickActions extends StatelessWidget {
         child: Semantics(
           button: true,
           label: label,
-          child: MoliGlassSurface(
-            strength: MoliGlassStrength.floating,
-            borderRadius: MoliRadius.pillBorder,
-            fallbackColor: palette.surface,
-            fallbackBorder: light
-                ? palette.divider
-                : Colors.white.withValues(alpha: 0.16),
-            baseColor: palette.surface,
-            darkOverride: palette.isDark,
-            interactive: true,
-            child: Material(
-              key: key,
-              color: Colors.transparent,
-              shape: const StadiumBorder(),
-              clipBehavior: Clip.antiAlias,
-              child: InkWell(
-                onTap: onTap,
-                splashColor: palette.text.withValues(alpha: 0.08),
-                highlightColor: palette.text.withValues(alpha: 0.05),
-                child: SizedBox(
-                  height: 48,
-                  child: Padding(
-                    padding: const EdgeInsets.symmetric(horizontal: 14),
-                    child: Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        Icon(icon, size: 19, color: palette.text),
-                        const SizedBox(width: 5),
-                        Text(
-                          label,
-                          style: MoliType.sans(
-                            fontSize: 12,
-                            fontWeight: FontWeight.w700,
-                            color: palette.text,
-                          ),
+          child: Material(
+            key: key,
+            color: palette.surface,
+            shape: StadiumBorder(
+              side: BorderSide(
+                color: light
+                    ? palette.divider
+                    : Colors.white.withValues(alpha: 0.16),
+                width: 0.8,
+              ),
+            ),
+            elevation: light ? 2 : 0,
+            shadowColor: Colors.black.withValues(alpha: 0.24),
+            clipBehavior: Clip.antiAlias,
+            child: InkWell(
+              onTap: onTap,
+              splashColor: palette.text.withValues(alpha: 0.08),
+              highlightColor: palette.text.withValues(alpha: 0.05),
+              child: SizedBox(
+                height: 48,
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 14),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Icon(icon, size: 19, color: palette.text),
+                      const SizedBox(width: 5),
+                      Text(
+                        label,
+                        style: MoliType.sans(
+                          fontSize: 12,
+                          fontWeight: FontWeight.w700,
+                          color: palette.text,
                         ),
-                      ],
-                    ),
+                      ),
+                    ],
                   ),
                 ),
               ),
@@ -15948,15 +15978,27 @@ class _ReaderBottomBar extends StatelessWidget {
                 children: [
                   controls,
                   const SizedBox(height: 6),
-                  MoliGlassSurface(
-                    strength: MoliGlassStrength.floating,
-                    borderRadius: BorderRadius.circular(28),
-                    fallbackColor: palette.surface,
-                    fallbackBorder: light
-                        ? palette.divider
-                        : Colors.white.withValues(alpha: 0.16),
-                    baseColor: palette.surface,
-                    darkOverride: palette.isDark,
+                  DecoratedBox(
+                    decoration: BoxDecoration(
+                      color: palette.surface,
+                      borderRadius: BorderRadius.circular(28),
+                      border: Border.all(
+                        color: light
+                            ? palette.divider
+                            : Colors.white.withValues(alpha: 0.16),
+                        width: 0.8,
+                      ),
+                      boxShadow: [
+                        BoxShadow(
+                          color: Colors.black.withValues(
+                            alpha: light ? 0.075 : 0.30,
+                          ),
+                          blurRadius: 22,
+                          spreadRadius: -4,
+                          offset: const Offset(0, 6),
+                        ),
+                      ],
+                    ),
                     child: SizedBox(
                       height: 56,
                       child: Padding(
@@ -16148,17 +16190,26 @@ class _ReaderSeekBar extends StatelessWidget {
   Widget build(BuildContext context) {
     final light = !palette.isDark;
     final manual = brightnessMode == ReaderBrightnessMode.manual;
-    final card = MoliGlassSurface(
+    final card = DecoratedBox(
       key: const ValueKey('reader-menu-progress'),
-      strength: MoliGlassStrength.floating,
-      borderRadius: BorderRadius.circular(embedded ? 22 : 24),
-      fallbackColor: palette.surface,
-      fallbackBorder: light
-          ? palette.divider
-          : Colors.white.withValues(alpha: 0.16),
-      baseColor: palette.surface,
-      darkOverride: palette.isDark,
-      shadow: !embedded,
+      decoration: BoxDecoration(
+        color: palette.surface,
+        borderRadius: BorderRadius.circular(embedded ? 22 : 24),
+        border: Border.all(
+          color: light ? palette.divider : Colors.white.withValues(alpha: 0.16),
+          width: 0.8,
+        ),
+        boxShadow: embedded
+            ? null
+            : [
+                BoxShadow(
+                  color: Colors.black.withValues(alpha: light ? 0.075 : 0.30),
+                  blurRadius: 22,
+                  spreadRadius: -4,
+                  offset: const Offset(0, 6),
+                ),
+              ],
+      ),
       child: Padding(
         padding: const EdgeInsets.fromLTRB(10, 4, 10, 2),
         child: Column(

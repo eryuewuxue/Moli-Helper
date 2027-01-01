@@ -5,7 +5,6 @@ import 'package:flutter_localizations/flutter_localizations.dart';
 import 'package:provider/provider.dart';
 
 import 'core/app_theme.dart';
-import 'core/liquid_glass.dart';
 import 'features/library/library_controller.dart';
 import 'features/library/library_screen.dart';
 import 'features/onboarding/welcome_flow.dart';
@@ -57,7 +56,6 @@ class MoliScrollBehavior extends MaterialScrollBehavior {
 /// themes, theme-switch timing, locale and delegates.
 MaterialApp _moliMaterialApp({
   required ThemeMode themeMode,
-  MoliGlassConfig glass = const MoliGlassConfig(),
   required Widget home,
   ScrollBehavior? scrollBehavior,
   TransitionBuilder? builder,
@@ -67,8 +65,8 @@ MaterialApp _moliMaterialApp({
     navigatorKey: moliNavigatorKey,
     title: '茉莉',
     debugShowCheckedModeBanner: false,
-    theme: MoliTheme.light(glass: glass),
-    darkTheme: MoliTheme.dark(glass: glass),
+    theme: MoliTheme.light(),
+    darkTheme: MoliTheme.dark(),
     themeMode: themeMode,
     scrollBehavior: scrollBehavior,
     // 250ms framework AnimatedTheme cross-fade (1.0.9): both
@@ -106,12 +104,42 @@ class MoliApp extends StatefulWidget {
   State<MoliApp> createState() => _MoliAppState();
 }
 
-class _MoliAppState extends State<MoliApp> {
-  MoliAppearanceMode? _lastAppearance;
+class _MoliAppState extends State<MoliApp> with WidgetsBindingObserver {
+  /// batch211: while truly backgrounded (paused/hidden) the
+  /// theme cross-fade is off, so a system day/night flip that
+  /// lands while away applies instantly instead of resuming
+  /// mid-fade on return (偶尔闪一下）. Foreground toggles keep
+  /// the 250ms fade; a transient inactive (shade peek) does
+  /// not flip this, so nothing rebuilds for it.
+  final _themeFadeEnabled = ValueNotifier<bool>(true);
+
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     _loadAppearance();
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    _themeFadeEnabled.dispose();
+    super.dispose();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.paused ||
+        state == AppLifecycleState.hidden) {
+      _themeFadeEnabled.value = false;
+    } else if (state == AppLifecycleState.resumed) {
+      // Keep the fade off through the first resumed frame:
+      // that frame is where a while-away day/night flip lands,
+      // and it must land instantly. Re-enable after it.
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) _themeFadeEnabled.value = true;
+      });
+    }
   }
 
   /// 外观三档（1.0.9）: restore the persisted choice from
@@ -129,21 +157,12 @@ class _MoliAppState extends State<MoliApp> {
     // (settings / reader toggle) while this read is in flight,
     // the stale stored value must not overwrite their choice.
     final generation = MoliAppearance.generation;
-    final glassGeneration = MoliLiquidGlass.generation;
     try {
       final stored = await controller.repository.getSetting(
         MoliAppearance.settingKey,
       );
       if (!mounted) return;
       MoliAppearance.applyLoaded(MoliAppearanceMode.fromId(stored), generation);
-      final glassStored = await controller.repository.getSetting(
-        MoliLiquidGlass.settingKey,
-      );
-      if (!mounted) return;
-      MoliLiquidGlass.applyLoaded(
-        MoliGlassConfig.decode(glassStored),
-        glassGeneration,
-      );
     } catch (_) {
       // A broken settings read must never block the shelf; the
       // settings page re-reads and can still change the choice.
@@ -157,48 +176,37 @@ class _MoliAppState extends State<MoliApp> {
     return ValueListenableBuilder<MoliAppearanceMode>(
       valueListenable: MoliAppearance.mode,
       builder: (context, appearance, _) {
-        return ValueListenableBuilder<MoliGlassConfig>(
-          valueListenable: MoliLiquidGlass.config,
-          builder: (context, glass, _) {
-            // batch204: glass slider/switch changes rebuild the
-            // theme; running the 250ms AnimatedTheme cross-fade
-            // for them made theme-component tints lag a frame
-            // behind the directly-read glass surfaces (闪).
-            // Cross-fade only for day/night appearance changes.
-            final appearanceChanged =
-                _lastAppearance != null && _lastAppearance != appearance;
-            _lastAppearance = appearance;
-            return _moliMaterialApp(
-              themeAnimationDuration: appearanceChanged
-                  ? MoliMotion.themeSwitch
-                  : Duration.zero,
-              themeMode: appearance.themeMode,
-              glass: glass,
-              scrollBehavior: const MoliScrollBehavior(),
-              builder: (context, child) {
-                // Status-bar icons follow the effective theme even on
-                // pages without an AppBar (the whole shell).
-                final brightness = switch (appearance) {
-                  MoliAppearanceMode.light => Brightness.light,
-                  MoliAppearanceMode.dark => Brightness.dark,
-                  MoliAppearanceMode.system => MediaQuery.platformBrightnessOf(
-                    context,
-                  ),
-                };
-                return AnnotatedRegion<SystemUiOverlayStyle>(
-                  value: MoliTheme.systemOverlayStyle(brightness),
-                  child: child ?? const SizedBox.shrink(),
-                );
-              },
-              home: (read != null && write != null)
-                  ? OnboardingGate(
-                      isCompleted: read,
-                      markCompleted: write,
-                      child: const LibraryScreen(),
-                    )
-                  : const LibraryScreen(),
-            );
-          },
+        return ValueListenableBuilder<bool>(
+          valueListenable: _themeFadeEnabled,
+          builder: (context, fade, _) => _moliMaterialApp(
+            themeAnimationDuration: fade
+                ? MoliMotion.themeSwitch
+                : Duration.zero,
+            themeMode: appearance.themeMode,
+            scrollBehavior: const MoliScrollBehavior(),
+            builder: (context, child) {
+              // Status-bar icons follow the effective theme even on
+              // pages without an AppBar (the whole shell).
+              final brightness = switch (appearance) {
+                MoliAppearanceMode.light => Brightness.light,
+                MoliAppearanceMode.dark => Brightness.dark,
+                MoliAppearanceMode.system => MediaQuery.platformBrightnessOf(
+                  context,
+                ),
+              };
+              return AnnotatedRegion<SystemUiOverlayStyle>(
+                value: MoliTheme.systemOverlayStyle(brightness),
+                child: child ?? const SizedBox.shrink(),
+              );
+            },
+            home: (read != null && write != null)
+                ? OnboardingGate(
+                    isCompleted: read,
+                    markCompleted: write,
+                    child: const LibraryScreen(),
+                  )
+                : const LibraryScreen(),
+          ),
         );
       },
     );

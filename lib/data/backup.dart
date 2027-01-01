@@ -203,7 +203,6 @@ const backupSettingsWhitelist = <String>{
   'reader_settings',
   'onboarding_completed_v1',
   'appearance_mode',
-  'liquid_glass_v1',
   // Reader menu/session prefs (system bars, keep-screen-on, volume
   // keys, progress-bar mode, auto-turn seconds): stored outside
   // reader_settings, so without this entry a restore silently
@@ -219,6 +218,9 @@ const backupSettingsWhitelist = <String>{
   'extension_groups_v1',
   'extension_group_members_v1',
   'extension_group_row_v1',
+  'extension_plus_groups_v1',
+  'extension_plus_group_members_v1',
+  'extension_plus_group_row_v1',
   'extension_plus_ids_v1',
   'browse_history_v1',
   'bubble_rules_v1',

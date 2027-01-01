@@ -4,7 +4,6 @@ import 'package:flutter/gestures.dart' show DragStartBehavior;
 import 'package:flutter/material.dart';
 
 import '../core/app_theme.dart';
-import '../core/liquid_glass.dart';
 import 'moli_route_scrim.dart';
 import 'moli_page_route.dart';
 
@@ -318,65 +317,59 @@ class _MoliSheetPageState extends State<_MoliSheetPage>
                         // (shadow/border/content) every frame. The
                         // handle drag translates the same cached layer.
                         child: RepaintBoundary(
-                          child: MoliGlassSurface(
+                          child: Material(
                             key: _cardKey,
-                            strength: MoliGlassStrength.overlay,
+                            color: widget.dark
+                                ? Colors.black
+                                : scheme.surfaceContainerLowest,
+                            elevation: 0,
                             borderRadius: const BorderRadius.vertical(
                               top: Radius.circular(MoliRadius.large),
                               bottom: Radius.circular(MoliRadius.large),
                             ),
-                            fallbackColor: widget.dark
-                                ? Colors.black
-                                : scheme.surfaceContainerLowest,
-                            fallbackBorder: widget.dark
-                                ? Colors.white24
-                                : MoliSemanticColors.of(context).hairline,
-                            baseColor: widget.dark ? Colors.black : null,
-                            darkOverride: widget.dark ? true : null,
-                            child: Material(
-                              color: Colors.transparent,
-                              elevation: 0,
-                              borderRadius: const BorderRadius.vertical(
-                                top: Radius.circular(MoliRadius.large),
-                                bottom: Radius.circular(MoliRadius.large),
+                            clipBehavior: Clip.antiAlias,
+                            child: DecoratedBox(
+                              decoration: BoxDecoration(
+                                border: Border.all(
+                                  color: widget.dark
+                                      ? Colors.white24
+                                      : MoliSemanticColors.of(context).hairline,
+                                ),
+                                borderRadius: const BorderRadius.vertical(
+                                  top: Radius.circular(MoliRadius.large),
+                                  bottom: Radius.circular(MoliRadius.large),
+                                ),
                               ),
-                              clipBehavior: Clip.antiAlias,
-                              child: DecoratedBox(
-                                decoration: const BoxDecoration(),
-                                child: Column(
-                                  mainAxisSize: MainAxisSize.min,
-                                  children: [
-                                    // 48dp grab zone owning the drag-to-
-                                    // dismiss gesture; the content below
-                                    // keeps its own scrolling, so the two
-                                    // never fight in the gesture arena.
-                                    Semantics(
-                                      label: '下拉关闭',
-                                      child: GestureDetector(
-                                        key: const ValueKey(
-                                          'moli-sheet-handle',
-                                        ),
-                                        behavior: HitTestBehavior.opaque,
-                                        // Replay the pre-acceptance travel
-                                        // as the first update, so the card
-                                        // tracks 1:1 from touch-down even
-                                        // if the arena ever delays winning
-                                        // (no touch-slop dead zone).
-                                        dragStartBehavior:
-                                            DragStartBehavior.down,
-                                        onVerticalDragStart: _onDragStart,
-                                        onVerticalDragUpdate: _onDragUpdate,
-                                        onVerticalDragEnd: _onDragEnd,
-                                        onVerticalDragCancel: _onDragCancel,
-                                        child: const SizedBox(
-                                          height: 48,
-                                          child: Center(child: _SheetHandle()),
-                                        ),
+                              child: Column(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  // 48dp grab zone owning the drag-to-
+                                  // dismiss gesture; the content below
+                                  // keeps its own scrolling, so the two
+                                  // never fight in the gesture arena.
+                                  Semantics(
+                                    label: '下拉关闭',
+                                    child: GestureDetector(
+                                      key: const ValueKey('moli-sheet-handle'),
+                                      behavior: HitTestBehavior.opaque,
+                                      // Replay the pre-acceptance travel
+                                      // as the first update, so the card
+                                      // tracks 1:1 from touch-down even
+                                      // if the arena ever delays winning
+                                      // (no touch-slop dead zone).
+                                      dragStartBehavior: DragStartBehavior.down,
+                                      onVerticalDragStart: _onDragStart,
+                                      onVerticalDragUpdate: _onDragUpdate,
+                                      onVerticalDragEnd: _onDragEnd,
+                                      onVerticalDragCancel: _onDragCancel,
+                                      child: const SizedBox(
+                                        height: 48,
+                                        child: Center(child: _SheetHandle()),
                                       ),
                                     ),
-                                    Flexible(child: widget.builder(context)),
-                                  ],
-                                ),
+                                  ),
+                                  Flexible(child: widget.builder(context)),
+                                ],
                               ),
                             ),
                           ),
@@ -656,45 +649,38 @@ class _MoliMenuRow extends StatelessWidget {
     final scheme = Theme.of(context).colorScheme;
     final selected = item.selected;
     final foreground = selected ? scheme.onPrimaryContainer : scheme.onSurface;
-    return MoliGlassSurface(
+    return Material(
       key: item.key,
-      strength: selected ? MoliGlassStrength.accent : MoliGlassStrength.control,
-      borderRadius: BorderRadius.circular(18),
-      fallbackColor: selected
+      color: selected
           ? scheme.primaryContainer
           : scheme.surfaceContainerLow.withValues(alpha: 0.9),
-      baseColor: selected ? scheme.primaryContainer : null,
-      shadow: false,
-      child: Material(
-        color: Colors.transparent,
-        borderRadius: BorderRadius.circular(18),
-        clipBehavior: Clip.antiAlias,
-        child: ListTile(
-          minTileHeight: 58,
-          leading: item.icon == null
-              ? null
-              : Icon(
-                  item.icon,
-                  color: selected ? scheme.onPrimaryContainer : scheme.primary,
-                ),
-          title: Text(
-            item.label,
-            style: MoliType.sans(
-              fontSize: 16,
-              fontWeight: selected ? FontWeight.w700 : FontWeight.w600,
-              color: foreground,
-            ),
+      borderRadius: BorderRadius.circular(18),
+      clipBehavior: Clip.antiAlias,
+      child: ListTile(
+        minTileHeight: 58,
+        leading: item.icon == null
+            ? null
+            : Icon(
+                item.icon,
+                color: selected ? scheme.onPrimaryContainer : scheme.primary,
+              ),
+        title: Text(
+          item.label,
+          style: MoliType.sans(
+            fontSize: 16,
+            fontWeight: selected ? FontWeight.w700 : FontWeight.w600,
+            color: foreground,
           ),
-          trailing:
-              item.trailing ??
-              (selected
-                  ? Icon(Icons.check_rounded, color: foreground)
-                  : Icon(
-                      Icons.chevron_right_rounded,
-                      color: scheme.onSurfaceVariant,
-                    )),
-          onTap: item.onTap,
         ),
+        trailing:
+            item.trailing ??
+            (selected
+                ? Icon(Icons.check_rounded, color: foreground)
+                : Icon(
+                    Icons.chevron_right_rounded,
+                    color: scheme.onSurfaceVariant,
+                  )),
+        onTap: item.onTap,
       ),
     );
   }

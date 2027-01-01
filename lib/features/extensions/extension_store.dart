@@ -86,9 +86,9 @@ class _SharedExtensionList {
   /// 导入/编辑保存串行队列（batch164）：多入口并发导入时
   /// 各自拿旧列表落库会互相覆盖，后落库的把先导入的抹掉。
   Future<void> mutationQueue = Future.value();
-  List<ExtensionGroup>? groupsCache;
-  Map<String, String>? groupMembersCache;
-  (List<String>, Set<String>)? groupRowCache;
+  final Map<bool, List<ExtensionGroup>> groupsCache = {};
+  final Map<bool, Map<String, String>> groupMembersCache = {};
+  final Map<bool, (List<String>, Set<String>)> groupRowCache = {};
   final ValueNotifier<int> revision = ValueNotifier<int>(0);
 
   /// 目录后台刷新（batch140）：同书在飞去重、上次尝试时刻
@@ -167,6 +167,19 @@ class ExtensionStore {
   static const groupsSettingKey = 'extension_groups_v1';
   static const groupMembersSettingKey = 'extension_group_members_v1';
   static const groupRowSettingKey = 'extension_group_row_v1';
+
+  /// 扩展+分组（batch211）：与扩展分组完全分开的另一套
+  /// 分组/成员/行序，数据与入口独立，互不影响。
+  static const plusGroupsSettingKey = 'extension_plus_groups_v1';
+  static const plusGroupMembersSettingKey = 'extension_plus_group_members_v1';
+  static const plusGroupRowSettingKey = 'extension_plus_group_row_v1';
+
+  static String _groupsKey(bool plus) =>
+      plus ? plusGroupsSettingKey : groupsSettingKey;
+  static String _groupMembersKey(bool plus) =>
+      plus ? plusGroupMembersSettingKey : groupMembersSettingKey;
+  static String _groupRowKey(bool plus) =>
+      plus ? plusGroupRowSettingKey : groupRowSettingKey;
   static const validationSettingKey = 'extension_validation_v1';
   static const plusIdsSettingKey = 'extension_plus_ids_v1';
   static const exportTargetsSettingKey = 'extension_export_targets_v1';
@@ -1015,45 +1028,51 @@ class ExtensionStore {
     }
   }
 
-  Future<List<ExtensionGroup>> groups() async {
-    final cached = _listState.groupsCache;
+  Future<List<ExtensionGroup>> groups({bool plus = false}) async {
+    final cached = _listState.groupsCache[plus];
     if (cached != null) return List.of(cached);
-    final items = _decodeGroups(await repository.getSetting(groupsSettingKey));
-    _listState.groupsCache = items;
+    final items = _decodeGroups(await repository.getSetting(_groupsKey(plus)));
+    _listState.groupsCache[plus] = items;
     return List.of(items);
   }
 
   /// 扩展 id → 分组 id；不在表里的扩展未分组。
-  Future<Map<String, String>> extensionGroupIds() async {
-    final cached = _listState.groupMembersCache;
+  Future<Map<String, String>> extensionGroupIds({bool plus = false}) async {
+    final cached = _listState.groupMembersCache[plus];
     if (cached != null) return Map.of(cached);
     final members = _decodeGroupMembers(
-      await repository.getSetting(groupMembersSettingKey),
+      await repository.getSetting(_groupMembersKey(plus)),
     );
-    _listState.groupMembersCache = members;
+    _listState.groupMembersCache[plus] = members;
     return Map.of(members);
   }
 
-  Future<void> _saveGroups(List<ExtensionGroup> items) async {
+  Future<void> _saveGroups(
+    List<ExtensionGroup> items, {
+    bool plus = false,
+  }) async {
     await repository.setSetting(
-      groupsSettingKey,
+      _groupsKey(plus),
       jsonEncode([for (final e in items) e.toJson()]),
     );
-    _listState.groupsCache = List.of(items);
+    _listState.groupsCache[plus] = List.of(items);
     listRevision.value++;
   }
 
-  Future<void> _saveGroupMembers(Map<String, String> members) async {
-    await repository.setSetting(groupMembersSettingKey, jsonEncode(members));
-    _listState.groupMembersCache = Map.of(members);
+  Future<void> _saveGroupMembers(
+    Map<String, String> members, {
+    bool plus = false,
+  }) async {
+    await repository.setSetting(_groupMembersKey(plus), jsonEncode(members));
+    _listState.groupMembersCache[plus] = Map.of(members);
     listRevision.value++;
   }
 
   /// 新建分组；空名/重名返回 null（调用方明确提示，不静默失败）。
   /// 新分组追加到末尾，拖动排序。
-  Future<ExtensionGroup?> createGroup(String name) async {
+  Future<ExtensionGroup?> createGroup(String name, {bool plus = false}) async {
     final trimmed = name.trim();
-    final items = await groups();
+    final items = await groups(plus: plus);
     if (trimmed.isEmpty ||
         items.any((e) => e.name.toLowerCase() == trimmed.toLowerCase())) {
       return null;
@@ -1062,10 +1081,10 @@ class ExtensionStore {
       id: 'eg${DateTime.now().microsecondsSinceEpoch}',
       name: trimmed,
     );
-    await _saveGroups([...items, group]);
+    await _saveGroups([...items, group], plus: plus);
     // New groups append behind everything already in the row.
-    final row = await groupRow();
-    await _saveGroupRow(row.$1, row.$2);
+    final row = await groupRow(plus: plus);
+    await _saveGroupRow(row.$1, row.$2, plus: plus);
     return group;
   }
 
@@ -1073,12 +1092,12 @@ class ExtensionStore {
   /// 固定分类不是自建分组、删不掉（id 不存在返回 false）。
   /// 分组行顺序/隐藏一并清理；删掉最后一个可见项时把剩下的
   /// 第一项重新显示，分组行不会消失。
-  Future<bool> deleteGroup(String groupId) async {
-    final items = await groups();
+  Future<bool> deleteGroup(String groupId, {bool plus = false}) async {
+    final items = await groups(plus: plus);
     if (!items.any((e) => e.id == groupId)) return false;
     final key = customGroupKey(groupId);
-    final members = await extensionGroupIds();
-    final row = await groupRow();
+    final members = await extensionGroupIds(plus: plus);
+    final row = await groupRow(plus: plus);
     final order = [
       for (final k in row.$1)
         if (k != key) k,
@@ -1088,31 +1107,39 @@ class ExtensionStore {
     await _saveGroupMembers({
       for (final entry in members.entries)
         if (entry.value != groupId) entry.key: entry.value,
-    });
+    }, plus: plus);
     await _saveGroups([
       for (final g in items)
         if (g.id != groupId) g,
-    ]);
-    await _saveGroupRow(order, hidden);
+    ], plus: plus);
+    await _saveGroupRow(order, hidden, plus: plus);
     return true;
   }
 
   /// 拖动排序自建分组（legacy 入口；分组页拖整行走
   /// [reorderGroupRow]）。
-  Future<void> reorderGroup(int oldIndex, int newIndex) async {
-    final items = await groups();
+  Future<void> reorderGroup(
+    int oldIndex,
+    int newIndex, {
+    bool plus = false,
+  }) async {
+    final items = await groups(plus: plus);
     if (oldIndex < 0 || oldIndex >= items.length) return;
     final next = [...items];
     final group = next.removeAt(oldIndex);
     next.insert(newIndex.clamp(0, next.length), group);
-    await _saveGroups(next);
-    final row = await groupRow();
+    await _saveGroups(next, plus: plus);
+    final row = await groupRow(plus: plus);
     final customKeys = [for (final g in next) customGroupKey(g.id)];
     var slot = 0;
-    await _saveGroupRow([
-      for (final key in row.$1)
-        key.startsWith('custom:') ? customKeys[slot++] : key,
-    ], row.$2);
+    await _saveGroupRow(
+      [
+        for (final key in row.$1)
+          key.startsWith('custom:') ? customKeys[slot++] : key,
+      ],
+      row.$2,
+      plus: plus,
+    );
   }
 
   static (List<String>, Set<String>) _decodeGroupRow(String? raw) {
@@ -1136,13 +1163,13 @@ class ExtensionStore {
   /// order, hidden keys). Sanitized against current groups —
   /// missing fixed categories and new custom groups append at
   /// the end, stale keys drop out.
-  Future<(List<String>, Set<String>)> groupRow() async {
-    var cached = _listState.groupRowCache;
+  Future<(List<String>, Set<String>)> groupRow({bool plus = false}) async {
+    var cached = _listState.groupRowCache[plus];
     if (cached == null) {
-      cached = _decodeGroupRow(await repository.getSetting(groupRowSettingKey));
-      _listState.groupRowCache = cached;
+      cached = _decodeGroupRow(await repository.getSetting(_groupRowKey(plus)));
+      _listState.groupRowCache[plus] = cached;
     }
-    final custom = await groups();
+    final custom = await groups(plus: plus);
     final valid = <String>{
       ...fixedGroupKeys,
       for (final g in custom) customGroupKey(g.id),
@@ -1182,9 +1209,13 @@ class ExtensionStore {
     return (order, {...cached.$2.where(valid.contains)});
   }
 
-  Future<void> _saveGroupRow(List<String> order, Set<String> hidden) async {
+  Future<void> _saveGroupRow(
+    List<String> order,
+    Set<String> hidden, {
+    bool plus = false,
+  }) async {
     await repository.setSetting(
-      groupRowSettingKey,
+      _groupRowKey(plus),
       jsonEncode({
         'order': order,
         'hidden': [
@@ -1193,32 +1224,40 @@ class ExtensionStore {
         ],
       }),
     );
-    _listState.groupRowCache = (List.of(order), {...hidden});
+    _listState.groupRowCache[plus] = (List.of(order), {...hidden});
     listRevision.value++;
   }
 
   /// Drag-reorder the whole group row (fixed + custom together).
   /// Custom-group order follows the row.
-  Future<void> reorderGroupRow(int oldIndex, int newIndex) async {
-    final row = await groupRow();
+  Future<void> reorderGroupRow(
+    int oldIndex,
+    int newIndex, {
+    bool plus = false,
+  }) async {
+    final row = await groupRow(plus: plus);
     final keys = row.$1;
     if (oldIndex < 0 || oldIndex >= keys.length) return;
     final next = [...keys];
     final moved = next.removeAt(oldIndex);
     next.insert(newIndex.clamp(0, next.length), moved);
-    final custom = await groups();
+    final custom = await groups(plus: plus);
     final byId = {for (final g in custom) g.id: g};
     await _saveGroups([
       for (final key in next)
         if (key.startsWith('custom:')) byId[key.substring(7)]!,
-    ]);
-    await _saveGroupRow(next, row.$2);
+    ], plus: plus);
+    await _saveGroupRow(next, row.$2, plus: plus);
   }
 
   /// Show/hide one group-row entry. The last visible entry
   /// cannot be hidden, so the row never disappears entirely.
-  Future<void> setGroupRowVisible(String key, bool visible) async {
-    final row = await groupRow();
+  Future<void> setGroupRowVisible(
+    String key,
+    bool visible, {
+    bool plus = false,
+  }) async {
+    final row = await groupRow(plus: plus);
     if (!row.$1.contains(key)) return;
     final hidden = {...row.$2};
     if (visible) {
@@ -1228,19 +1267,21 @@ class ExtensionStore {
       if (hidden.contains(key) || visibleCount <= 1) return;
       hidden.add(key);
     }
-    await _saveGroupRow(row.$1, hidden);
+    await _saveGroupRow(row.$1, hidden, plus: plus);
   }
 
   /// 把扩展移入 [groupId]，null 为移出分组。目标分组不存在时
   /// 不动（防旧页面拿已删分组 id 写坏成员表）。
   Future<void> moveExtensionsToGroup(
     Iterable<String> extensionIds,
-    String? groupId,
-  ) async {
-    if (groupId != null && !(await groups()).any((e) => e.id == groupId)) {
+    String? groupId, {
+    bool plus = false,
+  }) async {
+    if (groupId != null &&
+        !(await groups(plus: plus)).any((e) => e.id == groupId)) {
       return;
     }
-    final next = await extensionGroupIds();
+    final next = await extensionGroupIds(plus: plus);
     var changed = false;
     for (final id in extensionIds) {
       if (groupId == null) {
@@ -1250,7 +1291,7 @@ class ExtensionStore {
         changed = true;
       }
     }
-    if (changed) await _saveGroupMembers(next);
+    if (changed) await _saveGroupMembers(next, plus: plus);
   }
 
   /// 终端页编辑源码保存：先沙盒校验 config 与函数表，校验失败抛

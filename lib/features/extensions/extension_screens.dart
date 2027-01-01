@@ -10,7 +10,6 @@ import 'package:flutter/services.dart';
 import 'package:provider/provider.dart';
 
 import '../../core/app_theme.dart';
-import '../../core/liquid_glass.dart';
 import '../../core/picker_filters.dart';
 import '../../core/reader_settings.dart';
 import '../../data/browse_history.dart';
@@ -540,9 +539,9 @@ class _ExtensionDiscoverPageState extends State<ExtensionDiscoverPage> {
         _reloadQueued = false;
         try {
           final items = await _store.list();
-          final groups = await _store.groups();
-          final members = await _store.extensionGroupIds();
-          final row = await _store.groupRow();
+          final groups = await _store.groups(plus: widget.plusOnly);
+          final members = await _store.extensionGroupIds(plus: widget.plusOnly);
+          final row = await _store.groupRow(plus: widget.plusOnly);
           final plusIds = await _store.plusIds();
           if (!mounted) return;
           // 内容没变不重建（排序落库广播等），防列表闪动。
@@ -594,40 +593,34 @@ class _ExtensionDiscoverPageState extends State<ExtensionDiscoverPage> {
     if (imported == true) await _reload();
   }
 
-  /// 右上角「扩展工具」抽屉（同「我的工具」位置高度）：扩展管理
-  /// 进新页面多选（同旧多选 + 移动分组），扩展分组同「我的分组」。
+  /// 右上角「扩展工具」抽屉（同「我的工具」位置高度）：扩展页
+  /// 只留扩展管理/扩展分组，扩展+页只留扩展+管理/扩展+分组
+  /// （batch211，两套入口与分组数据完全分开）。
   Future<void> _openExtensionTools() async {
+    final plus = widget.plusOnly;
     final tool = await showMoliSheet<String>(
       context: context,
       builder: (sheetContext) => MoliMenuSheet(
-        title: '扩展工具',
+        title: plus ? '扩展+工具' : '扩展工具',
         items: [
           MoliMenuItem(
             icon: Icons.bookmarks_outlined,
-            label: '扩展管理',
+            label: plus ? '扩展+管理' : '扩展管理',
             onTap: () => Navigator.pop(sheetContext, 'manage'),
           ),
           MoliMenuItem(
-            icon: Icons.extension_outlined,
-            label: '扩展+管理',
-            onTap: () => Navigator.pop(sheetContext, 'plusManage'),
-          ),
-          MoliMenuItem(
             icon: Icons.folder_outlined,
-            label: '扩展分组',
+            label: plus ? '扩展+分组' : '扩展分组',
             onTap: () => Navigator.pop(sheetContext, 'groups'),
           ),
         ],
       ),
     );
     if (tool == null || !mounted) return;
-    if (tool == 'manage' || tool == 'plusManage') {
+    if (tool == 'manage') {
       await Navigator.of(context).push(
         MoliPageRoute<void>(
-          builder: (_) => ExtensionManagePage(
-            store: _store,
-            plusOnly: tool == 'plusManage',
-          ),
+          builder: (_) => ExtensionManagePage(store: _store, plusOnly: plus),
         ),
       );
     } else {
@@ -635,6 +628,7 @@ class _ExtensionDiscoverPageState extends State<ExtensionDiscoverPage> {
         MoliPageRoute<void>(
           builder: (_) => ExtensionGroupsPage(
             store: _store,
+            plusOnly: plus,
             selectedGroupKey: _selectedGroupKey,
             onSelect: (key) {
               if (mounted) setState(() => _selectedGroupKey = key);
@@ -803,9 +797,8 @@ class _ExtensionDiscoverPageState extends State<ExtensionDiscoverPage> {
 
   Widget _buildBodySliver() {
     if (_loading) {
-      return const SliverToBoxAdapter(
-        child: SizedBox(height: 640, child: MoliSkeletonList(rows: 6)),
-      );
+      // 固定高度加载圈槽：位置/高度不随状态跳（batch211）。
+      return const SliverToBoxAdapter(child: MoliSpinnerSlot(height: 640));
     }
     if (_error != null) {
       return SliverToBoxAdapter(
@@ -1596,18 +1589,20 @@ class _ExtensionGroupMoveTarget {
 /// 新建扩展分组对话框；重名/空名明确提示，不静默失败。
 Future<ExtensionGroup?> showCreateExtensionGroupDialog(
   BuildContext context,
-  ExtensionStore store,
-) {
+  ExtensionStore store, {
+  bool plus = false,
+}) {
   return showMoliDialog<ExtensionGroup>(
     context: context,
-    builder: (_) => _CreateExtensionGroupDialog(store: store),
+    builder: (_) => _CreateExtensionGroupDialog(store: store, plus: plus),
   );
 }
 
 class _CreateExtensionGroupDialog extends StatefulWidget {
-  const _CreateExtensionGroupDialog({required this.store});
+  const _CreateExtensionGroupDialog({required this.store, this.plus = false});
 
   final ExtensionStore store;
+  final bool plus;
 
   @override
   State<_CreateExtensionGroupDialog> createState() =>
@@ -1629,7 +1624,10 @@ class _CreateExtensionGroupDialogState
   Future<void> _submit() async {
     if (_busy) return;
     setState(() => _busy = true);
-    final created = await widget.store.createGroup(_textController.text);
+    final created = await widget.store.createGroup(
+      _textController.text,
+      plus: widget.plus,
+    );
     if (!mounted) return;
     if (created == null) {
       setState(() {
@@ -1680,9 +1678,13 @@ class ExtensionGroupsPage extends StatefulWidget {
     required this.store,
     required this.selectedGroupKey,
     required this.onSelect,
+    this.plusOnly = false,
   });
 
   final ExtensionStore store;
+
+  /// 扩展+分组（batch211）：独立页面、独立数据，与扩展分组分开。
+  final bool plusOnly;
   final String selectedGroupKey;
   final ValueChanged<String> onSelect;
 
@@ -1741,10 +1743,25 @@ class _ExtensionGroupsPageState extends State<ExtensionGroupsPage> {
       do {
         _reloadQueued = false;
         try {
-          final extensions = await widget.store.list();
-          final groups = await widget.store.groups();
-          final members = await widget.store.extensionGroupIds();
-          final row = await widget.store.groupRow();
+          var extensions = await widget.store.list();
+          if (widget.plusOnly) {
+            final plusIds = await widget.store.plusIds();
+            extensions = [
+              for (final e in extensions)
+                if (ExtensionStore.isPlus(e, plusIds)) e,
+            ];
+          } else {
+            final plusIds = await widget.store.plusIds();
+            extensions = [
+              for (final e in extensions)
+                if (!ExtensionStore.isPlus(e, plusIds)) e,
+            ];
+          }
+          final groups = await widget.store.groups(plus: widget.plusOnly);
+          final members = await widget.store.extensionGroupIds(
+            plus: widget.plusOnly,
+          );
+          final row = await widget.store.groupRow(plus: widget.plusOnly);
           if (!mounted) return;
           setState(() {
             _extensions = extensions;
@@ -1825,14 +1842,17 @@ class _ExtensionGroupsPageState extends State<ExtensionGroupsPage> {
     if (!confirmed || !mounted) return;
     final deletedKeys = <String>{};
     for (final entry in targets) {
-      if (await widget.store.deleteGroup(entry.key.substring(7))) {
+      if (await widget.store.deleteGroup(
+        entry.key.substring(7),
+        plus: widget.plusOnly,
+      )) {
         deletedKeys.add(entry.key);
       }
     }
     if (!mounted) return;
     _exitSelection();
     if (deletedKeys.contains(widget.selectedGroupKey)) {
-      final row = await widget.store.groupRow();
+      final row = await widget.store.groupRow(plus: widget.plusOnly);
       final visible = [
         for (final key in row.$1)
           if (!row.$2.contains(key)) key,
@@ -1905,7 +1925,7 @@ class _ExtensionGroupsPageState extends State<ExtensionGroupsPage> {
         if (!didPop && _selectionMode) _exitSelection();
       },
       child: MoliFloatingScaffold(
-        title: _selectionMode ? '删除分组' : '扩展分组',
+        title: _selectionMode ? '删除分组' : (widget.plusOnly ? '扩展+分组' : '扩展分组'),
         onBack: _selectionMode ? _exitSelection : null,
         trailing: [
           if (_selectionMode)
@@ -1918,8 +1938,11 @@ class _ExtensionGroupsPageState extends State<ExtensionGroupsPage> {
             MoliFloatingButton(
               icon: Icons.create_new_folder_outlined,
               tooltip: '新建分组',
-              onPressed: () =>
-                  showCreateExtensionGroupDialog(context, widget.store),
+              onPressed: () => showCreateExtensionGroupDialog(
+                context,
+                widget.store,
+                plus: widget.plusOnly,
+              ),
             ),
         ],
         bottomBar: _selectionMode
@@ -1959,7 +1982,11 @@ class _ExtensionGroupsPageState extends State<ExtensionGroupsPage> {
                   final moved = next.removeAt(oldIndex);
                   next.insert(newIndex.clamp(0, next.length), moved);
                   setState(() => _rowOrder = next);
-                  await widget.store.reorderGroupRow(oldIndex, newIndex);
+                  await widget.store.reorderGroupRow(
+                    oldIndex,
+                    newIndex,
+                    plus: widget.plusOnly,
+                  );
                 },
                 itemBuilder: (context, index) {
                   final entry = entries[index];
@@ -1990,6 +2017,7 @@ class _ExtensionGroupsPageState extends State<ExtensionGroupsPage> {
                           await widget.store.setGroupRowVisible(
                             entry.key,
                             true,
+                            plus: widget.plusOnly,
                           );
                         }
                         widget.onSelect(entry.key);
@@ -2001,7 +2029,11 @@ class _ExtensionGroupsPageState extends State<ExtensionGroupsPage> {
                           ? null
                           : () => _enterSelection(entry.key.substring(7)),
                       onVisibleChanged: (visible) =>
-                          widget.store.setGroupRowVisible(entry.key, visible),
+                          widget.store.setGroupRowVisible(
+                            entry.key,
+                            visible,
+                            plus: widget.plusOnly,
+                          ),
                       dragKey: ValueKey(
                         entry.fixed
                             ? 'extension-group-drag-${entry.key}'
@@ -2486,8 +2518,10 @@ class _ExtensionManagePageState extends State<ExtensionManagePage> {
                 if (ExtensionStore.isPlus(e, plusIds)) e,
             ];
           }
-          final groups = await widget.store.groups();
-          final members = await widget.store.extensionGroupIds();
+          final groups = await widget.store.groups(plus: widget.plusOnly);
+          final members = await widget.store.extensionGroupIds(
+            plus: widget.plusOnly,
+          );
           final validation = await widget.store.validationResults(extensions);
           if (!mounted) return;
           setState(() {
@@ -2714,13 +2748,18 @@ class _ExtensionManagePageState extends State<ExtensionManagePage> {
       final created = await showCreateExtensionGroupDialog(
         context,
         widget.store,
+        plus: widget.plusOnly,
       );
       if (created == null || !mounted) return;
       target = _ExtensionGroupMoveTarget(created.id);
     }
     final count = _selected.length;
     setState(() => _busy = true);
-    await widget.store.moveExtensionsToGroup(Set.of(_selected), target.groupId);
+    await widget.store.moveExtensionsToGroup(
+      Set.of(_selected),
+      target.groupId,
+      plus: widget.plusOnly,
+    );
     if (!mounted) return;
     setState(() {
       _busy = false;
@@ -3769,10 +3808,7 @@ class _ExtensionImportPageState extends State<ExtensionImportPage> {
             Card(
               child: ListTile(
                 leading: const Icon(Icons.file_open_outlined),
-                title: const Text(
-                  '从文件导入 .js',
-                  textAlign: TextAlign.center,
-                ),
+                title: const Text('从文件导入 .js', textAlign: TextAlign.center),
                 trailing: _busy && _busySource == 'file'
                     ? const SizedBox(
                         width: 20,
@@ -4260,7 +4296,7 @@ class _ExtensionHomePageState extends State<ExtensionHomePage> {
     // 重活等入场转场播完：红果等大扩展 explore/search 会
     // ensureLoaded 同步解析上百 KB JS，压在 250ms 转场期
     // 冻住动画（进扩展列表掉帧没动画，同详情页根因）。
-    // 先骨架入场，转场后再加载列表与登录态。
+    // 先加载圈入场，转场后再加载列表与登录态。
     WidgetsBinding.instance.addPostFrameCallback((_) async {
       await waitForRouteTransition(context);
       if (!mounted) return;
@@ -4315,11 +4351,13 @@ class _ExtensionHomePageState extends State<ExtensionHomePage> {
       _page = 1;
       _hasMore = true;
     }
-    // 点到哪类立即进哪类：旧列表清掉亮骨架，不等新数据才切换。
+    // 切换分类/刷新不清空旧列表（batch211）：清空会让列表
+    // 高度塌到加载槽、滚动位置被钳制上下跳（one 页上下闪）。
+    // 旧列表原位保留，顶部悬浮小光圈指示加载，新数据到了
+    // 原位替换；只有首次进入（无旧列表）才整页加载圈。
     setState(() {
       _loading = true;
       _error = null;
-      if (reset) _items = const [];
     });
     try {
       final selected = _selected;
@@ -4528,11 +4566,11 @@ class _ExtensionHomePageState extends State<ExtensionHomePage> {
   /// 悬浮块统一外观：卡面 + 发丝边 + 悬浮阴影（与 MoliFloatingButton 一致）。
   BoxDecoration _pillDecoration(BuildContext context) {
     final semantic = MoliSemanticColors.of(context);
-    return MoliGlassTheme.resolve(context).decorationFor(
-      MoliGlassStrength.floating,
+    return BoxDecoration(
+      color: semantic.card,
       borderRadius: MoliRadius.pillBorder,
-      fallbackColor: semantic.card,
-      fallbackBorder: semantic.hairline,
+      border: Border.all(color: semantic.hairline, width: 0.8),
+      boxShadow: MoliShadow.floating(Theme.of(context).brightness),
     );
   }
 
@@ -4557,6 +4595,24 @@ class _ExtensionHomePageState extends State<ExtensionHomePage> {
               child: _buildList(topOffset),
             ),
           ),
+          // 切换/刷新加载中：固定位置小光圈，不占布局、
+          // 不推列表（batch211 防上下闪）。
+          if (_loading && _items.isNotEmpty)
+            Positioned(
+              top: topOffset + 8,
+              left: 0,
+              right: 0,
+              child: Center(
+                child: Container(
+                  key: const ValueKey('extension-home-loading'),
+                  width: 40,
+                  height: 40,
+                  alignment: Alignment.center,
+                  decoration: _pillDecoration(context),
+                  child: const MoliSpinner(size: 20, strokeWidth: 2.5),
+                ),
+              ),
+            ),
           // 上模糊带盖满悬浮层高度（约 topOffset），下带与
           // MoliFloatingScaffold 同高；滚动中关 blur 只留 tint。
           Positioned(
@@ -5105,10 +5161,8 @@ class _ExtensionHomePageState extends State<ExtensionHomePage> {
               ),
             ],
           ),
-          const SizedBox(
-            height: 560,
-            child: MoliSkeletonList(rows: 6, padding: EdgeInsets.zero),
-          ),
+          // 与空/错状态同高同位（320 槽）：切换不重排闪。
+          const MoliSpinnerSlot(),
         ],
       );
     }
@@ -5288,7 +5342,7 @@ class _ExtensionSearchPageState extends State<ExtensionSearchPage> {
     if (_key.isEmpty) return;
     final key = _key;
     final page = _page;
-    // 提交立即亮骨架，旧结果不清屏等待。
+    // 提交立即亮加载圈，旧结果不清屏等待。
     setState(() {
       _loading = true;
       _error = null;
@@ -5522,7 +5576,7 @@ class _ExtensionSearchPageState extends State<ExtensionSearchPage> {
     if (_loading && _items.isEmpty) {
       return Padding(
         padding: EdgeInsets.only(top: MoliFloatingScaffold.topPadding(context)),
-        child: const MoliSkeletonList(rows: 6),
+        child: const MoliSpinnerSlot(),
       );
     }
     if (_error != null && _items.isEmpty) {
@@ -5648,7 +5702,7 @@ class _ExtensionDetailPageState extends State<ExtensionDetailPage> {
     _item = widget.item;
     // 重活等入场转场播完：红果等大扩展 ensureLoaded 同步
     // 解析上百 KB JS 压在转场期会冻住动画（点进详情掉帧
-    // 没动画）。先以列表已有数据+骨架入场，转场后再加载。
+    // 没动画）。先以列表已有数据+加载圈入场，转场后再加载。
     WidgetsBinding.instance.addPostFrameCallback((_) async {
       await waitForRouteTransition(context);
       if (mounted) unawaited(_load());
@@ -5923,7 +5977,7 @@ class _ExtensionDetailPageState extends State<ExtensionDetailPage> {
     if (_openingToc) return;
     _openingToc = true;
     try {
-      // 先打开目录抽屉亮骨架，目录/记录在抽屉内加载，
+      // 先打开目录抽屉亮加载圈，目录/记录在抽屉内加载，
       // 不再等加载完才弹抽屉或 toast 拦下。
       await showMoliSheet<void>(
         context: context,
@@ -6307,17 +6361,11 @@ class _ExtensionDetailPageState extends State<ExtensionDetailPage> {
       moreKey: const ValueKey('extension-detail-more'),
       onMore: _showMore,
       children: [
-        // 无 AnimatedSize：骨架收起不做布局动画，光圈/滚动不抢帧。
+        // 无 AnimatedSize：加载圈收起不做布局动画，不抢帧。
         _loadingDetail
             ? const Padding(
                 padding: EdgeInsets.only(top: 16),
-                child: Column(
-                  children: [
-                    MoliSkeletonBlock(width: 220, height: 13),
-                    SizedBox(height: 8),
-                    MoliSkeletonBlock(width: 160, height: 13),
-                  ],
-                ),
+                child: MoliSpinnerSlot(height: 34),
               )
             : const SizedBox.shrink(),
         if (_detailError != null) ...[

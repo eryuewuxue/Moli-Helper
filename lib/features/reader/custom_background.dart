@@ -86,10 +86,57 @@ double averageLuminanceFromRgba(Uint8List rgba) {
   return count == 0 ? 1 : (sum / count).clamp(0.0, 1.0);
 }
 
-/// Decodes [bytes] at thumbnail size and samples mean luminance.
-/// Null when the image cannot be decoded (the record then simply
-/// has no contrast hint).
-Future<double?> sampleImageLuminance(Uint8List bytes) async {
+/// Mean colour (ARGB) of RGBA8888 pixels, composited over
+/// white like [averageLuminanceFromRgba]. Pure and testable.
+int averageColorFromRgba(Uint8List rgba) {
+  if (rgba.length < 4) return 0xFFFFFFFF;
+  var r = 0.0, g = 0.0, b = 0.0;
+  var count = 0;
+  for (var i = 0; i + 3 < rgba.length; i += 4) {
+    final a = rgba[i + 3] / 255.0;
+    r += rgba[i] * a + 255 * (1 - a);
+    g += rgba[i + 1] * a + 255 * (1 - a);
+    b += rgba[i + 2] * a + 255 * (1 - a);
+    count++;
+  }
+  if (count == 0) return 0xFFFFFFFF;
+  int channel(double sum) => (sum / count).round().clamp(0, 255);
+  return 0xFF000000 | (channel(r) << 16) | (channel(g) << 8) | channel(b);
+}
+
+/// First-frame placeholder colour for [background] over the
+/// palette ground (batch210): the image's own mean colour —
+/// or a luminance grey for records imported before mean
+/// colour existed — blended at the image opacity, so the
+/// reader opens on the image's tone instead of flashing the
+/// plain (usually white) palette while the file resolves and
+/// decodes. Pure and testable.
+Color customBackgroundPlaceholderColor(
+  CustomReaderBackground background,
+  Color paletteBackground,
+) {
+  final argb = background.averageColorArgb;
+  final Color tone;
+  if (argb != null) {
+    tone = Color(argb);
+  } else if (background.averageLuminance != null) {
+    final v = (background.averageLuminance!.clamp(0.0, 1.0) * 255).round();
+    tone = Color.fromARGB(255, v, v, v);
+  } else {
+    return paletteBackground;
+  }
+  return Color.alphaBlend(
+    tone.withValues(alpha: background.opacity.clamp(0.0, 1.0)),
+    paletteBackground,
+  );
+}
+
+/// Decodes [bytes] at thumbnail size and samples mean luminance
+/// and mean colour in one pass. Null when the image cannot be
+/// decoded (the record then simply has no contrast hint).
+Future<({double luminance, int averageColorArgb})?> sampleImageTone(
+  Uint8List bytes,
+) async {
   ui.Codec? codec;
   ui.Image? image;
   try {
@@ -102,7 +149,11 @@ Future<double?> sampleImageLuminance(Uint8List bytes) async {
     image = frame.image;
     final data = await image.toByteData(format: ui.ImageByteFormat.rawRgba);
     if (data == null) return null;
-    return averageLuminanceFromRgba(data.buffer.asUint8List());
+    final rgba = data.buffer.asUint8List();
+    return (
+      luminance: averageLuminanceFromRgba(rgba),
+      averageColorArgb: averageColorFromRgba(rgba),
+    );
   } catch (_) {
     return null;
   } finally {
@@ -110,6 +161,9 @@ Future<double?> sampleImageLuminance(Uint8List bytes) async {
     codec?.dispose();
   }
 }
+
+Future<double?> sampleImageLuminance(Uint8List bytes) async =>
+    (await sampleImageTone(bytes))?.luminance;
 
 String _displayNameFor(String sourceName) {
   final base = sourceName.split(RegExp(r'[/\\]')).last;
@@ -126,6 +180,7 @@ Future<CustomReaderBackground> saveCustomBackgroundBytes({
   required String sourceName,
   required Uint8List bytes,
   double? averageLuminance,
+  int? averageColorArgb,
 }) async {
   if (bytes.isEmpty) {
     throw const CustomBackgroundImportException('这张图片是空的。');
@@ -141,11 +196,13 @@ Future<CustomReaderBackground> saveCustomBackgroundBytes({
   if (!await file.exists() || await file.length() != bytes.length) {
     await file.writeAsBytes(bytes, flush: true);
   }
+  _resolvedFiles['$id/$fileName'] = file;
   return CustomReaderBackground(
     id: id,
     name: _displayNameFor(sourceName),
     fileName: fileName,
     averageLuminance: averageLuminance,
+    averageColorArgb: averageColorArgb,
   );
 }
 
@@ -159,17 +216,36 @@ Future<CustomReaderBackground?> pickAndImportCustomBackground() async {
     throw const CustomBackgroundImportException('图片太大了，请选择 20MB 以内的图片。');
   }
   final bytes = await picked.readAsBytes();
-  final luminance = await sampleImageLuminance(bytes);
-  if (luminance == null) {
+  final tone = await sampleImageTone(bytes);
+  if (tone == null) {
     throw const CustomBackgroundImportException('这张图片无法读取，可能已损坏，换一张试试。');
   }
   return saveCustomBackgroundBytes(
     dir: await customBackgroundsDirectory(),
     sourceName: picked.name,
     bytes: bytes,
-    averageLuminance: luminance,
+    averageLuminance: tone.luminance,
+    averageColorArgb: tone.averageColorArgb,
   );
 }
+
+/// Resolved-file cache (batch210): whole-page turn modes mount
+/// a fresh [ReaderBackgroundLayer] per page, and every mount
+/// used to re-run the async path_provider + exists() round
+/// trip, flashing the plain palette before the image returned.
+/// After the first resolve (or an import / preload) the file
+/// is known synchronously and the layer paints the image —
+/// or its tone placeholder — on the very first frame.
+final _resolvedFiles = <String, File>{};
+
+String _backgroundKey(CustomReaderBackground background) =>
+    '${background.id}/${background.fileName}';
+
+/// The already-resolved file for [background], if any. Null
+/// means "not resolved yet" (or known missing is not cached:
+/// a re-import may restore it).
+File? cachedCustomBackgroundFile(CustomReaderBackground background) =>
+    _resolvedFiles[_backgroundKey(background)];
 
 /// Resolves the stored file for [background], or null when it is
 /// missing (backup restored without the image file).
@@ -177,12 +253,73 @@ Future<File?> resolveCustomBackgroundFile(
   CustomReaderBackground background, {
   Directory? directory,
 }) async {
+  if (directory == null) {
+    final cached = cachedCustomBackgroundFile(background);
+    if (cached != null) return cached;
+  }
   try {
     final dir = directory ?? await customBackgroundsDirectory();
     final file = File('${dir.path}/${background.fileName}');
-    return await file.exists() ? file : null;
+    if (!await file.exists()) return null;
+    if (directory == null) _resolvedFiles[_backgroundKey(background)] = file;
+    return file;
   } catch (_) {
     return null;
+  }
+}
+
+/// Decode bounds for the background image at [size] — the one
+/// formula the layer and the preload share, so the pre-decoded
+/// image is exactly the cache entry the layer paints.
+({int width, int height}) customBackgroundDecodeSize(
+  Size size,
+  double devicePixelRatio,
+) => (
+  width: math.min(
+    customBackgroundDecodeWidth,
+    (size.width * devicePixelRatio).round(),
+  ),
+  height: (size.height * devicePixelRatio).round(),
+);
+
+/// The image provider the layer paints for [file] at [size].
+ImageProvider customBackgroundImageProvider(
+  File file,
+  Size size,
+  double devicePixelRatio,
+) {
+  final decode = customBackgroundDecodeSize(size, devicePixelRatio);
+  return ResizeImage(
+    FileImage(file),
+    width: decode.width,
+    height: decode.height,
+  );
+}
+
+/// Pre-resolves and pre-decodes the active custom background
+/// (batch210) so the reader's first content frame already has
+/// the image instead of flashing palette → image. No-op at
+/// night / without a custom background / when the file is
+/// missing. Errors are swallowed: the layer's tone placeholder
+/// covers any remainder. Callers bound the wait with a timeout
+/// so a slow decode never delays reading.
+Future<void> preloadReaderBackground(
+  BuildContext context, {
+  required ReaderSettings settings,
+  required bool dark,
+}) async {
+  final background = dark ? null : settings.customBackground;
+  if (background == null) return;
+  try {
+    final file = await resolveCustomBackgroundFile(background);
+    if (file == null || !context.mounted) return;
+    final media = MediaQuery.of(context);
+    await precacheImage(
+      customBackgroundImageProvider(file, media.size, media.devicePixelRatio),
+      context,
+    );
+  } catch (_) {
+    // Placeholder tone covers it; never block entry on decode.
   }
 }
 
@@ -191,6 +328,7 @@ Future<void> deleteCustomBackgroundFile(
   CustomReaderBackground background, {
   Directory? directory,
 }) async {
+  _resolvedFiles.remove(_backgroundKey(background));
   try {
     final dir = directory ?? await customBackgroundsDirectory();
     final file = File('${dir.path}/${background.fileName}');
@@ -232,47 +370,70 @@ class _ReaderBackgroundLayerState extends State<ReaderBackgroundLayer> {
   @override
   Widget build(BuildContext context) {
     final media = MediaQuery.of(context);
-    final decodeWidth = math.min(
-      customBackgroundDecodeWidth,
-      (media.size.width * media.devicePixelRatio).round(),
-    );
-    final decodeHeight = (media.size.height * media.devicePixelRatio).round();
     final settings = widget.settings;
     final palette = widget.palette;
     final background = palette.isDark ? null : settings.customBackground;
     final base = ColoredBox(color: palette.background);
     if (background == null) return base;
-    final key = '${background.id}/${background.fileName}';
+    // batch210 first frame: the image's own tone, never the
+    // plain palette flash. Painted while the file resolves
+    // and while the image decodes (frameBuilder), then swapped
+    // for the image in the same frame the decode lands.
+    final placeholder = ColoredBox(
+      key: const ValueKey('reader-background-placeholder'),
+      color: customBackgroundPlaceholderColor(background, palette.background),
+    );
+    Widget imageFor(File file) {
+      final decode = customBackgroundDecodeSize(
+        media.size,
+        media.devicePixelRatio,
+      );
+      return Image.file(
+        file,
+        fit: BoxFit.cover,
+        // Double-bounded decode (1.0.11): width-only capping
+        // let a tall background plate decode far taller than
+        // the screen and re-rasterise at that size under
+        // every page slide — the same hitch 1.0.9 fixed for
+        // chapter background artwork.
+        cacheWidth: decode.width,
+        cacheHeight: decode.height,
+        frameBuilder: (context, child, frame, wasSynchronouslyLoaded) {
+          if (frame == null && !wasSynchronouslyLoaded) return placeholder;
+          return Opacity(opacity: background.opacity, child: child);
+        },
+        errorBuilder: (_, _, _) => const SizedBox.shrink(),
+      );
+    }
+
+    final key = _backgroundKey(background);
     if (_fileKey != key) {
       _fileKey = key;
       _fileFuture = resolveCustomBackgroundFile(background);
     }
+    // Synchronous cache hit (preload / import / earlier layer):
+    // the image widget mounts on the first frame, no async gap.
+    final cached = cachedCustomBackgroundFile(background);
     return Stack(
       fit: StackFit.expand,
       children: [
         base,
-        FutureBuilder<File?>(
-          future: _fileFuture,
-          builder: (context, snapshot) {
-            final file = snapshot.data;
-            if (file == null) return const SizedBox.shrink();
-            return Opacity(
-              opacity: background.opacity,
-              child: Image.file(
-                file,
-                fit: BoxFit.cover,
-                // Double-bounded decode (1.0.11): width-only capping
-                // let a tall background plate decode far taller than
-                // the screen and re-rasterise at that size under
-                // every page slide — the same hitch 1.0.9 fixed for
-                // chapter background artwork.
-                cacheWidth: decodeWidth,
-                cacheHeight: decodeHeight,
-                errorBuilder: (_, _, _) => const SizedBox.shrink(),
-              ),
-            );
-          },
-        ),
+        if (cached != null)
+          imageFor(cached)
+        else
+          FutureBuilder<File?>(
+            future: _fileFuture,
+            builder: (context, snapshot) {
+              if (snapshot.connectionState != ConnectionState.done) {
+                return placeholder;
+              }
+              final file = snapshot.data;
+              // Missing file (backup without the image): plain
+              // palette, as before.
+              if (file == null) return const SizedBox.shrink();
+              return imageFor(file);
+            },
+          ),
         // Contrast protection: a mid-tone image (neither clearly
         // light nor dark) gets a palette scrim so body text keeps
         // a readable ground even at full image opacity. Dark

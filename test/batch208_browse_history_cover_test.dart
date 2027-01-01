@@ -24,7 +24,6 @@ import 'package:moli_reader/features/extensions/extension_store.dart';
 import 'package:moli_reader/features/library/browse_history_screen.dart';
 import 'package:moli_reader/features/library/library_controller.dart';
 import 'package:moli_reader/features/library/library_screen.dart';
-import 'package:moli_reader/features/library/liquid_glass_settings.dart';
 import 'package:moli_reader/features/library/settings_screen.dart';
 import 'package:moli_reader/features/library/stats_screen.dart';
 import 'package:moli_reader/features/library/shelf_tools.dart';
@@ -450,7 +449,7 @@ void main() {
     expect(await shrinkPlusPageImageBytes(Uint8List(9 * 1024 * 1024)), isNull);
   });
 
-  testWidgets('设置小字删除名字居中，液态玻璃底部小字删', (tester) async {
+  testWidgets('设置小字删除名字居中', (tester) async {
     tester.view.physicalSize = const Size(412 * 2, 915 * 2);
     tester.view.devicePixelRatio = 2;
     addTearDown(tester.view.reset);
@@ -469,22 +468,8 @@ void main() {
     await tester.pump(const Duration(milliseconds: 500));
     expect(find.text('多选、分组与导出'), findsNothing);
     expect(find.text('版本、作者与声明'), findsNothing);
-    final title = tester.widget<Text>(find.text('液态玻璃'));
-    expect(title.textAlign, TextAlign.center);
+    expect(find.byKey(const ValueKey('settings-liquid-glass')), findsNothing);
     await _shot(tester, 'shot208-settings', 'batch208-settings.png');
-    await tester.pumpWidget(
-      MaterialApp(
-        theme: MoliTheme.light(),
-        home: RepaintBoundary(
-          key: const ValueKey('shot208-glass'),
-          child: LiquidGlassSettingsPage(repository: repo),
-        ),
-      ),
-    );
-    await tester.pump(const Duration(milliseconds: 500));
-    expect(find.textContaining('玻璃只用于'), findsNothing);
-    expect(find.textContaining('点按时光泽移动'), findsNothing);
-    await _shot(tester, 'shot208-glass', 'batch208-liquid-glass.png');
   });
 
   testWidgets('统计时长长按删单条，统计同步不误删', (tester) async {
@@ -554,11 +539,16 @@ void main() {
   test('moli://save 桥解析', () {
     expect(
       plusBridgeSave(
-        Uri.parse('moli://save?url=${Uri.encodeComponent('https://img.x.com/a b.jpg')}'),
+        Uri.parse(
+          'moli://save?url=${Uri.encodeComponent('https://img.x.com/a b.jpg')}',
+        ),
       ),
       'https://img.x.com/a b.jpg',
     );
-    expect(plusBridgeSave(Uri.parse('moli://save?url=javascript:alert(1)')), isNull);
+    expect(
+      plusBridgeSave(Uri.parse('moli://save?url=javascript:alert(1)')),
+      isNull,
+    );
     expect(plusBridgeSave(Uri.parse('moli://item?data=x')), isNull);
   });
 }

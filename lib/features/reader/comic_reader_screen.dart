@@ -17,7 +17,6 @@ import '../../data/database.dart' show Bookmark;
 import '../../data/browse_history.dart';
 import '../../data/library_repository.dart';
 import '../../core/app_theme.dart';
-import '../../core/liquid_glass.dart';
 import '../../core/reader_settings.dart';
 import '../../widgets/moli_spinner.dart';
 import '../../widgets/floating_button.dart';
@@ -467,6 +466,7 @@ class _ComicReaderScreenState extends State<ComicReaderScreen>
   /// 本页是否持有图片缓存提升（dispose 时配对释放，
   /// 防重复 dispose 多减引用计数）。
   bool _imageCacheBoostHeld = false;
+  bool _backgrounded = false;
 
   /// 浏览时长记账（batch144）：漫画前台停留计入我的统计。
   final _statsBanker = StatsTimeBanker();
@@ -782,6 +782,7 @@ class _ComicReaderScreenState extends State<ComicReaderScreen>
     if (state == AppLifecycleState.paused ||
         state == AppLifecycleState.hidden ||
         state == AppLifecycleState.inactive) {
+      if (state != AppLifecycleState.inactive) _backgrounded = true;
       // 切屏立即落盘章+页+页内位置，不等 600ms 防抖
       // （进程被杀时防抖未触发会回退到旧位置/从头）。
       _saveTimer?.cancel();
@@ -789,6 +790,10 @@ class _ComicReaderScreenState extends State<ComicReaderScreen>
       _statsBanker.setCounting(false);
     } else if (state == AppLifecycleState.resumed) {
       _statsBanker.setCounting(true);
+      // batch211: transient inactive return — bars/brightness
+      // were never taken away; re-pushing them only flashes.
+      if (!_backgrounded) return;
+      _backgrounded = false;
       // 回前台重申系统栏与亮度（系统可能已恢复默认）。
       _applySystemBars();
       _pushBrightness();
@@ -3104,9 +3109,7 @@ class _ComicReaderScreenState extends State<ComicReaderScreen>
                       padding: EdgeInsets.zero,
                       child: Material(
                         key: const ValueKey('comic-chapter-url'),
-                        color: MoliGlassTheme.resolve(
-                          context,
-                        ).tintColor(MoliGlassStrength.floating, semantic.card),
+                        color: semantic.card,
                         shape: StadiumBorder(
                           side: BorderSide(
                             color: semantic.hairline,
@@ -3269,11 +3272,11 @@ class _ComicReaderScreenState extends State<ComicReaderScreen>
           // 边框不占高）：同高 102。
           return DecoratedBox(
             key: const ValueKey('comic-menu-controls'),
-            decoration: MoliGlassTheme.resolve(context).decorationFor(
-              MoliGlassStrength.floating,
+            decoration: BoxDecoration(
+              color: semantic.card,
               borderRadius: BorderRadius.circular(22),
-              fallbackColor: semantic.card,
-              fallbackBorder: semantic.hairline,
+              border: Border.all(color: semantic.hairline, width: 0.8),
+              boxShadow: MoliShadow.floating(Theme.of(context).brightness),
             ),
             child: Padding(
               padding: const EdgeInsets.fromLTRB(10, 4, 10, 2),
@@ -3593,13 +3596,17 @@ class _ComicReaderScreenState extends State<ComicReaderScreen>
                           horizontal: 6,
                           vertical: 4,
                         ),
-                        decoration: MoliGlassTheme.resolve(context)
-                            .decorationFor(
-                              MoliGlassStrength.floating,
-                              borderRadius: BorderRadius.circular(999),
-                              fallbackColor: semantic.card,
-                              fallbackBorder: semantic.hairline,
-                            ),
+                        decoration: BoxDecoration(
+                          color: semantic.card,
+                          borderRadius: BorderRadius.circular(999),
+                          border: Border.all(
+                            color: semantic.hairline,
+                            width: 0.8,
+                          ),
+                          boxShadow: MoliShadow.floating(
+                            Theme.of(context).brightness,
+                          ),
+                        ),
                         child: Row(
                           children: [
                             bottomAction(

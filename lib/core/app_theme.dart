@@ -2,8 +2,6 @@ import 'package:flutter/cupertino.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
-import 'liquid_glass.dart';
-
 /// Corner-radius tokens (1.0.5): three tiers for surfaces, plus [pill]
 /// for capsules whose radius must always exceed half their height.
 /// Adopted incrementally — micro radii (progress tracks, feature tags,
@@ -349,7 +347,7 @@ abstract final class MoliAppearance {
 /// from the release it shipped in. Keep in step with pubspec
 /// version at integration time.
 abstract final class MoliAppInfo {
-  static const versionLabel = '1.1.0';
+  static const versionLabel = '0.1.0';
 }
 
 class MoliType {
@@ -518,110 +516,98 @@ class MoliTheme {
   const MoliTheme._();
 
   /// 白天 — #F4F8FF paper, white card, #1565E8 accent.
-  static ThemeData light({MoliGlassConfig glass = const MoliGlassConfig()}) =>
-      _build(
-        const ColorScheme(
-          brightness: Brightness.light,
-          primary: MoliColors.accent,
-          onPrimary: MoliColors.card,
-          primaryContainer: MoliColors.accentSoft,
-          onPrimaryContainer: MoliColors.ink,
-          secondary: Color(0xFF405A7D),
-          onSecondary: MoliColors.card,
-          secondaryContainer: MoliColors.accentSoft,
-          onSecondaryContainer: MoliColors.ink,
-          tertiary: MoliColors.accent,
-          onTertiary: MoliColors.card,
-          tertiaryContainer: MoliColors.accentSoft,
-          onTertiaryContainer: MoliColors.ink,
-          // No third chromatic colour: errors speak in blue ink,
-          // distinguished by wording and toast duration, not by a red
-          // the palette does not own. error == onSurface is a
-          // deliberate design trade-off, pending the user's call
-          // (keep, or move to a blue container accent) — do not
-          // change without that decision (1.0.11 note).
-          error: MoliColors.ink,
-          onError: MoliColors.card,
-          errorContainer: MoliColors.accentSoft,
-          onErrorContainer: MoliColors.ink,
-          surface: MoliColors.paper,
-          onSurface: MoliColors.ink,
-          onSurfaceVariant: MoliColors.secondary,
-          surfaceContainerLowest: MoliColors.card,
-          surfaceContainerLow: Color(0xFFF8FBFF),
-          surfaceContainer: Color(0xFFEAF2FF),
-          surfaceContainerHigh: Color(0xFFE0EBFC),
-          surfaceContainerHighest: Color(0xFFD6E5FA),
-          outline: Color(0xFFA8BCD4),
-          outlineVariant: MoliColors.hairline,
-          inverseSurface: MoliColors.ink,
-          onInverseSurface: MoliColors.card,
-          inversePrimary: MoliColors.nightAccent,
-          surfaceTint: Colors.transparent,
-          shadow: MoliColors.accent,
-          scrim: MoliColors.ink,
-        ),
-        MoliSemanticColors.light,
-        glass,
-      );
+  static ThemeData light() => _build(
+    const ColorScheme(
+      brightness: Brightness.light,
+      primary: MoliColors.accent,
+      onPrimary: MoliColors.card,
+      primaryContainer: MoliColors.accentSoft,
+      onPrimaryContainer: MoliColors.ink,
+      secondary: Color(0xFF405A7D),
+      onSecondary: MoliColors.card,
+      secondaryContainer: MoliColors.accentSoft,
+      onSecondaryContainer: MoliColors.ink,
+      tertiary: MoliColors.accent,
+      onTertiary: MoliColors.card,
+      tertiaryContainer: MoliColors.accentSoft,
+      onTertiaryContainer: MoliColors.ink,
+      // No third chromatic colour: errors speak in blue ink,
+      // distinguished by wording and toast duration, not by a red
+      // the palette does not own. error == onSurface is a
+      // deliberate design trade-off, pending the user's call
+      // (keep, or move to a blue container accent) — do not
+      // change without that decision (1.0.11 note).
+      error: MoliColors.ink,
+      onError: MoliColors.card,
+      errorContainer: MoliColors.accentSoft,
+      onErrorContainer: MoliColors.ink,
+      surface: MoliColors.paper,
+      onSurface: MoliColors.ink,
+      onSurfaceVariant: MoliColors.secondary,
+      surfaceContainerLowest: MoliColors.card,
+      surfaceContainerLow: Color(0xFFF8FBFF),
+      surfaceContainer: Color(0xFFEAF2FF),
+      surfaceContainerHigh: Color(0xFFE0EBFC),
+      surfaceContainerHighest: Color(0xFFD6E5FA),
+      outline: Color(0xFFA8BCD4),
+      outlineVariant: MoliColors.hairline,
+      inverseSurface: MoliColors.ink,
+      onInverseSurface: MoliColors.card,
+      inversePrimary: MoliColors.nightAccent,
+      surfaceTint: Colors.transparent,
+      shadow: MoliColors.accent,
+      scrim: MoliColors.ink,
+    ),
+    MoliSemanticColors.light,
+  );
 
   /// 黑夜 — #0B1220 night, #141D2E card, #6FA8FF accent.
-  static ThemeData dark({MoliGlassConfig glass = const MoliGlassConfig()}) =>
-      _build(
-        const ColorScheme(
-          brightness: Brightness.dark,
-          primary: MoliColors.nightAccent,
-          onPrimary: MoliColors.night,
-          primaryContainer: MoliColors.nightAccentSoft,
-          onPrimaryContainer: MoliColors.nightText,
-          secondary: MoliColors.nightHighlight,
-          onSecondary: MoliColors.night,
-          secondaryContainer: MoliColors.nightAccentSoft,
-          onSecondaryContainer: MoliColors.nightText,
-          tertiary: MoliColors.nightAccent,
-          onTertiary: MoliColors.night,
-          tertiaryContainer: MoliColors.nightAccentSoft,
-          onTertiaryContainer: MoliColors.nightText,
-          error: MoliColors.nightText,
-          onError: MoliColors.night,
-          errorContainer: MoliColors.nightAccentSoft,
-          onErrorContainer: MoliColors.nightText,
-          surface: MoliColors.night,
-          onSurface: MoliColors.nightText,
-          onSurfaceVariant: MoliColors.nightSecondary,
-          // 1.0.13 黑夜统一面色: cards/drawers/dialogs all sit on
-          // nightCard above the night ground — never darker than the
-          // page (the old M3 ladder made drawers darker than the page
-          // they covered, four card colours app-wide).
-          surfaceContainerLowest: MoliColors.nightCard,
-          surfaceContainerLow: MoliColors.nightCard,
-          surfaceContainer: MoliColors.nightCard,
-          surfaceContainerHigh: Color(0xFF1B2942),
-          surfaceContainerHighest: Color(0xFF24365A),
-          outline: Color(0xFF3D5173),
-          outlineVariant: MoliColors.nightHairline,
-          // Toast/tooltip/slider bubble: deep blue-grey, not a white
-          // flash block at night (1.0.13).
-          inverseSurface: Color(0xFF24365A),
-          onInverseSurface: MoliColors.nightText,
-          inversePrimary: MoliColors.nightAccent,
-          surfaceTint: Colors.transparent,
-          shadow: Color(0xFF02060F),
-          scrim: Color(0xFF02060F),
-        ),
-        MoliSemanticColors.dark,
-        glass,
-      );
+  static ThemeData dark() => _build(
+    const ColorScheme(
+      brightness: Brightness.dark,
+      primary: MoliColors.nightAccent,
+      onPrimary: MoliColors.night,
+      primaryContainer: MoliColors.nightAccentSoft,
+      onPrimaryContainer: MoliColors.nightText,
+      secondary: MoliColors.nightHighlight,
+      onSecondary: MoliColors.night,
+      secondaryContainer: MoliColors.nightAccentSoft,
+      onSecondaryContainer: MoliColors.nightText,
+      tertiary: MoliColors.nightAccent,
+      onTertiary: MoliColors.night,
+      tertiaryContainer: MoliColors.nightAccentSoft,
+      onTertiaryContainer: MoliColors.nightText,
+      error: MoliColors.nightText,
+      onError: MoliColors.night,
+      errorContainer: MoliColors.nightAccentSoft,
+      onErrorContainer: MoliColors.nightText,
+      surface: MoliColors.night,
+      onSurface: MoliColors.nightText,
+      onSurfaceVariant: MoliColors.nightSecondary,
+      // 1.0.13 黑夜统一面色: cards/drawers/dialogs all sit on
+      // nightCard above the night ground — never darker than the
+      // page (the old M3 ladder made drawers darker than the page
+      // they covered, four card colours app-wide).
+      surfaceContainerLowest: MoliColors.nightCard,
+      surfaceContainerLow: MoliColors.nightCard,
+      surfaceContainer: MoliColors.nightCard,
+      surfaceContainerHigh: Color(0xFF1B2942),
+      surfaceContainerHighest: Color(0xFF24365A),
+      outline: Color(0xFF3D5173),
+      outlineVariant: MoliColors.nightHairline,
+      // Toast/tooltip/slider bubble: deep blue-grey, not a white
+      // flash block at night (1.0.13).
+      inverseSurface: Color(0xFF24365A),
+      onInverseSurface: MoliColors.nightText,
+      inversePrimary: MoliColors.nightAccent,
+      surfaceTint: Colors.transparent,
+      shadow: Color(0xFF02060F),
+      scrim: Color(0xFF02060F),
+    ),
+    MoliSemanticColors.dark,
+  );
 
-  static ThemeData _build(
-    ColorScheme scheme,
-    MoliSemanticColors semantic,
-    MoliGlassConfig glassConfig,
-  ) {
-    final glass = MoliGlassTheme(
-      config: glassConfig,
-      brightness: scheme.brightness,
-    );
+  static ThemeData _build(ColorScheme scheme, MoliSemanticColors semantic) {
     final brightness = scheme.brightness;
     final isLight = brightness == Brightness.light;
     final accent = semantic.accent;
@@ -639,7 +625,7 @@ class MoliTheme {
       focusColor: accent.withValues(alpha: 0.10),
       splashFactory: InkSparkle.splashFactory,
       visualDensity: VisualDensity.standard,
-      extensions: [semantic, glass],
+      extensions: [semantic],
       // 1.0.7: framework transitions only — no hand-written page
       // transition. The 1.0.6 custom builder faded the outgoing
       // page to transparent over a still-legible page underneath
@@ -707,7 +693,7 @@ class MoliTheme {
         systemOverlayStyle: systemOverlayStyle(brightness),
       ),
       cardTheme: CardThemeData(
-        color: glass.tintColor(MoliGlassStrength.overlay, semantic.card),
+        color: semantic.card,
         elevation: 0,
         surfaceTintColor: Colors.transparent,
         shape: RoundedRectangleBorder(
@@ -776,7 +762,7 @@ class MoliTheme {
       ),
       inputDecorationTheme: InputDecorationTheme(
         filled: true,
-        fillColor: glass.tintColor(MoliGlassStrength.control, semantic.card),
+        fillColor: semantic.card,
         isDense: true,
         hintStyle: MoliType.sans(
           fontSize: 13.5,
@@ -812,10 +798,7 @@ class MoliTheme {
       // rounded card. Contrast: day white on ink and night
       // nightText on #24365A both clear 4.5:1 (asserted in tests).
       snackBarTheme: SnackBarThemeData(
-        backgroundColor: glass.tintColor(
-          MoliGlassStrength.overlay,
-          isLight ? semantic.card : scheme.inverseSurface,
-        ),
+        backgroundColor: isLight ? semantic.card : scheme.inverseSurface,
         contentTextStyle: MoliType.sans(
           fontSize: 14,
           fontWeight: FontWeight.w600,
@@ -842,10 +825,7 @@ class MoliTheme {
         ),
       ),
       dialogTheme: DialogThemeData(
-        backgroundColor: glass.tintColor(
-          MoliGlassStrength.overlay,
-          semantic.card,
-        ),
+        backgroundColor: semantic.card,
         elevation: 0,
         surfaceTintColor: Colors.transparent,
         shape: const RoundedRectangleBorder(
@@ -863,7 +843,7 @@ class MoliTheme {
         ),
       ),
       popupMenuTheme: PopupMenuThemeData(
-        color: glass.tintColor(MoliGlassStrength.overlay, semantic.card),
+        color: semantic.card,
         surfaceTintColor: Colors.transparent,
         textStyle: MoliType.sans(color: scheme.onSurface, fontSize: 14),
         shape: const RoundedRectangleBorder(
@@ -896,14 +876,8 @@ class MoliTheme {
       ),
       // --- M3 sub-themes that used to leak seed colours (1.0.9) ---
       chipTheme: ChipThemeData(
-        backgroundColor: glass.tintColor(
-          MoliGlassStrength.control,
-          semantic.card,
-        ),
-        selectedColor: glass.tintColor(
-          MoliGlassStrength.accent,
-          semantic.accentSoft,
-        ),
+        backgroundColor: semantic.card,
+        selectedColor: semantic.accentSoft,
         checkmarkColor: accent,
         disabledColor: scheme.surfaceContainer,
         side: BorderSide(color: scheme.outlineVariant),
@@ -971,15 +945,9 @@ class MoliTheme {
       ),
       segmentedButtonTheme: SegmentedButtonThemeData(
         style: SegmentedButton.styleFrom(
-          backgroundColor: glass.tintColor(
-            MoliGlassStrength.control,
-            semantic.card,
-          ),
+          backgroundColor: semantic.card,
           foregroundColor: scheme.onSurfaceVariant,
-          selectedBackgroundColor: glass.tintColor(
-            MoliGlassStrength.accent,
-            semantic.accentSoft,
-          ),
+          selectedBackgroundColor: semantic.accentSoft,
           selectedForegroundColor: scheme.onSurface,
           side: BorderSide(color: scheme.outlineVariant),
           minimumSize: const Size(0, 48),
@@ -990,10 +958,7 @@ class MoliTheme {
         iconColor: scheme.onSurfaceVariant,
         textColor: scheme.onSurface,
         selectedColor: accent,
-        selectedTileColor: glass.tintColor(
-          MoliGlassStrength.accent,
-          semantic.accentSoft,
-        ),
+        selectedTileColor: semantic.accentSoft,
         minTileHeight: 56,
         contentPadding: const EdgeInsets.symmetric(
           horizontal: MoliSpace.lg,
@@ -1014,14 +979,8 @@ class MoliTheme {
         ),
       ),
       navigationBarTheme: NavigationBarThemeData(
-        backgroundColor: glass.tintColor(
-          MoliGlassStrength.floating,
-          semantic.card,
-        ),
-        indicatorColor: glass.tintColor(
-          MoliGlassStrength.accent,
-          semantic.accentSoft,
-        ),
+        backgroundColor: semantic.card,
+        indicatorColor: semantic.accentSoft,
         iconTheme: WidgetStateProperty.resolveWith(
           (states) => IconThemeData(
             color: states.contains(WidgetState.selected)

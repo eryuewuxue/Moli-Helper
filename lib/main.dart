@@ -122,9 +122,20 @@ Future<void> main() async {
   if (kDebugMode) {
     WidgetsBinding.instance.addObserver(_PredictiveBackDeliveryLog());
   }
+  // batch211: re-applying edge-to-edge on every resume (incl.
+  // a notification-shade peek, inactive -> resumed) makes the
+  // window insets relayout and the page flash. Only a true
+  // background trip (paused/hidden) can have had the system
+  // restore its bars, so only then re-apply.
+  var trulyBackgrounded = false;
   AppLifecycleListener(
-    onResume: () =>
-        SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge),
+    onPause: () => trulyBackgrounded = true,
+    onHide: () => trulyBackgrounded = true,
+    onResume: () {
+      if (!trulyBackgrounded) return;
+      trulyBackgrounded = false;
+      SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
+    },
   );
   runApp(
     MultiProvider(

@@ -416,6 +416,7 @@ class CustomReaderBackground {
     this.opacity = 1.0,
     this.textColorArgb,
     this.averageLuminance,
+    this.averageColorArgb,
   });
 
   final String id;
@@ -442,6 +443,13 @@ class CustomReaderBackground {
   /// layer so body text stays readable.
   final double? averageLuminance;
 
+  /// Mean image colour (ARGB) sampled at import (batch210,
+  /// null on records imported before it existed). Painted as
+  /// the first-frame placeholder while the image file resolves
+  /// and decodes, so entering the reader shows the image's own
+  /// tone instead of flashing the plain palette first.
+  final int? averageColorArgb;
+
   CustomReaderBackground copyWith({
     String? name,
     double? opacity,
@@ -457,6 +465,7 @@ class CustomReaderBackground {
           ? null
           : (textColorArgb ?? this.textColorArgb),
       averageLuminance: averageLuminance,
+      averageColorArgb: averageColorArgb,
     );
   }
 
@@ -467,6 +476,7 @@ class CustomReaderBackground {
     'opacity': opacity,
     'textColorArgb': textColorArgb,
     'averageLuminance': averageLuminance,
+    'averageColorArgb': averageColorArgb,
   };
 
   static CustomReaderBackground? fromJson(Object? raw) {
@@ -486,6 +496,7 @@ class CustomReaderBackground {
       opacity: _finiteClamp(opacity, 1.0, 0.1, 1.0),
       textColorArgb: _argbOrNull(textColor),
       averageLuminance: _finiteOptionalClamp(raw['averageLuminance'], 0.0, 1.0),
+      averageColorArgb: _argbOrNull(raw['averageColorArgb']),
     );
   }
 
@@ -497,11 +508,19 @@ class CustomReaderBackground {
       other.fileName == fileName &&
       other.opacity == opacity &&
       other.textColorArgb == textColorArgb &&
-      other.averageLuminance == averageLuminance;
+      other.averageLuminance == averageLuminance &&
+      other.averageColorArgb == averageColorArgb;
 
   @override
-  int get hashCode =>
-      Object.hash(id, name, fileName, opacity, textColorArgb, averageLuminance);
+  int get hashCode => Object.hash(
+    id,
+    name,
+    fileName,
+    opacity,
+    textColorArgb,
+    averageLuminance,
+    averageColorArgb,
+  );
 }
 
 /// Header/footer content template tokens （信息， 1.0.10). A template

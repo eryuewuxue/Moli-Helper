@@ -57,25 +57,40 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          # 自动构建只产出预发行版：从 0.0.1 开始，每次成功构建递增 0.0.1。
-          # 这里只读取 v0.0.N 预发行标签；正式版版本号由维护者决定，绝不自动生成。
-          max=0
-          while IFS= read -r tag; do
-            [[ "$tag" =~ ^v0\.0\.([0-9]+)$ ]] || continue
-            patch="${BASH_REMATCH[1]}"
-            if (( 10#$patch > max )); then max=$((10#$patch)); fi
-          done < <(git ls-remote --tags origin 'refs/tags/v0.0.*' | sed -n 's#.*refs/tags/##p' | sed 's/\^{}//' | sort -u)
-          next=$((max + 1))
-          version="0.0.${next}"
+          # 版本基线由维护者在 pubspec.yaml 设定（如 0.1.0+208）：
+          # 该版本尚无 tag 时原样产出 v0.1.0；已有 tag 时在同一
+          # major.minor 线上递增 patch（0.1.1、0.1.2…），绝不
+          # 回到旧的 0.0.N 线。build 号 = pubspec 的 +N 基数 +
+          # patch 序号，照常递增、保证覆盖安装（0.1.0 为 208，
+          # 大于上一包 0.0.96 的 207）。
+          base_version=$(sed -n 's/^version: \([0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\)+.*/\1/p' pubspec.yaml)
           base_code=$(sed -n 's/^version: .*+\([0-9][0-9]*\)$/\1/p' pubspec.yaml)
-          if [[ -z "$base_code" ]]; then echo "Cannot read source build number"; exit 1; fi
-          # 预发行 APK 的 versionName 使用独立的 0.0.N 编号；versionCode 随预览序号递增，
-          # 便于已经安装旧预发行构建的测试用户升级。
-          build_number=$((base_code + next))
+          if [[ -z "$base_version" || -z "$base_code" ]]; then
+            echo "Cannot read base version from pubspec.yaml"; exit 1
+          fi
+          major="${base_version%%.*}"
+          rest="${base_version#*.}"
+          minor="${rest%%.*}"
+          base_patch="${rest##*.}"
+          tags=$(git ls-remote --tags origin "refs/tags/v${major}.${minor}.*" \
+            | sed -n 's#.*refs/tags/##p' | sed 's/\^{}//' | sort -u)
+          if grep -qx "v${base_version}" <<< "$tags"; then
+            max=$base_patch
+            while IFS= read -r tag; do
+              [[ "$tag" =~ ^v${major}\.${minor}\.([0-9]+)$ ]] || continue
+              patch="${BASH_REMATCH[1]}"
+              if (( 10#$patch > max )); then max=$((10#$patch)); fi
+            done <<< "$tags"
+            patch=$((max + 1))
+          else
+            patch=$base_patch
+          fi
+          version="${major}.${minor}.${patch}"
+          build_number=$((base_code + patch - base_patch))
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "tag=v$version" >> "$GITHUB_OUTPUT"
           echo "build_number=$build_number" >> "$GITHUB_OUTPUT"
-          echo "Prerelease ${version} (build ${build_number}); previous patch: ${max}"
+          echo "Prerelease ${version} (build ${build_number}); base ${base_version}+${base_code}"
 
       - name: Configure preview signing
         env:
@@ -141,7 +156,7 @@ jobs:
             预发行版本：**${{ steps.version.outputs.version }}**（自动构建，不是正式版）
 
             本 APK 由 GitHub Actions 自动构建，属于提前试用版本。
-            预发行编号从 0.0.1 起，每个新预发行递增 0.0.1；正式版版本号由项目维护者决定，不会由本工作流生成。
+            版本号以 pubspec 基线为准（当前 0.1.0），同线每个新预发行递增 patch；新基线由项目维护者设定。
 
             提交：${{ github.sha }}
           files: ${{ steps.apk.outputs.name }}

@@ -1,7 +1,7 @@
 name: moli_reader
 description: "茉莉 · 本地优先的跨端阅读器"
 publish_to: 'none'
-version: 0.0.1+111
+version: 0.1.0+208
 
 environment:
   sdk: ^3.14.4

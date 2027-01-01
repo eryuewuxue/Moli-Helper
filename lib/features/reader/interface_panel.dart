@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:file_selector/file_selector.dart';
@@ -183,12 +184,19 @@ class _ReaderInterfacePanelState extends State<ReaderInterfacePanel> {
           if (existing.id != background.id) existing,
         background,
       ];
-      _update(
-        _settings.copyWith(
-          customBackgrounds: backgrounds,
-          customBackgroundId: background.id,
-        ),
+      final next = _settings.copyWith(
+        customBackgrounds: backgrounds,
+        customBackgroundId: background.id,
       );
+      // batch210: decode before applying (capped), so the new
+      // background appears whole instead of flashing in.
+      await preloadReaderBackground(
+        context,
+        settings: next,
+        dark: Theme.of(context).brightness == Brightness.dark,
+      ).timeout(const Duration(milliseconds: 450), onTimeout: () {});
+      if (!mounted) return;
+      _update(next);
       showMoliSnackBar(context, '已导入背景「${background.name}」，长按可自定义');
     } on CustomBackgroundImportException catch (e) {
       if (mounted) showMoliSnackBar(context, e.message, isError: true);
@@ -617,9 +625,21 @@ class _ReaderInterfacePanelState extends State<ReaderInterfacePanel> {
                   textColor: settings.effectiveTextColor,
                   image: background,
                   selected: settings.customBackgroundId == background.id,
-                  onTap: () => _update(
-                    settings.copyWith(customBackgroundId: background.id),
-                  ),
+                  onTap: () {
+                    final next = settings.copyWith(
+                      customBackgroundId: background.id,
+                    );
+                    // batch210: start decoding now; the tone
+                    // placeholder covers any remainder.
+                    unawaited(
+                      preloadReaderBackground(
+                        context,
+                        settings: next,
+                        dark: Theme.of(context).brightness == Brightness.dark,
+                      ),
+                    );
+                    _update(next);
+                  },
                   onLongPress: () => _editBackground(background),
                 ),
               _BackgroundCircle(

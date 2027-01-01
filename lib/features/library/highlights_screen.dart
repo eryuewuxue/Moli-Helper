@@ -441,7 +441,7 @@ class _HighlightsScreenState extends State<HighlightsScreen> {
     return _loading
         ? Padding(
             padding: EdgeInsets.only(top: topPadding),
-            child: const MoliSkeletonList(rows: 6),
+            child: const MoliSpinnerSlot(),
           )
         : _loadError != null
         ? Center(

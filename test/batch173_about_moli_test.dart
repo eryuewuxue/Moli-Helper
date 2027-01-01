@@ -54,7 +54,9 @@ void main() {
     expect(find.text('茉莉助手'), findsWidgets);
     expect(find.textContaining('本地优先阅读器'), findsOneWidget);
     expect(find.byKey(const ValueKey('about-version')), findsOneWidget);
-    expect(find.textContaining('检测更新'), findsOneWidget);
+    expect(find.textContaining('检测更新'), findsNothing);
+    expect(find.byKey(const ValueKey('about-project')), findsOneWidget);
+    expect(find.text('项目地址'), findsOneWidget);
     expect(find.text('版本号'), findsNothing);
     expect(find.byKey(const ValueKey('about-author')), findsOneWidget);
     expect(find.text('Ey'), findsOneWidget);

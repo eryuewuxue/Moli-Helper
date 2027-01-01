@@ -4,7 +4,6 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import '../../core/app_theme.dart';
-import '../../core/liquid_glass.dart';
 import '../../data/library_repository.dart';
 import '../../widgets/edge_blur_band.dart';
 import '../../widgets/moli_action_row.dart';
@@ -21,7 +20,6 @@ import 'about_screen.dart';
 import 'cache_manage_screen.dart';
 import 'import_dir.dart';
 import 'highlights_screen.dart';
-import 'liquid_glass_settings.dart';
 import 'root_nav.dart';
 import '../../widgets/moli_page_route.dart';
 
@@ -155,13 +153,6 @@ class _SettingsScreenState extends State<SettingsScreen> {
       // live notifier in sync with what is stored — unless the
       // user already chose something newer during the read.
       MoliAppearance.applyLoaded(MoliAppearanceMode.fromId(stored), generation);
-      final glassGeneration = MoliLiquidGlass.generation;
-      final glassStored = await repo.getSetting(MoliLiquidGlass.settingKey);
-      if (!mounted || loadGeneration != _loadGeneration) return;
-      MoliLiquidGlass.applyLoaded(
-        MoliGlassConfig.decode(glassStored),
-        glassGeneration,
-      );
     } catch (_) {
       // Defaults stay on screen; a settings read failure must not
       // take the root page down with it.
@@ -288,22 +279,6 @@ class _SettingsScreenState extends State<SettingsScreen> {
                                 onTap: () => _setAppearance(option),
                               ),
                           ],
-                        ),
-                      ),
-                      ValueListenableBuilder<MoliGlassConfig>(
-                        valueListenable: MoliLiquidGlass.config,
-                        builder: (context, glass, _) => MoliActionRow(
-                          key: const ValueKey('settings-liquid-glass'),
-                          showChevron: true,
-                          icon: Icons.blur_on_rounded,
-                          title: '液态玻璃',
-                          onTap: () => Navigator.of(context).push(
-                            MoliPageRoute<void>(
-                              builder: (_) => LiquidGlassSettingsPage(
-                                repository: widget.repository,
-                              ),
-                            ),
-                          ),
                         ),
                       ),
                     ],
@@ -562,12 +537,13 @@ class _Group extends StatelessWidget {
           ),
         ),
         const SizedBox(height: MoliSpace.md),
-        MoliGlassSurface(
-          strength: MoliGlassStrength.overlay,
-          borderRadius: MoliRadius.mediumBorder,
-          fallbackColor: semantic.card,
-          fallbackBorder: semantic.hairline,
-          shadow: false,
+        DecoratedBox(
+          decoration: BoxDecoration(
+            color: semantic.card,
+            borderRadius: MoliRadius.mediumBorder,
+            border: Border.all(color: semantic.hairline),
+            boxShadow: MoliShadow.card(Theme.of(context).brightness),
+          ),
           child: ClipRRect(
             borderRadius: MoliRadius.mediumBorder,
             child: Column(
@@ -637,65 +613,58 @@ class _ChoiceRow extends StatelessWidget {
                 selected: options[i].selected,
                 label: options[i].semanticsLabel,
                 child: ExcludeSemantics(
-                  child: MoliGlassSurface(
-                    strength: options[i].selected
-                        ? MoliGlassStrength.accent
-                        : MoliGlassStrength.control,
-                    borderRadius: MoliRadius.pillBorder,
-                    fallbackColor: options[i].selected
+                  child: Material(
+                    // No implicit shape/colour morph: Material's
+                    // default 200ms animation tweened the border
+                    // side colour/width between accent and hairline
+                    // on every selection change, so the pill that
+                    // lost selection flashed through intermediate
+                    // border colours even when brightness did not
+                    // change at all (跟随系统 <-> 白天).
+                    animationDuration: Duration.zero,
+                    color: options[i].selected
                         ? semantic.accentSoft
                         : Colors.transparent,
-                    fallbackBorder: options[i].selected
-                        ? semantic.accent
-                        : semantic.hairline,
-                    baseColor: options[i].selected ? semantic.accentSoft : null,
-                    shadow: false,
-                    interactive: true,
-                    glassEnabled: options[i].selected,
-                    child: Material(
-                      // No implicit shape/colour morph: Material's
-                      // default 200ms animation tweened the border
-                      // side colour/width between accent and hairline
-                      // on every selection change, so the pill that
-                      // lost selection flashed through intermediate
-                      // border colours even when brightness did not
-                      // change at all (跟随系统 <-> 白天).
-                      animationDuration: Duration.zero,
-                      color: Colors.transparent,
-                      shape: const StadiumBorder(),
-                      child: InkWell(
-                        customBorder: const StadiumBorder(),
-                        // Splash/highlight from the same ambient
-                        // accent, matching the theme's alphas.
-                        splashColor: semantic.accent.withValues(alpha: 0.12),
-                        highlightColor: semantic.accent.withValues(alpha: 0.06),
-                        onTap: options[i].onTap,
-                        child: ConstrainedBox(
-                          constraints: const BoxConstraints(
-                            minHeight: MoliSpace.touchTarget,
-                          ),
-                          child: Center(
-                            child: Padding(
-                              padding: const EdgeInsets.symmetric(
-                                horizontal: MoliSpace.sm,
-                                vertical: MoliSpace.md,
-                              ),
-                              child: Text(
-                                options[i].label,
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: MoliType.sans(
-                                  fontSize: 13.5,
-                                  fontWeight: options[i].selected
-                                      ? FontWeight.w700
-                                      : FontWeight.w500,
-                                  // ink/secondary track the scheme's
-                                  // onSurface/onSurfaceVariant through
-                                  // the cross-fade.
-                                  color: options[i].selected
-                                      ? semantic.ink
-                                      : semantic.secondary,
-                                ),
+                    shape: StadiumBorder(
+                      side: BorderSide(
+                        color: options[i].selected
+                            ? semantic.accent
+                            : semantic.hairline,
+                        width: options[i].selected ? 1.2 : 1,
+                      ),
+                    ),
+                    child: InkWell(
+                      customBorder: const StadiumBorder(),
+                      // Splash/highlight from the same ambient
+                      // accent, matching the theme's alphas.
+                      splashColor: semantic.accent.withValues(alpha: 0.12),
+                      highlightColor: semantic.accent.withValues(alpha: 0.06),
+                      onTap: options[i].onTap,
+                      child: ConstrainedBox(
+                        constraints: const BoxConstraints(
+                          minHeight: MoliSpace.touchTarget,
+                        ),
+                        child: Center(
+                          child: Padding(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: MoliSpace.sm,
+                              vertical: MoliSpace.md,
+                            ),
+                            child: Text(
+                              options[i].label,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: MoliType.sans(
+                                fontSize: 13.5,
+                                fontWeight: options[i].selected
+                                    ? FontWeight.w700
+                                    : FontWeight.w500,
+                                // ink/secondary track the scheme's
+                                // onSurface/onSurfaceVariant through
+                                // the cross-fade.
+                                color: options[i].selected
+                                    ? semantic.ink
+                                    : semantic.secondary,
                               ),
                             ),
                           ),
@@ -766,7 +735,7 @@ class _NavEditor extends StatelessWidget {
           proxyDecorator: (child, index, animation) => Material(
             elevation: 6,
             // Opaque only while lifted; resting rows are
-            // transparent so the group glass shows through and
+            // transparent so the group card shows through and
             // no bottom box strip appears under the list.
             color: MoliSemanticColors.of(context).card,
             borderRadius: BorderRadius.circular(14),
@@ -795,10 +764,15 @@ class _NavEditor extends StatelessWidget {
         borderRadius: BorderRadius.all(Radius.circular(14)),
       ),
       child: Stack(
+        // Expand so the row fills the 64dp height; otherwise
+        // the Stack top-aligns it and the label sits high
+        // （字偏上） instead of vertically centred.
+        fit: StackFit.expand,
         children: [
           Padding(
             padding: const EdgeInsets.symmetric(horizontal: MoliSpace.lg),
             child: Row(
+              crossAxisAlignment: CrossAxisAlignment.center,
               children: [
                 Icon(
                   tab.icon,

@@ -4,80 +4,23 @@ import '../core/app_theme.dart';
 import 'moli_spinner.dart';
 
 /// 先导航后加载的统一占位：点到哪页立即进哪页，未加载内容
-/// 用中间光圈+标题+提示占位，视觉上不卡在上一页等数据。
+/// 只用加载圈占位（batch211 定版：不要骨架屏），失败时原位
+/// 显示错误与重试，不跳回上一页。
 ///
-/// 骨架块用主题色低透明度渐变，与茉莉悬浮卡片风格
-/// 一致；失败时原位显示错误与重试，不跳回上一页。
-class MoliSkeletonBlock extends StatelessWidget {
-  const MoliSkeletonBlock({
-    super.key,
-    this.width,
-    this.height = 14,
-    this.radius = 7,
-  });
+/// 固定高度槽位：加载圈位置不随内容/状态变化跳动，页面高度
+/// 不抖，分类/状态切换不重排闪（扩展+ one 页上下闪的根源
+/// 之一就是骨架与空/错状态高度不一致）。
+class MoliSpinnerSlot extends StatelessWidget {
+  const MoliSpinnerSlot({super.key, this.height = 320});
 
-  final double? width;
   final double height;
-  final double radius;
 
   @override
   Widget build(BuildContext context) {
-    final scheme = Theme.of(context).colorScheme;
-    // 静态骨架（无无限呼吸动画）：加载态由光圈表达动感，
-    // 骨架只占位，避免动画永不停转拖住页面与测试 settle。
-    return Container(
-      width: width,
+    return SizedBox(
+      key: const ValueKey('moli-spinner-slot'),
       height: height,
-      decoration: BoxDecoration(
-        gradient: LinearGradient(
-          colors: [
-            scheme.onSurface.withValues(alpha: 0.10),
-            scheme.onSurface.withValues(alpha: 0.16),
-            scheme.onSurface.withValues(alpha: 0.10),
-          ],
-        ),
-        borderRadius: BorderRadius.circular(radius),
-      ),
-    );
-  }
-}
-
-/// 列表骨架：封面块 + 两行文字块，搜索/发现/目录等列表加载时用。
-class MoliSkeletonList extends StatelessWidget {
-  const MoliSkeletonList({super.key, this.rows = 6, this.padding});
-
-  final int rows;
-  final EdgeInsetsGeometry? padding;
-
-  @override
-  Widget build(BuildContext context) {
-    return ListView.builder(
-      key: const ValueKey('moli-skeleton-list'),
-      physics: const NeverScrollableScrollPhysics(),
-      padding: padding ?? const EdgeInsets.fromLTRB(18, 16, 18, 24),
-      itemCount: rows,
-      itemBuilder: (context, i) => Padding(
-        padding: const EdgeInsets.only(bottom: 18),
-        child: Row(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            const MoliSkeletonBlock(width: 52, height: 72, radius: 8),
-            const SizedBox(width: 14),
-            Expanded(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  MoliSkeletonBlock(width: 150.0 + (i % 3) * 36, height: 16),
-                  const SizedBox(height: 10),
-                  const MoliSkeletonBlock(width: 96, height: 12),
-                  const SizedBox(height: 8),
-                  MoliSkeletonBlock(width: 210.0 - (i % 2) * 48, height: 12),
-                ],
-              ),
-            ),
-          ],
-        ),
-      ),
+      child: const Center(child: MoliPageSpinner()),
     );
   }
 }
