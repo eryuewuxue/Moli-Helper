@@ -983,6 +983,19 @@ String? plusBridgeSave(Uri uri) {
   return url;
 }
 
+/// moli://shelf?data=<JSON> -> 加入宝藏（batch220）：提示
+/// 成功/已在宝藏，不导航。
+ExtensionItem? plusBridgeShelf(Uri uri) {
+  if (uri.scheme != 'moli' || uri.host != 'shelf') return null;
+  final data = uri.queryParameters['data'];
+  if (data == null || data.isEmpty) return null;
+  try {
+    return ExtensionItem.tryFromJson(jsonDecode(data));
+  } catch (_) {
+    return null;
+  }
+}
+
 /// moli://open?data=<JSON>&chapter=<下标> -> 直达最终容器
 /// （扩展+详情网页的开始阅读/播放/选集，跳过软件详情页）。
 ({ExtensionItem item, int? chapter})? plusBridgeOpen(Uri uri) {
@@ -1340,6 +1353,11 @@ class _ExtensionPlusPageState extends State<ExtensionPlusPage> {
   /// 直达最终容器；moli://action?action=..&keyword=.. 页签/
   /// 搜索/下一页回扩展 getPlusPage 重出网页。
   void _onBridge(Uri uri) {
+    final shelfItem = plusBridgeShelf(uri);
+    if (shelfItem != null) {
+      unawaited(_addToShelf(shelfItem));
+      return;
+    }
     final saveUrl = plusBridgeSave(uri);
     if (saveUrl != null) {
       unawaited(_savePlusImage(saveUrl));
@@ -1365,6 +1383,23 @@ class _ExtensionPlusPageState extends State<ExtensionPlusPage> {
     _page = 1;
     _values = {..._values, 'tab': act.action, 'keyword': act.keyword};
     _load({'action': act.action, 'keyword': act.keyword});
+  }
+
+  Future<void> _addToShelf(ExtensionItem item) async {
+    try {
+      final ext = widget.extension;
+      if (await widget.store.isOnShelf(ext.config.id, item.id)) {
+        if (mounted) showMoliSnackBar(context, '已在宝藏');
+        return;
+      }
+      final chapters = await widget.store.getChapters(ext, item);
+      await widget.store.addToShelf(ext, item, chapters);
+      if (!mounted) return;
+      await context.read<LibraryController>().reload();
+      if (mounted) showMoliSnackBar(context, '已加入宝藏');
+    } catch (e) {
+      if (mounted) showMoliSnackBar(context, '加入宝藏失败：$e');
+    }
   }
 
   Future<void> _savePlusImage(String url) async {

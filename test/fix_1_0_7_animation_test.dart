@@ -36,7 +36,6 @@ void main() {
         'lib/widgets/moli_snackbar.dart',
         'lib/widgets/moli_bottom_bar.dart',
         'lib/widgets/floating_button.dart',
-        'lib/features/onboarding/welcome_flow.dart',
         'lib/features/library/library_screen.dart',
         'lib/features/library/highlights_screen.dart',
         'lib/features/library/settings_screen.dart',

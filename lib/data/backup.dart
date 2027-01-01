@@ -201,7 +201,6 @@ const backupMaxNameChars = 2000;
 /// accepted; unknown keys in a backup file are ignored, not stored.
 const backupSettingsWhitelist = <String>{
   'reader_settings',
-  'onboarding_completed_v1',
   'appearance_mode',
   // Reader menu/session prefs (system bars, keep-screen-on, volume
   // keys, progress-bar mode, auto-turn seconds): stored outside
@@ -959,7 +958,6 @@ Future<BackupImportResult> applyBackupJson(
           overwriteUnsafeRows++;
           continue;
         }
-        if (key == 'onboarding_completed_v1' && value != '1') continue;
         settingRows.add(
           AppSettingsCompanion(key: Value(key), value: Value(value)),
         );

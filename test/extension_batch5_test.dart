@@ -15,7 +15,6 @@ import 'package:moli_reader/features/extensions/extension_store.dart';
 import 'package:moli_reader/features/library/library_controller.dart';
 import 'package:moli_reader/features/library/settings_screen.dart';
 import 'package:moli_reader/features/library/stats_screen.dart';
-import 'package:moli_reader/features/onboarding/welcome_flow.dart';
 import 'package:moli_reader/import/import_service.dart';
 
 const _outDir = '/home/hatch/workspace/your_files/screenshots';
@@ -186,14 +185,6 @@ void main() {
     await _shoot(tester, 'batch5-detail-more.png');
     await tester.tapAt(const Offset(200, 100));
     await tester.pump(const Duration(milliseconds: 400));
-
-    // 欢迎页新文案。
-    await tester.pumpWidget(wrap(WelcomeFlow(onAgree: () async {})));
-    await tester.pump(const Duration(milliseconds: 500));
-    expect(find.text('茉莉助手'), findsWidgets);
-    expect(find.text('视听'), findsNothing);
-    expect(find.text('漫画'), findsNothing);
-    await _shoot(tester, 'batch5-welcome.png');
 
     // 统计页：页签恢复页内形态（非底部悬浮固定条）。
     await tester.pumpWidget(wrap(StatsScreen(repository: repo)));

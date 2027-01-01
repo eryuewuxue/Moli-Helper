@@ -23,7 +23,6 @@ import 'package:moli_reader/features/library/book_detail_screen.dart';
 import 'package:moli_reader/features/library/highlights_screen.dart';
 import 'package:moli_reader/features/library/library_controller.dart';
 import 'package:moli_reader/features/library/settings_screen.dart';
-import 'package:moli_reader/features/onboarding/welcome_flow.dart';
 import 'package:moli_reader/import/import_service.dart';
 import 'package:moli_reader/widgets/export_text.dart';
 import 'package:moli_reader/widgets/floating_button.dart';
@@ -153,7 +152,6 @@ void main() {
       for (final path in [
         'lib/widgets/floating_button.dart',
         'lib/widgets/moli_sheet.dart',
-        'lib/features/onboarding/welcome_flow.dart',
       ]) {
         final source = File(path).readAsStringSync();
         expect(source, isNot(contains('Colors.black')), reason: path);
@@ -543,42 +541,6 @@ void main() {
     });
   });
 
-  group('⑦ 欢迎页语义令牌 / 底栏几何令牌', () {
-    test('欢迎页无硬编码色；底栏留白令牌值', () {
-      final source = File('lib/features/onboarding/welcome_flow.dart')
-          .readAsStringSync();
-      expect(source, isNot(contains('Color(0x')));
-      expect(MoliSpace.bottomBarClearance, 104);
-      expect(MoliSpace.rootBarMaxWidth, 340);
-    }, skip: true);
-
-    for (final brightness in Brightness.values) {
-      testWidgets('欢迎渐变走语义色 $brightness', (tester) async {
-        final theme = brightness == Brightness.light
-            ? MoliTheme.light()
-            : MoliTheme.dark();
-        final semantic = theme.extension<MoliSemanticColors>()!;
-        await tester.pumpWidget(
-          MaterialApp(
-            theme: theme,
-            home: WelcomeFlow(onAgree: () async {}),
-          ),
-        );
-        await tester.pump();
-        final gradients = tester
-            .widgetList<DecoratedBox>(find.byType(DecoratedBox))
-            .map((w) => w.decoration)
-            .whereType<BoxDecoration>()
-            .map((d) => d.gradient)
-            .whereType<LinearGradient>()
-            .toList();
-        expect(gradients, isNotEmpty);
-        expect(gradients.first.colors, [semantic.card, semantic.accentSoft]);
-        expect(find.text('茉莉结契，愿君莫离。'), findsOneWidget);
-      }, skip: true);
-    }
-  });
-
   group('转场统一（追加反馈）', () {
     test('抽屉/弹窗即页面路由：转场时长与页面一致、无 sheet 令牌', () {
       // 1.0.16: sheets/dialogs are non-opaque PageRoutes with
@@ -646,7 +608,6 @@ void main() {
         'lib/features/library/library_screen.dart',
         'lib/features/library/settings_screen.dart',
         'lib/features/library/book_detail_screen.dart',
-        'lib/features/onboarding/welcome_flow.dart',
         'lib/widgets/moli_sheet.dart',
       ]) {
         final source = File(path).readAsStringSync();
@@ -710,22 +671,6 @@ void main() {
       await tester.pump();
       expect(handled, isFalse);
       expect(find.byType(SettingsScreen), findsOneWidget);
-    });
-
-    testWidgets('欢迎第二页一次返回即退出（不逐页退）', (tester) async {
-      await tester.pumpWidget(
-        MaterialApp(
-          theme: MoliTheme.light(),
-          home: WelcomeFlow(onAgree: () async {}),
-        ),
-      );
-      await tester.pump();
-      await tester.tap(find.text('下一步'));
-      // Fixed pump: page animation is 450ms (flow ticker is finite, 1.0.14).
-      await tester.pump(const Duration(milliseconds: 600));
-      final handled = await tester.binding.handlePopRoute();
-      await tester.pump();
-      expect(handled, isFalse);
     });
 
     testWidgets('抽屉一次返回只关抽屉（按键与预返回手势各一次）', (tester) async {

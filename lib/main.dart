@@ -14,7 +14,6 @@ import 'features/library/library_controller.dart';
 import 'features/library/root_nav.dart';
 import 'features/extensions/extension_store.dart';
 import 'features/library/search_history.dart';
-import 'features/onboarding/welcome_flow.dart';
 import 'features/reader/player_settings.dart';
 import 'import/import_service.dart';
 import 'widgets/moli_color_panel.dart';
@@ -38,10 +37,10 @@ Future<void> main() async {
   // Downgrade guard (1.0.5): if the database was written by a newer
   // app version, opening throws DatabaseDowngradeException before
   // any write. Probe once here so the user gets an update notice
-  // instead of a crash on the first shelf/onboarding query; other
+  // instead of a crash on the first shelf query; other
   // errors fall through to the shelf's own error view with retry.
   try {
-    await repository.getSetting(onboardingCompletedKey);
+    await repository.getSetting(MoliAppearance.settingKey);
   } on DatabaseDowngradeException catch (error) {
     runApp(DowngradeNoticeApp(message: error.message));
     return;
@@ -65,10 +64,9 @@ Future<void> main() async {
     importService: ImportService(repository),
   );
   // 冷启动预热：书架列表/封面/进度/偏好与颜色、搜索历史、
-  // 欢迎标记并行备齐，首帧直接出书架，不出现加载页。
+  // 并行备齐，首帧直接出书架，不出现加载页。
   // 超时兜底：数据库异常慢时也不把用户困在启动画面，
   // 书架页骨架占位接管（reload 代次守卫防旧结果覆盖）。
-  var onboardingDone = false;
   try {
     await Future.wait([
       controller.preload(),
@@ -79,9 +77,6 @@ Future<void> main() async {
       // 底栏宽度/页签跳一下（冷启动闪动）。
       repository.getSetting(RootNav.settingKey).then((v) {
         RootNav.setConfig(RootNavConfig.decode(v));
-      }),
-      repository.getSetting(onboardingCompletedKey).then((v) {
-        onboardingDone = v == '1';
       }),
     ]).timeout(const Duration(seconds: 4));
   } catch (error) {
@@ -143,12 +138,7 @@ Future<void> main() async {
         ChangeNotifierProvider<LibraryController>.value(value: controller),
         Provider<ExtensionStore>.value(value: extensionStore),
       ],
-      child: MoliApp(
-        // 首次启动欢迎流程标记存现有 app_settings 表（与 reader_settings 同表）。
-        onboardingCompleted: () async => onboardingDone,
-        onOnboardingCompleted: () =>
-            repository.setSetting(onboardingCompletedKey, '1'),
-      ),
+      child: const MoliApp(),
     ),
   );
 }

@@ -26,7 +26,6 @@ import 'package:moli_reader/data/database.dart';
 import 'package:moli_reader/data/library_repository.dart';
 import 'package:moli_reader/features/library/book_detail_screen.dart';
 import 'package:moli_reader/features/library/library_controller.dart';
-import 'package:moli_reader/features/onboarding/welcome_flow.dart';
 import 'package:moli_reader/features/reader/reader_screen.dart';
 import 'package:moli_reader/import/import_service.dart';
 import 'package:moli_reader/widgets/moli_dialog.dart';
@@ -139,18 +138,10 @@ void main() {
       final backupActions = File('lib/features/library/backup_actions.dart')
           .readAsStringSync();
       expect(backupActions, contains('canPop: false'));
-      final welcome = File('lib/features/onboarding/welcome_flow.dart')
-          .readAsStringSync();
-      expect(welcome, isNot(contains('AnimatedSwitcher(')));
-      expect(welcome, isNot(contains('.repeat(')));
     });
 
     test('死代码/兼容残留已删（铁律：每基准只留一个）', () {
       String read(String path) => File(path).readAsStringSync();
-      expect(
-        read('lib/features/onboarding/welcome_flow.dart'),
-        isNot(contains('moliBlue')),
-      );
       expect(
         read('lib/widgets/moli_mark.dart'),
         isNot(contains('this.background')),
@@ -355,22 +346,6 @@ void main() {
   });
 
   group('发热：常驻动画/模糊/解码', () {
-    testWidgets('欢迎页环境动画有限，9 秒后 ticker 停', (tester) async {
-      await tester.pumpWidget(
-        MaterialApp(
-          theme: MoliTheme.light(),
-          home: WelcomeFlow(onAgree: () async {}),
-        ),
-      );
-      await tester.pump();
-      // Past the 9s flow: with the old repeat() this settle would
-      // never finish (pumpAndSettle timeout).
-      await tester.pump(const Duration(seconds: 10));
-      await tester.pumpAndSettle(const Duration(milliseconds: 80));
-      expect(find.text('茉莉结契，愿君莫离。'), findsOneWidget);
-      expect(tester.takeException(), isNull);
-    }, skip: true);
-
     testWidgets('MoliMark 解码宽度按显示尺寸封顶', (tester) async {
       tester.view.devicePixelRatio = 1.0;
       addTearDown(tester.view.resetDevicePixelRatio);

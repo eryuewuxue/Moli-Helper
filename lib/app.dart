@@ -7,7 +7,6 @@ import 'package:provider/provider.dart';
 import 'core/app_theme.dart';
 import 'features/library/library_controller.dart';
 import 'features/library/library_screen.dart';
-import 'features/onboarding/welcome_flow.dart';
 
 /// Root navigator key, shared by overlays that must present above
 /// the current route (dialogs/snackbars from outside the tree).
@@ -89,16 +88,7 @@ MaterialApp _moliMaterialApp({
 }
 
 class MoliApp extends StatefulWidget {
-  const MoliApp({
-    super.key,
-    this.onboardingCompleted,
-    this.onOnboardingCompleted,
-  });
-
-  /// 首次启动欢迎流程的持久化读写，由 main 注入（现有 app_settings 表）。
-  /// 两者都为空时直接进书架（测试/嵌入场景）；正式入口始终注入。
-  final Future<bool> Function()? onboardingCompleted;
-  final Future<void> Function()? onOnboardingCompleted;
+  const MoliApp({super.key});
 
   @override
   State<MoliApp> createState() => _MoliAppState();
@@ -171,8 +161,6 @@ class _MoliAppState extends State<MoliApp> with WidgetsBindingObserver {
 
   @override
   Widget build(BuildContext context) {
-    final read = widget.onboardingCompleted;
-    final write = widget.onOnboardingCompleted;
     return ValueListenableBuilder<MoliAppearanceMode>(
       valueListenable: MoliAppearance.mode,
       builder: (context, appearance, _) {
@@ -199,13 +187,7 @@ class _MoliAppState extends State<MoliApp> with WidgetsBindingObserver {
                 child: child ?? const SizedBox.shrink(),
               );
             },
-            home: (read != null && write != null)
-                ? OnboardingGate(
-                    isCompleted: read,
-                    markCompleted: write,
-                    child: const LibraryScreen(),
-                  )
-                : const LibraryScreen(),
+            home: const LibraryScreen(),
           ),
         );
       },
