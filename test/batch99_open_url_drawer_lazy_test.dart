@@ -117,7 +117,7 @@ async function getContent(c, i) { return ""; }
     final categories = [
       for (var g = 0; g < 64; g++)
         for (var i = 0; i < 13; i++)
-          (id: 'c$g-$i', label: '小说 · 分组$g · 分类$i', weight: 0.25),
+          (id: 'c$g-$i', label: '小说 · 分组$g · 分类$i', weight: 0.25, row: null),
     ];
     await tester.pumpWidget(
       RepaintBoundary(

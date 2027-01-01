@@ -48,7 +48,11 @@ void main() {
     final children = [
       for (var i = 0; i < 13; i++) '{ id: "c$i", title: "分类$i", weight: 0.25 }',
     ].join(',');
-    final ext = await store.importScript('''
+    // importScript 走 QuickJS worker isolate，须在 runAsync
+    // 真时钟区跑，否则假时钟区挂起超时（batch109 同写法）。
+    late final InstalledExtension ext;
+    await tester.runAsync(() async {
+      ext = await store.importScript('''
 var config = { id: "com.demo.weight", name: "权重分类", version: "1",
   type: "book",
   categories: [{ id: "g0", title: "小说 排行榜", children: [$children] }],
@@ -60,6 +64,7 @@ async function explore(c, f, p) { return []; }
 async function getChapters(i) { return []; }
 async function getContent(c, i) { return ""; }
 ''');
+    });
     final leaves = [for (final g in ext.config.categories) ...g.leaves];
     expect(leaves.length, 13);
     expect(leaves.every((l) => l.category.weight == 0.25), isTrue);
@@ -84,6 +89,7 @@ async function getContent(c, i) { return ""; }
                       id: leaf.category.id,
                       label: leaf.path,
                       weight: leaf.category.weight,
+                      row: leaf.category.row,
                     ),
                 ],
               ),

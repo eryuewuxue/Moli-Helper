@@ -952,27 +952,81 @@ class ExtensionStore {
     }
   }
 
-  /// 清除单个扩展的 Cookie（只清该扩展 ext_storage 里的
-  /// __cookies，不动其他扩展与全局）。运行时已创建时走
-  /// 运行时清内存缓存+落盘；未创建时直接改持久化存储。
-  /// 返回清除的站点（host）数。
-  Future<int> clearCookies(String id) async {
-    final runtime = _runtimes[id];
-    if (runtime != null) return runtime.clearCookies();
-    final raw = await repository.getSetting(_storageKey(id));
-    if (raw == null || raw.isEmpty) return 0;
-    Map<String, dynamic> store;
+  /// 登录面板输入持久化键（batch235 与登录抽屉共用一处定义，
+  /// 初始化时按此键清，不靠两边各写一份字符串）。
+  static String loginValuesKey(String id) => 'extension_login_values_v1:$id';
+
+  /// 初始化单个扩展/扩展+（batch235，替代旧「清除 Cookie」）：
+  /// 清该扩展自己的全部运行状态——ext_storage 全量（Cookie
+  /// jar、localStorage、moli 存储）、登录输入、筛选值、聚合
+  /// 子源选择、校验状态——并 dispose 运行时重置 JS 内存态，
+  /// 下次打开像刚导入一样从空状态跑。不删扩展本体/脚本/
+  /// 启停/分组/宝藏/进度，其它扩展一律不动。
+  ///
+  /// WebView 全局 Cookie/localStorage（内置浏览器与扩展+
+  /// 网页共用一份、无按扩展隔离）不在此清：清了会误伤其它
+  /// 扩展与浏览器的登录态，界面提示如实说明。
+  Future<void> initializeExtension(String id) async {
+    // 先摘注册表再关停：关停期间新调用新建运行时，不会
+    // 拿到正在拆的旧实例；旧实例写回已封（shutdownForReset
+    // 等排队/在途落盘跑完），删库后不会被旧状态复活。
+    final runtime = _runtimes.remove(id);
+    if (runtime != null) await runtime.shutdownForReset();
+    await repository.deleteSetting(_storageKey(id));
+    await repository.deleteSetting(loginValuesKey(id));
+    await repository.deleteSetting(sourceKey(id));
+    await _deleteFilterValues(id);
+    await _deleteValidationResult(id);
+    // 校验徽标等靠 listRevision 刷新的页面同步去掉旧标记。
+    listRevision.value++;
+  }
+
+  /// 清该扩展全部筛选值：键为 `ext_filters:<id>:<categoryId>`，
+  /// categoryId 集合未知，按前缀列键逐个删。id 可含冒号，
+  /// 另一扩展 id 以「本 id:」开头时其键同前缀——按已装扩展
+  /// 最长 id 归属判定，只删归属本扩展的键，不误伤它。
+  Future<void> _deleteFilterValues(String id) async {
+    final prefix = 'ext_filters:$id:';
+    final keys = await repository.settingKeysByPrefix(prefix);
+    if (keys.isEmpty) return;
+    final installedIds = [for (final e in await list()) e.config.id];
+    for (final key in keys) {
+      final rest = key.substring('ext_filters:'.length);
+      String? owner;
+      for (final candidate in installedIds) {
+        if (rest.startsWith('$candidate:') &&
+            (owner == null || candidate.length > owner.length)) {
+          owner = candidate;
+        }
+      }
+      // owner 为空是已删扩展的孤儿键（前缀已锁定本 id 开头），
+      // 一并清掉不留残状态。
+      if (owner == null || owner == id) {
+        await repository.deleteSetting(key);
+      }
+    }
+  }
+
+  /// 清该扩展的校验状态：校验表是全扩展共用一个键的 JSON，
+  /// 只摘本 id 一条，其它扩展的红绿标记原样保留；表空了
+  /// 整键删除。
+  Future<void> _deleteValidationResult(String id) async {
+    final raw = await repository.getSetting(validationSettingKey);
+    if (raw == null || raw.isEmpty) return;
+    Map<String, dynamic> map;
     try {
-      store = (jsonDecode(raw) as Map).cast<String, dynamic>();
+      final decoded = jsonDecode(raw);
+      if (decoded is! Map) return;
+      map = decoded.cast<String, dynamic>();
     } catch (_) {
-      return 0;
+      return;
     }
-    final jar = store.remove('__cookies');
-    final count = jar is Map ? jar.length : 0;
-    if (jar != null) {
-      await repository.setSetting(_storageKey(id), jsonEncode(store));
+    if (map.remove(id) == null) return;
+    if (map.isEmpty) {
+      await repository.deleteSetting(validationSettingKey);
+    } else {
+      await repository.setSetting(validationSettingKey, jsonEncode(map));
     }
-    return count;
   }
 
   /// 拖动排序持久化：按 orderedIds 重排，未提及的扩展保持原相对

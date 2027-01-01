@@ -36,6 +36,8 @@ class ReaderChromeGeometry {
     required this.footerRight,
     required this.headerDividerGap,
     required this.footerDividerGap,
+    required this.headerTopOffset,
+    required this.footerBottomOffset,
     required this.compact,
   });
 
@@ -85,6 +87,14 @@ class ReaderChromeGeometry {
   final double headerDividerGap;
   final double footerDividerGap;
 
+  /// Effective header-top / footer-bottom offsets from the
+  /// safe-area pads (batch236): the declared margins, clamped
+  /// so a negative margin can eat the whole pad and sit at
+  /// the screen edge but never beyond it. Painted header top
+  /// = topPad + headerTopOffset; footer bottom likewise.
+  final double headerTopOffset;
+  final double footerBottomOffset;
+
   final bool compact;
 
   /// Baseline-grid line unit (1.0.32): the fixed body line
@@ -130,6 +140,15 @@ class ReaderChromeGeometry {
     // symmetric top/bottom, independent of every margin.
     final topPadBase = math.max(24.0, topInset + 10);
     final bottomPadBase = math.max(24.0, bottomInset + 10);
+    // Negative edge margins (batch236) eat into the pads:
+    // clamp at the pad size so the header/footer can reach
+    // the screen edge (plus the grid remainder half added to
+    // the pad below) but never slide off screen.
+    final headerTopOffset = math.max(settings.headerMarginTop, -topPadBase);
+    final footerBottomOffset = math.max(
+      settings.footerMarginBottom,
+      -bottomPadBase,
+    );
     final headerHeight = math.max(
       compact ? 18.0 : 20.0,
       settings.headerFontSize * 1.2,
@@ -154,7 +173,7 @@ class ReaderChromeGeometry {
           topPadBase -
           bottomPadBase -
           (settings.showHeader
-              ? settings.headerMarginTop +
+              ? headerTopOffset +
                     headerHeight +
                     settings.headerMarginBottom +
                     (settings.showHeaderDivider ? 1.0 : 0.0) +
@@ -165,7 +184,7 @@ class ReaderChromeGeometry {
                     (settings.showFooterDivider ? 1.0 : 0.0) +
                     settings.footerMarginTop +
                     footerHeight +
-                    settings.footerMarginBottom
+                    footerBottomOffset
               : settings.effectiveMarginBottom),
     );
     final contentHeight = gridHeightFor(rawContentHeight, settings);
@@ -175,7 +194,7 @@ class ReaderChromeGeometry {
     final headerDividerGap = settings.headerMarginBottom;
     final footerDividerGap = settings.footerMarginTop;
     final headerTotal = settings.showHeader
-        ? settings.headerMarginTop +
+        ? headerTopOffset +
               headerHeight +
               headerDividerGap +
               (settings.showHeaderDivider ? 1.0 : 0.0) +
@@ -186,7 +205,7 @@ class ReaderChromeGeometry {
               (settings.showFooterDivider ? 1.0 : 0.0) +
               footerDividerGap +
               footerHeight +
-              settings.footerMarginBottom
+              footerBottomOffset
         : settings.effectiveMarginBottom;
     return ReaderChromeGeometry(
       width: width,
@@ -207,6 +226,8 @@ class ReaderChromeGeometry {
       footerRight: settings.footerMarginRight ?? right,
       headerDividerGap: headerDividerGap,
       footerDividerGap: footerDividerGap,
+      headerTopOffset: headerTopOffset,
+      footerBottomOffset: footerBottomOffset,
       compact: compact,
     );
   }

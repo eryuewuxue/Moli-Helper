@@ -12,10 +12,12 @@ import 'package:moli_reader/widgets/moli_sheet.dart';
 /// underneath) on device, so it was deleted and the framework's
 /// mature builders are used instead:
 ///
-/// * Android: [PredictiveBackPageTransitionsBuilder] (finger-following
-///   shrink/shift preview, commit slide-out, cancel settle home;
-///   push / programmatic pop use its FadeForwards fallback over an
-///   opaque surface backing).
+/// * Android: full-screen predictive-back preview (batch233;
+///   the shared-element variant only revealed a sliver of the
+///   previous page) — outgoing page shrinks slightly, fades
+///   past the commit point revealing the previous page in
+///   full, cancel settles home; push / programmatic pop keep
+///   the FadeForwards fallback over an opaque surface backing.
 /// * iOS/macOS: [CupertinoPageTransitionsBuilder].
 /// * Windows/Linux: [FadeForwardsPageTransitionsBuilder].
 ///
@@ -24,15 +26,15 @@ import 'package:moli_reader/widgets/moli_sheet.dart';
 /// no-double-exposure invariants the framework guarantees and the
 /// old builder violated:
 /// * finger-following phase: the top page stays fully opaque
-///   (effective opacity 1) while it shrinks/shifts; only the
-///   revealed margin shows the destination fading in behind it;
+///   until the commit point, then fades out so the destination
+///   preview is fully visible (batch233);
 /// * push/pop crossfade: the outgoing page is gone within the
 ///   first quarter, so the two pages are never both substantially
 ///   legible at once (opacity product stays small) — unlike the
 ///   old commit fade over a fully legible page underneath;
 /// * offsets move monotonically (no jump/reverse mid-transition);
-/// * the sheet card stays fully opaque while following the finger
-///   (its 1.0.6 fade was removed).
+/// * the sheet card stays fully opaque until the commit point,
+///   then fades with the full-screen preview (batch233).
 
 Future<void> _backGesture(
   WidgetTester tester,
@@ -265,8 +267,8 @@ void main() {
       expect(tester.takeException(), isNull);
     });
 
-    testWidgets('predictive back start/update/cancel: top page opaque '
-        'and finger-following, cancel settles home', (tester) async {
+    testWidgets('predictive back start/update/cancel: opaque until '
+        'commit point, preview revealed, cancel settles home', (tester) async {
       await _pumpApp(tester);
       await tester.tap(find.text('open-b'));
       await tester.pumpAndSettle();
@@ -274,37 +276,38 @@ void main() {
 
       await _startBack(tester);
       await tester.pump();
-      final dxSamples = <double>[];
-      for (final progress in [0.2, 0.4, 0.6]) {
-        await _updateBack(tester, progress);
-        await tester.pump();
-        // Top page fully opaque throughout the finger-following
-        // phase: its text can never ghost over the preview.
-        expect(
-          _effectiveOpacity(tester, _marker('page-b-marker')),
-          closeTo(1, 0.001),
-          reason: 'top page faded at progress $progress',
-        );
-        // Destination is composed underneath as a live preview.
-        expect(_present(_marker('page-a-marker')), isTrue);
-        dxSamples.add(tester.getTopLeft(_marker('page-b-marker')).dx);
-      }
-      _expectMonotonic(dxSamples, increasing: true);
-      expect(dxSamples.last, greaterThan(settledX + 5));
+      // Before the commit point (progress 0.35) the top page
+      // is fully opaque; past it, it fades out and the
+      // previous page preview is fully revealed (batch233 —
+      // the old shared-element preview was a ~5% sliver).
+      await _updateBack(tester, 0.2);
+      await tester.pump();
+      expect(
+        _effectiveOpacity(tester, _marker('page-b-marker')),
+        closeTo(1, 0.001),
+        reason: 'top page faded before the commit point',
+      );
+      await _updateBack(tester, 0.6);
+      await tester.pump(const Duration(milliseconds: 150));
+      expect(
+        _effectiveOpacity(tester, _marker('page-b-marker')),
+        lessThan(0.05),
+        reason: 'preview not revealed past the commit point',
+      );
+      expect(_present(_marker('page-a-marker')), isTrue);
+      expect(
+        _effectiveOpacity(tester, _marker('page-a-marker')),
+        greaterThan(0.9),
+        reason: 'previous page preview must be legible',
+      );
 
       await _backGesture(tester, 'cancelBackGesture');
-      // Sample the settle-home animation too: still opaque.
-      for (var i = 0; i < 20; i++) {
-        await tester.pump(const Duration(milliseconds: 16));
-        if (_present(_marker('page-b-marker'))) {
-          expect(
-            _effectiveOpacity(tester, _marker('page-b-marker')),
-            greaterThan(0.99),
-            reason: 'cancel frame $i faded the top page',
-          );
-        }
-      }
       await tester.pumpAndSettle();
+      expect(
+        _effectiveOpacity(tester, _marker('page-b-marker')),
+        closeTo(1, 0.001),
+        reason: 'cancel must settle home fully opaque',
+      );
       expect(find.text('page-b-marker'), findsOneWidget);
       expect(
         tester.getTopLeft(_marker('page-b-marker')).dx,
@@ -313,8 +316,8 @@ void main() {
       expect(tester.takeException(), isNull);
     });
 
-    testWidgets('predictive back start/update/commit: opaque until '
-        'commit, then pops to a fully legible previous page', (tester) async {
+    testWidgets('predictive back start/update/commit: preview '
+        'revealed, then pops to a fully legible previous page', (tester) async {
       await _pumpApp(tester);
       await tester.tap(find.text('open-b'));
       await tester.pumpAndSettle();
@@ -322,10 +325,11 @@ void main() {
       await _startBack(tester);
       await tester.pump();
       await _updateBack(tester, 0.6);
-      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 150));
       expect(
         _effectiveOpacity(tester, _marker('page-b-marker')),
-        closeTo(1, 0.001),
+        lessThan(0.05),
+        reason: 'preview not revealed past the commit point',
       );
 
       await _backGesture(tester, 'commitBackGesture');
@@ -412,8 +416,8 @@ void main() {
       expect(tester.takeException(), isNull);
     });
 
-    testWidgets('sheet predictive back (1.0.16 page route): fully opaque, '
-        'follows finger, cancel rebounds, commit dismisses', (tester) async {
+    testWidgets('sheet predictive back: opaque until commit point, '
+        'preview revealed, cancel rebounds, commit dismisses', (tester) async {
       tester.view.physicalSize = const Size(390, 844);
       tester.view.devicePixelRatio = 1.0;
       addTearDown(tester.view.resetPhysicalSize);
@@ -446,38 +450,35 @@ void main() {
 
       await _startBack(tester);
       await tester.pump();
-      for (final progress in [0.3, 0.6]) {
-        await _updateBack(tester, progress);
-        await tester.pump();
-        expect(
-          _effectiveOpacity(tester, find.text('sheet-content')),
-          closeTo(1, 0.001),
-          reason:
-              'sheet faded at progress $progress (1.0.6 fade '
-              'must stay removed)',
-        );
-      }
-      // 1.0.16: the sheet page shrinks/shifts toward the edge
-      // following the finger (framework page transition); it no
-      // longer slides down like the 1.0.15 popup forwarder.
+      // Opaque until the commit point (progress 0.35), then
+      // fades with the full-screen preview (batch233).
+      await _updateBack(tester, 0.3);
+      await tester.pump();
+      expect(
+        _effectiveOpacity(tester, find.text('sheet-content')),
+        closeTo(1, 0.001),
+        reason: 'sheet faded before the commit point',
+      );
+      await _updateBack(tester, 0.6);
+      await tester.pump(const Duration(milliseconds: 150));
+      expect(
+        _effectiveOpacity(tester, find.text('sheet-content')),
+        lessThan(0.05),
+        reason: 'sheet preview not revealed past the commit point',
+      );
       expect(
         tester.getRect(find.text('sheet-content')).width,
         lessThan(homeRect.width),
-        reason: 'sheet page follows the finger (1.0.16 page route)',
+        reason: 'sheet page shrinks following the finger',
       );
 
       await _backGesture(tester, 'cancelBackGesture');
-      for (var i = 0; i < 20; i++) {
-        await tester.pump(const Duration(milliseconds: 16));
-        if (_present(find.text('sheet-content'))) {
-          expect(
-            _effectiveOpacity(tester, find.text('sheet-content')),
-            closeTo(1, 0.001),
-            reason: 'sheet cancel frame $i faded',
-          );
-        }
-      }
       await tester.pumpAndSettle();
+      expect(
+        _effectiveOpacity(tester, find.text('sheet-content')),
+        closeTo(1, 0.001),
+        reason: 'sheet cancel must rebound fully opaque',
+      );
       expect(find.text('sheet-content'), findsOneWidget);
       expect(
         tester.getTopLeft(find.text('sheet-content')).dy,
@@ -487,10 +488,10 @@ void main() {
       await _startBack(tester);
       await tester.pump();
       await _updateBack(tester, 0.6);
-      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 150));
       expect(
         _effectiveOpacity(tester, find.text('sheet-content')),
-        closeTo(1, 0.001),
+        lessThan(0.05),
       );
       await _backGesture(tester, 'commitBackGesture');
       await tester.pumpAndSettle();

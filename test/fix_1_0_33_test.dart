@@ -673,12 +673,12 @@ void main() {
       expect(reset.marginBottom, isNull);
       expect(reset.marginLeft, isNull);
       expect(reset.marginRight, isNull);
-      expect(reset.headerMarginTop, 0);
+      expect(reset.headerMarginTop, -8);
       expect(reset.headerMarginBottom, 6);
       expect(reset.headerMarginLeft, isNull);
       expect(reset.headerMarginRight, isNull);
       expect(reset.footerMarginTop, 6);
-      expect(reset.footerMarginBottom, 0);
+      expect(reset.footerMarginBottom, -8);
       expect(reset.footerMarginLeft, isNull);
       expect(reset.footerMarginRight, isNull);
       expect(reset.titleMarginTop, 18, reason: '标题边距在信息页，不动');

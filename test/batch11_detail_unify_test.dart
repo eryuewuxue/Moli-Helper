@@ -1,7 +1,7 @@
 // Batch11/21: 详情页任何入口显示一致——同一本已入架扩展书，
 // 扩展入口与书架入口同分区（简介；阅读进度/书籍档案/查看书签/
 // 编辑书籍正文行已删，编辑在右上菜单、书签在目录页签）、同竖三点、同多功能抽屉
-// 项序且无清除 Cookie（该项已移终端页）。
+// 项序且无清除 Cookie/初始化扩展（该项已移终端页，batch235 改名）。
 import 'dart:io';
 import 'dart:ui' as ui;
 
@@ -100,6 +100,7 @@ void main() {
     await tester.tap(find.byKey(moreKey));
     await tester.pumpAndSettle(const Duration(milliseconds: 50));
     expect(find.text('清除 Cookie'), findsNothing);
+    expect(find.text('初始化扩展'), findsNothing);
     final labels = <String>[
       for (final label in menuLabels)
         if (find.text(label).evaluate().isNotEmpty) label,
@@ -111,7 +112,7 @@ void main() {
     return labels;
   }
 
-  testWidgets('batch11 两入口详情一致截图 + 竖三点抽屉无清除 Cookie', (tester) async {
+  testWidgets('batch11 两入口详情一致截图 + 竖三点抽屉无清除 Cookie/初始化扩展', (tester) async {
     tester.view.physicalSize = const Size(412, 915);
     tester.view.devicePixelRatio = 1;
     addTearDown(tester.view.reset);

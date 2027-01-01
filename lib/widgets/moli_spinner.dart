@@ -2,19 +2,20 @@ import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
 
-/// One full turn of every in-app loading spinner (1.1.1).
+/// One full turn of every in-app loading spinner (batch235).
 ///
-/// The framework's indeterminate [CircularProgressIndicator] needs well over
-/// a second per cycle and reads as sluggish on device; every loading ring in
-/// the app uses this 100ms period instead so spinners spin immediately.
-const Duration moliSpinnerPeriod = Duration(milliseconds: 100);
+/// 200ms per turn at constant speed — half the old 100ms speed
+/// (10 turns/second aliased against the display refresh and read as
+/// segmented flicker), per the user's final call.
+const Duration moliSpinnerPeriod = Duration(milliseconds: 200);
 
-/// A lightweight circular loading spinner painting a rotating arc.
+/// A lightweight circular loading spinner painting one rotating arc.
 ///
-/// Drop-in replacement for the framework [CircularProgressIndicator] so the
-/// whole app shares one fast period ([moliSpinnerPeriod]). Sizing matches the
-/// old indicator: an explicit [size] (or 36dp default) bounded by any tight
-/// parent constraints (e.g. a `SizedBox(width: 16, height: 16)` wraps it).
+/// The whole app shares this single ring: one solid, fully opaque
+/// colour, round caps, anti-aliased, no track ring, no gradient, no
+/// second colour mixed in. Sizing: an explicit [size] (or 36dp
+/// default) bounded by any tight parent constraints (e.g. a
+/// `SizedBox(width: 16, height: 16)` wraps it).
 class MoliSpinner extends StatefulWidget {
   const MoliSpinner({
     super.key,
@@ -50,7 +51,10 @@ class _MoliSpinnerState extends State<MoliSpinner>
 
   @override
   Widget build(BuildContext context) {
-    final color = widget.color ?? Theme.of(context).colorScheme.primary;
+    // 纯色不透明：调用方传半透明色也强制拉满，避免光圈与底色
+    // 掺杂发灰、不干净。下拉刷新跟手淡入走外层 Opacity，不受影响。
+    final color = (widget.color ?? Theme.of(context).colorScheme.primary)
+        .withValues(alpha: 1);
     final diameter = widget.size ?? 36.0;
     return Semantics(
       label: widget.semanticsLabel ?? '加载中',
@@ -92,13 +96,16 @@ class _MoliSpinnerPainter extends CustomPainter {
       center: Offset(size.width / 2, size.height / 2),
       radius: extent,
     );
+    // 单色圆头弧：只有这一笔。无轨道圈、无渐变、无第二色，
+    // 两端圆头 + 抗锯齿，边缘干净圆润。
     final paint = Paint()
       ..color = color
       ..style = PaintingStyle.stroke
       ..strokeWidth = stroke
       ..strokeCap = StrokeCap.round
+      ..strokeJoin = StrokeJoin.round
       ..isAntiAlias = true;
-    // A 3/4 arc leaves a clear gap so the fast turn reads as motion.
+    // A 3/4 arc leaves a clear gap so the turn reads as motion.
     canvas.drawArc(rect, -math.pi / 2, math.pi * 1.5, false, paint);
   }
 

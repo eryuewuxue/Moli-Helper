@@ -81,7 +81,7 @@ void main() {
     ),
   );
 
-  testWidgets('batch11 截图：扩展首页恢复 + 终端页三点清除 Cookie', (tester) async {
+  testWidgets('batch11 截图：扩展首页恢复 + 终端页三点初始化扩展（batch235）', (tester) async {
     tester.view.physicalSize = const Size(412, 915);
     tester.view.devicePixelRatio = 1;
     addTearDown(tester.view.reset);
@@ -100,7 +100,7 @@ void main() {
     expect(find.byKey(const ValueKey('extension-home-search')), findsOneWidget);
     await _shoot(tester, 'batch11-extension-home-restored.png');
 
-    // 终端页右上竖三点抽屉含清除 Cookie。
+    // 终端页右上竖三点抽屉含初始化扩展（batch235 替代清除 Cookie）。
     await tester.pumpWidget(
       wrap(ExtensionTerminalPage(extension: ext, store: store)),
     );
@@ -114,12 +114,16 @@ void main() {
 
     await tester.tap(find.byKey(const ValueKey('extension-terminal-more')));
     await tester.pumpAndSettle(const Duration(milliseconds: 50));
-    expect(find.text('清除 Cookie'), findsOneWidget);
+    expect(find.text('初始化扩展'), findsOneWidget);
+    expect(find.text('清除 Cookie'), findsNothing);
     await _shoot(tester, 'batch11-terminal-drawer.png');
 
-    await tester.tap(find.text('清除 Cookie'));
+    await tester.tap(find.text('初始化扩展'));
     await tester.pumpAndSettle(const Duration(milliseconds: 50));
-    expect(find.textContaining('已清除「演示书城」的 Cookie'), findsOneWidget);
+    expect(find.textContaining('Cookie、本地存储'), findsOneWidget);
+    await tester.tap(find.widgetWithText(FilledButton, '初始化'));
+    await tester.pumpAndSettle(const Duration(milliseconds: 50));
+    expect(find.textContaining('已初始化「演示书城」'), findsOneWidget);
     await _shoot(tester, 'batch11-clear-cookie-toast.png');
   });
 }

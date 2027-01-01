@@ -755,8 +755,9 @@ class ExtensionCategory {
 /// 选项刷新由 getFilters/filter.change 动态返回）。
 /// 行/权重：没写 row/weight 的字段默认两个一行等宽，最后落单
 /// 占满一行；写了 row 的同 row 一行、按 weight 分宽（缺省 1）。
-/// 选项同理：option 没写 row/weight 默认两个一行等宽、落单占满，
-/// 写了 option.row/option.weight 按声明。
+/// 选项同理：option 没写 row/weight 默认两个一行等宽、落单占满；
+/// 同 row 按 weight 分宽（weight>=1 相对比例），分数 weight
+/// （0.25/0.5）按容量换行。分类标签同规则。
 class ExtensionPanelField {
   const ExtensionPanelField({
     required this.id,
@@ -791,7 +792,7 @@ class ExtensionPanelField {
   final String? row;
 
   /// 是否显式声明了 weight（区分缺省 1 与写了 weight:1）。
-  bool get hasDeclaredWeight => raw.containsKey('weight');
+  bool get hasDeclaredWeight => extensionNumOrNull(raw['weight']) != null;
   final Map<String, dynamic> raw;
 
   int get flex => (weight * 100).round().clamp(1, 100000);
@@ -832,9 +833,16 @@ class ExtensionPanelField {
                   '${o['value'] ?? o['id'] ?? o['label'] ?? o['title'] ?? ''}',
               label:
                   '${o['label'] ?? o['title'] ?? o['value'] ?? o['id'] ?? ''}',
-              weight: (o['weight'] as num?)?.toDouble() ?? 1,
+              // weight 容错：数字字符串/flexBasisPercent 与分类
+              // 同口径，不让 String 强转 num 抛错整字段丢失。
+              weight:
+                  extensionNumOrNull(o['weight'] ?? o['flexBasisPercent'])
+                      ?.toDouble() ??
+                  1,
               row: o['row']?.toString(),
-              hasWeight: o.containsKey('weight'),
+              hasWeight:
+                  extensionNumOrNull(o['weight'] ?? o['flexBasisPercent']) !=
+                  null,
             )
           else
             (
@@ -851,7 +859,7 @@ class ExtensionPanelField {
       required: json['required'] == true,
       placeholder: (json['placeholder'] ?? json['hint'])?.toString(),
       dependsOn: json['dependsOn']?.toString(),
-      weight: (json['weight'] as num?)?.toDouble() ?? 1,
+      weight: extensionNumOrNull(json['weight'])?.toDouble() ?? 1,
       row: json['row']?.toString(),
       raw: json,
     );

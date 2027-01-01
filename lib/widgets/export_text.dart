@@ -108,14 +108,13 @@ Future<bool> saveBytesViaNativeSavePicker({
 
 /// Saves [text] as a file through the platform save dialog (Android
 /// SAF / desktop save panel). Where no save dialog exists (iOS in this
-/// plugin version, web quirks), degrades to the share preview so the
-/// user can copy it themselves. Returns a user-facing result message,
-/// or null when the user cancelled.
+/// plugin version, web quirks), degrades to a copy sheet so the user
+/// can copy it themselves. Returns a user-facing result message, or
+/// null when the user cancelled.
 ///
 /// 1.0.10: the degrade path no longer copies to the clipboard on its
-/// own — opening a preview must never silently overwrite whatever
-/// the user had copied. Copying happens only when the user taps
-/// 「复制」 inside the preview.
+/// own — opening the sheet must never silently overwrite whatever the
+/// user had copied. Copying happens only when the user taps 「复制」.
 Future<String?> saveTextFile(
   BuildContext context, {
   required String fileName,
@@ -139,12 +138,7 @@ Future<String?> saveTextFile(
     return '已保存到 ${location.path}';
   } catch (_) {
     if (!context.mounted) return '保存不可用，内容未复制';
-    await showSharePreview(
-      context,
-      title: '保存不可用',
-      items: [ShareItem(text: text)],
-      fullText: text,
-    );
+    await showCopyTextSheet(context, title: '保存不可用', text: text);
     return '可点「复制」后粘贴保存为 $fileName';
   }
 }
@@ -176,10 +170,10 @@ Future<String?> saveBytesFile({
   return '已保存到 ${location.path}';
 }
 
-/// One entry in the share preview: quoted text plus its source line
-/// and, when the caller knows it, the book it came from (1.0.10:
-/// drives the cover/title/author header of the styled share card).
-/// [coverBytes] null falls back to the generated typographic cover.
+/// One entry in the image-share preview: quoted text plus its source
+/// line and, when the caller knows it, the book it came from (drives
+/// the cover/title/author header of the share card). [coverBytes]
+/// null falls back to the generated typographic cover.
 class ShareItem {
   const ShareItem({
     required this.text,
@@ -188,6 +182,7 @@ class ShareItem {
     this.author = '',
     this.coverBytes,
     this.coverSeed = '',
+    this.continued = false,
   });
   final String text;
   final String source;
@@ -197,10 +192,14 @@ class ShareItem {
 
   /// Stable seed for the generated cover palette (usually book id).
   final String coverSeed;
+
+  /// True for a page-split continuation of the previous item: the
+  /// card marks it （续） instead of repeating the source line.
+  final bool continued;
 }
 
-/// Visual style of the share card / styled share text (1.0.10).
-/// 素笺 = warm paper, 夜航 = deep night blue, 极简 = plain surface.
+/// Visual style of the share card (1.0.10). 素笺 = warm paper,
+/// 夜航 = deep night blue, 极简 = plain surface.
 enum ShareCardStyle {
   sujian('素笺'),
   yehang('夜航'),
@@ -250,70 +249,135 @@ _StylePalette _paletteFor(ShareCardStyle style, ColorScheme scheme) =>
       ),
     };
 
-/// Styled plain text for [items] in [style] — what the system share
-/// sheet and the clipboard receive. Pure and tested.
-///
-/// The native share channel (`com.moli.reader/share`) only carries
-/// `text/plain` today, so the shared artefact is this typeset text;
-/// the same card can be saved as a PNG from the preview （存图）.
-/// Image *sharing* needs a native `shareImage` method + FileProvider
-/// (integration wiring, outside this file).
-String buildStyledShareText(
-  List<ShareItem> items,
-  ShareCardStyle style, {
-  String fallbackText = '',
-}) {
-  if (items.isEmpty) return fallbackText;
-  final first = items.first;
-  final bookLine = first.bookTitle.isEmpty
-      ? ''
-      : '《${first.bookTitle}》'
-            '${first.author.isNotEmpty ? ' · ${first.author}' : ''}';
-  final body = [
-    for (final item in items)
-      item.source.isEmpty ? item.text : '${item.text}\n—— ${item.source}',
-  ].join('\n\n');
-  return switch (style) {
-    ShareCardStyle.sujian => [
-      '❀ 茉莉',
-      if (bookLine.isNotEmpty) bookLine,
-      '',
-      body,
-      '',
-      '—— 茉莉结契，愿君莫离。',
-    ].join('\n'),
-    ShareCardStyle.yehang => [
-      '☾ 茉莉 · 夜航',
-      if (bookLine.isNotEmpty) bookLine,
-      '',
-      body,
-      '',
-      '—— 夜航微光，字里相逢。',
-    ].join('\n'),
-    ShareCardStyle.jian => [
-      if (bookLine.isNotEmpty) bookLine,
-      if (bookLine.isNotEmpty) '',
-      body,
-    ].join('\n'),
-  };
+/// Share-card pagination (batch235): bookmarks/highlights/notes share
+/// as images only — never text/txt. Long selections split into
+/// several card pages so nothing is truncated: each page holds about
+/// [shareCardMaxLinesPerPage] estimated body lines (15px serif at
+/// ~20 CJK glyphs per line on a phone-width card), a single over-long
+/// item is cut at a paragraph/sentence boundary into continuation
+/// segments, and every character of every item lands on some page.
+const shareCardMaxLinesPerPage = 32;
+const _shareCharsPerLine = 20;
+
+/// Estimated rendered body lines for [text] on the share card.
+@visibleForTesting
+int shareCardEstimatedLines(String text) {
+  var lines = 0;
+  for (final paragraph in text.split('\n')) {
+    final runes = paragraph.runes.length;
+    lines += runes == 0
+        ? 1
+        : (runes + _shareCharsPerLine - 1) ~/ _shareCharsPerLine;
+  }
+  return lines == 0 ? 1 : lines;
 }
 
-/// Hard caps for the saved share-card image (1.0.11). The card
-/// renders at most [shareCardMaxItems] excerpts of at most
-/// [shareCardMaxCharsPerItem] characters each (the preview notes
-/// the truncation; the styled share *text* always carries
-/// everything), and the PNG is at most [shareCardMaxPixelHeight]
-/// × [shareCardMaxPixelWidth] pixels. Before this, the pixel
-/// ratio was clamped to >= 1.0, so a very long card produced an
-/// unbounded-height PNG (memory / share-target failures).
-const shareCardMaxItems = 20;
-const shareCardMaxCharsPerItem = 1200;
+/// Splits [items] into card pages, preserving order and full text.
+/// Pure and tested: joining every page segment's text reproduces the
+/// original items' text exactly.
+List<List<ShareItem>> paginateShareItems(List<ShareItem> items) {
+  final pages = <List<ShareItem>>[];
+  var page = <ShareItem>[];
+  var usedLines = 0;
+
+  void flush() {
+    if (page.isEmpty) return;
+    pages.add(page);
+    page = <ShareItem>[];
+    usedLines = 0;
+  }
+
+  for (final item in items) {
+    var rest = item.text;
+    var firstSegment = true;
+    while (true) {
+      final room = shareCardMaxLinesPerPage - usedLines;
+      if (room <= 0) {
+        flush();
+        continue;
+      }
+      final restLines = shareCardEstimatedLines(rest);
+      // Source line + divider spacing cost ~2 lines on the segment
+      // that carries the source (the last one).
+      if (restLines + 2 <= room) {
+        page.add(
+          ShareItem(
+            text: rest,
+            source: item.source,
+            bookTitle: item.bookTitle,
+            author: item.author,
+            coverBytes: item.coverBytes,
+            coverSeed: item.coverSeed,
+            continued: !firstSegment,
+          ),
+        );
+        usedLines += restLines + 2;
+        break;
+      }
+      if (page.isNotEmpty && room < 8) {
+        // Too little room to start this item here; keep it whole on
+        // the next page instead of stranding a few lines.
+        flush();
+        continue;
+      }
+      // Cut a segment that fits this page, preferring a paragraph,
+      // then sentence, then line boundary near the budget.
+      final budgetRunes = (room - 2) * _shareCharsPerLine;
+      final cut = _shareCutIndex(rest, budgetRunes);
+      page.add(
+        ShareItem(
+          text: rest.substring(0, cut),
+          bookTitle: item.bookTitle,
+          author: item.author,
+          coverBytes: item.coverBytes,
+          coverSeed: item.coverSeed,
+          continued: !firstSegment,
+        ),
+      );
+      rest = rest.substring(cut);
+      firstSegment = false;
+      flush();
+    }
+  }
+  flush();
+  return pages;
+}
+
+/// Rune-safe cut index into [text] at or before [budgetRunes] runes,
+/// preferring the last paragraph/sentence/line break in the back
+/// half of the budget; never 0 and never splitting a surrogate pair
+/// (indexes are UTF-16 offsets derived from rune boundaries).
+int _shareCutIndex(String text, int budgetRunes) {
+  final runes = text.runes.toList(growable: false);
+  if (runes.length <= budgetRunes) return text.length;
+  final budget = math.max(1, budgetRunes);
+  // UTF-16 offset of each rune boundary.
+  final offsets = <int>[0];
+  for (final rune in runes) {
+    offsets.add(offsets.last + (rune > 0xFFFF ? 2 : 1));
+  }
+  final floor = budget ~/ 2;
+  for (final marker in const ['\n\n', '。', '！', '？', '；', '\n', '，']) {
+    var best = -1;
+    for (var i = floor; i < budget; i++) {
+      final end = offsets[i + 1];
+      if (end >= marker.length &&
+          text.substring(end - marker.length, end) == marker) {
+        best = end;
+      }
+    }
+    if (best > 0) return best;
+  }
+  return offsets[budget];
+}
+
+/// Pixel caps for one share-card page PNG: a page is line-budgeted,
+/// so 3x stays crisp and bounded; the ratio only drops below 3 when
+/// a huge system font makes the laid-out page taller/wider than the
+/// caps (content is still whole, never truncated).
 const shareCardMaxPixelHeight = 6000.0;
 const shareCardMaxPixelWidth = 2400.0;
 
-/// Pixel ratio for rasterising a card of [size]: crisp 3x for
-/// normal cards, scaled down (below 1.0 when needed) so the
-/// output never exceeds the pixel caps above.
 double shareCardPixelRatio(Size size) {
   if (size.width <= 0 || size.height <= 0) return 3.0;
   return math.min(
@@ -325,23 +389,18 @@ double shareCardPixelRatio(Size size) {
   );
 }
 
-/// Card-visible excerpt text, hard-truncated with an ellipsis.
-String shareCardItemText(String text) {
-  final runes = text.runes;
-  if (runes.length <= shareCardMaxCharsPerItem) return text;
-  return '${String.fromCharCodes(runes.take(shareCardMaxCharsPerItem))}…';
-}
-
 const _shareChannel = MethodChannel('com.moli.reader/share');
 
-/// Hands [text] to the Android system share sheet; false where no
-/// share target/channel exists. Callers must NOT fall back to a
-/// silent clipboard copy (1.0.10) — tell the user and let them tap
-/// 「复制」 themselves.
-Future<bool> shareTextViaSystem(String text) async {
+/// Hands PNG [images] to the Android system share sheet as image/png
+/// (single ACTION_SEND, several ACTION_SEND_MULTIPLE via FileProvider
+/// cache files). False where no share target/channel exists. There
+/// is deliberately no text/txt share path for bookmarks, highlights
+/// or notes (batch235).
+Future<bool> shareImagesViaSystem(List<Uint8List> images) async {
+  if (images.isEmpty) return false;
   try {
-    return await _shareChannel.invokeMethod<bool>('shareText', {
-          'text': text,
+    return await _shareChannel.invokeMethod<bool>('shareImages', {
+          'images': images,
         }) ??
         false;
   } catch (_) {
@@ -381,36 +440,129 @@ Future<String?> saveImageToGallery(
   }
 }
 
-/// Share/copy preview (1.0.10 redesign): style picker （素笺/夜航/极简）,
-/// a typeset card (cover + book title/author + excerpts) that is
-/// exactly what 「存图」 saves as PNG, and a fixed action bar.
-/// Opening the preview copies nothing; 分享 hands the styled text to
-/// the system share sheet, 复制 copies the styled text — both only
-/// on the user's tap. [fullText] is the legacy plain export, used
-/// only when [items] is empty.
+/// Copy-only sheet: the [saveTextFile] fallback when no save dialog
+/// exists. Not a share path — copying happens only on the user's tap.
+Future<void> showCopyTextSheet(
+  BuildContext context, {
+  required String title,
+  required String text,
+}) async {
+  await showMoliSheet<void>(
+    context: context,
+    builder: (sheetContext) => _CopyTextSheet(title: title, text: text),
+  );
+}
+
+class _CopyTextSheet extends StatelessWidget {
+  const _CopyTextSheet({required this.title, required this.text});
+  final String title;
+  final String text;
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Padding(
+          padding: const EdgeInsets.fromLTRB(
+            MoliSpace.xl,
+            MoliSpace.lg,
+            MoliSpace.xl,
+            MoliSpace.xs,
+          ),
+          child: Text(
+            title,
+            style: const TextStyle(fontSize: 19, fontWeight: FontWeight.w700),
+          ),
+        ),
+        Flexible(
+          child: SingleChildScrollView(
+            padding: const EdgeInsets.fromLTRB(
+              MoliSpace.xl,
+              MoliSpace.sm,
+              MoliSpace.xl,
+              MoliSpace.lg,
+            ),
+            child: SelectableText(
+              text,
+              style: TextStyle(
+                fontSize: 13.5,
+                height: 1.7,
+                color: scheme.onSurface,
+              ),
+            ),
+          ),
+        ),
+        Divider(height: 1, color: scheme.outlineVariant),
+        SafeArea(
+          top: false,
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(
+              MoliSpace.lg,
+              MoliSpace.md,
+              MoliSpace.lg,
+              MoliSpace.md,
+            ),
+            child: FilledButton.icon(
+              style: FilledButton.styleFrom(
+                minimumSize: const Size(0, 56),
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 16,
+                  vertical: 12,
+                ),
+                textStyle: const TextStyle(
+                  fontSize: 15,
+                  fontWeight: FontWeight.w600,
+                  height: 1.25,
+                ),
+              ),
+              onPressed: () async {
+                try {
+                  await Clipboard.setData(ClipboardData(text: text));
+                  if (context.mounted) {
+                    showMoliSnackBar(context, '已复制');
+                    Navigator.of(context).pop();
+                  }
+                } catch (_) {
+                  if (context.mounted) {
+                    showMoliSnackBar(context, '复制失败，可长按文字手动复制');
+                  }
+                }
+              },
+              icon: const Icon(Icons.content_copy_rounded, size: 18),
+              label: const Text('复制', maxLines: 1),
+            ),
+          ),
+        ),
+      ],
+    );
+  }
+}
+
+/// Image-share preview (batch235): style picker （素笺/夜航/极简） and
+/// the typeset card pages exactly as they will be shared/saved.
+/// 分享 renders every page to PNG and hands the images to the system
+/// share sheet; 存图 saves every page to the gallery. No text/txt
+/// or clipboard path: content is complete across pages, never
+/// truncated.
 Future<void> showSharePreview(
   BuildContext context, {
   required String title,
   required List<ShareItem> items,
-  required String fullText,
 }) async {
   await showMoliSheet<void>(
     context: context,
-    builder: (sheetContext) =>
-        _SharePreviewSheet(title: title, items: items, fullText: fullText),
+    builder: (sheetContext) => _SharePreviewSheet(title: title, items: items),
   );
 }
 
 class _SharePreviewSheet extends StatefulWidget {
-  const _SharePreviewSheet({
-    required this.title,
-    required this.items,
-    required this.fullText,
-  });
+  const _SharePreviewSheet({required this.title, required this.items});
 
   final String title;
   final List<ShareItem> items;
-  final String fullText;
 
   @override
   State<_SharePreviewSheet> createState() => _SharePreviewSheetState();
@@ -426,124 +578,126 @@ class _SharePreviewSheetState extends State<_SharePreviewSheet> {
       (Theme.of(context).brightness == Brightness.dark
           ? ShareCardStyle.yehang
           : ShareCardStyle.sujian);
-  final GlobalKey _cardKey = GlobalKey();
-  bool _savingImage = false;
-  bool _sharing = false;
-  bool _copying = false;
 
-  String get _styledText =>
-      buildStyledShareText(widget.items, _style, fallbackText: widget.fullText);
+  late final List<List<ShareItem>> _pages = paginateShareItems(widget.items);
+  late final List<GlobalKey> _pageKeys = [
+    for (var i = 0; i < _pages.length; i++) GlobalKey(),
+  ];
+  bool _busy = false;
+
+  /// Renders every card page to PNG bytes, in page order. Pages are
+  /// all laid out in the preview scroll view; a page far below the
+  /// fold may not have a render object yet, so scroll it into view
+  /// first when needed.
+  Future<List<Uint8List>> _renderPages() async {
+    final images = <Uint8List>[];
+    for (final key in _pageKeys) {
+      var boundary =
+          key.currentContext?.findRenderObject() as RenderRepaintBoundary?;
+      if (boundary == null && key.currentContext != null) {
+        await Scrollable.ensureVisible(
+          key.currentContext!,
+          duration: Duration.zero,
+        );
+        await WidgetsBinding.instance.endOfFrame;
+        boundary =
+            key.currentContext?.findRenderObject() as RenderRepaintBoundary?;
+      }
+      if (boundary == null) throw StateError('card page not laid out');
+      final image = await boundary.toImage(
+        pixelRatio: shareCardPixelRatio(boundary.size),
+      );
+      final data = await image.toByteData(format: ui.ImageByteFormat.png);
+      image.dispose();
+      if (data == null) throw StateError('png encode failed');
+      images.add(data.buffer.asUint8List());
+    }
+    return images;
+  }
 
   Future<void> _share() async {
-    // One attempt at a time: a double-tap must not fire the
-    // system sheet twice or stack fallback toasts (1.0.11).
-    if (_sharing) return;
-    if (_styledText.trim().isEmpty) {
+    if (_busy) return;
+    if (widget.items.isEmpty) {
       showMoliSnackBar(context, '没有可分享的内容');
       return;
     }
-    _sharing = true;
+    setState(() => _busy = true);
     try {
-      final ok = await shareTextViaSystem(_styledText);
+      final images = await _renderPages();
+      final ok = await shareImagesViaSystem(images);
       if (!mounted) return;
       if (ok) {
         Navigator.of(context).pop();
       } else {
-        // No target / channel failure: exactly one toast, stay
-        // in the preview, never a silent clipboard copy.
-        showMoliSnackBar(context, '系统分享不可用，可点「复制」或「存图」');
+        showMoliSnackBar(context, '系统分享不可用，可点「存图」保存图片');
       }
-    } finally {
-      _sharing = false;
-    }
-  }
-
-  Future<void> _copy() async {
-    if (_copying) return;
-    if (_styledText.trim().isEmpty) {
-      showMoliSnackBar(context, '没有可复制的内容');
-      return;
-    }
-    _copying = true;
-    try {
-      await Clipboard.setData(ClipboardData(text: _styledText));
-      if (!mounted) return;
-      showMoliSnackBar(context, '已复制');
-      Navigator.of(context).pop();
     } catch (_) {
-      // Clipboard failure must not be silent (1.0.11): one toast,
-      // preview stays open so the text can be long-pressed.
-      if (mounted) showMoliSnackBar(context, '复制失败，可长按卡片文字手动复制');
+      if (mounted) showMoliSnackBar(context, '图片生成失败，请重试');
     } finally {
-      _copying = false;
+      if (mounted) setState(() => _busy = false);
     }
   }
 
-  /// Renders the preview card to a PNG and saves it to the photo
-  /// gallery (1.0.22: MediaStore first — the old save-dialog path
-  /// failed silently on device; permission is requested natively
-  /// on Android <= 9, none needed on Android 10+). The platform
-  /// save dialog remains only where no gallery channel exists.
-  Future<void> _saveImage() async {
-    if (_savingImage) return;
-    setState(() => _savingImage = true);
+  /// Saves every card page to the photo gallery (MediaStore first;
+  /// the platform save dialog only where no gallery channel exists,
+  /// one file per page).
+  Future<void> _saveImages() async {
+    if (_busy) return;
+    setState(() => _busy = true);
     try {
-      final boundary =
-          _cardKey.currentContext?.findRenderObject() as RenderRepaintBoundary?;
-      if (boundary == null) throw StateError('card not laid out');
-      // Hard pixel cap (1.0.11): ratio may drop below 1.0 so a
-      // very long card still rasterises within the cap instead
-      // of producing an unbounded PNG.
-      final ratio = shareCardPixelRatio(boundary.size);
-      final image = await boundary.toImage(pixelRatio: ratio);
-      final data = await image.toByteData(format: ui.ImageByteFormat.png);
-      image.dispose();
-      if (data == null) throw StateError('png encode failed');
-      final bytes = data.buffer.asUint8List();
-      final status = await savePngToGallery(bytes, '茉莉-分享卡.png');
-      if (!mounted) return;
-      switch (status) {
-        case 'saved':
-          showMoliSnackBar(context, '分享卡图片已保存到相册');
-        case 'permissionDenied':
-          showMoliSnackBar(context, '没有存储权限，图片未能保存；请在系统设置里允许茉莉的存储权限后重试');
-        case 'failed':
-          showMoliSnackBar(context, '存图失败，可点「复制」分享文本');
-        default:
-          // No gallery channel: save dialog fallback. Android goes
-          // through the native SAF picker (file_selector cannot
-          // save there); elsewhere the platform save dialog.
-          if (Platform.isAndroid) {
-            final saved = await saveBytesViaNativeSavePicker(
-              bytes: bytes,
-              fileName: '茉莉-分享卡.png',
-              mimeType: 'image/png',
-            );
-            if (saved && mounted) showMoliSnackBar(context, '分享卡图片已保存');
+      final images = await _renderPages();
+      var saved = 0;
+      for (var i = 0; i < images.length; i++) {
+        final name = images.length == 1 ? '茉莉-分享卡.png' : '茉莉-分享卡-${i + 1}.png';
+        final status = await savePngToGallery(images[i], name);
+        if (!mounted) return;
+        switch (status) {
+          case 'saved':
+            saved++;
+          case 'permissionDenied':
+            showMoliSnackBar(context, '没有存储权限，图片未能保存；请在系统设置里允许茉莉的存储权限后重试');
             return;
-          }
-          final location = await getSaveLocation(suggestedName: '茉莉-分享卡.png');
-          if (location == null) return; // user cancelled
-          await XFile.fromData(
-            bytes,
-            mimeType: 'image/png',
-            name: '茉莉-分享卡.png',
-          ).saveTo(location.path);
-          if (mounted) showMoliSnackBar(context, '分享卡图片已保存');
+          case 'failed':
+            showMoliSnackBar(context, '存图失败，请重试');
+            return;
+          default:
+            // No gallery channel: save-dialog fallback per page.
+            if (Platform.isAndroid) {
+              final ok = await saveBytesViaNativeSavePicker(
+                bytes: images[i],
+                fileName: name,
+                mimeType: 'image/png',
+              );
+              if (ok) saved++;
+            } else {
+              final location = await getSaveLocation(suggestedName: name);
+              if (location == null) return; // user cancelled
+              await XFile.fromData(
+                images[i],
+                mimeType: 'image/png',
+                name: name,
+              ).saveTo(location.path);
+              saved++;
+            }
+        }
+        if (!mounted) return;
+      }
+      if (mounted && saved > 0) {
+        showMoliSnackBar(
+          context,
+          saved == 1 ? '分享卡图片已保存到相册' : '$saved 张分享卡图片已保存到相册',
+        );
       }
     } catch (_) {
-      if (mounted) showMoliSnackBar(context, '存图失败，可点「复制」分享文本');
+      if (mounted) showMoliSnackBar(context, '存图失败，请重试');
     } finally {
-      if (mounted) setState(() => _savingImage = false);
+      if (mounted) setState(() => _busy = false);
     }
   }
 
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
-    // Drawer height is the unified MoliDrawerSpec token applied by
-    // showMoliSheet (35%–92% of screen, content-adaptive, the card
-    // scrolls internally past the cap) — no per-sheet cap here.
     return Column(
       mainAxisSize: MainAxisSize.min,
       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -567,7 +721,9 @@ class _SharePreviewSheetState extends State<_SharePreviewSheet> {
                 ),
               ),
               Text(
-                '${widget.items.length} 条',
+                _pages.length > 1
+                    ? '${widget.items.length} 条 · ${_pages.length} 张图'
+                    : '${widget.items.length} 条',
                 style: TextStyle(
                   fontSize: 12.5,
                   color: scheme.onSurfaceVariant,
@@ -616,9 +772,22 @@ class _SharePreviewSheetState extends State<_SharePreviewSheet> {
               MoliSpace.xl,
               MoliSpace.lg,
             ),
-            child: RepaintBoundary(
-              key: _cardKey,
-              child: _ShareCard(items: widget.items, style: _style),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                for (var i = 0; i < _pages.length; i++) ...[
+                  if (i > 0) const SizedBox(height: MoliSpace.lg),
+                  RepaintBoundary(
+                    key: _pageKeys[i],
+                    child: _ShareCard(
+                      items: _pages[i],
+                      style: _style,
+                      pageIndex: i,
+                      pageCount: _pages.length,
+                    ),
+                  ),
+                ],
+              ],
             ),
           ),
         ),
@@ -634,15 +803,11 @@ class _SharePreviewSheetState extends State<_SharePreviewSheet> {
             ),
             child: Row(
               children: [
-                // Minimum height only, never a fixed height
-                // (1.0.23): a fixed 56dp box plus textStyle
-                // height 1.0 clipped the CJK label to half a
-                // glyph on device, worse at large system fonts.
-                // The button now grows with the text scaler and
-                // the line height leaves room for the glyphs.
+                // Minimum height only, never a fixed height (1.0.23):
+                // the button grows with the text scaler.
                 Expanded(
                   child: FilledButton.icon(
-                    onPressed: _share,
+                    onPressed: _busy ? null : _share,
                     style: FilledButton.styleFrom(
                       minimumSize: const Size(0, 56),
                       padding: const EdgeInsets.symmetric(
@@ -656,12 +821,13 @@ class _SharePreviewSheetState extends State<_SharePreviewSheet> {
                       ),
                     ),
                     icon: const Icon(Icons.share_rounded, size: 18),
-                    label: const Text('分享', maxLines: 1),
+                    label: const Text('分享图片', maxLines: 1),
                   ),
                 ),
                 const SizedBox(width: MoliSpace.sm),
                 Expanded(
                   child: OutlinedButton.icon(
+                    key: const ValueKey('share-save-image'),
                     style: OutlinedButton.styleFrom(
                       minimumSize: const Size(0, 56),
                       padding: const EdgeInsets.symmetric(
@@ -674,21 +840,10 @@ class _SharePreviewSheetState extends State<_SharePreviewSheet> {
                         height: 1.25,
                       ),
                     ),
-                    onPressed: _copy,
-                    icon: const Icon(Icons.content_copy_rounded, size: 18),
-                    label: const Text('复制', maxLines: 1),
+                    onPressed: _busy ? null : _saveImages,
+                    icon: const Icon(Icons.image_outlined, size: 18),
+                    label: const Text('存图', maxLines: 1),
                   ),
-                ),
-                const SizedBox(width: MoliSpace.xs),
-                IconButton(
-                  key: const ValueKey('share-save-image'),
-                  tooltip: '存图',
-                  constraints: const BoxConstraints(
-                    minWidth: 56,
-                    minHeight: 56,
-                  ),
-                  onPressed: _savingImage ? null : _saveImage,
-                  icon: const Icon(Icons.image_outlined),
                 ),
                 // No ✕ close (1.0.33): handle/scrim/back close.
               ],
@@ -700,33 +855,33 @@ class _SharePreviewSheetState extends State<_SharePreviewSheet> {
   }
 }
 
-/// The typeset share card: cover + book title/author header, the
-/// excerpts in serif, source lines, and the 茉莉 footer. Colours come
-/// from the chosen style, never from the app theme (except 极简，
-/// which deliberately follows it), so the saved PNG looks the same
-/// in light and dark mode.
+/// One typeset share-card page: cover + book title/author header (first
+/// page), the excerpts in serif, source lines, and the 茉莉 footer
+/// with page number when paginated. Colours come from the chosen
+/// style, never from the app theme (except 极简）, so the shared PNG
+/// looks the same in light and dark mode.
 class _ShareCard extends StatelessWidget {
-  const _ShareCard({required this.items, required this.style});
+  const _ShareCard({
+    required this.items,
+    required this.style,
+    required this.pageIndex,
+    required this.pageCount,
+  });
 
   final List<ShareItem> items;
   final ShareCardStyle style;
+  final int pageIndex;
+  final int pageCount;
 
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
     final palette = _paletteFor(style, scheme);
     final first = items.isEmpty ? null : items.first;
-    final bookCount = items.map((i) => i.bookTitle).toSet().length;
-    // Hard truncation for the image card (1.0.11): bounded items
-    // and per-item length keep layout/raster cost finite however
-    // much was multi-selected. The styled share text is whole.
-    final visible = items.take(shareCardMaxItems).toList();
-    final hiddenCount = items.length - visible.length;
-    final anyTruncated = visible.any(
-      (i) => i.text.runes.length > shareCardMaxCharsPerItem,
-    );
+    final showHeader =
+        pageIndex == 0 && first != null && first.bookTitle.isNotEmpty;
     return Container(
-      key: const ValueKey('share-card'),
+      key: ValueKey('share-card-$pageIndex'),
       decoration: BoxDecoration(
         color: palette.background,
         borderRadius: BorderRadius.circular(MoliRadius.medium),
@@ -737,7 +892,7 @@ class _ShareCard extends StatelessWidget {
         crossAxisAlignment: CrossAxisAlignment.start,
         mainAxisSize: MainAxisSize.min,
         children: [
-          if (first != null && first.bookTitle.isNotEmpty) ...[
+          if (showHeader) ...[
             Row(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
@@ -777,13 +932,6 @@ class _ShareCard extends StatelessWidget {
                           style: TextStyle(fontSize: 13, color: palette.muted),
                         ),
                       ],
-                      if (bookCount > 1) ...[
-                        const SizedBox(height: MoliSpace.xs),
-                        Text(
-                          '等 $bookCount 本书',
-                          style: TextStyle(fontSize: 12, color: palette.muted),
-                        ),
-                      ],
                     ],
                   ),
                 ),
@@ -793,36 +941,35 @@ class _ShareCard extends StatelessWidget {
             Divider(height: 1, color: palette.divider),
             const SizedBox(height: MoliSpace.lg),
           ],
-          for (var i = 0; i < visible.length; i++) ...[
+          for (var i = 0; i < items.length; i++) ...[
             if (i > 0) ...[
               const SizedBox(height: MoliSpace.lg),
               Divider(height: 1, color: palette.divider),
               const SizedBox(height: MoliSpace.lg),
             ],
+            if (items[i].continued)
+              Padding(
+                padding: const EdgeInsets.only(bottom: MoliSpace.sm),
+                child: Text(
+                  '（续）',
+                  style: TextStyle(fontSize: 12, color: palette.muted),
+                ),
+              ),
             SelectableText(
-              shareCardItemText(visible[i].text),
+              items[i].text,
               style: MoliType.serif(
                 fontSize: 15,
                 height: 1.8,
                 color: palette.ink,
               ),
             ),
-            if (visible[i].source.isNotEmpty) ...[
+            if (items[i].source.isNotEmpty) ...[
               const SizedBox(height: MoliSpace.sm),
               Text(
-                '—— ${visible[i].source}',
+                '—— ${items[i].source}',
                 style: TextStyle(fontSize: 12, color: palette.muted),
               ),
             ],
-          ],
-          if (hiddenCount > 0 || anyTruncated) ...[
-            const SizedBox(height: MoliSpace.lg),
-            Text(
-              hiddenCount > 0
-                  ? '另有 $hiddenCount 条未在卡片显示，完整内容见分享文本'
-                  : '卡片文字已截断，完整内容见分享文本',
-              style: TextStyle(fontSize: 12, color: palette.muted),
-            ),
           ],
           const SizedBox(height: MoliSpace.xl),
           Row(
@@ -833,15 +980,17 @@ class _ShareCard extends StatelessWidget {
                 color: palette.accent,
               ),
               const SizedBox(width: MoliSpace.sm),
-              // Expanded so large system fonts wrap the footer
-              // instead of overflowing the card (1.0.23: 82px
-              // RenderFlex overflow at 1.6x).
               Expanded(
                 child: Text(
                   '茉莉 · 茉莉结契，愿君莫离。',
                   style: TextStyle(fontSize: 12, color: palette.muted),
                 ),
               ),
+              if (pageCount > 1)
+                Text(
+                  '${pageIndex + 1} / $pageCount',
+                  style: TextStyle(fontSize: 12, color: palette.muted),
+                ),
             ],
           ),
         ],

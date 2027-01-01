@@ -9,6 +9,130 @@ import 'extension_models.dart';
 import 'extension_open_url.dart';
 import 'extension_store.dart';
 
+/// 筛选抽屉分类标签（id + 显示路径 + 声明的 row/weight）。
+typedef ExtensionFilterCategory = ({
+  String id,
+  String label,
+  double? weight,
+  String? row,
+});
+
+/// 分类/筛选选项标签的分行声明：row 同行标识、weight 宽度权重。
+typedef ExtensionTagLayout = ({String? row, double? weight});
+
+double? _validTagWeight(double? weight) =>
+    weight != null && weight > 0 ? weight : null;
+
+bool _isFractionalTagWeight(double? weight) =>
+    weight != null && weight > 0 && weight < 1;
+
+/// 标签 flex：没写 weight 按 1 等分，写了按 weight 比例分宽
+/// （0.25 四分之一宽、2:1 两倍宽）。
+int extensionTagFlex(double? weight) =>
+    ((_validTagWeight(weight) ?? 1) * 100).round().clamp(1, 100000);
+
+/// 分类/筛选选项统一分行（batch235）：
+/// - 没写 row/weight：默认两个一行等宽，落单占满一行；
+/// - 写了 row：同 row 一行按 weight 分宽（weight 缺省 1，
+///   weight>=1 是相对比例不换行，如同 row 三个 weight:1
+///   一行三等分，不再一个一行）；
+/// - 分数 weight（0<weight<1，如 0.25/0.5）：按容量换行
+///   （0.25 四个一行、0.5 两个一行），写没写 row 都一样；
+/// - 只写 weight>=1 没写 row：独占一行（声明整行宽）。
+/// 返回每行在 [items] 中的下标组。
+List<List<int>> extensionTagRowIndexes(List<ExtensionTagLayout> items) {
+  bool fractionalCapacityAllows(List<int> row, ExtensionTagLayout item) {
+    final weights = [
+      for (final i in row) _validTagWeight(items[i].weight),
+      _validTagWeight(item.weight),
+    ];
+    if (!weights.every(_isFractionalTagWeight)) return true;
+    return weights.fold<double>(0, (sum, w) => sum + w!) <= 1.001;
+  }
+
+  bool canJoin(List<int> row, ExtensionTagLayout item) {
+    final first = items[row.first];
+    if (item.row != null || first.row != null) {
+      return item.row != null &&
+          item.row == first.row &&
+          fractionalCapacityAllows(row, item);
+    }
+    final weight = _validTagWeight(item.weight);
+    if (weight == null) {
+      // 默认两个一行：只与单个同样没写 row/weight 的相邻标签并排，
+      // 第三个起新行，组末落单行内只有一个、渲染时占满整行。
+      return row.length == 1 && _validTagWeight(first.weight) == null;
+    }
+    if (_isFractionalTagWeight(weight)) {
+      return row.every(
+            (i) => _isFractionalTagWeight(_validTagWeight(items[i].weight)),
+          ) &&
+          fractionalCapacityAllows(row, item);
+    }
+    return false;
+  }
+
+  final rows = <List<int>>[];
+  for (var i = 0; i < items.length; i++) {
+    final last = rows.isEmpty ? null : rows.last;
+    if (last != null && canJoin(last, items[i])) {
+      last.add(i);
+    } else {
+      rows.add([i]);
+    }
+  }
+  return rows;
+}
+
+/// 分数权重行未占满时的占位 flex：落单保持声明列宽不撑满
+/// （0.25 末行剩 1 个仍四分之一宽）。默认两个一行与相对
+/// 权重行不占位，落单/同行标签按 flex 占满整行。
+List<int> extensionTagPlaceholderFlexes(List<ExtensionTagLayout> row) {
+  final weights = [for (final e in row) _validTagWeight(e.weight)];
+  if (weights.isEmpty || !weights.every(_isFractionalTagWeight)) {
+    return const [];
+  }
+  final used = weights.fold<double>(0, (sum, w) => sum + w!);
+  final rest = 1 - used;
+  if (rest <= 0.001) return const [];
+  // 均匀权重按缺的格数逐格占位（0.25 剩 1 个补 3 格），
+  // 格间间距与满行一致，落单列宽才与上一行严格对齐；
+  // 混合权重补一格剩余宽度。
+  final w = weights.first!;
+  if (weights.every((e) => e == w)) {
+    final missing = (1.001 / w).floor() - weights.length;
+    if (missing > 0) {
+      return List.filled(missing, extensionTagFlex(w));
+    }
+  }
+  return [(rest * 100).round().clamp(1, 100000)];
+}
+
+/// 标签行估高（抽屉贴合高度用）：按 flex 估每格宽、名字
+/// 换行行数估高，长名换行后抽屉不只开一小截。真实高度由
+/// Text 换行自适应，这里只作上限估算。
+double extensionTagRowHeight(
+  List<String> labels,
+  List<ExtensionTagLayout> row, {
+  required double minHeight,
+  required double fontSize,
+}) {
+  final flexes = [
+    for (final e in row) extensionTagFlex(e.weight),
+    ...extensionTagPlaceholderFlexes(row),
+  ];
+  final totalFlex = flexes.fold<int>(0, (sum, f) => sum + f);
+  var height = minHeight;
+  for (var i = 0; i < labels.length; i++) {
+    // 抽屉内宽约 364（412 屏宽减两侧 24），格间 8。
+    final chipWidth = (364 - 8 * (flexes.length - 1)) * flexes[i] / totalFlex;
+    final charsPerLine = math.max(2, (chipWidth - 16) / fontSize);
+    final lines = (labels[i].length / charsPerLine).ceil();
+    height = math.max(height, lines * fontSize * 1.35 + 18);
+  }
+  return height;
+}
+
 /// 声明式筛选抽屉：select 单选 / multi 多选（chips）、switch、text。
 /// 选项变更即 emit filter.change + getFilters 刷新动态选项（联动），
 /// 确定后把分类与 filters 对象交回调用方传
@@ -33,10 +157,10 @@ class ExtensionFilterSheet extends StatefulWidget {
   final List<ExtensionPanelField> fields;
   final Map<String, dynamic> values;
 
-  /// 同面板可选分类（id + 显示路径 + 权重）；为空或只有一个时
+  /// 同面板可选分类（id + 显示路径 + row/weight）；为空或只有一个时
   /// 只显筛选字段。单分类没有可切换对象，再渲染一行分类胶囊
   /// （如番茄顶层「发现」）只会与频道/分类筛选重复占位。
-  final List<({String id, String label, double? weight})> categories;
+  final List<ExtensionFilterCategory> categories;
 
   /// 面板内换分类：返回该分类筛选字段与已选值。
   final Future<
@@ -90,15 +214,15 @@ class _ExtensionFilterSheetState extends State<ExtensionFilterSheet> {
     }
   }
 
-  /// 分类行模型只算一次：分组标题行 + 子分类多列行（与分类
-  /// 抽屉同一原版布局）。旧实现 Wrap 一次构建全部子分类
-  /// （光遇 781 个 ChoiceChip），抽屉转场首帧掉帧；现 sliver
-  /// 懒构建只建可见行。
+  /// 分类行模型只算一次：分组标题行 + 子分类标签行（与分类
+  /// 抽屉同一分行规则，见 extensionTagRowIndexes）。旧实现
+  /// Wrap 一次构建全部子分类（光遇 781 个 ChoiceChip），抽屉
+  /// 转场首帧掉帧；现 sliver 懒构建只建可见行。
   late final List<
     ({
       String? title,
-      List<({String id, String label, double? weight})> chips,
-      int count,
+      List<ExtensionFilterCategory> chips,
+      List<int> placeholderFlexes,
     })
   >
   _categoryRows = _buildCategoryRows();
@@ -106,8 +230,8 @@ class _ExtensionFilterSheetState extends State<ExtensionFilterSheet> {
   List<
     ({
       String? title,
-      List<({String id, String label, double? weight})> chips,
-      int count,
+      List<ExtensionFilterCategory> chips,
+      List<int> placeholderFlexes,
     })
   >
   _buildCategoryRows() {
@@ -115,8 +239,8 @@ class _ExtensionFilterSheetState extends State<ExtensionFilterSheet> {
         <
           ({
             String? title,
-            List<({String id, String label, double? weight})> chips,
-            int count,
+            List<ExtensionFilterCategory> chips,
+            List<int> placeholderFlexes,
           })
         >[];
     String? groupOf(String label) {
@@ -131,52 +255,33 @@ class _ExtensionFilterSheetState extends State<ExtensionFilterSheet> {
     while (i < cats.length) {
       final group = groupOf(cats[i].label);
       if (group != null) {
-        rows.add((title: group, chips: const [], count: 0));
+        rows.add((title: group, chips: const [], placeholderFlexes: const []));
       }
-      // 同组内按 weight 分行（0.25 四个一行），没写权重按
-      // 标题长短自动 4/3/2 列，与分类抽屉一致。
-      while (i < cats.length && groupOf(cats[i].label) == group) {
-        final first = cats[i];
-        final title = first.label.split(' · ').last;
-        int count;
-        final w = first.weight;
-        if (w != null && w > 0 && w <= 1) {
-          count = 0;
-          var sum = 0.0;
-          while (i + count < cats.length &&
-              groupOf(cats[i + count].label) == group &&
-              sum + (cats[i + count].weight ?? w) <= 1.001) {
-            sum += cats[i + count].weight ?? w;
-            count++;
-          }
-          if (count == 0) count = 1;
-        } else {
-          count = title.length <= 6 ? 4 : (title.length <= 10 ? 3 : 2);
-        }
-        var end = i;
-        while (end < cats.length &&
-            end - i < count &&
-            groupOf(cats[end].label) == group) {
-          end++;
-        }
-        // 组末落单行：count 是本行实际取到的个数（组末可能只剩
-        // 1 个），直接拿它当列数会让落单分类撑满整行。按权重
-        // 容量（0.25→4 列）补齐列数，渲染时占位保持列宽对齐。
-        var columns = count;
-        final groupEnded =
-            end >= cats.length || groupOf(cats[end].label) != group;
-        if (groupEnded && w != null && w > 0 && w <= 1) {
-          final capacity = (1.001 / w).floor();
-          if (capacity > columns) columns = capacity;
-        }
-        rows.add((title: null, chips: cats.sublist(i, end), count: columns));
-        i = end;
+      // 同组内统一分行：没写 row/weight 默认两个一行、落单
+      // 占满；同 row 按 weight 分宽；分数 weight 按容量换行。
+      var end = i;
+      while (end < cats.length && groupOf(cats[end].label) == group) {
+        end++;
       }
+      final groupCats = cats.sublist(i, end);
+      for (final indexes in extensionTagRowIndexes([
+        for (final c in groupCats) (row: c.row, weight: c.weight),
+      ])) {
+        final chips = [for (final j in indexes) groupCats[j]];
+        rows.add((
+          title: null,
+          chips: chips,
+          placeholderFlexes: extensionTagPlaceholderFlexes([
+            for (final c in chips) (row: c.row, weight: c.weight),
+          ]),
+        ));
+      }
+      i = end;
     }
     return rows;
   }
 
-  Widget _categoryChip(({String id, String label, double? weight}) c) {
+  Widget _categoryChip(ExtensionFilterCategory c) {
     final scheme = Theme.of(context).colorScheme;
     final selected = c.id == _categoryId;
     return Material(
@@ -189,13 +294,12 @@ class _ExtensionFilterSheetState extends State<ExtensionFilterSheet> {
         borderRadius: BorderRadius.circular(10),
         onTap: _busy ? null : () => _selectCategory(c.id),
         child: Container(
-          height: 40,
+          // 长名完整换行、自适应高度，不截断省略。
+          constraints: const BoxConstraints(minHeight: 40),
           alignment: Alignment.center,
-          padding: const EdgeInsets.symmetric(horizontal: 6),
+          padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 9),
           child: Text(
             c.label.split(' · ').last,
-            maxLines: 1,
-            overflow: TextOverflow.ellipsis,
             textAlign: TextAlign.center,
             style: TextStyle(
               fontSize: 13.5,
@@ -211,8 +315,8 @@ class _ExtensionFilterSheetState extends State<ExtensionFilterSheet> {
   Widget _categoryRow(
     ({
       String? title,
-      List<({String id, String label, double? weight})> chips,
-      int count,
+      List<ExtensionFilterCategory> chips,
+      List<int> placeholderFlexes,
     })
     row,
   ) {
@@ -228,31 +332,26 @@ class _ExtensionFilterSheetState extends State<ExtensionFilterSheet> {
     }
     return Padding(
       padding: const EdgeInsets.fromLTRB(24, 0, 24, 8),
-      child: Row(
-        children: [
-          for (var j = 0; j < row.chips.length; j++) ...[
-            if (j > 0) const SizedBox(width: 8),
-            Expanded(
-              flex: (((row.chips[j].weight ?? 0.25) * 100).round()).clamp(
-                1,
-                100000,
+      // 同行标签等高：长名换行撑高整行，邻格同步高度。
+      child: IntrinsicHeight(
+        child: Row(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            for (var j = 0; j < row.chips.length; j++) ...[
+              if (j > 0) const SizedBox(width: 8),
+              Expanded(
+                flex: extensionTagFlex(row.chips[j].weight),
+                child: _categoryChip(row.chips[j]),
               ),
-              child: _categoryChip(row.chips[j]),
-            ),
+            ],
+            // 分数权重落单占位保持声明列宽；默认落单无占位、
+            // 独自占满整行。
+            for (final flex in row.placeholderFlexes) ...[
+              const SizedBox(width: 8),
+              Expanded(flex: flex, child: const SizedBox.shrink()),
+            ],
           ],
-          // 落单占位与分类同 flex，否则占位只有 1 份、落单
-          // 分类仍会被撑到接近整行宽。
-          for (var j = row.chips.length; j < row.count; j++) ...[
-            const SizedBox(width: 8),
-            Expanded(
-              flex: (((row.chips.first.weight ?? 0.25) * 100).round()).clamp(
-                1,
-                100000,
-              ),
-              child: const SizedBox.shrink(),
-            ),
-          ],
-        ],
+        ),
       ),
     );
   }
@@ -353,24 +452,45 @@ class _ExtensionFilterSheetState extends State<ExtensionFilterSheet> {
         ? 0.0
         : _categoryRows.fold<double>(
             0,
-            (sum, r) => sum + (r.title != null ? 38 : 48),
+            (sum, r) =>
+                sum +
+                (r.title != null
+                    ? 38
+                    : extensionTagRowHeight(
+                            [
+                              for (final c in r.chips)
+                                c.label.split(' · ').last,
+                            ],
+                            [
+                              for (final c in r.chips)
+                                (row: c.row, weight: c.weight),
+                            ],
+                            minHeight: 40,
+                            fontSize: 13.5,
+                          ) +
+                          8),
           );
-    // select 多选项按权重行数估高（番茄分类 54 项四列 14 行），
-    // 否则抽屉只开一小截、分类全挤在滚动区里看不见。
+    // select 多选项按统一分行估高（番茄分类 54 项四列 14 行），
+    // 长名换行一并估进去，否则抽屉只开一小截、分类全挤在
+    // 滚动区里看不见。
     double fieldHeight(ExtensionPanelField f) {
       if (!f.isSelect) return 76;
-      var rows = 0;
-      var used = 0.0;
-      for (final o in f.options) {
-        final w = o.hasWeight && o.weight > 0 && o.weight <= 1 ? o.weight : 0.5;
-        if (used == 0 || used + w > 1.001) {
-          rows++;
-          used = w;
-        } else {
-          used += w;
-        }
+      final layouts = [
+        for (final o in f.options)
+          (row: o.row, weight: o.hasWeight ? o.weight : null),
+      ];
+      var height = 44.0;
+      for (final indexes in extensionTagRowIndexes(layouts)) {
+        height +=
+            extensionTagRowHeight(
+              [for (final i in indexes) f.options[i].label],
+              [for (final i in indexes) layouts[i]],
+              minHeight: 36,
+              fontSize: 14,
+            ) +
+            8;
       }
-      return 44.0 + rows * 44.0;
+      return height;
     }
 
     final fieldsHeight = _fields.isEmpty
@@ -588,14 +708,13 @@ class _ExtensionPanelGridState extends State<ExtensionPanelGrid> {
         borderRadius: BorderRadius.circular(14),
         onTap: () => widget.onButton(f),
         child: Container(
-          height: 56,
+          // 长名完整换行、自适应高度，不截断省略。
+          constraints: const BoxConstraints(minHeight: 56),
           alignment: Alignment.center,
-          padding: const EdgeInsets.symmetric(horizontal: 12),
+          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
           decoration: _blockDecoration(),
           child: Text(
             f.title,
-            maxLines: 1,
-            overflow: TextOverflow.ellipsis,
             textAlign: TextAlign.center,
             style: TextStyle(
               fontSize: 16,
@@ -611,14 +730,12 @@ class _ExtensionPanelGridState extends State<ExtensionPanelGrid> {
   Widget _label(ExtensionPanelField f) {
     return Container(
       key: ValueKey('${widget.keyPrefix}-label-${f.id}'),
-      height: 56,
+      constraints: const BoxConstraints(minHeight: 56),
       alignment: Alignment.center,
-      padding: const EdgeInsets.symmetric(horizontal: 12),
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
       decoration: _blockDecoration(),
       child: Text(
         f.title,
-        maxLines: 1,
-        overflow: TextOverflow.ellipsis,
         textAlign: TextAlign.center,
         style: TextStyle(
           fontSize: 16,
@@ -661,26 +778,26 @@ class _ExtensionPanelGridState extends State<ExtensionPanelGrid> {
         borderRadius: BorderRadius.circular(14),
         onTap: () => _pickDropdown(f),
         child: Container(
-          height: 56,
-          padding: const EdgeInsets.symmetric(horizontal: 16),
+          constraints: const BoxConstraints(minHeight: 56),
+          padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
           decoration: _blockDecoration(),
           child: Row(
             children: [
-              Text(
-                f.title,
-                style: TextStyle(
-                  fontSize: 16,
-                  fontWeight: FontWeight.w600,
-                  color:
-                      extensionPanelColor(f.raw['labelColor']) ??
-                      const Color(0xFFE5484D),
+              Flexible(
+                child: Text(
+                  f.title,
+                  style: TextStyle(
+                    fontSize: 16,
+                    fontWeight: FontWeight.w600,
+                    color:
+                        extensionPanelColor(f.raw['labelColor']) ??
+                        const Color(0xFFE5484D),
+                  ),
                 ),
               ),
               Expanded(
                 child: Text(
                   label,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
                   textAlign: TextAlign.center,
                   style: const TextStyle(
                     fontSize: 16,
@@ -712,14 +829,17 @@ class _ExtensionPanelGridState extends State<ExtensionPanelGrid> {
         color: isSelected
             ? scheme.primaryContainer
             : scheme.surfaceContainerLowest,
-        shape: StadiumBorder(
+        // 圆角 18：单行高 36 时与胶囊同形，长名换行撑高后
+        // 不变成大椭圆。
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(18),
           side: BorderSide(
             color: isSelected ? scheme.primaryContainer : scheme.outlineVariant,
           ),
         ),
         child: InkWell(
           key: ValueKey('${widget.keyPrefix}-${f.id}-${o.value}'),
-          customBorder: const StadiumBorder(),
+          borderRadius: BorderRadius.circular(18),
           onTap: () {
             if (f.isMulti) {
               final next = {...selected};
@@ -730,112 +850,54 @@ class _ExtensionPanelGridState extends State<ExtensionPanelGrid> {
             }
           },
           child: Container(
-            height: 36,
+            // 长名完整换行、自适应高度，不截断省略。
+            constraints: const BoxConstraints(minHeight: 36),
             alignment: Alignment.center,
-            padding: const EdgeInsets.symmetric(horizontal: 8),
-            child: Text(
-              o.label,
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              textAlign: TextAlign.center,
-            ),
+            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 8),
+            child: Text(o.label, textAlign: TextAlign.center),
           ),
         ),
       );
     }
 
-    // 选项行：没写 row/weight 默认两个一行等宽、落单占满一行；
-    // 写了 row/weight 按权重容量换行（0.25 四个一行、0.5 两个
-    // 一行）——同 row 不是全塞一行，番茄分类 54 个同 row 曾被
-    // 挤成一排竖线。权重和超过 1 即换下一行。
-    final rows =
-        <
-          List<
-            ({
-              String value,
-              String label,
-              double weight,
-              String? row,
-              bool hasWeight,
-            })
-          >
-        >[];
-    for (final o in f.options) {
-      final last = rows.isEmpty ? null : rows.last;
-      if (o.row != null && last != null && last.first.row == o.row) {
-        final used = last.fold<double>(0, (sum, e) => sum + e.weight);
-        // 只有分数权重（<=1，如 0.25）按容量换行；相对权重
-        // （2:1）是同行分宽比例，不换行。
-        final fractional =
-            o.hasWeight &&
-            o.weight > 0 &&
-            o.weight <= 1 &&
-            last.every((e) => e.hasWeight && e.weight > 0 && e.weight <= 1);
-        if (fractional && used + o.weight > 1.001) {
-          rows.add([o]);
-        } else {
-          last.add(o);
-        }
-      } else if (o.row == null &&
-          !o.hasWeight &&
-          last != null &&
-          last.length == 1 &&
-          last.first.row == null &&
-          !last.first.hasWeight) {
-        last.add(o);
-      } else {
-        rows.add([o]);
-      }
-    }
-    // 权重行落单保持列宽：均匀权重（0.25）末行只剩 2 个时补
-    // 占位，不让它们撑成半行宽（与分类抽屉落单规则一致）。
-    int placeholdersFor(
-      List<
-        ({
-          String value,
-          String label,
-          double weight,
-          String? row,
-          bool hasWeight,
-        })
-      >
-      row,
-    ) {
-      if (row.isEmpty) return 0;
-      final first = row.first;
-      final w = first.weight;
-      if (!first.hasWeight || w <= 0 || w > 1) return 0;
-      if (!row.every((e) => e.weight == w)) return 0;
-      final capacity = (1.001 / w).floor();
-      return capacity > row.length ? capacity - row.length : 0;
-    }
-
+    // 选项统一分行（见 extensionTagRowIndexes）：没写
+    // row/weight 默认两个一行等宽、落单占满；同 row 按
+    // weight 分宽（weight>=1 相对比例不换行，旧版把
+    // weight:1 当容量 1、同 row 也一个一行）；分数 weight
+    // 按容量换行（0.25 四个一行，番茄分类 54 个同 row
+    // 不挤成一排竖线）。
+    final layouts = [
+      for (final o in f.options)
+        (row: o.row, weight: o.hasWeight ? o.weight : null),
+    ];
     final options = Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        for (final row in rows)
+        for (final indexes in extensionTagRowIndexes(layouts))
           Padding(
             padding: const EdgeInsets.only(bottom: 8),
-            child: Row(
-              children: [
-                for (var i = 0; i < row.length; i++) ...[
-                  if (i > 0) const SizedBox(width: 8),
-                  Expanded(
-                    flex: (row[i].weight * 100).round().clamp(1, 100000),
-                    child: SizedBox(
-                      width: double.infinity,
-                      child: chip(row[i]),
+            // 同行标签等高：长名换行撑高整行，邻格同步高度。
+            child: IntrinsicHeight(
+              child: Row(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  for (var i = 0; i < indexes.length; i++) ...[
+                    if (i > 0) const SizedBox(width: 8),
+                    Expanded(
+                      flex: extensionTagFlex(layouts[indexes[i]].weight),
+                      child: chip(f.options[indexes[i]]),
                     ),
-                  ),
+                  ],
+                  // 分数权重落单占位保持声明列宽；默认落单
+                  // 无占位、独自占满整行。
+                  for (final flex in extensionTagPlaceholderFlexes([
+                    for (final i in indexes) layouts[i],
+                  ])) ...[
+                    const SizedBox(width: 8),
+                    Expanded(flex: flex, child: const SizedBox.shrink()),
+                  ],
                 ],
-                for (var i = 0; i < placeholdersFor(row); i++) ...[
-                  const SizedBox(width: 8),
-                  Expanded(
-                    flex: (row.first.weight * 100).round().clamp(1, 100000),
-                    child: const SizedBox.shrink(),
-                  ),
-                ],
-              ],
+              ),
             ),
           ),
       ],

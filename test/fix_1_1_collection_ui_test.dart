@@ -108,13 +108,13 @@ void main() {
     testWidgets('长按进入多选 → 全选 → 取消 → 删除所选', (tester) async {
       await seedCollection();
       await pumpBookmarks(tester);
-      expect(find.text('3 枚书签'), findsOneWidget);
+      expect(find.text('3 枚'), findsOneWidget);
       expect(find.text('多选'), findsOneWidget);
 
       await tester.longPress(find.text('书签摘录0'));
       await tester.pumpAndSettle();
       expect(find.text('已选 1 枚'), findsOneWidget);
-      expect(find.text('3 枚书签'), findsNothing);
+      expect(find.text('3 枚'), findsNothing);
       expect(find.byTooltip('删除所选'), findsOneWidget);
       expect(find.byTooltip('分享所选'), findsOneWidget);
 
@@ -126,7 +126,7 @@ void main() {
       await tester.pump();
       expect(find.textContaining('已选'), findsNothing);
       expect(find.text('多选'), findsOneWidget);
-      expect(find.text('3 枚书签'), findsOneWidget);
+      expect(find.text('3 枚'), findsOneWidget);
 
       await tester.longPress(find.text('书签摘录1'));
       await tester.pump();
@@ -137,7 +137,7 @@ void main() {
       expect(find.text('确定删除选中的 1 枚书签吗？'), findsOneWidget);
       await tester.tap(find.text('删除'));
       await tester.pumpAndSettle();
-      expect(find.text('2 枚书签'), findsOneWidget);
+      expect(find.text('2 枚'), findsOneWidget);
       expect(find.text('书签摘录1'), findsNothing);
       expect(find.text('书签摘录0'), findsOneWidget);
       expect(find.text('书签摘录2'), findsOneWidget);

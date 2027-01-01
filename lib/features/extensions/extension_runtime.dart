@@ -151,20 +151,25 @@ class ExtensionRuntime {
   /// 等待 localStorage 等异步持久化落盘（dispose 前/测试用）。
   Future<void> flushStorage() => _localStorageQueue;
 
-  /// 清除本扩展全部 Cookie（jar 按扩展隔离，只动自己的
-  /// __cookies，不碰 localStorage/其他扩展）。返回清除的
-  /// 站点（host）数。先等 localStorage 队列落盘，避免
-  /// 排队中的增量同步把旧 jar 写回。
-  Future<int> clearCookies() async {
-    await _localStorageQueue;
-    final store = await _storage();
-    final jar = store['__cookies'];
-    final count = jar is Map ? jar.length : 0;
-    if (count == 0 && !store.containsKey('__cookies')) return 0;
-    store.remove('__cookies');
-    await _persistStorage();
-    _log('已清除 Cookie（$count 个站点）');
-    return count;
+  /// 初始化扩展前的运行时关停（batch235）：先封死一切 storage
+  /// 写回，再 dispose 拆 session（JS 内存态重置、在途 call
+  /// 明确报错），最后等排队中的 localStorage 同步跑完——它们
+  /// 只改内存缓存、落盘被封，不会把旧 Cookie/localStorage/
+  /// moli 存储在上层删库之后写回。在途宿主调用（fetch 收
+  /// Set-Cookie、storage.set 等）同理，晚到一律不落盘。
+  /// 本实例关停后不可复用，上层须从注册表摘除，下次调用
+  /// 新建运行时从空存储重新加载脚本。
+  bool _storageWritesBlocked = false;
+
+  /// 已发出、未落盘完成的 storage 写（初始化关停时等它们
+  /// 全部落完，上层再删库，防晚到写回盖掉删除）。
+  final Set<Future<void>> _inFlightPersists = {};
+
+  Future<void> shutdownForReset() async {
+    _storageWritesBlocked = true;
+    dispose();
+    await Future.wait([_localStorageQueue, ..._inFlightPersists]);
+    _storageCache = null;
   }
 
   /// 本扩展在某 URL 站点的 Cookie 头串（openUrl 打开网页时
@@ -207,7 +212,18 @@ class ExtensionRuntime {
       _storageCache ??= await loadStorage();
 
   Future<void> _persistStorage() async {
-    if (_storageCache != null) await saveStorage(_storageCache!);
+    // 初始化关停后封写回（batch235）：排队/在途的旧状态
+    // 绝不落盘复活已清的存储。
+    if (_storageWritesBlocked) return;
+    final cache = _storageCache;
+    if (cache == null) return;
+    final write = saveStorage(cache);
+    _inFlightPersists.add(write);
+    try {
+      await write;
+    } finally {
+      _inFlightPersists.remove(write);
+    }
   }
 
   /// Cookie jar 的 key 是 host（小写），不是完整 URL：旧版

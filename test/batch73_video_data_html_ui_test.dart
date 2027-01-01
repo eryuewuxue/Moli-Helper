@@ -153,7 +153,7 @@ void main() {
     expect(find.byKey(const ValueKey('video-function-row')), findsOneWidget);
     expect(find.text('选集'), findsOneWidget);
     expect(find.text('1.0×'), findsOneWidget);
-    expect(find.text('画质'), findsOneWidget);
+    expect(find.text('720p'), findsOneWidget); // batch235 菜单显具体档位
     expect(find.byIcon(Icons.play_arrow), findsOneWidget);
     expect(find.byIcon(Icons.replay_10), findsOneWidget);
     expect(find.byIcon(Icons.forward_10), findsOneWidget);

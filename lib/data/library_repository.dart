@@ -1146,6 +1146,21 @@ class LibraryRepository {
     await (db.delete(db.appSettings)..where((t) => t.key.equals(key))).go();
   }
 
+  /// 列出以 [prefix] 开头的全部设置键（batch235 初始化扩展
+  /// 清筛选值用：键带 categoryId 后缀、集合未知）。LIKE
+  /// 通配符转义，prefix 里的 _/%/\ 按字面匹配，不串到
+  /// 别的扩展。删除仍走 [deleteSetting] 逐键清会话缓存。
+  Future<List<String>> settingKeysByPrefix(String prefix) async {
+    final escaped = prefix
+        .replaceAll(r'\', r'\\')
+        .replaceAll('%', r'\%')
+        .replaceAll('_', r'\_');
+    final rows = await (db.select(
+      db.appSettings,
+    )..where((t) => t.key.like('$escaped%', escapeChar: r'\'))).get();
+    return [for (final row in rows) row.key];
+  }
+
   /// Atomically adds [deltas] to integer settings in ONE drift
   /// transaction (1.0.16): the reader's 30s statistics flush used
   /// to do get/get/set/set as four separate statements — four

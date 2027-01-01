@@ -164,7 +164,7 @@ class ExtensionLoginSheetState extends State<ExtensionLoginSheet> {
   bool _restored = false;
 
   String get _persistKey =>
-      'extension_login_values_v1:${widget.extension.config.id}';
+      ExtensionStore.loginValuesKey(widget.extension.config.id);
 
   Map<String, dynamic> get _login => widget.extension.config.login ?? const {};
 

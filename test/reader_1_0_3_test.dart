@@ -13,7 +13,6 @@ import 'package:moli_reader/core/volume_title.dart';
 import 'package:moli_reader/data/database.dart';
 import 'package:moli_reader/data/library_repository.dart';
 import 'package:moli_reader/features/library/book_file_picker.dart';
-import 'package:moli_reader/features/library/highlights_screen.dart';
 import 'package:moli_reader/features/library/library_controller.dart';
 import 'package:moli_reader/features/reader/pagination.dart';
 import 'package:moli_reader/features/reader/reader_screen.dart';
@@ -792,43 +791,6 @@ void main() {
       final second = await controller.importNativeFiles([picked]);
       expect(second.single.status, ImportStatus.duplicate);
       expect(controller.allItems, hasLength(1));
-    });
-  });
-
-  group('highlight export chapter label', () {
-    test('uses real chapter title, not volume-inflated chapter number', () {
-      const book = Book(
-        id: 'b1',
-        title: '测试书',
-        author: '作者',
-        format: 'txt',
-        fileName: '测试书.txt',
-        totalWords: 100,
-        addedAt: 0,
-        sourceBytes: 0,
-      );
-      // chapterIndex 2 = 第一卷(0) + 第一章(1) + 第二章(2): the old label
-      // would have said 第 3 章.
-      const h = Highlight(
-        id: 1,
-        bookId: 'b1',
-        chapterIndex: 2,
-        blockIndex: 0,
-        startOffset: 0,
-        endOffset: 4,
-        excerpt: '茉莉花开',
-        colorArgb: 0xFFFFF176,
-        createdAt: 0,
-      );
-      final text = buildHighlightsExport(
-        [h],
-        {'b1': book},
-        chapterTitlesByBook: {
-          'b1': {0: '第一卷 风起', 1: '第一章 开始', 2: '第二章 转折'},
-        },
-      );
-      expect(text, contains('第二章 转折'));
-      expect(text, isNot(contains('第 3 章')));
     });
   });
 }

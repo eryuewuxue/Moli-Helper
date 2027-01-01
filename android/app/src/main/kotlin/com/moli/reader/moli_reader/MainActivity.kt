@@ -25,6 +25,7 @@ import android.speech.SpeechRecognizer
 import android.view.KeyEvent
 import android.view.WindowManager
 import android.widget.Toast
+import androidx.core.content.FileProvider
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
@@ -679,7 +680,8 @@ class MainActivity : FlutterActivity() {
                     result.notImplemented()
                 }
             }
-        // System share sheet for highlights/notes/bookmarks (1.0.4).
+        // System share sheet for highlights/notes/bookmarks: PNG
+        // images only since batch235 (was text/plain).
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "com.moli.reader/share")
             .setMethodCallHandler { call, result ->
                 if (call.method == "saveImageToGallery") {
@@ -712,15 +714,56 @@ class MainActivity : FlutterActivity() {
                     } else {
                         result.success(savePngToGallery(bytes, name, mimeType))
                     }
-                } else if (call.method == "shareText") {
-                    val text = call.argument<String>("text").orEmpty()
+                } else if (call.method == "shareImages") {
+                    // batch235: bookmarks/highlights/notes share as
+                    // PNG images only (no text/txt path). Pages are
+                    // written to cacheDir/share_cards and handed out
+                    // through FileProvider with a read grant.
+                    val images = call.argument<List<ByteArray>>("images")
+                        ?.filter { it.isNotEmpty() }.orEmpty()
                     try {
-                        val intent = Intent(Intent.ACTION_SEND).apply {
-                            type = "text/plain"
-                            putExtra(Intent.EXTRA_TEXT, text)
+                        if (images.isEmpty()) {
+                            result.success(false)
+                        } else {
+                            val dir = File(cacheDir, "share_cards")
+                            dir.mkdirs()
+                            // Drop stale pages from earlier shares so
+                            // the cache cannot grow without bound.
+                            dir.listFiles()?.forEach { it.delete() }
+                            val stamp = System.currentTimeMillis()
+                            val uris = images.mapIndexed { index, bytes ->
+                                val name = if (images.size == 1) {
+                                    "茉莉-分享卡-$stamp.png"
+                                } else {
+                                    "茉莉-分享卡-$stamp-${index + 1}.png"
+                                }
+                                val file = File(dir, name)
+                                file.writeBytes(bytes)
+                                FileProvider.getUriForFile(
+                                    this, "$packageName.fileprovider", file
+                                )
+                            }
+                            val intent = if (uris.size == 1) {
+                                Intent(Intent.ACTION_SEND).apply {
+                                    type = "image/png"
+                                    putExtra(Intent.EXTRA_STREAM, uris[0])
+                                }
+                            } else {
+                                Intent(Intent.ACTION_SEND_MULTIPLE).apply {
+                                    type = "image/png"
+                                    putParcelableArrayListExtra(
+                                        Intent.EXTRA_STREAM, ArrayList(uris)
+                                    )
+                                }
+                            }
+                            intent.addFlags(
+                                Intent.FLAG_GRANT_READ_URI_PERMISSION
+                            )
+                            startActivity(
+                                Intent.createChooser(intent, "分享图片")
+                            )
+                            result.success(true)
                         }
-                        startActivity(Intent.createChooser(intent, "分享"))
-                        result.success(true)
                     } catch (error: Exception) {
                         Log.w(TAG, "share sheet failed", error)
                         result.success(false)

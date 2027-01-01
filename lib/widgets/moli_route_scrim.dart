@@ -31,6 +31,13 @@ mixin MoliRouteScrim<T> on PageRoute<T> {
   /// this on every drag/release frame; dialogs never touch it.
   final ValueNotifier<double> scrimDragFraction = ValueNotifier<double>(0);
 
+  /// Immersive fade (batch235): 0 at rest to 1 while a layout
+  /// slider inside the sheet is being dragged, so the page
+  /// underneath shows through undimmed. Only sheets opened with
+  /// an immersive controller ever move it; every other sheet and
+  /// dialog keeps it at 0 and renders exactly as before.
+  final ValueNotifier<double> scrimImmersiveFraction = ValueNotifier<double>(0);
+
   @override
   bool get barrierDismissible => true;
 
@@ -49,6 +56,7 @@ mixin MoliRouteScrim<T> on PageRoute<T> {
           animation: Listenable.merge(<Listenable>[
             animation!,
             scrimDragFraction,
+            scrimImmersiveFraction,
           ]),
           builder: (context, child) {
             final t = barrierCurve.transform(animation!.value.clamp(0.0, 1.0));
@@ -63,7 +71,10 @@ mixin MoliRouteScrim<T> on PageRoute<T> {
             // curve start: the visible drawer-enter flash.
             final alpha = offstage
                 ? 0.0
-                : 0.34 * t * (1 - scrimDragFraction.value);
+                : 0.34 *
+                      t *
+                      (1 - scrimDragFraction.value) *
+                      (1 - scrimImmersiveFraction.value);
             return ModalBarrier(
               color: scheme.scrim.withValues(alpha: alpha),
               dismissible: true,
@@ -79,6 +90,7 @@ mixin MoliRouteScrim<T> on PageRoute<T> {
   @override
   void dispose() {
     scrimDragFraction.dispose();
+    scrimImmersiveFraction.dispose();
     super.dispose();
   }
 }

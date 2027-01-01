@@ -82,6 +82,9 @@ void main() {
         // moli_page_route overrides the route callbacks to log
         // and drop the animation-completed gate.
         if (!path.endsWith('widgets/moli_page_route.dart') &&
+            // batch233: the one full-screen predictive-back
+            // detector lives in the theme builder.
+            !path.endsWith('core/app_theme.dart') &&
             // 1.0.21: main.dart debug-only delivery observer,
             // never claims (returns false).
             !path.endsWith('lib/main.dart')) {

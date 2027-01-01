@@ -5,6 +5,7 @@ import 'package:flutter/services.dart';
 import '../../core/app_theme.dart';
 import '../../widgets/floating_button.dart';
 import '../../widgets/moli_spinner.dart';
+import '../../widgets/moli_dialog.dart';
 import '../../widgets/moli_floating_page.dart';
 import '../../widgets/moli_page_route.dart';
 import '../../widgets/moli_sheet.dart';
@@ -40,7 +41,8 @@ class _ExtensionTerminalPageState extends State<ExtensionTerminalPage> {
     }
   }
 
-  /// 右上三点多功能抽屉（单这个源）：清除 Cookie。
+  /// 右上三点多功能抽屉（单这个扩展）：初始化扩展
+  /// （batch235，替代旧「清除 Cookie」）。
   Future<void> _showMore() async {
     final action = await showMoliSheet<String>(
       context: context,
@@ -48,25 +50,34 @@ class _ExtensionTerminalPageState extends State<ExtensionTerminalPage> {
         title: _extension.config.name,
         items: [
           MoliMenuItem(
-            icon: Icons.cookie_outlined,
-            label: '清除 Cookie',
-            onTap: () => Navigator.pop(ctx, 'clearCookies'),
+            key: const ValueKey('extension-terminal-initialize'),
+            icon: Icons.restart_alt_rounded,
+            label: '初始化扩展',
+            onTap: () => Navigator.pop(ctx, 'initialize'),
           ),
         ],
       ),
     );
-    if (!mounted || action != 'clearCookies') return;
+    if (!mounted || action != 'initialize') return;
+    final confirmed = await showMoliConfirmDialog(
+      context,
+      title: '初始化「${_extension.config.name}」？',
+      content:
+          '将清除这个扩展的全部运行状态：Cookie、本地存储、'
+          '登录输入、筛选与子源选择、校验状态，并重置运行内存，'
+          '下次打开像刚导入一样。\n\n'
+          '扩展本体、启停、分组、宝藏与阅读进度不受影响，'
+          '其它扩展也不受影响。内置浏览器与扩展+网页的全局 '
+          'Cookie 无法按扩展隔离，不在此清理范围内。',
+      confirmLabel: '初始化',
+    );
+    if (!mounted || !confirmed) return;
     try {
-      final count = await widget.store.clearCookies(_extension.config.id);
+      await widget.store.initializeExtension(_extension.config.id);
       if (!mounted) return;
-      showMoliSnackBar(
-        context,
-        count > 0
-            ? '已清除「${_extension.config.name}」的 Cookie（$count 个站点）'
-            : '「${_extension.config.name}」没有可清除的 Cookie',
-      );
+      showMoliSnackBar(context, '已初始化「${_extension.config.name}」');
     } catch (e) {
-      if (mounted) showMoliSnackBar(context, '清除 Cookie 失败：$e');
+      if (mounted) showMoliSnackBar(context, '初始化扩展失败：$e');
     }
   }
 

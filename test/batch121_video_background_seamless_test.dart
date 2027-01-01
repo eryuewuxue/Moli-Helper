@@ -39,9 +39,9 @@ void main() {
 
   test('原生 Surface 摘挂不暂停，服务只挂岛不另起播放器', () {
     final view = File('$_ktDir/VideoPlayerView.kt').readAsStringSync();
-    expect(view, contains('SurfaceView'));
-    expect(view, contains('player?.setDisplay(null)'));
-    expect(view, contains('player?.setDisplay(holder)'));
+    expect(view, contains('TextureView')); // batch235
+    expect(view, contains('return st !== surfaceTexture')); // 纹理保留不释放
+    expect(view, contains('textureView.setSurfaceTexture(keep)')); // 同一纹理装回
     expect(view, isNot(contains('VideoView(')));
     expect(view, contains('pausedByExternalControl'));
     final svc = File('$_ktDir/AudioPlaybackService.kt').readAsStringSync();

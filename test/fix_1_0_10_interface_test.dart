@@ -60,8 +60,8 @@ void main() {
       expect(restored.footerLeft, '{页码}/{总页数}');
       expect(restored.footerCenter, '{书名}');
       expect(restored.footerRight, '{阅读进度}');
-      expect(restored.headerFontSize, 11);
-      expect(restored.footerFontSize, 10);
+      expect(restored.headerFontSize, 12);
+      expect(restored.footerFontSize, 12);
       expect(restored.infoTextColorArgb, isNull);
       expect(restored.infoDividerColorArgb, isNull);
     });
@@ -138,7 +138,7 @@ void main() {
       expect(restored.customBackgrounds.single.opacity, 1.0);
       // Dangling active-background id clears itself.
       expect(restored.customBackgroundId, isNull);
-      expect(restored.headerMarginTop, 0);
+      expect(restored.headerMarginTop, -8);
       expect(restored.headerLeft, '{章节}');
       expect(restored.infoTextColorArgb, isNull);
       expect(restored.titleAlign, 'left');
@@ -311,7 +311,8 @@ void main() {
       const settings = ReaderSettings();
       // Compact phone: legacy headerHeight 18, footerHeight 18,
       // 6dp gaps, no divider rules by default (batch203), body
-      // margins 10/10, side margin 24.
+      // margins 10/10, side margin 24, edge margins -8/-8
+      // (batch237).
       final g = ReaderChromeGeometry.compute(
         390,
         844,
@@ -322,15 +323,15 @@ void main() {
       expect(g.compact, isTrue);
       expect(g.left, 24);
       expect(g.contentWidth, 390 - 48);
-      expect(g.topPad, 50); // base 34 + remainder half 16 (1.0.34)
-      expect(g.bottomPad, 42);
+      expect(g.topPad, 40); // base 34 + remainder half 6 (1.0.34)
+      expect(g.bottomPad, 32);
       expect(g.headerHeight, 18);
       expect(g.footerHeight, 18);
-      // Baseline grid: raw content 716 -> 684 (19x36), remainder
-      // 32 split into safe-area pads (1.0.34); totals declared.
-      expect(g.headerTotal, 18 + 6 + 0 + 10);
-      expect(g.footerTotal, 10 + 0 + 6 + 18);
-      expect(g.contentHeight, 684);
+      // Baseline grid: raw content 732 -> 720 (20x36), remainder
+      // 12 split into safe-area pads (1.0.34); totals declared.
+      expect(g.headerTotal, -8 + 18 + 6 + 0 + 10);
+      expect(g.footerTotal, 10 + 0 + 6 + 18 - 8);
+      expect(g.contentHeight, 720);
       expect(g.contentHeight % 36, 0);
       // Header/footer sides follow the body until separated.
       expect(g.headerLeft, g.left);

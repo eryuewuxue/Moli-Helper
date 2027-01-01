@@ -11,7 +11,9 @@ import '../../core/highlight_colors.dart';
 import '../../core/volume_title.dart';
 import '../../data/library_repository.dart';
 import '../../widgets/export_text.dart';
+import '../../widgets/moli_dialog.dart';
 import '../../widgets/moli_selection_bar.dart';
+import '../../widgets/moli_snackbar.dart';
 import '../../widgets/moli_page_route.dart';
 import '../../widgets/moli_sheet.dart';
 import '../extensions/extension_buttons.dart';
@@ -865,8 +867,39 @@ class _ReaderHighlightsPageState extends State<_ReaderHighlightsPage> {
             coverSeed: widget.book.id,
           ),
       ],
-      fullText: chosen.map(textOf).join('\n\n'),
     );
+  }
+
+  /// Batch delete, same as the bookmarks page in this sheet and
+  /// the collection highlights page (batch235 parity).
+  Future<void> _deleteChosen() async {
+    final chosen = _items.where((h) => _selected.contains(h.id)).toList();
+    if (chosen.isEmpty) return;
+    final unit = widget.notesOnly ? '笔记' : '划线';
+    final ok = await showMoliConfirmDialog(
+      context,
+      title: '删除$unit',
+      content: '确定删除选中的 ${chosen.length} 条$unit吗？',
+    );
+    if (ok != true || !mounted) return;
+    try {
+      for (final h in chosen) {
+        await widget.repository.deleteHighlight(h.id);
+      }
+    } catch (error) {
+      if (!mounted) return;
+      showMoliSnackBar(context, userFacingErrorMessage(error, '删除失败，请重试。'));
+      await _load();
+      return;
+    }
+    if (!mounted) return;
+    setState(() {
+      _selected.clear();
+      _selectMode = false;
+    });
+    await _load();
+    if (!mounted) return;
+    showMoliSnackBar(context, '已删除 ${chosen.length} 条$unit');
   }
 
   @override
@@ -956,6 +989,7 @@ class _ReaderHighlightsPageState extends State<_ReaderHighlightsPage> {
                       ..addAll(inverted);
                   }),
                   onShare: _shareChosen,
+                  onDelete: _deleteChosen,
                   onCancel: () => setState(() {
                     _selected.clear();
                     _selectMode = false;

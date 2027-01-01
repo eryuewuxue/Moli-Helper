@@ -49,7 +49,7 @@ void main() {
       'android/app/src/main/kotlin/com/moli/reader/moli_reader/'
       'VideoPlayerView.kt',
     ).readAsStringSync();
-    expect(kt, contains('setFixedSize'));
+    expect(kt, contains('setDefaultBufferSize')); // batch235 TextureView
     expect(kt, contains('applyFixedSurfaceSize(videoWidth, videoHeight)'));
   });
 

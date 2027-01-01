@@ -242,6 +242,136 @@ bool videoPrefetchReady({
   required int positionSeconds,
 }) => firstFrameSeen && (buffered >= 0.2 || positionSeconds >= 15);
 
+/// 横滑快进/快退秒数（batch235）：跟随拖动距离增减，不再
+/// 速度一过阈值固定 ±15 秒。32px 死区内小滑动返回 0 不
+/// 误触；整屏宽拖动约跳全长 1/4（夹在 30–180 秒），
+/// 半屏约一半，拖多少跳多少、拖动中实时显示、松手 seek。
+int videoHorizontalSeekSeconds({
+  required double dragDx,
+  required double screenWidth,
+  required Duration duration,
+}) {
+  const deadZone = 32.0;
+  final absDx = dragDx.abs();
+  if (absDx < deadZone || screenWidth <= deadZone) return 0;
+  final spanSeconds = duration.inSeconds <= 0
+      ? 120.0
+      : (duration.inSeconds / 4).clamp(30.0, 180.0);
+  final seconds = ((absDx - deadZone) / (screenWidth - deadZone) * spanSeconds)
+      .round();
+  if (seconds <= 0) return 0;
+  return dragDx > 0 ? seconds : -seconds;
+}
+
+/// 从文本（画质名/地址）里认具体分辨率档位：720p、1280x720、
+/// /720/、height=720、4K/FHD/HD/SD 等。认不出返回 null，
+/// 不编造档位。
+String? videoResolutionLabelOf(String text) {
+  final lower = text.toLowerCase();
+  final p = RegExp(
+    r'(?<![0-9])(2160|1440|1080|720|576|540|480|360|240)\s*p(?![a-z0-9])',
+  ).firstMatch(lower);
+  if (p != null) return '${p.group(1)}p';
+  final wh = RegExp(r'(?<![0-9])(\d{3,4})\s*[x×]\s*(\d{3,4})(?![0-9])')
+      .firstMatch(lower);
+  if (wh != null) {
+    final w = int.parse(wh.group(1)!);
+    final h = int.parse(wh.group(2)!);
+    return '${w < h ? w : h}p';
+  }
+  final named = RegExp(
+    r'(?:height|quality|resolution|res|h)[=_/-](2160|1440|1080|720|576|540|480|360|240)(?![0-9])',
+  ).firstMatch(lower);
+  if (named != null) return '${named.group(1)}p';
+  final segment = RegExp(
+    r'[/_-](2160|1440|1080|720|576|540|480|360|240)(?:[/_.-]|$)',
+  ).firstMatch(lower);
+  if (segment != null) return '${segment.group(1)}p';
+  if (RegExp(r'(?<![a-z0-9])4k(?![a-z0-9])').hasMatch(lower) ||
+      lower.contains('uhd')) {
+    return '2160p';
+  }
+  if (RegExp(r'(?<![a-z0-9])2k(?![a-z0-9])').hasMatch(lower) ||
+      lower.contains('qhd')) {
+    return '1440p';
+  }
+  if (lower.contains('fhd') || lower.contains('fullhd')) return '1080p';
+  if (RegExp(r'(?<![a-z])hd(?![a-z])').hasMatch(lower)) return '720p';
+  if (RegExp(r'(?<![a-z])sd(?![a-z])').hasMatch(lower)) return '480p';
+  if (RegExp(r'(?<![a-z])ld(?![a-z])').hasMatch(lower)) return '360p';
+  return null;
+}
+
+/// 一档画质的显示名（batch235）：菜单/抽屉不显示笼统的
+/// 「画质」。优先名字里的具体档位，其次地址里的档位，
+/// 当前档再用实际播放尺寸短边（720×1280 竖屏即 720p）；
+/// 名字本身具体（如「高清」）原样保留；全认不出才回退
+/// [fallback]（如档位序号），绝不显示「画质」二字。
+String videoQualityDisplayLabel({
+  required String label,
+  required String url,
+  int? actualWidth,
+  int? actualHeight,
+  String fallback = '自动',
+}) {
+  final trimmed = label.trim();
+  final fromLabel = videoResolutionLabelOf(trimmed);
+  if (fromLabel != null) return fromLabel;
+  final generic =
+      trimmed.isEmpty ||
+      const {
+        '画质',
+        '默认',
+        '自动',
+        '原画',
+        'quality',
+        'default',
+        'auto',
+      }.contains(trimmed.toLowerCase());
+  if (!generic) return trimmed;
+  final fromUrl = videoResolutionLabelOf(url);
+  if (fromUrl != null) return fromUrl;
+  if (actualWidth != null &&
+      actualHeight != null &&
+      actualWidth > 0 &&
+      actualHeight > 0) {
+    return '${actualWidth < actualHeight ? actualWidth : actualHeight}p';
+  }
+  if (trimmed == '原画') return trimmed;
+  return fallback;
+}
+
+/// 当前画质档下标（batch235）：先按实际播放地址对档位
+/// 地址，再按内容默认地址，最后按实际尺寸短边对档位
+/// 分辨率；都对不上返回 -1（未知，不冒认某一档）。
+int videoCurrentQualityIndex({
+  required List<({String label, String url})> qualities,
+  String? activeUrl,
+  String? contentUrl,
+  int? actualWidth,
+  int? actualHeight,
+}) {
+  for (final url in [activeUrl, contentUrl]) {
+    if (url == null || url.isEmpty) continue;
+    final i = qualities.indexWhere((q) => q.url == url);
+    if (i >= 0) return i;
+  }
+  if (actualWidth != null &&
+      actualHeight != null &&
+      actualWidth > 0 &&
+      actualHeight > 0) {
+    final actual =
+        '${actualWidth < actualHeight ? actualWidth : actualHeight}p';
+    final i = qualities.indexWhere(
+      (q) =>
+          videoResolutionLabelOf(q.label) == actual ||
+          videoResolutionLabelOf(q.url) == actual,
+    );
+    if (i >= 0) return i;
+  }
+  return -1;
+}
+
 String videoErrorText(Object error) {
   var text = '$error'.trim();
   if (text.contains('Missing scheme') ||
@@ -581,6 +711,21 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
   String? _activeDecryptKey;
   String? _activeDecryptKid;
 
+  /// 当前画质档下标（batch235）：切换成功才更新，失败保留
+  /// 旧档；切集重置后按地址/实际尺寸重新判定。-1 未知。
+  int _currentQualityIndex = -1;
+
+  /// 正在后台准备的新画质档下标与世代：准备期间旧画面
+  /// 照常播不转圈；再选/切集/超时取消旧准备，迟到结果
+  /// 按世代作废不覆盖。
+  int? _switchingQualityIndex;
+  int _qualitySwitchGen = 0;
+
+  /// 横滑拖动累计位移与已显示秒数（batch235）：拖动中
+  /// 只显示不 seek，松手才跳；秒数没变不重复 setState。
+  double _hDragDx = 0;
+  int _hDragSeconds = 0;
+
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.resumed) {
@@ -806,6 +951,12 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
     _tocStore.tocUpdates.removeListener(_onTocUpdated);
     WidgetsBinding.instance.removeObserver(this);
     _loadGen++;
+    _qualitySwitchGen++;
+    if (_switchingQualityIndex != null && _viewId >= 0) {
+      _channel
+          .invokeMethod('cancelQualitySwitch', {'viewId': _viewId})
+          .catchError((_) {});
+    }
     _poller?.cancel();
     _prefetchTimer?.cancel();
     _firstFrameTimer?.cancel();
@@ -1010,6 +1161,18 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
     }
     final gen = ++_loadGen;
     bool stale() => !mounted || gen != _loadGen;
+    // 切集作废未完成的画质后台准备（batch235）：新集画质
+    // 状态重新判定，旧准备迟到不得换掉新集画面。
+    _qualitySwitchGen++;
+    if (_switchingQualityIndex != null && _viewId >= 0) {
+      unawaited(
+        _channel
+            .invokeMethod('cancelQualitySwitch', {'viewId': _viewId})
+            .catchError((_) {}),
+      );
+    }
+    _switchingQualityIndex = null;
+    _currentQualityIndex = -1;
     final prevChapter = _chapter;
     final firstLoad = _content == null && debugContent == null;
     _chapter = index.clamp(0, _metas.length - 1);
@@ -2017,7 +2180,10 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
 
   Future<void> _seekBy(int seconds) async {
     final target = _position + Duration(seconds: seconds);
-    final clamped = target < Duration.zero ? Duration.zero : target;
+    var clamped = target < Duration.zero ? Duration.zero : target;
+    if (_duration > Duration.zero && clamped > _duration) {
+      clamped = _duration;
+    }
     try {
       await _channel.invokeMethod('seek', {
         'viewId': _viewId,
@@ -2591,55 +2757,182 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
     if (mounted) setState(() {});
   }
 
+  /// 当前画质下标：切换成功记录优先，其次按地址/实际
+  /// 尺寸判定（batch235，状态准确不冒认）。
+  int get _effectiveQualityIndex {
+    final qualities = _content?.qualities ?? const [];
+    if (_currentQualityIndex >= 0 && _currentQualityIndex < qualities.length) {
+      return _currentQualityIndex;
+    }
+    return videoCurrentQualityIndex(
+      qualities: [for (final q in qualities) (label: q.label, url: q.url)],
+      activeUrl: _activeUrl,
+      contentUrl: _content?.url,
+      actualWidth: _videoWidth ?? _content?.width,
+      actualHeight: _videoHeight ?? _content?.height,
+    );
+  }
+
+  String _qualityLabelAt(int index) {
+    final qualities = _content?.qualities ?? const [];
+    final q = qualities[index];
+    final isCurrent = index == _effectiveQualityIndex;
+    return videoQualityDisplayLabel(
+      label: q.label,
+      url: q.url,
+      actualWidth: isCurrent ? (_videoWidth ?? _content?.width) : null,
+      actualHeight: isCurrent ? (_videoHeight ?? _content?.height) : null,
+      fallback: '档位${index + 1}',
+    );
+  }
+
+  /// 底部菜单画质按钮显示名：当前具体档位（如 720p），
+  /// 不显示笼统「画质」（batch235）。
+  String get _qualityButtonLabel {
+    final qualities = _content?.qualities ?? const [];
+    if (qualities.isEmpty) return '自动';
+    final current = _effectiveQualityIndex;
+    if (current >= 0) return _qualityLabelAt(current);
+    return videoQualityDisplayLabel(
+      label: '',
+      url: _activeUrl ?? _content?.url ?? '',
+      actualWidth: _videoWidth ?? _content?.width,
+      actualHeight: _videoHeight ?? _content?.height,
+      fallback: _qualityLabelAt(0),
+    );
+  }
+
   Future<void> _pickQuality() async {
     final qualities = _content?.qualities ?? const [];
     if (qualities.isEmpty) return;
-    final picked =
-        await showMoliSheet<
-          ({
-            String label,
-            String url,
-            String? decryptScheme,
-            String? decryptKey,
-            String? decryptKid,
-          })
-        >(
-          context: context,
-          builder: (_) => SafeArea(
-            child: SingleChildScrollView(
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [
-                  const Padding(
-                    padding: EdgeInsets.fromLTRB(20, 4, 20, 8),
-                    child: Text(
-                      '画质',
-                      style: TextStyle(
-                        fontSize: 18,
-                        fontWeight: FontWeight.w800,
-                      ),
-                    ),
-                  ),
-                  for (final q in qualities)
-                    ListTile(
-                      title: Text(q.label),
-                      onTap: () => Navigator.pop(context, q),
-                    ),
-                ],
+    final current = _effectiveQualityIndex;
+    final picked = await showMoliSheet<int>(
+      context: context,
+      builder: (_) => SafeArea(
+        child: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              const Padding(
+                padding: EdgeInsets.fromLTRB(20, 4, 20, 8),
+                child: Text(
+                  '画质',
+                  style: TextStyle(fontSize: 18, fontWeight: FontWeight.w800),
+                ),
               ),
-            ),
+              for (var i = 0; i < qualities.length; i++)
+                ListTile(
+                  key: ValueKey('video-quality-$i'),
+                  title: Text(
+                    _qualityLabelAt(i),
+                    style: const TextStyle(fontSize: 15, fontFamily: 'Roboto'),
+                  ),
+                  trailing: i == _switchingQualityIndex
+                      ? const Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            // 统一 MoliSpinner 纯色圆润光圈
+                            // （batch235，不用框架指示器）。
+                            MoliSpinner(size: 16, strokeWidth: 2),
+                            SizedBox(width: 6),
+                            Text('切换中'),
+                          ],
+                        )
+                      : i == current
+                      ? const Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Text('当前'),
+                            SizedBox(width: 4),
+                            Icon(Icons.check_rounded),
+                          ],
+                        )
+                      : null,
+                  onTap: () => Navigator.pop(context, i),
+                ),
+            ],
           ),
-        );
-    if (picked != null) {
-      await _loadChapter(
-        _chapter,
-        position: _position,
-        urlOverride: picked.url,
-        overrideDecryptScheme: picked.decryptScheme,
-        overrideDecryptKey: picked.decryptKey,
-        overrideDecryptKid: picked.decryptKid,
+        ),
+      ),
+    );
+    if (picked == null || !mounted) return;
+    await _switchQuality(picked);
+  }
+
+  /// 无缝切换画质（batch235）：不重取整章、不暂停旧画面
+  /// 干等。新档交原生后台 prepare，成功才在同一位置换
+  /// 播放器；失败/超时保留旧画质并提示，超时可取消
+  /// （再选其它档/切集/退出都会取消未完成准备）。
+  Future<void> _switchQuality(int index) async {
+    final qualities = _content?.qualities ?? const [];
+    if (index < 0 || index >= qualities.length) return;
+    if (index == _effectiveQualityIndex && _switchingQualityIndex == null) {
+      return;
+    }
+    final picked = qualities[index];
+    final label = _qualityLabelAt(index);
+    final currentLabel = _qualityButtonLabel;
+    if (_viewId < 0 || widget.debugContent != null) {
+      // 测试/无原生视图：只更新当前档状态供界面核对。
+      setState(() => _currentQualityIndex = index);
+      return;
+    }
+    final gen = ++_qualitySwitchGen;
+    if (_switchingQualityIndex != null) {
+      // 上一档还在准备：先取消它，旧画面始终没停过。
+      await _channel
+          .invokeMethod('cancelQualitySwitch', {'viewId': _viewId})
+          .catchError((_) {});
+      if (!mounted || gen != _qualitySwitchGen) return;
+    }
+    setState(() {
+      _switchingQualityIndex = index;
+      _seekHint = '正在切换到$label…';
+    });
+    _seekHintTimer?.cancel();
+    try {
+      await _channel
+          .invokeMethod('switchQuality', {
+            'viewId': _viewId,
+            'url': picked.url,
+            'headers': _content?.headers ?? const <String, String>{},
+            'speed': _speed,
+            'autoplay': _playing,
+            'decryptScheme': picked.decryptScheme ?? '',
+            'decryptKey': picked.decryptKey ?? '',
+            'decryptKid': picked.decryptKid ?? '',
+          })
+          .timeout(const Duration(seconds: 25));
+      if (!mounted || gen != _qualitySwitchGen) return;
+      // 原生已在旧位置无缝换上新档，此时才更新当前状态。
+      _activeUrl = picked.url;
+      _activeDecryptScheme = picked.decryptScheme;
+      _activeDecryptKey = picked.decryptKey;
+      _activeDecryptKid = picked.decryptKid;
+      _markPlayed(_viewId, _chapter, picked.url);
+      setState(() {
+        _currentQualityIndex = index;
+        _switchingQualityIndex = null;
+        _seekHint = '已切换到$label';
+      });
+      _seekHintTimer?.cancel();
+      _seekHintTimer = Timer(const Duration(milliseconds: 900), () {
+        if (mounted) setState(() => _seekHint = null);
+      });
+    } catch (_) {
+      // 失败/超时：取消后台准备，旧画质原样继续播。
+      unawaited(
+        _channel
+            .invokeMethod('cancelQualitySwitch', {'viewId': _viewId})
+            .catchError((_) {}),
       );
+      if (!mounted || gen != _qualitySwitchGen) return;
+      setState(() {
+        _switchingQualityIndex = null;
+        _seekHint = null;
+      });
+      showMoliSnackBar(context, '切换$label失败，已保留当前画质$currentLabel');
     }
   }
 
@@ -2795,9 +3088,57 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
         },
         onLongPressEnd: (_) => _setBoost(false),
         onLongPressCancel: () => _setBoost(false),
-        onHorizontalDragEnd: (details) {
-          final v = details.primaryVelocity ?? 0;
-          if (!_locked && v.abs() > 200) _seekBy(v > 0 ? 15 : -15);
+        // 横滑进度（batch235）：秒数跟随拖动距离增减，
+        // 拖动中显示秒数与目标时间、松手才 seek；死区内
+        // 小滑动不误触（旧实现速度过阈值固定 ±15 秒）。
+        onHorizontalDragStart: (_) {
+          _hDragDx = 0;
+          _hDragSeconds = 0;
+        },
+        onHorizontalDragUpdate: (details) {
+          if (_locked || _fallbackVisible) return;
+          _hDragDx += details.primaryDelta ?? 0;
+          final seconds = videoHorizontalSeekSeconds(
+            dragDx: _hDragDx,
+            screenWidth: MediaQuery.sizeOf(context).width,
+            duration: _duration,
+          );
+          if (seconds == _hDragSeconds) return;
+          _hDragSeconds = seconds;
+          _seekHintTimer?.cancel();
+          setState(() {
+            if (seconds == 0) {
+              _seekHint = null;
+            } else {
+              var target = _position + Duration(seconds: seconds);
+              if (target < Duration.zero) target = Duration.zero;
+              if (_duration > Duration.zero && target > _duration) {
+                target = _duration;
+              }
+              _seekHint =
+                  '${seconds > 0 ? '+' : ''}$seconds秒 · '
+                  '${formatAudioTime(target)}';
+            }
+          });
+        },
+        onHorizontalDragEnd: (_) {
+          final seconds = _hDragSeconds;
+          _hDragDx = 0;
+          _hDragSeconds = 0;
+          if (_locked || seconds == 0) {
+            if (_seekHint != null && !_boosting) {
+              setState(() => _seekHint = null);
+            }
+            return;
+          }
+          unawaited(_seekBy(seconds));
+        },
+        onHorizontalDragCancel: () {
+          _hDragDx = 0;
+          _hDragSeconds = 0;
+          if (_seekHint != null && !_boosting) {
+            setState(() => _seekHint = null);
+          }
         },
         child: child,
       ),
@@ -2830,12 +3171,10 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
               child: widget.debugContent == null && _content?.url == null
                   ? const ColoredBox(color: Colors.black)
                   : widget.debugContent != null
+                  // 黑底占位（batch235）：上下滑切集全程黑底，
+                  // 不用蓝绿渐变占位漏出绿色。
                   ? Container(
-                      decoration: const BoxDecoration(
-                        gradient: LinearGradient(
-                          colors: [Color(0xFF334155), Color(0xFF0F766E)],
-                        ),
-                      ),
+                      color: Colors.black,
                       alignment: Alignment.center,
                       child: const Icon(
                         Icons.movie,
@@ -2906,15 +3245,9 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
             filterQuality: FilterQuality.high,
           )
         else
-          Container(
-            decoration: const BoxDecoration(
-              gradient: LinearGradient(
-                begin: Alignment.topCenter,
-                end: Alignment.bottomCenter,
-                colors: [Color(0xFF1E293B), Color(0xFF0F766E)],
-              ),
-            ),
-          ),
+          // 无封面黑底（batch235）：邻集页/海报层上下滑
+          // 切集全程黑底，旧蓝灰→青绿渐变漏绿已删。
+          const ColoredBox(color: Colors.black),
         Container(color: Colors.black.withValues(alpha: 0.45)),
         Positioned(
           left: 0,
@@ -3549,8 +3882,11 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
                                   if ((_content?.qualities ?? const [])
                                       .isNotEmpty)
                                     _CapsuleButton(
+                                      key: const ValueKey(
+                                        'video-quality-button',
+                                      ),
                                       icon: Icons.high_quality_outlined,
-                                      label: '画质',
+                                      label: _qualityButtonLabel,
                                       onPressed: _pickQuality,
                                     ),
                                   _CapsuleButton(
@@ -3606,6 +3942,7 @@ class _ScrollText extends StatelessWidget {
 
 class _CapsuleButton extends StatelessWidget {
   const _CapsuleButton({
+    super.key,
     required this.icon,
     required this.label,
     required this.onPressed,

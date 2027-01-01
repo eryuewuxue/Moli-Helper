@@ -88,21 +88,25 @@ class ReadingPalette {
   bool get isDark => brightness == Brightness.dark;
 
   ReadingPalette copyWith({
+    Color? background,
+    Color? surface,
     Color? accent,
     Color? text,
     Color? secondary,
+    Color? divider,
+    Brightness? brightness,
     bool? usesResolvedInk,
   }) => ReadingPalette(
     id: id,
     name: name,
     description: description,
-    background: background,
-    surface: surface,
+    background: background ?? this.background,
+    surface: surface ?? this.surface,
     text: text ?? this.text,
     secondary: secondary ?? this.secondary,
-    divider: divider,
+    divider: divider ?? this.divider,
     accent: accent ?? this.accent,
-    brightness: brightness,
+    brightness: brightness ?? this.brightness,
     usesResolvedInk: usesResolvedInk ?? this.usesResolvedInk,
   );
 }
@@ -782,12 +786,12 @@ class ReaderSettings {
     this.customBackgroundId,
     this.showHeaderDivider = false,
     this.showFooterDivider = false,
-    this.headerMarginTop = 0,
+    this.headerMarginTop = -8,
     this.headerMarginBottom = 6,
     this.headerMarginLeft,
     this.headerMarginRight,
     this.footerMarginTop = 6,
-    this.footerMarginBottom = 0,
+    this.footerMarginBottom = -8,
     this.footerMarginLeft,
     this.footerMarginRight,
     this.titleMarginTop,
@@ -798,8 +802,8 @@ class ReaderSettings {
     this.footerLeft = '{页码}/{总页数}',
     this.footerCenter = '{书名}',
     this.footerRight = '{阅读进度}',
-    this.headerFontSize = 11,
-    this.footerFontSize = 10,
+    this.headerFontSize = 12,
+    this.footerFontSize = 12,
     this.infoTextColorArgb,
     this.infoDividerColorArgb,
     this.tocDescending = false,
@@ -905,7 +909,7 @@ class ReaderSettings {
 
   /// Header margins in dp. Top/bottom are extra space beyond the
   /// safe-area pad / before the divider (defaults reproduce the
-  /// pre-1.0.10 chrome: 0 above, 6 below). Left/right null = follow
+  /// batch237 chrome: -8 above, 6 below). Left/right null = follow
   /// the body side margins so header, body and footer share one
   /// alignment line until the user separates them.
   final double headerMarginTop;
@@ -914,7 +918,7 @@ class ReaderSettings {
   final double? headerMarginRight;
 
   /// Footer margins in dp, mirror of the header margins (defaults:
-  /// 6 above the footer text, 0 extra below).
+  /// 6 above the footer text, -8 below).
   final double footerMarginTop;
   final double footerMarginBottom;
   final double? footerMarginLeft;
@@ -1047,6 +1051,14 @@ class ReaderSettings {
   static const maxLetterSpacing = 2.0;
   static const minLetterSpacing = -0.2;
   static const maxMargin = 64.0;
+
+  /// Header top / footer bottom may go negative (batch236) to
+  /// eat into the fixed safe-area pad, so the header can move
+  /// further up and the footer further down, right to the
+  /// screen edge. Geometry clamps the painted position at the
+  /// edge, so the most negative value never pushes text off
+  /// screen on a device with a smaller inset.
+  static const minEdgeMargin = -48.0;
   static const minTitleFontSize = 16.0;
   static const maxTitleFontSize = 48.0;
   static const maxTitleMargin = 96.0;
@@ -1114,16 +1126,16 @@ class ReaderSettings {
   /// 边距恢复自动 (1.0.33): all twelve margins on the margin
   /// page back to automatic/default — body four + header/footer
   /// sides return to null (auto/跟随正文）, header/footer
-  /// top/bottom return to their 0/6 defaults. Title margins
+  /// top/bottom return to their -8/6 defaults. Title margins
   /// live on the info page and are not touched here.
   ReaderSettings resetMarginsToAuto() => copyWith(
     clearMargins: true,
     clearHeaderSideMargins: true,
     clearFooterSideMargins: true,
-    headerMarginTop: 0,
+    headerMarginTop: -8,
     headerMarginBottom: 6,
     footerMarginTop: 6,
-    footerMarginBottom: 0,
+    footerMarginBottom: -8,
   );
 
   /// Whether [other] paginates identically to this (1.0.5): palette
@@ -1397,7 +1409,7 @@ class ReaderSettings {
       headerMarginTop: _finiteClamp(
         headerMarginTop ?? this.headerMarginTop,
         defaults.headerMarginTop,
-        0.0,
+        minEdgeMargin,
         maxMargin,
       ),
       headerMarginBottom: _finiteClamp(
@@ -1429,7 +1441,7 @@ class ReaderSettings {
       footerMarginBottom: _finiteClamp(
         footerMarginBottom ?? this.footerMarginBottom,
         defaults.footerMarginBottom,
-        0.0,
+        minEdgeMargin,
         maxMargin,
       ),
       footerMarginLeft: clearFooterSideMargins || clearFooterMarginLeft

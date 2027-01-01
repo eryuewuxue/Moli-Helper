@@ -102,7 +102,9 @@ void main() {
                 categoryId: 'discover',
                 fields: _fanqieFields(),
                 values: const {'channel': 'male', 'category': '0'},
-                categories: const [(id: 'discover', label: '发现', weight: null)],
+                categories: const [
+                  (id: 'discover', label: '发现', weight: null, row: null),
+                ],
               ),
             ),
           ),
@@ -157,8 +159,8 @@ void main() {
               fields: _fanqieFields(),
               values: const {'channel': 'male', 'category': '0'},
               categories: const [
-                (id: 'discover', label: '发现', weight: 0.5),
-                (id: 'ranking', label: '排行榜', weight: 0.5),
+                (id: 'discover', label: '发现', weight: 0.5, row: null),
+                (id: 'ranking', label: '排行榜', weight: 0.5, row: null),
               ],
             ),
           ),

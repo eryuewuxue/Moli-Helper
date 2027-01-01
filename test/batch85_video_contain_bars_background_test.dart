@@ -65,7 +65,7 @@ void main() {
       'android/app/src/main/kotlin/com/moli/reader/moli_reader/'
       'VideoPlayerView.kt',
     ).readAsStringSync();
-    expect(kt, contains('SurfaceView'));
+    expect(kt, contains('TextureView')); // batch235
     expect(kt, contains('MATCH_PARENT'));
     expect(kt, isNot(contains('LayoutParams.WRAP_CONTENT')));
     expect(kt, contains('VIDEO_SCALING_MODE_SCALE_TO_FIT'));

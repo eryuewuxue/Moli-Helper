@@ -18,10 +18,7 @@ void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
   group('selection boxes: no long thin line before paragraphs', () {
-    List<Rect> boxesFor(
-      ContentBlock block, {
-      int firstLineIndent = 2,
-    }) {
+    List<Rect> boxesFor(ContentBlock block, {int firstLineIndent = 2}) {
       final styles = ReaderStyles(
         settings: ReaderSettings(firstLineIndent: firstLineIndent),
         palette: readingPalettes.first,
@@ -107,7 +104,7 @@ void main() {
     });
   });
 
-  group('styled share text', () {
+  group('share card pagination (batch235 image share)', () {
     const items = [
       ShareItem(
         text: '茉莉结契，愿君莫离。',
@@ -117,31 +114,15 @@ void main() {
       ),
     ];
 
-    test('each style carries book, author and excerpt, distinctly', () {
-      final sujian = buildStyledShareText(items, ShareCardStyle.sujian);
-      final yehang = buildStyledShareText(items, ShareCardStyle.yehang);
-      final jian = buildStyledShareText(items, ShareCardStyle.jian);
-      for (final styled in [sujian, yehang, jian]) {
-        expect(styled, contains('《茉莉与旧书页》'));
-        expect(styled, contains('某作者'));
-        expect(styled, contains('茉莉结契，愿君莫离。'));
-        expect(styled, contains('第一章'));
-      }
-      expect(sujian, contains('❀ 茉莉'));
-      expect(yehang, contains('夜航'));
-      expect(jian, isNot(contains('❀ 茉莉')));
-      expect({sujian, yehang, jian}, hasLength(3));
+    test('short selection is one page, text and source whole', () {
+      final pages = paginateShareItems(items);
+      expect(pages, hasLength(1));
+      expect(pages.single.single.text, '茉莉结契，愿君莫离。');
+      expect(pages.single.single.source, contains('第一章'));
     });
 
-    test('empty items fall back to the legacy plain text', () {
-      expect(
-        buildStyledShareText(
-          const [],
-          ShareCardStyle.sujian,
-          fallbackText: '旧文本',
-        ),
-        '旧文本',
-      );
+    test('empty items paginate to no pages (no txt fallback)', () {
+      expect(paginateShareItems(const []), isEmpty);
     });
   });
 
@@ -200,7 +181,6 @@ void main() {
                         coverSeed: 'book-1',
                       ),
                     ],
-                    fullText: '旧版纯文本',
                   ),
                   child: const Text('open-share'),
                 ),
@@ -217,7 +197,7 @@ void main() {
         'generated cover, title and author', (tester) async {
       await openPreview(tester);
       expect(clipboardWrites, isEmpty);
-      expect(find.byKey(const ValueKey('share-card')), findsOneWidget);
+      expect(find.byKey(const ValueKey('share-card-0')), findsOneWidget);
       expect(find.byType(BookCover), findsOneWidget);
       expect(find.text('《茉莉与旧书页》'), findsOneWidget);
       expect(find.text('某作者'), findsWidgets);
@@ -227,7 +207,8 @@ void main() {
         expect(chip, findsOneWidget);
         expect(tester.getSize(chip).height, greaterThanOrEqualTo(48));
       }
-      expect(tester.getSize(find.text('分享')).height, greaterThan(0));
+      expect(tester.getSize(find.text('分享图片')).height, greaterThan(0));
+      expect(find.text('复制'), findsNothing);
     });
 
     testWidgets('drawer height follows the unified 35%-92% spec, '
@@ -236,7 +217,7 @@ void main() {
       final sheet = tester.getSize(
         find
             .ancestor(
-              of: find.byKey(const ValueKey('share-card')),
+              of: find.byKey(const ValueKey('share-card-0')),
               matching: find.byType(Material),
             )
             .first,
@@ -249,28 +230,33 @@ void main() {
     testWidgets('share with no system target does not copy and '
         'keeps the preview open', (tester) async {
       await openPreview(tester);
-      await tester.tap(find.text('分享'));
-      await tester.pump();
+      await tester.tap(find.text('分享图片'));
+      // PNG rasterisation completes on the real engine.
+      for (var i = 0; i < 20; i++) {
+        await tester.pump();
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 100)),
+        );
+        if (find.text('系统分享不可用，可点「存图」保存图片').evaluate().isNotEmpty) {
+          break;
+        }
+      }
+      expect(find.text('系统分享不可用，可点「存图」保存图片'), findsOneWidget);
       await tester.pump(const Duration(seconds: 6)); // toast expires
       await tester.pumpAndSettle();
       expect(clipboardWrites, isEmpty);
-      expect(find.byKey(const ValueKey('share-card')), findsOneWidget);
+      expect(find.byKey(const ValueKey('share-card-0')), findsOneWidget);
     });
 
-    testWidgets('copy happens only on tapping 复制， in the chosen '
-        'style', (tester) async {
+    testWidgets('style picker recolours the card, copies nothing', (
+      tester,
+    ) async {
       await openPreview(tester);
       await tester.tap(find.byKey(const ValueKey('share-style-yehang')));
       await tester.pumpAndSettle();
       expect(clipboardWrites, isEmpty);
-      await tester.tap(find.text('复制'));
-      await tester.pump();
-      await tester.pump(const Duration(seconds: 6)); // toast expires
-      await tester.pumpAndSettle();
-      expect(clipboardWrites, hasLength(1));
-      expect(clipboardWrites.single, contains('夜航'));
-      expect(clipboardWrites.single, contains('《茉莉与旧书页》'));
-      expect(clipboardWrites.single, contains('茉莉结契，愿君莫离。'));
+      expect(find.byKey(const ValueKey('share-card-0')), findsOneWidget);
+      expect(find.text('复制'), findsNothing);
     });
   });
 

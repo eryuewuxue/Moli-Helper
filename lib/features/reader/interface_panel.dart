@@ -58,6 +58,7 @@ class ReaderInterfacePanel extends StatefulWidget {
     this.onExportLayoutPack,
     this.onImportLayoutPack,
     this.scrollable = true,
+    this.immersiveController,
   });
 
   final ReaderSettings settings;
@@ -78,6 +79,14 @@ class ReaderInterfacePanel extends StatefulWidget {
   /// already scrolls).
   final bool scrollable;
 
+  /// Immersive slider drag (batch235): shared with the host
+  /// sheet and every sub-sheet so all layers fade together
+  /// while a layout slider is dragged. When null the panel
+  /// adopts the host sheet's controller from
+  /// [MoliSheetImmersiveScope], or creates its own so sub-sheets
+  /// still fade.
+  final MoliSheetImmersiveController? immersiveController;
+
   @override
   State<ReaderInterfacePanel> createState() => _ReaderInterfacePanelState();
 }
@@ -86,6 +95,32 @@ typedef _Update = void Function(ReaderSettings next, {bool debounced});
 
 class _ReaderInterfacePanelState extends State<ReaderInterfacePanel> {
   late ReaderSettings _settings;
+
+  /// Resolved once (batch235): explicit widget controller, else
+  /// the host sheet's, else a private one. Retained here and
+  /// released in dispose; sheet pages retain/release their own
+  /// share, so the notifier outlives every listener.
+  MoliSheetImmersiveController? _immersiveCache;
+
+  MoliSheetImmersiveController get _immersive {
+    var controller = _immersiveCache;
+    if (controller == null) {
+      controller =
+          widget.immersiveController ??
+          MoliSheetImmersiveScope.maybeOf(context) ??
+          MoliSheetImmersiveController();
+      controller.retain();
+      _immersiveCache = controller;
+    }
+    return controller;
+  }
+
+  /// Fades a non-slider chunk out while any layout slider is
+  /// being dragged (batch235), leaving only the dragged row
+  /// over the body text.
+  Widget _fade(Widget child) =>
+      _ImmersiveFade(controller: _immersive, child: child);
+
   bool _moreAppearanceOpen = false;
   Set<String> _missingFontIds = const {};
 
@@ -94,6 +129,12 @@ class _ReaderInterfacePanelState extends State<ReaderInterfacePanel> {
     super.initState();
     _settings = widget.settings;
     _refreshFontRegistration();
+  }
+
+  @override
+  void dispose() {
+    _immersiveCache?.release();
+    super.dispose();
   }
 
   @override
@@ -135,6 +176,7 @@ class _ReaderInterfacePanelState extends State<ReaderInterfacePanel> {
   ) {
     return showMoliSheet<void>(
       context: context,
+      immersiveController: _immersive,
       builder: (sheetContext) => StatefulBuilder(
         builder: (context, setSheetState) {
           void update(ReaderSettings next, {bool debounced = false}) {
@@ -146,6 +188,7 @@ class _ReaderInterfacePanelState extends State<ReaderInterfacePanel> {
 
           return _SheetScaffold(
             title: title,
+            immersive: _immersive,
             child: builder(context, _settings, update),
           );
         },
@@ -282,66 +325,76 @@ class _ReaderInterfacePanelState extends State<ReaderInterfacePanel> {
       mainAxisSize: MainAxisSize.min,
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        Row(
-          children: [
-            Text(
-              '界面',
-              style: TextStyle(
-                fontSize: 17,
-                fontWeight: FontWeight.w600,
-                color: scheme.onSurface,
+        _fade(
+          Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Row(
+                children: [
+                  Text(
+                    '界面',
+                    style: TextStyle(
+                      fontSize: 17,
+                      fontWeight: FontWeight.w600,
+                      color: scheme.onSurface,
+                    ),
+                  ),
+                  const Spacer(),
+                  TextButton.icon(
+                    onPressed: _confirmReset,
+                    icon: const Icon(Icons.restart_alt, size: 18),
+                    label: const Text('恢复默认'),
+                    style: TextButton.styleFrom(
+                      minimumSize: const Size(48, 48),
+                      foregroundColor: scheme.primary,
+                    ),
+                  ),
+                ],
               ),
-            ),
-            const Spacer(),
-            TextButton.icon(
-              onPressed: _confirmReset,
-              icon: const Icon(Icons.restart_alt, size: 18),
-              label: const Text('恢复默认'),
-              style: TextButton.styleFrom(
-                minimumSize: const Size(48, 48),
-                foregroundColor: scheme.primary,
+              const _SectionLabel('字体与段落'),
+              Row(
+                children: [
+                  Expanded(
+                    child: _TopButton(
+                      label: _weightButtonLabel(settings, scheme),
+                      semanticLabel: '字重，当前${settings.fontWeightMode.label}',
+                      onTap: () => _openSheet('字重', _weightSheet),
+                    ),
+                  ),
+                  const SizedBox(width: MoliSpace.sm),
+                  Expanded(
+                    child: _TopButton(
+                      text: '字体',
+                      semanticLabel: '字体，当前${settings.fontDisplayName}',
+                      onTap: () => _openSheet('字体', _fontSheet),
+                    ),
+                  ),
+                  const SizedBox(width: MoliSpace.sm),
+                  Expanded(
+                    child: _TopButton(
+                      text: '缩进',
+                      semanticLabel:
+                          '缩进，当前${_indentLabel(settings.firstLineIndent)}',
+                      onTap: () => _openSheet('缩进', _indentSheet),
+                    ),
+                  ),
+                  const SizedBox(width: MoliSpace.sm),
+                  Expanded(
+                    child: _TopButton(
+                      text: '简/繁',
+                      semanticLabel:
+                          '简繁转换，当前${settings.chineseConversion.label}',
+                      onTap: () => _openSheet('中文简繁体转换', _conversionSheet),
+                    ),
+                  ),
+                ],
               ),
-            ),
-          ],
+              const SizedBox(height: MoliSpace.sm),
+            ],
+          ),
         ),
-        const _SectionLabel('字体与段落'),
-        Row(
-          children: [
-            Expanded(
-              child: _TopButton(
-                label: _weightButtonLabel(settings, scheme),
-                semanticLabel: '字重，当前${settings.fontWeightMode.label}',
-                onTap: () => _openSheet('字重', _weightSheet),
-              ),
-            ),
-            const SizedBox(width: MoliSpace.sm),
-            Expanded(
-              child: _TopButton(
-                text: '字体',
-                semanticLabel: '字体，当前${settings.fontDisplayName}',
-                onTap: () => _openSheet('字体', _fontSheet),
-              ),
-            ),
-            const SizedBox(width: MoliSpace.sm),
-            Expanded(
-              child: _TopButton(
-                text: '缩进',
-                semanticLabel: '缩进，当前${_indentLabel(settings.firstLineIndent)}',
-                onTap: () => _openSheet('缩进', _indentSheet),
-              ),
-            ),
-            const SizedBox(width: MoliSpace.sm),
-            Expanded(
-              child: _TopButton(
-                text: '简/繁',
-                semanticLabel: '简繁转换，当前${settings.chineseConversion.label}',
-                onTap: () => _openSheet('中文简繁体转换', _conversionSheet),
-              ),
-            ),
-          ],
-        ),
-        const SizedBox(height: MoliSpace.sm),
         _SliderRow(
+          immersive: _immersive,
           label: '字号',
           value: settings.fontSize,
           min: ReaderSettings.minFontSize,
@@ -352,6 +405,7 @@ class _ReaderInterfacePanelState extends State<ReaderInterfacePanel> {
               _update(settings.copyWith(fontSize: v), debounced: debounced),
         ),
         _SliderRow(
+          immersive: _immersive,
           label: '字距',
           value: settings.letterSpacing,
           min: ReaderSettings.minLetterSpacing,
@@ -364,6 +418,7 @@ class _ReaderInterfacePanelState extends State<ReaderInterfacePanel> {
           ),
         ),
         _SliderRow(
+          immersive: _immersive,
           label: '行距',
           value: settings.lineHeight,
           min: ReaderSettings.minLineHeight,
@@ -377,6 +432,7 @@ class _ReaderInterfacePanelState extends State<ReaderInterfacePanel> {
               _update(settings.copyWith(lineHeight: v), debounced: debounced),
         ),
         _SliderRow(
+          immersive: _immersive,
           label: '段距',
           value: settings.paragraphSpacing,
           min: 0,
@@ -388,152 +444,165 @@ class _ReaderInterfacePanelState extends State<ReaderInterfacePanel> {
             debounced: debounced,
           ),
         ),
-        const Divider(height: MoliSpace.xl),
-        Row(
-          children: [
-            const _SectionLabel('页面与背景'),
-            const Spacer(),
-            TextButton.icon(
-              key: const ValueKey('layout-pack-import'),
-              onPressed: _importLayoutPack,
-              icon: const Icon(Icons.download_outlined, size: 18),
-              label: const Text('导入'),
-              style: TextButton.styleFrom(
-                minimumSize: const Size(48, 48),
-                foregroundColor: scheme.primary,
-              ),
-            ),
-            TextButton.icon(
-              key: const ValueKey('layout-pack-export'),
-              onPressed: _exportLayoutPack,
-              icon: const Icon(Icons.upload_outlined, size: 18),
-              label: const Text('导出'),
-              style: TextButton.styleFrom(
-                minimumSize: const Size(48, 48),
-                foregroundColor: scheme.primary,
-              ),
-            ),
-          ],
-        ),
-        _backgroundSection(settings, scheme),
-        // 翻页动画 (1.0.15): occupies the deleted 亮度 section's
-        // place, never folded under 更多排版. Persisted by
-        // PageTurnMode id and applied by the reader immediately
-        // on selection.
-        const _SectionLabel('翻页动画'),
-        // One row of four equal chips: 滑动/覆盖/滚动/仿真
-        // (1.0.26 swapped 仿真 into the row and 无动画 onto its
-        // own row below; only the positions changed — selection
-        // state and turn effects follow the mode). Expanded
-        // shares the width and the chip label scale-downs, so
-        // narrow screens / large system fonts never overflow.
-        Row(
-          children: [
-            for (final mode in const [
-              PageTurnMode.slide,
-              PageTurnMode.cover,
-              PageTurnMode.vertical,
-              PageTurnMode.simulation,
-            ]) ...[
-              if (mode != PageTurnMode.slide)
-                const SizedBox(width: MoliSpace.sm),
-              Expanded(
-                child: _ChoiceChip(
-                  compact: true,
-                  label: mode.label,
-                  selected: settings.pageTurnMode == mode,
-                  onTap: () => _update(settings.copyWith(pageTurnMode: mode)),
-                ),
-              ),
-            ],
-          ],
-        ),
-        const SizedBox(height: MoliSpace.sm),
-        // 无动画 on its own row under the four animated styles
-        // (1.0.26), same chip height.
-        Row(
-          children: [
-            Expanded(
-              child: _ChoiceChip(
-                compact: true,
-                label: PageTurnMode.none.label,
-                selected: settings.pageTurnMode == PageTurnMode.none,
-                onTap: () =>
-                    _update(settings.copyWith(pageTurnMode: PageTurnMode.none)),
-              ),
-            ),
-          ],
-        ),
-        const SizedBox(height: MoliSpace.sm),
-        // Low-frequency appearance controls, collapsed by default.
-        Semantics(
-          button: true,
-          expanded: _moreAppearanceOpen,
-          label: '更多排版',
-          child: InkWell(
-            borderRadius: BorderRadius.circular(MoliRadius.small),
-            onTap: () =>
-                setState(() => _moreAppearanceOpen = !_moreAppearanceOpen),
-            child: SizedBox(
-              height: 48,
-              child: Row(
+        _fade(
+          Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              const Divider(height: MoliSpace.xl),
+              Row(
                 children: [
-                  Text(
-                    '更多排版',
-                    style: TextStyle(fontSize: 15, color: scheme.onSurface),
-                  ),
-                  const SizedBox(width: MoliSpace.xs),
-                  Text(
-                    '边距 · 信息',
-                    style: TextStyle(
-                      fontSize: 13,
-                      color: scheme.onSurfaceVariant,
+                  const _SectionLabel('页面与背景'),
+                  const Spacer(),
+                  TextButton.icon(
+                    key: const ValueKey('layout-pack-import'),
+                    onPressed: _importLayoutPack,
+                    icon: const Icon(Icons.download_outlined, size: 18),
+                    label: const Text('导入'),
+                    style: TextButton.styleFrom(
+                      minimumSize: const Size(48, 48),
+                      foregroundColor: scheme.primary,
                     ),
                   ),
-                  const Spacer(),
-                  AnimatedRotation(
-                    turns: _moreAppearanceOpen ? 0.5 : 0,
-                    duration: MoliMotion.fast,
-                    curve: MoliMotion.curve,
-                    child: Icon(
-                      Icons.expand_more,
-                      color: scheme.onSurfaceVariant,
+                  TextButton.icon(
+                    key: const ValueKey('layout-pack-export'),
+                    onPressed: _exportLayoutPack,
+                    icon: const Icon(Icons.upload_outlined, size: 18),
+                    label: const Text('导出'),
+                    style: TextButton.styleFrom(
+                      minimumSize: const Size(48, 48),
+                      foregroundColor: scheme.primary,
                     ),
                   ),
                 ],
               ),
-            ),
-          ),
-        ),
-        AnimatedSize(
-          duration: MoliMotion.normal,
-          curve: MoliMotion.curve,
-          alignment: Alignment.topCenter,
-          child: _moreAppearanceOpen
-              ? Column(
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: [
-                    Row(
+              _backgroundSection(settings, scheme),
+              // 翻页动画 (1.0.15): occupies the deleted 亮度 section's
+              // place, never folded under 更多排版. Persisted by
+              // PageTurnMode id and applied by the reader immediately
+              // on selection.
+              const _SectionLabel('翻页动画'),
+              // One row of four equal chips: 滑动/覆盖/滚动/仿真
+              // (1.0.26 swapped 仿真 into the row and 无动画 onto its
+              // own row below; only the positions changed — selection
+              // state and turn effects follow the mode). Expanded
+              // shares the width and the chip label scale-downs, so
+              // narrow screens / large system fonts never overflow.
+              Row(
+                children: [
+                  for (final mode in const [
+                    PageTurnMode.slide,
+                    PageTurnMode.cover,
+                    PageTurnMode.vertical,
+                    PageTurnMode.simulation,
+                  ]) ...[
+                    if (mode != PageTurnMode.slide)
+                      const SizedBox(width: MoliSpace.sm),
+                    Expanded(
+                      child: _ChoiceChip(
+                        compact: true,
+                        label: mode.label,
+                        selected: settings.pageTurnMode == mode,
+                        onTap: () =>
+                            _update(settings.copyWith(pageTurnMode: mode)),
+                      ),
+                    ),
+                  ],
+                ],
+              ),
+              const SizedBox(height: MoliSpace.sm),
+              // 无动画 on its own row under the four animated styles
+              // (1.0.26), same chip height.
+              Row(
+                children: [
+                  Expanded(
+                    child: _ChoiceChip(
+                      compact: true,
+                      label: PageTurnMode.none.label,
+                      selected: settings.pageTurnMode == PageTurnMode.none,
+                      onTap: () => _update(
+                        settings.copyWith(pageTurnMode: PageTurnMode.none),
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(height: MoliSpace.sm),
+              // Low-frequency appearance controls, collapsed by default.
+              Semantics(
+                button: true,
+                expanded: _moreAppearanceOpen,
+                label: '更多排版',
+                child: InkWell(
+                  borderRadius: BorderRadius.circular(MoliRadius.small),
+                  onTap: () => setState(
+                    () => _moreAppearanceOpen = !_moreAppearanceOpen,
+                  ),
+                  child: SizedBox(
+                    height: 48,
+                    child: Row(
                       children: [
-                        Expanded(
-                          child: _TopButton(
-                            text: '边距',
-                            onTap: () => _openSheet('边距', _marginSheet),
+                        Text(
+                          '更多排版',
+                          style: TextStyle(
+                            fontSize: 15,
+                            color: scheme.onSurface,
                           ),
                         ),
-                        const SizedBox(width: MoliSpace.sm),
-                        Expanded(
-                          child: _TopButton(
-                            text: '信息',
-                            onTap: () => _openSheet('信息', _infoSheet),
+                        const SizedBox(width: MoliSpace.xs),
+                        Text(
+                          '边距 · 信息',
+                          style: TextStyle(
+                            fontSize: 13,
+                            color: scheme.onSurfaceVariant,
+                          ),
+                        ),
+                        const Spacer(),
+                        AnimatedRotation(
+                          turns: _moreAppearanceOpen ? 0.5 : 0,
+                          duration: MoliMotion.fast,
+                          curve: MoliMotion.curve,
+                          child: Icon(
+                            Icons.expand_more,
+                            color: scheme.onSurfaceVariant,
                           ),
                         ),
                       ],
                     ),
-                    const SizedBox(height: MoliSpace.sm),
-                  ],
-                )
-              : const SizedBox.shrink(),
+                  ),
+                ),
+              ),
+              AnimatedSize(
+                duration: MoliMotion.normal,
+                curve: MoliMotion.curve,
+                alignment: Alignment.topCenter,
+                child: _moreAppearanceOpen
+                    ? Column(
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        children: [
+                          Row(
+                            children: [
+                              Expanded(
+                                child: _TopButton(
+                                  text: '边距',
+                                  onTap: () => _openSheet('边距', _marginSheet),
+                                ),
+                              ),
+                              const SizedBox(width: MoliSpace.sm),
+                              Expanded(
+                                child: _TopButton(
+                                  text: '信息',
+                                  onTap: () => _openSheet('信息', _infoSheet),
+                                ),
+                              ),
+                            ],
+                          ),
+                          const SizedBox(height: MoliSpace.sm),
+                        ],
+                      )
+                    : const SizedBox.shrink(),
+              ),
+            ],
+          ),
         ),
       ],
     );
@@ -705,6 +774,7 @@ class _ReaderInterfacePanelState extends State<ReaderInterfacePanel> {
     final nameController = TextEditingController(text: background.name);
     await showMoliSheet<void>(
       context: context,
+      immersiveController: _immersive,
       builder: (sheetContext) => ControllerOwner(
         controllers: [nameController],
         child: StatefulBuilder(
@@ -728,26 +798,35 @@ class _ReaderInterfacePanelState extends State<ReaderInterfacePanel> {
             final scheme = Theme.of(context).colorScheme;
             return _SheetScaffold(
               title: '自定义背景',
+              immersive: _immersive,
               child: Column(
                 mainAxisSize: MainAxisSize.min,
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
-                  TextField(
-                    controller: nameController,
-                    maxLength: 20,
-                    decoration: const InputDecoration(
-                      labelText: '名字',
-                      border: OutlineInputBorder(),
-                      counterText: '',
+                  _fade(
+                    Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        TextField(
+                          controller: nameController,
+                          maxLength: 20,
+                          decoration: const InputDecoration(
+                            labelText: '名字',
+                            border: OutlineInputBorder(),
+                            counterText: '',
+                          ),
+                          onChanged: (value) {
+                            if (value.trim().isNotEmpty) {
+                              apply(current.copyWith(name: value.trim()));
+                            }
+                          },
+                        ),
+                        const SizedBox(height: MoliSpace.md),
+                      ],
                     ),
-                    onChanged: (value) {
-                      if (value.trim().isNotEmpty) {
-                        apply(current.copyWith(name: value.trim()));
-                      }
-                    },
                   ),
-                  const SizedBox(height: MoliSpace.md),
                   _SliderRow(
+                    immersive: _immersive,
                     label: '透明度',
                     value: current.opacity,
                     min: 0.1,
@@ -756,78 +835,88 @@ class _ReaderInterfacePanelState extends State<ReaderInterfacePanel> {
                     format: (v) => '${(v * 100).round()}%',
                     onChanged: (v, _) => apply(current.copyWith(opacity: v)),
                   ),
-                  const SizedBox(height: MoliSpace.sm),
-                  Text(
-                    '文字颜色',
-                    style: TextStyle(
-                      fontSize: 13,
-                      color: scheme.onSurfaceVariant,
-                    ),
-                  ),
-                  const SizedBox(height: MoliSpace.sm),
-                  Wrap(
-                    spacing: MoliSpace.sm,
-                    runSpacing: MoliSpace.sm,
-                    children: [
-                      _ChoiceChip(
-                        label: '跟随背景',
-                        selected: current.textColorArgb == null,
-                        onTap: () =>
-                            apply(current.copyWith(clearTextColor: true)),
-                      ),
-                      _ChoiceChip(
-                        label: '深字',
-                        selected: current.textColorArgb == 0xFF26241F,
-                        onTap: () =>
-                            apply(current.copyWith(textColorArgb: 0xFF26241F)),
-                      ),
-                      _ChoiceChip(
-                        label: '浅字',
-                        selected: current.textColorArgb == 0xFFF2EFE6,
-                        onTap: () =>
-                            apply(current.copyWith(textColorArgb: 0xFFF2EFE6)),
-                      ),
-                    ],
-                  ),
-                  if (current.averageLuminance != null &&
-                      current.averageLuminance! < 0.35 &&
-                      current.textColorArgb == null)
-                    Padding(
-                      padding: const EdgeInsets.only(top: MoliSpace.sm),
-                      child: Text(
-                        '这张图片偏暗，已自动使用浅色文字。',
-                        style: TextStyle(
-                          fontSize: 13,
-                          color: scheme.onSurfaceVariant,
+                  _fade(
+                    Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        const SizedBox(height: MoliSpace.sm),
+                        Text(
+                          '文字颜色',
+                          style: TextStyle(
+                            fontSize: 13,
+                            color: scheme.onSurfaceVariant,
+                          ),
                         ),
-                      ),
-                    ),
-                  const SizedBox(height: MoliSpace.lg),
-                  OutlinedButton.icon(
-                    onPressed: () async {
-                      final navigator = Navigator.of(context);
-                      final sheetContext = context;
-                      _update(
-                        _settings.copyWith(
-                          customBackgrounds: [
-                            for (final b in _settings.customBackgrounds)
-                              if (b.id != current.id) b,
+                        const SizedBox(height: MoliSpace.sm),
+                        Wrap(
+                          spacing: MoliSpace.sm,
+                          runSpacing: MoliSpace.sm,
+                          children: [
+                            _ChoiceChip(
+                              label: '跟随背景',
+                              selected: current.textColorArgb == null,
+                              onTap: () =>
+                                  apply(current.copyWith(clearTextColor: true)),
+                            ),
+                            _ChoiceChip(
+                              label: '深字',
+                              selected: current.textColorArgb == 0xFF26241F,
+                              onTap: () => apply(
+                                current.copyWith(textColorArgb: 0xFF26241F),
+                              ),
+                            ),
+                            _ChoiceChip(
+                              label: '浅字',
+                              selected: current.textColorArgb == 0xFFF2EFE6,
+                              onTap: () => apply(
+                                current.copyWith(textColorArgb: 0xFFF2EFE6),
+                              ),
+                            ),
                           ],
-                          clearCustomBackgroundId:
-                              _settings.customBackgroundId == current.id,
                         ),
-                      );
-                      await deleteCustomBackgroundFile(current);
-                      // Only pop if this sheet is still up; popping a
-                      // closed sheet would pop the reader beneath it.
-                      if (sheetContext.mounted) navigator.pop();
-                      if (mounted) showMoliSnackBar(this.context, '已删除背景');
-                    },
-                    icon: const Icon(Icons.delete_outline),
-                    label: const Text('删除这个背景'),
-                    style: OutlinedButton.styleFrom(
-                      minimumSize: const Size(48, 48),
-                      foregroundColor: scheme.error,
+                        if (current.averageLuminance != null &&
+                            current.averageLuminance! < 0.35 &&
+                            current.textColorArgb == null)
+                          Padding(
+                            padding: const EdgeInsets.only(top: MoliSpace.sm),
+                            child: Text(
+                              '这张图片偏暗，已自动使用浅色文字。',
+                              style: TextStyle(
+                                fontSize: 13,
+                                color: scheme.onSurfaceVariant,
+                              ),
+                            ),
+                          ),
+                        const SizedBox(height: MoliSpace.lg),
+                        OutlinedButton.icon(
+                          onPressed: () async {
+                            final navigator = Navigator.of(context);
+                            final sheetContext = context;
+                            _update(
+                              _settings.copyWith(
+                                customBackgrounds: [
+                                  for (final b in _settings.customBackgrounds)
+                                    if (b.id != current.id) b,
+                                ],
+                                clearCustomBackgroundId:
+                                    _settings.customBackgroundId == current.id,
+                              ),
+                            );
+                            await deleteCustomBackgroundFile(current);
+                            // Only pop if this sheet is still up; popping a
+                            // closed sheet would pop the reader beneath it.
+                            if (sheetContext.mounted) navigator.pop();
+                            if (mounted)
+                              showMoliSnackBar(this.context, '已删除背景');
+                          },
+                          icon: const Icon(Icons.delete_outline),
+                          label: const Text('删除这个背景'),
+                          style: OutlinedButton.styleFrom(
+                            minimumSize: const Size(48, 48),
+                            foregroundColor: scheme.error,
+                          ),
+                        ),
+                      ],
                     ),
                   ),
                 ],
@@ -1049,11 +1138,13 @@ class _ReaderInterfacePanelState extends State<ReaderInterfacePanel> {
       ReaderSettings Function(double) apply, {
       String? hint,
       ReaderSettings Function()? reset,
+      double min = 0,
     }) {
       return _SliderRow(
+        immersive: _immersive,
         label: label,
         value: value,
-        min: 0,
+        min: min,
         max: ReaderSettings.maxMargin,
         step: 1,
         format: (v) => v.round().toString(),
@@ -1073,27 +1164,35 @@ class _ReaderInterfacePanelState extends State<ReaderInterfacePanel> {
       bool? divider,
       ValueChanged<bool>? onDivider,
     }) {
-      return Padding(
-        padding: const EdgeInsets.only(top: MoliSpace.md, bottom: MoliSpace.xs),
-        child: Row(
-          children: [
-            Text(
-              title,
-              style: TextStyle(
-                fontSize: 15,
-                fontWeight: FontWeight.w600,
-                color: scheme.primary,
-              ),
-            ),
-            const Spacer(),
-            if (divider != null) ...[
+      return _fade(
+        Padding(
+          padding: const EdgeInsets.only(
+            top: MoliSpace.md,
+            bottom: MoliSpace.xs,
+          ),
+          child: Row(
+            children: [
               Text(
-                '显示分隔线',
-                style: TextStyle(fontSize: 13, color: scheme.onSurfaceVariant),
+                title,
+                style: TextStyle(
+                  fontSize: 15,
+                  fontWeight: FontWeight.w600,
+                  color: scheme.primary,
+                ),
               ),
-              Switch(value: divider, onChanged: onDivider),
+              const Spacer(),
+              if (divider != null) ...[
+                Text(
+                  '显示分隔线',
+                  style: TextStyle(
+                    fontSize: 13,
+                    color: scheme.onSurfaceVariant,
+                  ),
+                ),
+                Switch(value: divider, onChanged: onDivider),
+              ],
             ],
-          ],
+          ),
         ),
       );
     }
@@ -1111,7 +1210,8 @@ class _ReaderInterfacePanelState extends State<ReaderInterfacePanel> {
           '上边距',
           settings.headerMarginTop,
           (v) => settings.copyWith(headerMarginTop: v),
-          reset: () => settings.copyWith(headerMarginTop: 0),
+          min: ReaderSettings.minEdgeMargin,
+          reset: () => settings.copyWith(headerMarginTop: -8),
         ),
         marginRow(
           '下边距',
@@ -1179,7 +1279,8 @@ class _ReaderInterfacePanelState extends State<ReaderInterfacePanel> {
           '下边距',
           settings.footerMarginBottom,
           (v) => settings.copyWith(footerMarginBottom: v),
-          reset: () => settings.copyWith(footerMarginBottom: 0),
+          min: ReaderSettings.minEdgeMargin,
+          reset: () => settings.copyWith(footerMarginBottom: -8),
         ),
         marginRow(
           '左边距',
@@ -1195,13 +1296,15 @@ class _ReaderInterfacePanelState extends State<ReaderInterfacePanel> {
           hint: settings.footerMarginRight == null ? '跟随正文' : null,
           reset: () => settings.copyWith(clearFooterMarginRight: true),
         ),
-        Align(
-          alignment: Alignment.centerRight,
-          child: TextButton(
-            // All twelve margins on this page (1.0.33).
-            onPressed: () => update(settings.resetMarginsToAuto()),
-            style: TextButton.styleFrom(minimumSize: const Size(48, 48)),
-            child: const Text('边距恢复自动'),
+        _fade(
+          Align(
+            alignment: Alignment.centerRight,
+            child: TextButton(
+              // All twelve margins on this page (1.0.33).
+              onPressed: () => update(settings.resetMarginsToAuto()),
+              style: TextButton.styleFrom(minimumSize: const Size(48, 48)),
+              child: const Text('边距恢复自动'),
+            ),
           ),
         ),
       ],
@@ -1214,14 +1317,16 @@ class _ReaderInterfacePanelState extends State<ReaderInterfacePanel> {
     _Update update,
   ) {
     final scheme = Theme.of(context).colorScheme;
-    Widget sectionHeader(String title) => Padding(
-      padding: const EdgeInsets.only(top: MoliSpace.md, bottom: MoliSpace.sm),
-      child: Text(
-        title,
-        style: TextStyle(
-          fontSize: 15,
-          fontWeight: FontWeight.w600,
-          color: scheme.primary,
+    Widget sectionHeader(String title) => _fade(
+      Padding(
+        padding: const EdgeInsets.only(top: MoliSpace.md, bottom: MoliSpace.sm),
+        child: Text(
+          title,
+          style: TextStyle(
+            fontSize: 15,
+            fontWeight: FontWeight.w600,
+            color: scheme.primary,
+          ),
         ),
       ),
     );
@@ -1231,60 +1336,64 @@ class _ReaderInterfacePanelState extends State<ReaderInterfacePanel> {
       String template,
       ReaderSettings Function(String) apply,
     ) {
-      return InkWell(
-        borderRadius: BorderRadius.circular(MoliRadius.small),
-        onTap: () => _editTemplate(label, template, (value) {
-          update(apply(value));
-        }),
-        child: SizedBox(
-          height: 48,
-          child: Row(
-            children: [
-              SizedBox(width: 56, child: Text(label)),
-              Expanded(
-                child: Container(
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: MoliSpace.md,
-                    vertical: MoliSpace.sm,
-                  ),
-                  decoration: BoxDecoration(
-                    color: scheme.surfaceContainerLow,
-                    borderRadius: BorderRadius.circular(MoliRadius.pill),
-                  ),
-                  child: Text(
-                    template.isEmpty ? '空' : template,
-                    textAlign: TextAlign.right,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: TextStyle(
-                      color: template.isEmpty
-                          ? scheme.onSurfaceVariant
-                          : scheme.onSurface,
+      return _fade(
+        InkWell(
+          borderRadius: BorderRadius.circular(MoliRadius.small),
+          onTap: () => _editTemplate(label, template, (value) {
+            update(apply(value));
+          }),
+          child: SizedBox(
+            height: 48,
+            child: Row(
+              children: [
+                SizedBox(width: 56, child: Text(label)),
+                Expanded(
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: MoliSpace.md,
+                      vertical: MoliSpace.sm,
+                    ),
+                    decoration: BoxDecoration(
+                      color: scheme.surfaceContainerLow,
+                      borderRadius: BorderRadius.circular(MoliRadius.pill),
+                    ),
+                    child: Text(
+                      template.isEmpty ? '空' : template,
+                      textAlign: TextAlign.right,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        color: template.isEmpty
+                            ? scheme.onSurfaceVariant
+                            : scheme.onSurface,
+                      ),
                     ),
                   ),
                 ),
-              ),
-              const SizedBox(width: MoliSpace.xs),
-              Icon(Icons.chevron_right, color: scheme.onSurfaceVariant),
-            ],
+                const SizedBox(width: MoliSpace.xs),
+                Icon(Icons.chevron_right, color: scheme.onSurfaceVariant),
+              ],
+            ),
           ),
         ),
       );
     }
 
     Widget showRow(String label, bool value, ValueChanged<bool> onChanged) {
-      return SizedBox(
-        height: 48,
-        child: Row(
-          children: [
-            SizedBox(width: 96, child: Text(label)),
-            const Spacer(),
-            Text(
-              value ? '显示' : '隐藏',
-              style: TextStyle(color: scheme.onSurfaceVariant),
-            ),
-            Switch(value: value, onChanged: onChanged),
-          ],
+      return _fade(
+        SizedBox(
+          height: 48,
+          child: Row(
+            children: [
+              SizedBox(width: 96, child: Text(label)),
+              const Spacer(),
+              Text(
+                value ? '显示' : '隐藏',
+                style: TextStyle(color: scheme.onSurfaceVariant),
+              ),
+              Switch(value: value, onChanged: onChanged),
+            ],
+          ),
         ),
       );
     }
@@ -1295,31 +1404,33 @@ class _ReaderInterfacePanelState extends State<ReaderInterfacePanel> {
       String nullLabel,
       void Function(int? argb) apply,
     ) {
-      return InkWell(
-        borderRadius: BorderRadius.circular(MoliRadius.small),
-        onTap: () => _pickInfoColor(label, argb, nullLabel, apply),
-        child: SizedBox(
-          height: 48,
-          child: Row(
-            children: [
-              SizedBox(width: 96, child: Text(label)),
-              const Spacer(),
-              if (argb != null) ...[
-                Container(
-                  width: 20,
-                  height: 20,
-                  decoration: BoxDecoration(
-                    color: Color(argb),
-                    shape: BoxShape.circle,
-                    border: Border.all(color: scheme.outlineVariant),
+      return _fade(
+        InkWell(
+          borderRadius: BorderRadius.circular(MoliRadius.small),
+          onTap: () => _pickInfoColor(label, argb, nullLabel, apply),
+          child: SizedBox(
+            height: 48,
+            child: Row(
+              children: [
+                SizedBox(width: 96, child: Text(label)),
+                const Spacer(),
+                if (argb != null) ...[
+                  Container(
+                    width: 20,
+                    height: 20,
+                    decoration: BoxDecoration(
+                      color: Color(argb),
+                      shape: BoxShape.circle,
+                      border: Border.all(color: scheme.outlineVariant),
+                    ),
                   ),
-                ),
-                const SizedBox(width: MoliSpace.sm),
+                  const SizedBox(width: MoliSpace.sm),
+                ],
+                Text(argb == null ? nullLabel : '自定义'),
+                const SizedBox(width: MoliSpace.xs),
+                Icon(Icons.chevron_right, color: scheme.onSurfaceVariant),
               ],
-              Text(argb == null ? nullLabel : '自定义'),
-              const SizedBox(width: MoliSpace.xs),
-              Icon(Icons.chevron_right, color: scheme.onSurfaceVariant),
-            ],
+            ),
           ),
         ),
       );
@@ -1333,28 +1444,31 @@ class _ReaderInterfacePanelState extends State<ReaderInterfacePanel> {
         // One row of four equal chips (1.0.22), same as 翻页动画:
         // Expanded + label scale-down, no wrap/overflow at narrow
         // widths or large system fonts.
-        Row(
-          children: [
-            for (final (index, (id, label)) in [
-              ('left', '靠左'),
-              ('center', '居中'),
-              ('hidden', '隐藏'),
-              ('right', '靠右'),
-            ].indexed) ...[
-              if (index > 0) const SizedBox(width: MoliSpace.sm),
-              Expanded(
-                child: _ChoiceChip(
-                  compact: true,
-                  label: label,
-                  selected: settings.titleAlign == id,
-                  onTap: () => update(settings.copyWith(titleAlign: id)),
+        _fade(
+          Row(
+            children: [
+              for (final (index, (id, label)) in [
+                ('left', '靠左'),
+                ('center', '居中'),
+                ('hidden', '隐藏'),
+                ('right', '靠右'),
+              ].indexed) ...[
+                if (index > 0) const SizedBox(width: MoliSpace.sm),
+                Expanded(
+                  child: _ChoiceChip(
+                    compact: true,
+                    label: label,
+                    selected: settings.titleAlign == id,
+                    onTap: () => update(settings.copyWith(titleAlign: id)),
+                  ),
                 ),
-              ),
+              ],
             ],
-          ],
+          ),
         ),
         const SizedBox(height: MoliSpace.sm),
         _SliderRow(
+          immersive: _immersive,
           label: '字号',
           value: settings.effectiveTitleFontSize,
           min: ReaderSettings.minTitleFontSize,
@@ -1370,6 +1484,7 @@ class _ReaderInterfacePanelState extends State<ReaderInterfacePanel> {
               update(settings.copyWith(titleFontSize: v), debounced: debounced),
         ),
         _SliderRow(
+          immersive: _immersive,
           label: '上边距',
           value: settings.effectiveTitleMarginTop,
           min: 0,
@@ -1387,6 +1502,7 @@ class _ReaderInterfacePanelState extends State<ReaderInterfacePanel> {
           ),
         ),
         _SliderRow(
+          immersive: _immersive,
           label: '下边距',
           value: settings.effectiveTitleMarginBottom,
           min: 0,
@@ -1425,7 +1541,8 @@ class _ReaderInterfacePanelState extends State<ReaderInterfacePanel> {
           (v) => settings.copyWith(headerRight: v),
         ),
         _SliderRow(
-          label: '字体大小',
+          immersive: _immersive,
+          label: '字号',
           value: settings.headerFontSize,
           min: ReaderSettings.minInfoFontSize,
           max: ReaderSettings.maxInfoFontSize,
@@ -1458,7 +1575,8 @@ class _ReaderInterfacePanelState extends State<ReaderInterfacePanel> {
           (v) => settings.copyWith(footerRight: v),
         ),
         _SliderRow(
-          label: '字体大小',
+          immersive: _immersive,
+          label: '字号',
           value: settings.footerFontSize,
           min: ReaderSettings.minInfoFontSize,
           max: ReaderSettings.maxInfoFontSize,
@@ -1764,10 +1882,18 @@ class _TokenPill extends StatelessWidget {
 }
 
 class _SheetScaffold extends StatelessWidget {
-  const _SheetScaffold({required this.title, required this.child});
+  const _SheetScaffold({
+    required this.title,
+    required this.child,
+    this.immersive,
+  });
 
   final String title;
   final Widget child;
+
+  /// When set, the title fades with the rest of the drawer
+  /// while a layout slider is dragged (batch235).
+  final MoliSheetImmersiveController? immersive;
 
   @override
   Widget build(BuildContext context) {
@@ -1786,14 +1912,27 @@ class _SheetScaffold extends StatelessWidget {
         mainAxisSize: MainAxisSize.min,
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          Text(
-            title,
-            style: TextStyle(
-              fontSize: 17,
-              fontWeight: FontWeight.w600,
-              color: scheme.onSurface,
+          if (immersive == null)
+            Text(
+              title,
+              style: TextStyle(
+                fontSize: 17,
+                fontWeight: FontWeight.w600,
+                color: scheme.onSurface,
+              ),
+            )
+          else
+            _ImmersiveFade(
+              controller: immersive!,
+              child: Text(
+                title,
+                style: TextStyle(
+                  fontSize: 17,
+                  fontWeight: FontWeight.w600,
+                  color: scheme.onSurface,
+                ),
+              ),
             ),
-          ),
           const SizedBox(height: MoliSpace.sm),
           child,
         ],
@@ -1870,10 +2009,55 @@ class _TopButton extends StatelessWidget {
   }
 }
 
+/// Fades its child out while any layout slider is being
+/// dragged (batch235): only the dragged row stays visible over
+/// the body text. Opacity/ignore/semantics only — the child is
+/// never unmounted or reparented, so an in-flight gesture on a
+/// neighbouring slider is never interrupted.
+class _ImmersiveFade extends StatelessWidget {
+  const _ImmersiveFade({required this.controller, required this.child});
+
+  final MoliSheetImmersiveController controller;
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) {
+    return ValueListenableBuilder<Object?>(
+      valueListenable: controller.activeToken,
+      builder: (context, active, child) {
+        final hidden = active != null;
+        return IgnorePointer(
+          ignoring: hidden,
+          child: ExcludeSemantics(
+            excluding: hidden,
+            child: AnimatedOpacity(
+              opacity: hidden ? 0 : 1,
+              duration: Durations.short4,
+              curve: Easing.emphasizedDecelerate,
+              child: child,
+            ),
+          ),
+        );
+      },
+      child: child,
+    );
+  }
+}
+
 /// Label − slider + value row. Drags report debounced, release and
 /// steppers report final (see panel wiring contract).
-class _SliderRow extends StatelessWidget {
+///
+/// Immersive drag (batch235): onChangeStart claims the shared
+/// controller with this row's identity token, so the drawer
+/// card/scrim and every other row fade out while this row —
+/// label, steppers, slider and live value — stays over the
+/// body text. Release, pointer cancel and dispose all end the
+/// claim; only opacity changes, the row is never remounted, so
+/// the drag gesture and its real-time value updates continue
+/// uninterrupted.
+class _SliderRow extends StatefulWidget {
   const _SliderRow({
+    required this.immersive,
     required this.label,
     required this.value,
     required this.min,
@@ -1885,6 +2069,7 @@ class _SliderRow extends StatelessWidget {
     this.onLongPressReset,
   });
 
+  final MoliSheetImmersiveController immersive;
   final String label;
   final double value;
   final double min;
@@ -1904,16 +2089,46 @@ class _SliderRow extends StatelessWidget {
   /// automatic/following (1.0.33).
   final VoidCallback? onLongPressReset;
 
+  @override
+  State<_SliderRow> createState() => _SliderRowState();
+}
+
+class _SliderRowState extends State<_SliderRow> {
+  /// Identity token for the immersive claim; stable for the
+  /// row's lifetime, unique even between same-labelled rows.
+  final Object _token = Object();
+
+  /// First pointer down on the row, so its up/cancel can end
+  /// the immersive claim even if the slider's own onChangeEnd
+  /// never fires (gesture cancel, sheet popped mid-drag).
+  int? _pointer;
+
   double _snap(double v) {
-    final snapped = (v / step).round() * step;
+    final snapped = (v / widget.step).round() * widget.step;
     // Avoid 0.30000000004-style drift in persisted JSON.
-    return double.parse(snapped.toStringAsFixed(2)).clamp(min, max);
+    return double.parse(snapped.toStringAsFixed(2))
+        .clamp(widget.min, widget.max);
   }
+
+  @override
+  void dispose() {
+    widget.immersive.end(_token);
+    super.dispose();
+  }
+
+  void _endImmersive() => widget.immersive.end(_token);
 
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
-    final clamped = value.clamp(min, max);
+    final clamped = widget.value.clamp(widget.min, widget.max);
+    // Paper-tone halo (batch235): while dragging, this row floats
+    // directly over body glyphs; the halo keeps label/value/icons
+    // legible there and is invisible against the card at rest.
+    final halo = <Shadow>[
+      Shadow(color: scheme.surfaceContainerLowest, blurRadius: 6),
+      Shadow(color: scheme.surfaceContainerLowest, blurRadius: 6),
+    ];
     // Label/hint column grows with the text scaler and the row
     // grows past 52dp instead of overflowing (1.0.33 hint under
     // the label overflowed the fixed 52dp row by 16-64px at
@@ -1921,95 +2136,145 @@ class _SliderRow extends StatelessWidget {
     // Width follows the label itself (batch203): a fixed 56dp
     // truncated four-character labels （字体大小 -> 字体…) at 15sp.
     final labelWidth = MediaQuery.textScalerOf(context)
-        .scale((label.runes.length * 15 + 6).clamp(56, 128).toDouble())
+        .scale((widget.label.runes.length * 15 + 6).clamp(56, 128).toDouble())
         .clamp(56.0, 160.0);
-    return GestureDetector(
-      behavior: HitTestBehavior.opaque,
-      onLongPress: onLongPressReset,
-      child: ConstrainedBox(
-        constraints: const BoxConstraints(minHeight: 52),
-        child: Row(
-          children: [
-            SizedBox(
-              width: labelWidth,
-              child: Column(
-                mainAxisAlignment: MainAxisAlignment.center,
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(
-                    label,
-                    maxLines: 1,
-                    softWrap: false,
-                    overflow: TextOverflow.ellipsis,
-                    style: TextStyle(fontSize: 15, color: scheme.onSurface),
-                  ),
-                  if (hint != null)
+    final row = Listener(
+      onPointerDown: (event) => _pointer ??= event.pointer,
+      onPointerUp: (event) {
+        if (event.pointer == _pointer) {
+          _pointer = null;
+          _endImmersive();
+        }
+      },
+      onPointerCancel: (event) {
+        if (event.pointer == _pointer) {
+          _pointer = null;
+          _endImmersive();
+        }
+      },
+      child: GestureDetector(
+        behavior: HitTestBehavior.opaque,
+        onLongPress: widget.onLongPressReset,
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(minHeight: 52),
+          child: Row(
+            children: [
+              SizedBox(
+                width: labelWidth,
+                child: Column(
+                  mainAxisAlignment: MainAxisAlignment.center,
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
                     Text(
-                      hint!,
+                      widget.label,
                       maxLines: 1,
                       softWrap: false,
                       overflow: TextOverflow.ellipsis,
                       style: TextStyle(
-                        fontSize: 10.5,
-                        color: scheme.onSurfaceVariant,
+                        fontSize: 15,
+                        color: scheme.onSurface,
+                        shadows: halo,
                       ),
                     ),
-                ],
+                    if (widget.hint != null)
+                      Text(
+                        widget.hint!,
+                        maxLines: 1,
+                        softWrap: false,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          fontSize: 10.5,
+                          color: scheme.onSurfaceVariant,
+                        ),
+                      ),
+                  ],
+                ),
               ),
-            ),
-            IconButton(
-              tooltip: '$label减小',
-              // M3 default IconButton is 40dp; steppers must meet the
-              // 48dp touch-target floor.
-              style: IconButton.styleFrom(
-                minimumSize: const Size(48, 48),
-                fixedSize: const Size(48, 48),
-                padding: EdgeInsets.zero,
+              IconButton(
+                tooltip: '${widget.label}减小',
+                // M3 default IconButton is 40dp; steppers must meet the
+                // 48dp touch-target floor.
+                style: IconButton.styleFrom(
+                  minimumSize: const Size(48, 48),
+                  fixedSize: const Size(48, 48),
+                  padding: EdgeInsets.zero,
+                ),
+                icon: Icon(Icons.remove, shadows: halo),
+                onPressed: clamped <= widget.min
+                    ? null
+                    : () =>
+                          widget.onChanged(_snap(clamped - widget.step), false),
               ),
-              icon: const Icon(Icons.remove),
-              onPressed: clamped <= min
-                  ? null
-                  : () => onChanged(_snap(clamped - step), false),
-            ),
-            Expanded(
-              // 1.1.0: no `divisions`. A Material Slider draws a tick
-              // dot for every division; the line-height track showed a
-              // dense row of dots that no other track had. Stepping is
-              // still exact — `_snap` rounds onChanged/onChangeEnd to
-              // `step`, and the −/+ buttons use the same grid.
-              child: Slider(
-                value: clamped,
-                min: min,
-                max: max,
-                onChanged: (v) => onChanged(_snap(v), true),
-                onChangeEnd: (v) => onChanged(_snap(v), false),
+              Expanded(
+                // 1.1.0: no `divisions`. A Material Slider draws a tick
+                // dot for every division; the line-height track showed a
+                // dense row of dots that no other track had. Stepping is
+                // still exact — `_snap` rounds onChanged/onChangeEnd to
+                // `step`, and the −/+ buttons use the same grid.
+                child: Slider(
+                  value: clamped,
+                  min: widget.min,
+                  max: widget.max,
+                  onChangeStart: (_) => widget.immersive.begin(_token),
+                  onChanged: (v) => widget.onChanged(_snap(v), true),
+                  onChangeEnd: (v) {
+                    widget.onChanged(_snap(v), false);
+                    _endImmersive();
+                  },
+                ),
               ),
-            ),
-            IconButton(
-              tooltip: '$label增大',
-              style: IconButton.styleFrom(
-                minimumSize: const Size(48, 48),
-                fixedSize: const Size(48, 48),
-                padding: EdgeInsets.zero,
+              IconButton(
+                tooltip: '${widget.label}增大',
+                style: IconButton.styleFrom(
+                  minimumSize: const Size(48, 48),
+                  fixedSize: const Size(48, 48),
+                  padding: EdgeInsets.zero,
+                ),
+                icon: Icon(Icons.add, shadows: halo),
+                onPressed: clamped >= widget.max
+                    ? null
+                    : () =>
+                          widget.onChanged(_snap(clamped + widget.step), false),
               ),
-              icon: const Icon(Icons.add),
-              onPressed: clamped >= max
-                  ? null
-                  : () => onChanged(_snap(clamped + step), false),
-            ),
-            SizedBox(
-              width: 44,
-              child: Text(
-                format(clamped),
-                textAlign: TextAlign.right,
-                maxLines: 1,
-                softWrap: false,
-                style: TextStyle(fontSize: 15, color: scheme.onSurface),
+              SizedBox(
+                width: 44,
+                child: Text(
+                  widget.format(clamped),
+                  textAlign: TextAlign.right,
+                  maxLines: 1,
+                  softWrap: false,
+                  style: TextStyle(
+                    fontSize: 15,
+                    color: scheme.onSurface,
+                    shadows: halo,
+                  ),
+                ),
               ),
-            ),
-          ],
+            ],
+          ),
         ),
       ),
+    );
+    // Fade out only when another row is being dragged; the
+    // dragged row itself never fades, ignores or remounts.
+    return ValueListenableBuilder<Object?>(
+      valueListenable: widget.immersive.activeToken,
+      builder: (context, active, child) {
+        final dimmed = active != null && active != _token;
+        return IgnorePointer(
+          ignoring: dimmed,
+          child: ExcludeSemantics(
+            excluding: dimmed,
+            child: AnimatedOpacity(
+              opacity: dimmed ? 0 : 1,
+              duration: Durations.short4,
+              curve: Easing.emphasizedDecelerate,
+              child: child,
+            ),
+          ),
+        );
+      },
+      child: row,
     );
   }
 }

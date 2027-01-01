@@ -21,7 +21,6 @@ import 'package:moli_reader/features/reader/pagination.dart';
 import 'package:moli_reader/features/reader/reader_screen.dart';
 import 'package:moli_reader/features/reader/text_selection.dart';
 import 'package:moli_reader/import/import_service.dart';
-import 'package:moli_reader/features/library/bookmarks_list.dart';
 import 'package:moli_reader/widgets/book_cover.dart';
 import 'package:moli_reader/widgets/edge_blur_band.dart';
 import 'package:moli_reader/widgets/export_text.dart';
@@ -387,25 +386,6 @@ void main() {
   });
 
   group('bookmarks + share preview + blur (items 10,11,12)', () {
-    test('bookmark share text keeps order and sources', () {
-      Bookmark bm(int id, String excerpt) => Bookmark(
-        id: id,
-        bookId: 'b1',
-        chapterIndex: 0,
-        blockIndex: 0,
-        charOffset: 0,
-        chapterTitle: '第一章',
-        excerpt: excerpt,
-        createdAt: 0,
-      );
-      final text = buildBookmarksShareText([
-        bm(2, '第二条'),
-        bm(1, '第一条'),
-      ], const {});
-      expect(text.indexOf('第二条'), lessThan(text.indexOf('第一条')));
-      expect(text, contains('第一章'));
-    });
-
     testWidgets('share preview: long text scrolls, actions stay visible', (
       tester,
     ) async {
@@ -421,7 +401,6 @@ void main() {
                     for (var i = 0; i < 40; i++)
                       ShareItem(text: '第 $i 条摘录，茉莉在窗边读书。' * 3, source: '出处 $i'),
                   ],
-                  fullText: 'x',
                 ),
                 child: const Text('open'),
               ),
@@ -431,8 +410,9 @@ void main() {
       );
       await tester.tap(find.text('open'));
       await tester.pumpAndSettle();
-      expect(find.text('分享'), findsOneWidget);
-      expect(find.text('复制'), findsOneWidget);
+      expect(find.text('分享图片'), findsOneWidget);
+      expect(find.text('存图'), findsOneWidget);
+      expect(find.text('复制'), findsNothing);
       // 1.0.33 supersede: 分享抽屉右上 ✕ 已删（手柄/scrim/返回关闭）。
       expect(find.byTooltip('关闭'), findsNothing);
       await tester.fling(
@@ -442,7 +422,7 @@ void main() {
       );
       await tester.pumpAndSettle();
       expect(find.textContaining('第 19 条'), findsWidgets);
-      expect(find.text('分享'), findsOneWidget);
+      expect(find.text('分享图片'), findsOneWidget);
     });
 
     testWidgets('edge blur visibly melts content at the top edge', (

@@ -304,17 +304,61 @@ const readerNativeChannelName = 'com.moli.reader/reader';
 /// circuited the night branch). The custom background selection is
 /// kept in settings and returns untouched in 白天. In 白天 a custom
 /// background owns its surface/text colour as before.
+/// WCAG contrast ratio between two opaque colours (batch234).
+double _contrastRatio(Color a, Color b) {
+  final la = a.computeLuminance();
+  final lb = b.computeLuminance();
+  final hi = la > lb ? la : lb;
+  final lo = la > lb ? lb : la;
+  return (hi + 0.05) / (lo + 0.05);
+}
+
 ReadingPalette readerPaletteFor({
   required ReaderSettings settings,
   required Brightness brightness,
   required MoliSemanticColors semantic,
 }) {
   if (brightness != Brightness.dark && settings.customBackground != null) {
-    final ink = settings.effectiveTextColor;
+    // batch234, narrowed batch235 (user定版): only the reader
+    // menu bar and the top/bottom blur bands follow the image
+    // tone, not just the ink — a beige background with white menu
+    // capsules looked pasted on. Drawer pages keep the app theme
+    // untouched (showMoliSheet captures no caller theme and the
+    // reader-local Theme carries no palette colours).
+    // Background/blur tint = the image mean colour at
+    // its opacity over the palette ground; surface keeps the hue,
+    // lifted toward white on light images and deepened on dark
+    // ones; divider is surface pulled toward the ink. Menu ink
+    // keeps the chosen/effective colour while it stays readable
+    // on the surface (contrast >= 4.5), otherwise it flips to
+    // whichever of near-black / near-white reads better, so menu
+    // text follows the background brightness automatically.
+    final tone = customBackgroundPlaceholderColor(
+      settings.customBackground!,
+      settings.palette.background,
+    );
+    final dark = tone.computeLuminance() < 0.35;
+    final surface = dark
+        ? Color.lerp(tone, Colors.black, 0.22)!
+        : Color.lerp(tone, Colors.white, 0.45)!;
+    var ink = settings.effectiveTextColor;
+    if (_contrastRatio(ink, surface) < 4.5) {
+      const nearBlack = Color(0xFF1A1712);
+      const nearWhite = Color(0xFFF7F3EA);
+      ink =
+          _contrastRatio(nearBlack, surface) >=
+              _contrastRatio(nearWhite, surface)
+          ? nearBlack
+          : nearWhite;
+    }
     return settings.palette.copyWith(
+      background: tone,
+      surface: surface,
       accent: semantic.accent,
       text: ink,
-      secondary: Color.lerp(ink, settings.palette.background, 0.38)!,
+      secondary: Color.lerp(ink, surface, 0.34)!,
+      divider: Color.lerp(surface, ink, 0.18)!,
+      brightness: dark ? Brightness.dark : Brightness.light,
       usesResolvedInk: true,
     );
   }
@@ -9014,9 +9058,17 @@ class _ReaderScreenState extends State<ReaderScreen>
   Future<void> _openInterfaceSheet() async {
     var draft = _settings;
     Timer? applyTimer;
+    // Immersive layout-slider drag (batch235): one controller
+    // shared by this sheet, the panel and its nested sub-sheets
+    // so every drawer layer fades while a slider is dragged and
+    // only that row floats over the body text. Reference-counted
+    // by its holders; never disposed here.
+    final immersive = MoliSheetImmersiveController();
     await showMoliSheet<void>(
       context: _readerContext,
+      immersiveController: immersive,
       builder: (sheetContext) => ReaderInterfacePanel(
+        immersiveController: immersive,
         settings: draft,
         onChanged: (next) {
           applyTimer?.cancel();
@@ -11517,6 +11569,8 @@ class _ReaderLayout {
     required this.footerRight,
     required this.headerDividerGap,
     required this.footerDividerGap,
+    required this.headerTopOffset,
+    required this.footerBottomOffset,
     required this.compact,
   });
 
@@ -11548,6 +11602,8 @@ class _ReaderLayout {
   /// halves (1.0.32); body margins stay exactly as declared.
   final double headerDividerGap;
   final double footerDividerGap;
+  final double headerTopOffset;
+  final double footerBottomOffset;
   final bool compact;
 
   static _ReaderLayout compute(
@@ -11583,6 +11639,8 @@ class _ReaderLayout {
       footerRight: geometry.footerRight,
       headerDividerGap: geometry.headerDividerGap,
       footerDividerGap: geometry.footerDividerGap,
+      headerTopOffset: geometry.headerTopOffset,
+      footerBottomOffset: geometry.footerBottomOffset,
       compact: geometry.compact,
     );
   }
@@ -11809,7 +11867,7 @@ class _ReaderPageChrome extends StatelessWidget {
       children: [
         if (settings.showHeader)
           Positioned(
-            top: layout.topPad + settings.headerMarginTop,
+            top: layout.topPad + layout.headerTopOffset,
             left: layout.headerLeft,
             right: layout.headerRight,
             child: Column(
@@ -11832,7 +11890,7 @@ class _ReaderPageChrome extends StatelessWidget {
           ),
         if (settings.showFooter)
           Positioned(
-            bottom: layout.bottomPad + settings.footerMarginBottom,
+            bottom: layout.bottomPad + layout.footerBottomOffset,
             left: layout.footerLeft,
             right: layout.footerRight,
             child: Column(

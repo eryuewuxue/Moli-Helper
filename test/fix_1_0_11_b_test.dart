@@ -400,7 +400,7 @@ void main() {
     }
   });
 
-  group('⑤ 存图超长卡硬截断', () {
+  group('⑤ 分享图分页不截断 (batch235)', () {
     test('像素比封顶：高/宽都不超上限，普通卡 3x', () {
       expect(shareCardPixelRatio(const Size(350, 300)), 3.0);
       final tall = shareCardPixelRatio(const Size(350, 20000));
@@ -411,20 +411,21 @@ void main() {
       expect(shareCardPixelRatio(Size.zero), 3.0);
     });
 
-    test('单条字数截断带省略号，短文不动', () {
-      expect(shareCardItemText('茉莉'), '茉莉');
-      final long = shareCardItemText('字' * 5000);
-      expect(long.runes.length, shareCardMaxCharsPerItem + 1);
-      expect(long.endsWith('…'), isTrue);
-    });
-
-    testWidgets('25 条只渲染 20 条并注明，分享文本仍完整', (tester) async {
+    test('25 条分页后全部保留、顺序不变', () {
       final items = [
         for (var i = 0; i < 25; i++)
           ShareItem(text: '摘录第$i条', bookTitle: '茉莉与旧书页'),
       ];
-      final styled = buildStyledShareText(items, ShareCardStyle.jian);
-      expect(styled, contains('摘录第24条'));
+      final pages = paginateShareItems(items);
+      final flat = [for (final page in pages) ...page];
+      expect(flat.map((e) => e.text), items.map((e) => e.text));
+    });
+
+    testWidgets('25 条预览分页显示、无截断提示', (tester) async {
+      final items = [
+        for (var i = 0; i < 25; i++)
+          ShareItem(text: '摘录第$i条', bookTitle: '茉莉与旧书页'),
+      ];
       tester.view.physicalSize = const Size(390, 844);
       tester.view.devicePixelRatio = 1.0;
       addTearDown(tester.view.resetPhysicalSize);
@@ -435,12 +436,8 @@ void main() {
           home: Builder(
             builder: (context) => Scaffold(
               body: TextButton(
-                onPressed: () => showSharePreview(
-                  context,
-                  title: '分享划线与笔记',
-                  items: items,
-                  fullText: styled,
-                ),
+                onPressed: () =>
+                    showSharePreview(context, title: '分享划线与笔记', items: items),
                 child: const Text('open'),
               ),
             ),
@@ -449,9 +446,10 @@ void main() {
       );
       await tester.tap(find.text('open'));
       await tester.pumpAndSettle(const Duration(milliseconds: 80));
-      expect(find.textContaining('另有 5 条未在卡片显示'), findsOneWidget);
-      expect(find.textContaining('摘录第19条'), findsOneWidget);
-      expect(find.textContaining('摘录第20条'), findsNothing);
+      expect(find.textContaining('未在卡片显示'), findsNothing);
+      expect(find.textContaining('摘录第24条'), findsOneWidget);
+      expect(find.text('分享图片'), findsOneWidget);
+      expect(find.text('复制'), findsNothing);
     });
   });
 
@@ -504,7 +502,6 @@ void main() {
                   context,
                   title: '分享划线与笔记',
                   items: const [ShareItem(text: '茉莉结契，愿君莫离。')],
-                  fullText: '茉莉结契，愿君莫离。',
                 ),
                 child: const Text('open'),
               ),
@@ -518,26 +515,30 @@ void main() {
 
     testWidgets('无分享目标：单条 toast、预览不关、不复制', (tester) async {
       await openPreview(tester);
-      await tester.tap(find.text('分享'));
-      await tester.pump();
-      await tester.pump(const Duration(milliseconds: 300));
-      expect(find.text('系统分享不可用，可点「复制」或「存图」'), findsOneWidget);
-      expect(find.byKey(const ValueKey('share-card')), findsOneWidget);
+      await tester.tap(find.text('分享图片'));
+      // PNG rasterisation completes on the real engine.
+      for (var i = 0; i < 20; i++) {
+        await tester.pump();
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 100)),
+        );
+        if (find.text('系统分享不可用，可点「存图」保存图片').evaluate().isNotEmpty) {
+          break;
+        }
+      }
+      expect(find.text('系统分享不可用，可点「存图」保存图片'), findsOneWidget);
+      expect(find.byKey(const ValueKey('share-card-0')), findsOneWidget);
       expect(clipboardWrites, isEmpty);
       await tester.pump(const Duration(seconds: 6));
       await tester.pumpAndSettle();
     });
 
-    testWidgets('复制失败：单条 toast、预览不关', (tester) async {
-      clipboardFails = true;
+    testWidgets('无复制/txt 路径：只有分享图片与存图', (tester) async {
       await openPreview(tester);
-      await tester.tap(find.text('复制'));
-      await tester.pump();
-      await tester.pump(const Duration(milliseconds: 300));
-      expect(find.text('复制失败，可长按卡片文字手动复制'), findsOneWidget);
-      expect(find.byKey(const ValueKey('share-card')), findsOneWidget);
-      await tester.pump(const Duration(seconds: 6));
-      await tester.pumpAndSettle();
+      expect(find.text('复制'), findsNothing);
+      expect(find.text('分享图片'), findsOneWidget);
+      expect(find.text('存图'), findsOneWidget);
+      expect(clipboardWrites, isEmpty);
     });
   });
 

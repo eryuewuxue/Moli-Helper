@@ -155,7 +155,7 @@ void main() {
     await _settle(tester);
     expect(find.byKey(const ValueKey('video-function-row')), findsOneWidget);
     expect(find.text('选集'), findsOneWidget);
-    expect(find.text('画质'), findsOneWidget);
+    expect(find.text('720p'), findsOneWidget); // batch235 菜单显具体档位
     final boundary = tester.renderObject<RenderRepaintBoundary>(
       find.byKey(const ValueKey('shot70')),
     );

@@ -404,7 +404,7 @@ void main() {
     expect(current.fontSize, 24);
   });
 
-  testWidgets('信息抽屉：字体大小完整显示 + 模板编辑重设计', (tester) async {
+  testWidgets('信息抽屉：字号完整显示 + 模板编辑重设计', (tester) async {
     tester.view.physicalSize = const Size(412 * 2, 915 * 2);
     tester.view.devicePixelRatio = 2;
     addTearDown(tester.view.reset);
@@ -432,10 +432,9 @@ void main() {
     await tester.ensureVisible(find.text('信息'));
     await tester.tap(find.text('信息'));
     await tester.pumpAndSettle();
-    // 「字体大小」完整显示，不再省略号截断。
-    expect(find.text('字体大小'), findsWidgets);
-    final labelSize = tester.getSize(find.text('字体大小').first);
-    expect(labelSize.width, greaterThan(56));
+    // 页眉/页脚「字号」完整显示（batch236 改名）。
+    expect(find.text('字号'), findsWidgets);
+    expect(find.text('字体大小'), findsNothing);
 
     Future<void> shot(String file) async {
       final boundary = tester.renderObject<RenderRepaintBoundary>(

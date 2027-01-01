@@ -105,7 +105,6 @@ void main() {
                   context,
                   title: '分享划线',
                   items: const [ShareItem(text: '摘录文字')],
-                  fullText: '摘录文字',
                 ),
                 child: const Text('open'),
               ),
@@ -117,7 +116,7 @@ void main() {
     await tester.tap(find.text('open'));
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 600));
-    for (final label in ['分享', '复制']) {
+    for (final label in ['分享图片', '存图']) {
       final textRect = tester.getRect(find.text(label));
       final buttonRect = tester.getRect(
         find.ancestor(

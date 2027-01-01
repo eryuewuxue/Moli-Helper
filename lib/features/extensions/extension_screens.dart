@@ -5215,6 +5215,7 @@ class _ExtensionHomePageState extends State<ExtensionHomePage> {
                   id: leaf.category.id,
                   label: leaf.path,
                   weight: leaf.category.weight,
+                  row: leaf.category.row,
                 ),
             ],
             onCategoryChanged: _resolveFiltersFor,
@@ -5703,9 +5704,10 @@ class _ExtensionHomePageState extends State<ExtensionHomePage> {
   }
 
   Future<void> _pickCategory() async {
-    // 原版发现布局：分组标题整行，子分类按 weight 多列一行
-    // （weight 为占比，如 0.25 四个一行）；没写权重按标题长短
-    // 自动 4/3/2 列，不再一行一个。
+    // 发现布局：分组标题整行，子分类统一分行（见
+    // extensionTagRowIndexes）：没写 row/weight 默认两个
+    // 一行、落单占满；同 row 按 weight 分宽；分数 weight
+    // 按容量换行（0.25 四个一行）。
     final picked =
         await showMoliSheet<({ExtensionCategory category, String path})>(
           context: context,
@@ -5723,13 +5725,15 @@ class _ExtensionHomePageState extends State<ExtensionHomePage> {
                   borderRadius: BorderRadius.circular(10),
                   onTap: () => Navigator.pop(ctx, leaf),
                   child: Container(
-                    height: 40,
+                    // 长名完整换行、自适应高度，不截断省略。
+                    constraints: const BoxConstraints(minHeight: 40),
                     alignment: Alignment.center,
-                    padding: const EdgeInsets.symmetric(horizontal: 6),
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 8,
+                      vertical: 9,
+                    ),
                     child: Text(
                       leaf.category.title,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
                       textAlign: TextAlign.center,
                       style: TextStyle(
                         fontSize: 13.5,
@@ -5752,7 +5756,7 @@ class _ExtensionHomePageState extends State<ExtensionHomePage> {
                   ({
                     String? title,
                     List<({ExtensionCategory category, String path})> chips,
-                    int count,
+                    List<int> placeholderFlexes,
                   })
                 >[];
             for (final group in ext.config.categories) {
@@ -5773,48 +5777,49 @@ class _ExtensionHomePageState extends State<ExtensionHomePage> {
                   group.id == 'discover' ||
                   group.id == 'explore';
               if (group.children.isNotEmpty && !unwrapGroup) {
-                rows.add((title: group.title, chips: const [], count: 0));
+                rows.add((
+                  title: group.title,
+                  chips: const [],
+                  placeholderFlexes: const [],
+                ));
               }
-              var i = 0;
-              while (i < leaves.length) {
-                final first = leaves[i].category;
-                int count;
-                final w = first.weight;
-                if (w != null && w > 0 && w <= 1) {
-                  count = 0;
-                  var sum = 0.0;
-                  while (i + count < leaves.length &&
-                      sum + (leaves[i + count].category.weight ?? w) <= 1.001) {
-                    sum += leaves[i + count].category.weight ?? w;
-                    count++;
-                  }
-                  if (count == 0) count = 1;
-                } else {
-                  final len = first.title.length;
-                  count = len <= 6 ? 4 : (len <= 10 ? 3 : 2);
-                }
-                final end = i + count > leaves.length
-                    ? leaves.length
-                    : i + count;
-                // 组末落单行按权重容量补齐列数（count 是实际取
-                // 到的个数，只剩 1 个时拿它当列数会撑满整行）。
-                var columns = count;
-                if (end >= leaves.length && w != null && w > 0 && w <= 1) {
-                  final capacity = (1.001 / w).floor();
-                  if (capacity > columns) columns = capacity;
-                }
+              // 组内统一分行：没写 row/weight 默认两个一行、
+              // 落单占满；同 row 按 weight 分宽；分数 weight
+              // 按容量换行、落单占位保持列宽。
+              final layouts = [
+                for (final leaf in leaves)
+                  (row: leaf.category.row, weight: leaf.category.weight),
+              ];
+              for (final indexes in extensionTagRowIndexes(layouts)) {
                 rows.add((
                   title: null,
-                  chips: leaves.sublist(i, end),
-                  count: columns,
+                  chips: [for (final j in indexes) leaves[j]],
+                  placeholderFlexes: extensionTagPlaceholderFlexes([
+                    for (final j in indexes) layouts[j],
+                  ]),
                 ));
-                i = end;
               }
             }
             final maxBody = MediaQuery.sizeOf(ctx).height * 0.85 - 72;
             final estimated = rows.fold<double>(
               20,
-              (sum, r) => sum + (r.title != null ? 38 : 48),
+              (sum, r) =>
+                  sum +
+                  (r.title != null
+                      ? 38
+                      : extensionTagRowHeight(
+                              [for (final c in r.chips) c.category.title],
+                              [
+                                for (final c in r.chips)
+                                  (
+                                    row: c.category.row,
+                                    weight: c.category.weight,
+                                  ),
+                              ],
+                              minHeight: 40,
+                              fontSize: 13.5,
+                            ) +
+                            8),
             );
             return SafeArea(
               child: Column(
@@ -5846,38 +5851,31 @@ class _ExtensionHomePageState extends State<ExtensionHomePage> {
                         final slice = row.chips;
                         return Padding(
                           padding: const EdgeInsets.only(bottom: 8),
-                          child: Row(
-                            children: [
-                              for (var j = 0; j < slice.length; j++) ...[
-                                if (j > 0) const SizedBox(width: 8),
-                                Expanded(
-                                  flex:
-                                      (((slice[j].category.weight ?? 0.25) *
-                                                  100)
-                                              .round())
-                                          .clamp(1, 100000),
-                                  child: chip(slice[j]),
-                                ),
+                          // 同行标签等高：长名换行撑高整行。
+                          child: IntrinsicHeight(
+                            child: Row(
+                              crossAxisAlignment: CrossAxisAlignment.stretch,
+                              children: [
+                                for (var j = 0; j < slice.length; j++) ...[
+                                  if (j > 0) const SizedBox(width: 8),
+                                  Expanded(
+                                    flex: extensionTagFlex(
+                                      slice[j].category.weight,
+                                    ),
+                                    child: chip(slice[j]),
+                                  ),
+                                ],
+                                // 分数权重落单占位保持声明列宽；
+                                // 默认落单无占位、占满整行。
+                                for (final flex in row.placeholderFlexes) ...[
+                                  const SizedBox(width: 8),
+                                  Expanded(
+                                    flex: flex,
+                                    child: const SizedBox.shrink(),
+                                  ),
+                                ],
                               ],
-                              // 落单不占满整行，保持列宽与上一行对齐
-                              // （占位须与分类同 flex，只给 1 份仍
-                              // 会被撑到接近整行宽）。
-                              for (
-                                var j = slice.length;
-                                j < row.count;
-                                j++
-                              ) ...[
-                                const SizedBox(width: 8),
-                                Expanded(
-                                  flex:
-                                      (((slice.first.category.weight ?? 0.25) *
-                                                  100)
-                                              .round())
-                                          .clamp(1, 100000),
-                                  child: const SizedBox.shrink(),
-                                ),
-                              ],
-                            ],
+                            ),
                           ),
                         );
                       },

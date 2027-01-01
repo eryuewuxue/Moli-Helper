@@ -56,15 +56,100 @@ import 'moli_page_route.dart';
 /// [AnimationController] with [Easing.standard]; the content
 /// area keeps its own scrolling untouched, and dialogs
 /// (moli_dialog.dart) deliberately get no drag.
+/// Immersive slider drag (batch235): while a layout slider
+/// inside the sheet is being dragged, the drawer card, border,
+/// handle and scrim fade out so only the dragged slider row
+/// floats over the page underneath; releasing (or cancelling)
+/// restores everything. One controller is shared by the reader
+/// interface sheet and its nested sub-sheets （边距/信息/…), so
+/// every layer fades together and the body text stays visible
+/// through all of them. Sheets opened without a controller —
+/// every other drawer in the app — never fade.
+///
+/// Ownership is reference-counted: each sheet page (and the
+/// interface panel) retains on mount and releases on dispose,
+/// and the notifier is disposed when the last holder goes away,
+/// so callers never dispose it themselves and a sheet still
+/// running its exit animation can never touch a dead notifier.
+class MoliSheetImmersiveController {
+  /// Token of the slider row currently being dragged, null at
+  /// rest. Rows compare by identity, so duplicate labels
+  /// （上边距 in three sections) never light up together.
+  final ValueNotifier<Object?> activeToken = ValueNotifier<Object?>(null);
+
+  int _refs = 0;
+  bool _disposed = false;
+
+  bool get isActive => activeToken.value != null;
+
+  void retain() => _refs++;
+
+  void release() {
+    if (--_refs <= 0 && !_disposed) {
+      _disposed = true;
+      activeToken.dispose();
+    }
+  }
+
+  void begin(Object token) {
+    if (_disposed) return;
+    activeToken.value = token;
+  }
+
+  /// Only the row that began the drag may end it, so a stray
+  /// pointer-up from a second finger cannot restore the drawer
+  /// mid-drag.
+  void end(Object token) {
+    if (_disposed) return;
+    if (activeToken.value == token) activeToken.value = null;
+  }
+}
+
+/// Exposes the sheet's [MoliSheetImmersiveController] to its
+/// content. Lookup does not register a dependency: the
+/// controller identity is fixed for the sheet's lifetime, and
+/// callers look it up from event handlers as well as build.
+class MoliSheetImmersiveScope extends InheritedWidget {
+  const MoliSheetImmersiveScope({
+    super.key,
+    required this.controller,
+    required super.child,
+  });
+
+  final MoliSheetImmersiveController controller;
+
+  static MoliSheetImmersiveController? maybeOf(BuildContext context) => context
+      .getInheritedWidgetOfExactType<MoliSheetImmersiveScope>()
+      ?.controller;
+
+  @override
+  bool updateShouldNotify(MoliSheetImmersiveScope oldWidget) =>
+      controller != oldWidget.controller;
+}
+
 Future<T?> showMoliSheet<T>({
   required BuildContext context,
   required WidgetBuilder builder,
 
   /// 黑底抽屉（视频播放器体系：黑底白字，不用白卡）。
   bool dark = false,
+
+  /// Opt-in immersive slider drag (batch235); null (the
+  /// default) leaves the sheet exactly as before.
+  MoliSheetImmersiveController? immersiveController,
 }) {
-  return Navigator.of(context)
-      .push<T>(MoliSheetRoute<T>(builder: builder, dark: dark));
+  // Drawer pages keep the app theme on purpose (user定版,
+  // batch235): the reader menu bar and blur bands follow the
+  // custom-background tone, drawers do not — so the caller's
+  // local Theme is deliberately NOT captured here, and a sheet
+  // opened from the tinted reader renders exactly as before.
+  return Navigator.of(context).push<T>(
+    MoliSheetRoute<T>(
+      builder: builder,
+      dark: dark,
+      immersiveController: immersiveController,
+    ),
+  );
 }
 
 /// The one sheet route (1.0.16): a [PageRoute] carrying
@@ -84,16 +169,27 @@ class MoliSheetRoute<T> extends PageRoute<T>
         MaterialRouteTransitionMixin<T>,
         MoliRouteScrim<T>,
         MoliImmediatePredictiveBack<T> {
-  MoliSheetRoute({required this.builder, this.dark = false});
+  MoliSheetRoute({
+    required this.builder,
+    this.dark = false,
+    this.immersiveController,
+  });
 
   final bool dark;
+
+  /// Shared immersive-drag controller (batch235), null for
+  /// every sheet that does not opt in.
+  final MoliSheetImmersiveController? immersiveController;
 
   /// Builds the sheet content inside [_MoliSheetPage].
   final WidgetBuilder builder;
 
   @override
-  Widget buildContent(BuildContext context) =>
-      _MoliSheetPage(builder: builder, dark: dark);
+  Widget buildContent(BuildContext context) => _MoliSheetPage(
+    builder: builder,
+    dark: dark,
+    immersiveController: immersiveController,
+  );
 
   @override
   bool get opaque => false;
@@ -117,17 +213,22 @@ class MoliSheetRoute<T> extends PageRoute<T>
 }
 
 class _MoliSheetPage extends StatefulWidget {
-  const _MoliSheetPage({required this.builder, this.dark = false});
+  const _MoliSheetPage({
+    required this.builder,
+    this.dark = false,
+    this.immersiveController,
+  });
 
   final WidgetBuilder builder;
   final bool dark;
+  final MoliSheetImmersiveController? immersiveController;
 
   @override
   State<_MoliSheetPage> createState() => _MoliSheetPageState();
 }
 
 class _MoliSheetPageState extends State<_MoliSheetPage>
-    with SingleTickerProviderStateMixin {
+    with TickerProviderStateMixin {
   /// Release motion only (rebound / dismiss slide): framework
   /// controller + Easing.standard, never a hand-written curve.
   late final AnimationController _release = AnimationController(
@@ -148,8 +249,52 @@ class _MoliSheetPageState extends State<_MoliSheetPage>
   double _releaseTo = 0;
   bool _dismissing = false;
 
+  /// Immersive fade (batch235): 0 at rest, 1 while a slider
+  /// inside is dragged. Drives the card/border/handle alpha in
+  /// build and the route scrim fraction on every tick, so all
+  /// layers fade in step. The content itself is untouched —
+  /// rows fade individually in the panel, the dragged row stays
+  /// mounted and keeps its gesture.
+  late final AnimationController _immersive = AnimationController(
+    vsync: this,
+    duration: Durations.short4,
+  )..addListener(_onImmersiveTick);
+
+  @override
+  void initState() {
+    super.initState();
+    final controller = widget.immersiveController;
+    if (controller != null) {
+      controller.retain();
+      controller.activeToken.addListener(_onImmersiveChanged);
+    }
+  }
+
+  void _onImmersiveChanged() {
+    final active = widget.immersiveController?.isActive ?? false;
+    if (active) {
+      _immersive.forward();
+    } else {
+      _immersive.reverse();
+    }
+  }
+
+  void _onImmersiveTick() {
+    final route = ModalRoute.of(context);
+    if (route is MoliSheetRoute) {
+      route.scrimImmersiveFraction.value = Easing.emphasizedDecelerate
+          .transform(_immersive.value);
+    }
+  }
+
   @override
   void dispose() {
+    final controller = widget.immersiveController;
+    if (controller != null) {
+      controller.activeToken.removeListener(_onImmersiveChanged);
+      controller.release();
+    }
+    _immersive.dispose();
     _dragDy.dispose();
     _release.dispose();
     super.dispose();
@@ -211,11 +356,15 @@ class _MoliSheetPageState extends State<_MoliSheetPage>
 
   void _onDragStart(DragStartDetails _) {
     if (_dismissing) return;
+    // Immersive slider drag (batch235): the invisible handle
+    // must not dismiss the sheet under a second finger.
+    if (widget.immersiveController?.isActive ?? false) return;
     _release.stop();
   }
 
   void _onDragUpdate(DragUpdateDetails details) {
     if (_dismissing) return;
+    if (widget.immersiveController?.isActive ?? false) return;
     // 1:1 with the finger, no damping; upward past rest clamps,
     // and travel caps just past the card's own height so the
     // dismiss slide never has to travel back up.
@@ -226,6 +375,12 @@ class _MoliSheetPageState extends State<_MoliSheetPage>
 
   void _onDragEnd(DragEndDetails details) {
     if (_dismissing) return;
+    if (widget.immersiveController?.isActive ?? false) {
+      // Handle drag that began before the slider drag: rebound
+      // instead of dismissing or leaving the card displaced.
+      _animateTo(0, dismiss: false);
+      return;
+    }
     final height = _cardHeight;
     final velocity = details.primaryVelocity ?? 0;
     // Framework bottom-sheet fling threshold is 700dp/s; the
@@ -290,7 +445,14 @@ class _MoliSheetPageState extends State<_MoliSheetPage>
               Positioned.fill(
                 child: GestureDetector(
                   behavior: HitTestBehavior.opaque,
-                  onTap: () => Navigator.of(context).maybePop(),
+                  onTap: () {
+                    // Invisible scrim must not close the sheet
+                    // under a second finger mid slider-drag.
+                    if (widget.immersiveController?.isActive ?? false) {
+                      return;
+                    }
+                    Navigator.of(context).maybePop();
+                  },
                 ),
               ),
               Align(
@@ -317,60 +479,99 @@ class _MoliSheetPageState extends State<_MoliSheetPage>
                         // (shadow/border/content) every frame. The
                         // handle drag translates the same cached layer.
                         child: RepaintBoundary(
-                          child: Material(
-                            key: _cardKey,
-                            color: widget.dark
-                                ? Colors.black
-                                : scheme.surfaceContainerLowest,
-                            elevation: 0,
-                            borderRadius: const BorderRadius.vertical(
-                              top: Radius.circular(MoliRadius.large),
-                              bottom: Radius.circular(MoliRadius.large),
-                            ),
-                            clipBehavior: Clip.antiAlias,
-                            child: DecoratedBox(
-                              decoration: BoxDecoration(
-                                border: Border.all(
-                                  color: widget.dark
-                                      ? Colors.white24
-                                      : MoliSemanticColors.of(context).hairline,
+                          // Immersive fade (batch235): only the card
+                          // paint (fill, border, handle) follows the
+                          // fade; the content is passed as the
+                          // AnimatedBuilder child so it is neither
+                          // rebuilt nor remounted per fade frame —
+                          // the dragged slider keeps its gesture.
+                          // Without a controller the fade stays at
+                          // 0 and every alpha below is the original.
+                          child: AnimatedBuilder(
+                            animation: _immersive,
+                            builder: (context, child) {
+                              final t = Easing.emphasizedDecelerate.transform(
+                                _immersive.value,
+                              );
+                              final keep = 1 - t;
+                              final cardColor = widget.dark
+                                  ? Colors.black
+                                  : scheme.surfaceContainerLowest;
+                              final borderColor = widget.dark
+                                  ? Colors.white24
+                                  : MoliSemanticColors.of(context).hairline;
+                              return Material(
+                                key: _cardKey,
+                                color: cardColor.withValues(
+                                  alpha: cardColor.a * keep,
                                 ),
+                                elevation: 0,
                                 borderRadius: const BorderRadius.vertical(
                                   top: Radius.circular(MoliRadius.large),
                                   bottom: Radius.circular(MoliRadius.large),
                                 ),
-                              ),
-                              child: Column(
-                                mainAxisSize: MainAxisSize.min,
-                                children: [
-                                  // 48dp grab zone owning the drag-to-
-                                  // dismiss gesture; the content below
-                                  // keeps its own scrolling, so the two
-                                  // never fight in the gesture arena.
-                                  Semantics(
-                                    label: '下拉关闭',
-                                    child: GestureDetector(
-                                      key: const ValueKey('moli-sheet-handle'),
-                                      behavior: HitTestBehavior.opaque,
-                                      // Replay the pre-acceptance travel
-                                      // as the first update, so the card
-                                      // tracks 1:1 from touch-down even
-                                      // if the arena ever delays winning
-                                      // (no touch-slop dead zone).
-                                      dragStartBehavior: DragStartBehavior.down,
-                                      onVerticalDragStart: _onDragStart,
-                                      onVerticalDragUpdate: _onDragUpdate,
-                                      onVerticalDragEnd: _onDragEnd,
-                                      onVerticalDragCancel: _onDragCancel,
-                                      child: const SizedBox(
-                                        height: 48,
-                                        child: Center(child: _SheetHandle()),
+                                clipBehavior: Clip.antiAlias,
+                                child: DecoratedBox(
+                                  decoration: BoxDecoration(
+                                    border: Border.all(
+                                      color: borderColor.withValues(
+                                        alpha: borderColor.a * keep,
                                       ),
                                     ),
+                                    borderRadius: const BorderRadius.vertical(
+                                      top: Radius.circular(MoliRadius.large),
+                                      bottom: Radius.circular(MoliRadius.large),
+                                    ),
                                   ),
-                                  Flexible(child: widget.builder(context)),
-                                ],
-                              ),
+                                  child: Column(
+                                    mainAxisSize: MainAxisSize.min,
+                                    children: [
+                                      // 48dp grab zone owning the drag-to-
+                                      // dismiss gesture; the content below
+                                      // keeps its own scrolling, so the two
+                                      // never fight in the gesture arena.
+                                      Opacity(
+                                        opacity: keep,
+                                        child: Semantics(
+                                          label: '下拉关闭',
+                                          child: GestureDetector(
+                                            key: const ValueKey(
+                                              'moli-sheet-handle',
+                                            ),
+                                            behavior: HitTestBehavior.opaque,
+                                            // Replay the pre-acceptance travel
+                                            // as the first update, so the card
+                                            // tracks 1:1 from touch-down even
+                                            // if the arena ever delays winning
+                                            // (no touch-slop dead zone).
+                                            dragStartBehavior:
+                                                DragStartBehavior.down,
+                                            onVerticalDragStart: _onDragStart,
+                                            onVerticalDragUpdate: _onDragUpdate,
+                                            onVerticalDragEnd: _onDragEnd,
+                                            onVerticalDragCancel: _onDragCancel,
+                                            child: const SizedBox(
+                                              height: 48,
+                                              child: Center(
+                                                child: _SheetHandle(),
+                                              ),
+                                            ),
+                                          ),
+                                        ),
+                                      ),
+                                      child!,
+                                    ],
+                                  ),
+                                ),
+                              );
+                            },
+                            child: Flexible(
+                              child: widget.immersiveController == null
+                                  ? widget.builder(context)
+                                  : MoliSheetImmersiveScope(
+                                      controller: widget.immersiveController!,
+                                      child: widget.builder(context),
+                                    ),
                             ),
                           ),
                         ),

@@ -63,7 +63,11 @@ void main() {
         semantic: MoliSemanticColors.light,
       );
       expect(light.isDark, isFalse);
-      expect(light.background, readingPalettes.first.background);
+      // batch234: 白天 ground/menu derive from the image tone
+      // (luminance grey for this pre-mean-colour record), not the
+      // built-in palette white.
+      expect(light.background, const Color(0xFFE6E6E6));
+      expect(light.surface, isNot(Colors.white));
     });
 
     test('dark without custom background is the same night palette', () {

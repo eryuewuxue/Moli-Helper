@@ -150,7 +150,9 @@ async function getContent(c, i) { return ""; }
                 categoryId: 'discover',
                 fields: fields,
                 values: const {'channel': 'male', 'category': '0'},
-                categories: const [(id: 'discover', label: '发现', weight: null)],
+                categories: const [
+                  (id: 'discover', label: '发现', weight: null, row: null),
+                ],
               ),
             ),
           ),

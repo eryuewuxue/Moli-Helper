@@ -6,7 +6,6 @@ import '../../widgets/moli_loading.dart';
 
 import '../../core/app_theme.dart';
 import '../../core/highlight_colors.dart';
-import '../../core/moli_date.dart';
 import '../../data/library_repository.dart';
 import '../../widgets/edge_blur_band.dart';
 import '../../widgets/export_text.dart';
@@ -21,42 +20,9 @@ import 'user_error.dart';
 import '../reader/reader_screen.dart';
 import '../../widgets/moli_page_route.dart';
 
-/// Plain-text export of highlights, grouped by book. Pure and tested.
-String buildHighlightsExport(
-  List<Highlight> highlights,
-  Map<String, Book> booksById, {
-  Map<String, Map<int, String>> chapterTitlesByBook = const {},
-}) {
-  final buffer = StringBuffer('茉莉阅读 · 划线与笔记\n');
-  String? currentBook;
-  for (final h in highlights) {
-    if (h.bookId != currentBook) {
-      currentBook = h.bookId;
-      final book = booksById[h.bookId];
-      buffer.writeln(
-        '\n《${book?.title ?? '未知书籍'}》'
-        '${book != null && book.author.isNotEmpty ? ' · ${book.author}' : ''}',
-      );
-    }
-    buffer.writeln('\n${h.excerpt}');
-    if (h.note != null && h.note!.trim().isNotEmpty) {
-      buffer.writeln('笔记：${h.note!.trim()}');
-    }
-    // chapterIndex counts volume title pages too, so "第 N 章" derived
-    // from it would overcount in books with volumes; prefer the real
-    // chapter title and only fall back to the raw position.
-    final chapterTitle = chapterTitlesByBook[h.bookId]?[h.chapterIndex]?.trim();
-    final where = (chapterTitle != null && chapterTitle.isNotEmpty)
-        ? chapterTitle
-        : '第 ${h.chapterIndex + 1} 章';
-    buffer.writeln('—— $where · ${moliDateLabelMs(h.createdAt)}');
-  }
-  return buffer.toString();
-}
-
 /// All highlights/notes across the library (1.0.3): filter by book,
 /// tap to jump back to the exact passage, recolour, edit the note,
-/// delete, or export everything as a text file.
+/// delete, or share as images.
 ///
 /// The header (back button, centred title capsule, multi-select
 /// button), the tab row and the book-filter chips float above the
@@ -91,6 +57,10 @@ class _HighlightsScreenState extends State<HighlightsScreen> {
   final Set<int> _selected = {};
   bool _selectMode = false;
 
+  /// Bookmarks tab multi-select (batch235): same header button,
+  /// title count, book filter and bottom capsule as highlights.
+  final _bookmarksController = BookmarksListController();
+
   /// True while a page list scrolls vertically under the floating
   /// layer: the edge blur bands drop to tint-only (scroll gate,
   /// same as MoliFloatingScaffold).
@@ -119,6 +89,7 @@ class _HighlightsScreenState extends State<HighlightsScreen> {
   void initState() {
     super.initState();
     _filterBookId = widget.bookId;
+    _bookmarksController.addListener(_onBookmarksChanged);
     // batch142: enter first (skeleton/spinner), load after the
     // transition -- the query + full list rebuild used to land
     // mid-entrance and steal its frames.
@@ -128,8 +99,14 @@ class _HighlightsScreenState extends State<HighlightsScreen> {
     });
   }
 
+  void _onBookmarksChanged() {
+    if (mounted) setState(() {});
+  }
+
   @override
   void dispose() {
+    _bookmarksController.removeListener(_onBookmarksChanged);
+    _bookmarksController.dispose();
     _pageController.dispose();
     _scrolling.dispose();
     super.dispose();
@@ -245,11 +222,6 @@ class _HighlightsScreenState extends State<HighlightsScreen> {
             coverSeed: h.bookId,
           ),
       ],
-      fullText: buildHighlightsExport(
-        chosen,
-        _books,
-        chapterTitlesByBook: _chapterTitles,
-      ),
     );
   }
 
@@ -660,8 +632,15 @@ class _HighlightsScreenState extends State<HighlightsScreen> {
     final isDark = Theme.of(context).brightness == Brightness.dark;
     final bookIdsWithHighlights = <String>{for (final h in _all) h.bookId}
         .toList();
-    final hasFilter = bookIdsWithHighlights.length > 1;
-    final showFilter = _tab < 2 && hasFilter;
+    final filterBookIds = _tab == 2
+        ? _bookmarksController.bookIds
+        : bookIdsWithHighlights;
+    // Reserve the filter row when either side needs it so list
+    // padding never jumps while paging between tabs.
+    final hasFilter =
+        bookIdsWithHighlights.length > 1 ||
+        _bookmarksController.bookIds.length > 1;
+    final showFilter = filterBookIds.length > 1;
     // Floating layer geometry: header row (48) + tab chip row +
     // optional filter chip row. Chip rows keep the height the
     // in-flow filter row used (20 + scaled 32) so chips never clip
@@ -675,20 +654,22 @@ class _HighlightsScreenState extends State<HighlightsScreen> {
     final filterTop = tabTop + chipRowHeight + 2;
     final highlightTopPadding =
         (hasFilter ? filterTop + chipRowHeight : tabTop + chipRowHeight) + 8;
-    // The bookmarks info capsule sits where the filter row would be.
-    final bookmarksInfoTop = tabTop + chipRowHeight + 6;
     final selectingHighlights = _tab < 2 && _selecting;
+    final selectingBookmarks = _tab == 2 && _bookmarksController.selecting;
     final listBottomPadding = MoliFloatingScaffold.bottomPadding(
       context,
-      hasBar: selectingHighlights,
+      hasBar: selectingHighlights || selectingBookmarks,
     );
     return PopScope(
       // System back leaves multi-select first instead of closing the page
       // (1.1.0); a plain back still pops at once.
-      canPop: !_selecting,
+      canPop: !_selecting && !_bookmarksController.selecting,
       onPopInvokedWithResult: (didPop, _) {
         if (didPop) return;
         if (_selecting) _clearSelection();
+        if (_bookmarksController.selecting) {
+          _bookmarksController.clearSelection();
+        }
       },
       child: Scaffold(
         backgroundColor: scheme.surface,
@@ -699,11 +680,14 @@ class _HighlightsScreenState extends State<HighlightsScreen> {
                 onNotification: _onScroll,
                 child: PageView(
                   controller: _pageController,
-                  onPageChanged: (index) => setState(() {
-                    _tab = index;
-                    _selected.clear();
-                    _selectMode = false;
-                  }),
+                  onPageChanged: (index) {
+                    setState(() {
+                      _tab = index;
+                      _selected.clear();
+                      _selectMode = false;
+                    });
+                    _bookmarksController.clearSelection();
+                  },
                   children: [
                     _highlightPage(
                       false,
@@ -718,10 +702,9 @@ class _HighlightsScreenState extends State<HighlightsScreen> {
                     BookmarksList(
                       repository: widget.repository,
                       bookId: _filterBookId,
-                      floatingInfoTop: bookmarksInfoTop,
-                      listBottomPadding: MoliFloatingScaffold.bottomPadding(
-                        context,
-                      ),
+                      controller: _bookmarksController,
+                      listTopPadding: highlightTopPadding,
+                      listBottomPadding: listBottomPadding,
                       onTap: (b) async {
                         final book = _books[b.bookId];
                         if (book == null) {
@@ -783,9 +766,8 @@ class _HighlightsScreenState extends State<HighlightsScreen> {
               ),
             ),
             // Floating header row: back button, centred title
-            // capsule, multi-select button (same-width spacer on
-            // the bookmarks tab, whose selection controls live in
-            // BookmarksList, so the title stays centred).
+            // capsule, multi-select button — identical on the
+            // 划线 / 笔记 / 书签 tabs (batch235).
             Positioned(
               top: headerTop,
               left: 14,
@@ -802,11 +784,9 @@ class _HighlightsScreenState extends State<HighlightsScreen> {
                     child: MoliFloatingCapsule(
                       alignment: Alignment.center,
                       child: Text(
-                        '${_tab == 2
-                            ? '书签'
-                            : _notesOnly
-                            ? '笔记'
-                            : '划线'}${_tab == 2 || _visible.isEmpty ? '' : ' · ${_visible.length} 条'}',
+                        _tab == 2
+                            ? '书签${_bookmarksController.totalCount == 0 ? '' : ' · ${_bookmarksController.totalCount} 枚'}'
+                            : '${_notesOnly ? '笔记' : '划线'}${_visible.isEmpty ? '' : ' · ${_visible.length} 条'}',
                         maxLines: 1,
                         overflow: TextOverflow.ellipsis,
                         textAlign: TextAlign.center,
@@ -819,20 +799,38 @@ class _HighlightsScreenState extends State<HighlightsScreen> {
                     ),
                   ),
                   const SizedBox(width: 10),
-                  if (_tab < 2)
-                    MoliFloatingButton(
-                      icon: Icons.checklist_rounded,
-                      tooltip: _selecting ? '退出多选' : '多选',
-                      background: _selecting
-                          ? MoliSemanticColors.of(context).accentSoft
-                          : null,
-                      foreground: _selecting ? scheme.primary : null,
-                      onPressed: () => _selecting
-                          ? _clearSelection()
-                          : setState(() => _selectMode = true),
-                    )
-                  else
-                    const SizedBox(width: 48),
+                  MoliFloatingButton(
+                    icon: Icons.checklist_rounded,
+                    tooltip:
+                        (_tab == 2
+                            ? _bookmarksController.selecting
+                            : _selecting)
+                        ? '退出多选'
+                        : '多选',
+                    background:
+                        (_tab == 2
+                            ? _bookmarksController.selecting
+                            : _selecting)
+                        ? MoliSemanticColors.of(context).accentSoft
+                        : null,
+                    foreground:
+                        (_tab == 2
+                            ? _bookmarksController.selecting
+                            : _selecting)
+                        ? scheme.primary
+                        : null,
+                    onPressed: () {
+                      if (_tab == 2) {
+                        _bookmarksController.selecting
+                            ? _bookmarksController.clearSelection()
+                            : _bookmarksController.startSelect();
+                      } else {
+                        _selecting
+                            ? _clearSelection()
+                            : setState(() => _selectMode = true);
+                      }
+                    },
+                  ),
                 ],
               ),
             ),
@@ -868,6 +866,7 @@ class _HighlightsScreenState extends State<HighlightsScreen> {
                                   _selected.clear();
                                   _selectMode = false;
                                 });
+                                _bookmarksController.clearSelection();
                                 _pageController.animateToPage(
                                   index,
                                   duration: MoliMotion.normal,
@@ -884,7 +883,7 @@ class _HighlightsScreenState extends State<HighlightsScreen> {
                 ),
               ),
             ),
-            // Floating book-filter chips (highlights/notes only).
+            // Floating book-filter chips (all three tabs).
             if (showFilter)
               Positioned(
                 top: filterTop,
@@ -903,7 +902,7 @@ class _HighlightsScreenState extends State<HighlightsScreen> {
                       selected: _filterBookId == null,
                       onSelected: (_) => setState(() => _filterBookId = null),
                     ),
-                    for (final id in bookIdsWithHighlights) ...[
+                    for (final id in filterBookIds) ...[
                       const SizedBox(width: 8),
                       ChoiceChip(
                         label: Text(
@@ -921,7 +920,7 @@ class _HighlightsScreenState extends State<HighlightsScreen> {
             // Multi-select controls float in a bottom capsule bar
             // above the bottom blur band; horizontally scrollable
             // and centred so nothing clips on narrow phones.
-            if (selectingHighlights)
+            if (selectingHighlights || selectingBookmarks)
               Positioned(
                 left: 14,
                 right: 14,
@@ -930,29 +929,43 @@ class _HighlightsScreenState extends State<HighlightsScreen> {
                   padding: const EdgeInsets.symmetric(horizontal: 8),
                   child: CollectionCenteredRow(
                     children: [
-                      MoliSelectionControls(
-                        selecting: _selecting,
-                        selectedCount: _selected.length,
-                        unit: '条',
-                        onSelectAll: () => setState(() {
-                          _selected
-                            ..clear()
-                            ..addAll(_visible.map((h) => h.id));
-                        }),
-                        onInvert: () => setState(() {
-                          final inverted = invertSelectionIds(
-                            _visible.map((h) => h.id).toSet(),
-                            _selected,
-                          );
-                          _selected
-                            ..clear()
-                            ..addAll(inverted);
-                        }),
-                        onShare: _shareChosen,
-                        onDelete: _deleteChosen,
-                        onCancel: _clearSelection,
-                        onStartSelect: () => setState(() => _selectMode = true),
-                      ),
+                      if (_tab == 2)
+                        MoliSelectionControls(
+                          selecting: _bookmarksController.selecting,
+                          selectedCount: _bookmarksController.selectedCount,
+                          unit: '枚',
+                          onSelectAll: _bookmarksController.selectAll,
+                          onInvert: _bookmarksController.invertSelection,
+                          onShare: _bookmarksController.shareChosen,
+                          onDelete: _bookmarksController.deleteChosen,
+                          onCancel: _bookmarksController.clearSelection,
+                          onStartSelect: _bookmarksController.startSelect,
+                        )
+                      else
+                        MoliSelectionControls(
+                          selecting: _selecting,
+                          selectedCount: _selected.length,
+                          unit: '条',
+                          onSelectAll: () => setState(() {
+                            _selected
+                              ..clear()
+                              ..addAll(_visible.map((h) => h.id));
+                          }),
+                          onInvert: () => setState(() {
+                            final inverted = invertSelectionIds(
+                              _visible.map((h) => h.id).toSet(),
+                              _selected,
+                            );
+                            _selected
+                              ..clear()
+                              ..addAll(inverted);
+                          }),
+                          onShare: _shareChosen,
+                          onDelete: _deleteChosen,
+                          onCancel: _clearSelection,
+                          onStartSelect: () =>
+                              setState(() => _selectMode = true),
+                        ),
                     ],
                   ),
                 ),

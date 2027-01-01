@@ -14,6 +14,7 @@ import '../../widgets/moli_dialog.dart';
 import '../../widgets/moli_floating_page.dart';
 import '../../widgets/moli_loading.dart';
 import '../../widgets/moli_page_route.dart';
+import '../../widgets/moli_spinner.dart';
 import '../../widgets/moli_snackbar.dart';
 import '../extensions/extension_cover_image.dart';
 import '../extensions/extension_models.dart';
@@ -326,7 +327,7 @@ class _BrowseHistoryPageState extends State<BrowseHistoryPage> {
         ),
       ],
       body: entries == null
-          ? const Center(child: CircularProgressIndicator())
+          ? const Center(child: MoliPageSpinner())
           : entries.isEmpty
           ? Center(
               child: Text(

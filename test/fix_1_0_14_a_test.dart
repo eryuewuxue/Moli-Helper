@@ -104,6 +104,9 @@ void main() {
           // gate; the gesture/transform stays framework.
           if (!path.endsWith('widgets/moli_sheet.dart') &&
               !path.endsWith('widgets/moli_page_route.dart') &&
+              // batch233: the one full-screen predictive-back
+              // detector lives in the theme builder.
+              !path.endsWith('core/app_theme.dart') &&
               // 1.0.21: main.dart debug-only delivery observer,
               // never claims (returns false).
               !path.endsWith('lib/main.dart'))

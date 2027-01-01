@@ -16,6 +16,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:moli_reader/core/app_theme.dart';
 import 'package:moli_reader/data/database.dart';
 import 'package:moli_reader/data/library_repository.dart';
+import 'package:moli_reader/features/extensions/extension_models.dart';
 import 'package:moli_reader/features/extensions/extension_panels.dart';
 import 'package:moli_reader/features/extensions/extension_store.dart';
 import 'package:moli_reader/widgets/moli_sheet.dart';
@@ -34,7 +35,11 @@ void main() {
     final db = AppDatabase(NativeDatabase.memory());
     addTearDown(db.close);
     final store = ExtensionStore(LibraryRepository(db));
-    final ext = await store.importScript('''
+    // importScript 走 QuickJS worker isolate，须在 runAsync
+    // 真时钟区跑，否则假时钟区挂起超时（batch109 同写法）。
+    late final InstalledExtension ext;
+    await tester.runAsync(() async {
+      ext = await store.importScript('''
 var config = { id: "com.demo.aggregate110", name: "光遇聚合", version: "1",
   type: "aggregate", sources: [{ id: "drama", name: "短剧", type: "video" }] };
 async function search(k, p) { return []; }
@@ -42,12 +47,13 @@ async function explore(c, f, p) { return []; }
 async function getChapters(i) { return []; }
 async function getContent(c, i) { return ""; }
 ''');
+    });
 
     // 光遇短剧形状：两组分组标题 + 每组大量 0.25 权重子分类。
-    final categories = <({String id, String label, double? weight})>[
+    final categories = <ExtensionFilterCategory>[
       for (final group in ['短剧 排行榜', '短剧 情节'])
         for (var i = 0; i < 40; i++)
-          (id: '$group-$i', label: '$group · 分类$i', weight: 0.25),
+          (id: '$group-$i', label: '$group · 分类$i', weight: 0.25, row: null),
     ];
 
     late BuildContext pageContext;
