@@ -6011,7 +6011,6 @@ class _ReaderScreenState extends State<ReaderScreen>
                 // 抽屉内容由扩展控制时软件只给容器，不套标题。
                 if (ref.openMode != ParagraphCommentOpenMode.drawer)
                   SheetHeading(
-                    overline: 'PARAGRAPH COMMENTS',
                     title: '段评 ${formatParagraphCommentCount(ref.count)}',
                   ),
                 Flexible(
@@ -6172,7 +6171,7 @@ class _ReaderScreenState extends State<ReaderScreen>
               mainAxisSize: MainAxisSize.min,
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
-                const SheetHeading(overline: 'CHAPTER COMMENTS', title: '章评'),
+                const SheetHeading(title: '章评'),
                 Flexible(
                   child: FutureBuilder<ParagraphCommentResult>(
                     future: future,

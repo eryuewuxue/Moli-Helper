@@ -314,29 +314,57 @@ class _CommentTileState extends State<_CommentTile> {
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                Wrap(
-                  crossAxisAlignment: WrapCrossAlignment.center,
-                  spacing: 6,
-                  runSpacing: 4,
+                Row(
+                  crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    Text(
-                      c.replyTo == null || c.replyTo!.isEmpty
-                          ? c.author
-                          : '${c.author} 回复 @${c.replyTo}',
-                      style: const TextStyle(
-                        fontWeight: FontWeight.w700,
-                        fontSize: 13.5,
+                    Expanded(
+                      child: Wrap(
+                        crossAxisAlignment: WrapCrossAlignment.center,
+                        spacing: 6,
+                        runSpacing: 4,
+                        children: [
+                          Text(
+                            c.replyTo == null || c.replyTo!.isEmpty
+                                ? c.author
+                                : '${c.author} 回复 @${c.replyTo}',
+                            style: const TextStyle(
+                              fontWeight: FontWeight.w700,
+                              fontSize: 13.5,
+                            ),
+                          ),
+                          if (c.pinned) _chip(context, '置顶', filled: true),
+                          if (c.level != null && c.level!.isNotEmpty)
+                            _chip(context, c.level!),
+                          for (final badge in c.badges)
+                            _badgeChip(context, badge),
+                        ],
                       ),
                     ),
-                    if (c.pinned) _chip(context, '置顶', filled: true),
-                    if (c.level != null && c.level!.isNotEmpty)
-                      _chip(context, c.level!),
-                    for (final badge in c.badges) _badgeChip(context, badge),
-                    if (c.likes != null)
-                      Text(
-                        '♥ ${formatParagraphCommentCount(c.likes!)}',
-                        style: TextStyle(color: muted, fontSize: 12),
+                    if (c.likes != null) ...[
+                      const SizedBox(width: 8),
+                      // 点赞：灰色描边爱心图标（不用红色心形字形），
+                      // 固定在行尾，不随徽章换行跳动。
+                      Padding(
+                        padding: const EdgeInsets.only(top: 1),
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Icon(Icons.favorite_border, size: 14, color: muted),
+                            const SizedBox(width: 3),
+                            Text(
+                              formatParagraphCommentCount(c.likes!),
+                              style: TextStyle(
+                                color: muted,
+                                fontSize: 12,
+                                fontFeatures: const [
+                                  FontFeature.tabularFigures(),
+                                ],
+                              ),
+                            ),
+                          ],
+                        ),
                       ),
+                    ],
                   ],
                 ),
                 if (c.signature != null && c.signature!.isNotEmpty)
@@ -359,20 +387,25 @@ class _CommentTileState extends State<_CommentTile> {
                 ],
                 const SizedBox(height: 5),
                 Row(
+                  crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    Flexible(
+                    Expanded(
+                      // 浏览量完整数字、不缩成「万」；行太长时换行，
+                      // 不用省略号截掉行尾的浏览量。
                       child: Text(
                         [
                           if (c.time != null && c.time!.isNotEmpty) c.time!,
                           if (c.location != null && c.location!.isNotEmpty)
                             c.location!,
                           if (c.floor != null && c.floor!.isNotEmpty) c.floor!,
-                          if (c.views != null)
-                            '浏览 ${formatParagraphCommentCount(c.views!)}',
+                          if (c.views != null) '浏览 ${c.views}',
                         ].join(' · '),
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: TextStyle(color: muted, fontSize: 11),
+                        style: TextStyle(
+                          color: muted,
+                          fontSize: 11,
+                          height: 1.35,
+                          fontFeatures: const [FontFeature.tabularFigures()],
+                        ),
                       ),
                     ),
                     if (_replyTotal > 0 && widget.depth < 2) ...[
