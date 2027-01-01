@@ -386,7 +386,7 @@ Future<int?> showSecondsInputSheet(
   );
 }
 
-/// 设置 · 其它设置：内含播放器设置一组。
+/// 设置 · 其它设置：内含播放器设置、扩展+设置两组板块。
 class OtherSettingsPage extends StatefulWidget {
   const OtherSettingsPage({super.key, required this.repository});
 
@@ -607,16 +607,38 @@ class _OtherSettingsPageState extends State<OtherSettingsPage> {
                     value: '${_settings.backwardPrecache}',
                     onTap: () => _pickPrecache(forward: false),
                   ),
-                  _divider(semantic),
-                  _switchRow(
-                    key: 'other-plus-default-fullscreen',
-                    icon: Icons.fullscreen_rounded,
-                    title: '扩展+进入默认全屏',
-                    value: _settings.plusDefaultFullscreen,
-                    onChanged: (v) =>
-                        _update(_settings.copyWith(plusDefaultFullscreen: v)),
-                  ),
                 ],
+              ),
+            ),
+          ),
+          const SizedBox(height: MoliSpace.xl),
+          Padding(
+            padding: const EdgeInsets.only(left: 4, bottom: 10),
+            child: Text(
+              '扩展+设置',
+              style: MoliType.serif(
+                fontSize: 17,
+                fontWeight: FontWeight.w700,
+                color: scheme.onSurface,
+              ),
+            ),
+          ),
+          DecoratedBox(
+            decoration: BoxDecoration(
+              color: semantic.card,
+              borderRadius: MoliRadius.mediumBorder,
+              border: Border.all(color: semantic.hairline),
+              boxShadow: MoliShadow.card(Theme.of(context).brightness),
+            ),
+            child: ClipRRect(
+              borderRadius: MoliRadius.mediumBorder,
+              child: _switchRow(
+                key: 'other-plus-default-fullscreen',
+                icon: Icons.fullscreen_rounded,
+                title: '扩展+进入默认全屏',
+                value: _settings.plusDefaultFullscreen,
+                onChanged: (v) =>
+                    _update(_settings.copyWith(plusDefaultFullscreen: v)),
               ),
             ),
           ),

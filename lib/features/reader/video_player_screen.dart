@@ -503,7 +503,7 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
 
   /// snapshot 连续失败次数：通道挂死时明确报错停圈。
   int _snapshotFailures = 0;
-  int _lastPolledPositionMs = 0;
+  int _lastPolledPositionMs = -1;
   DateTime _lastSaveAt = DateTime.fromMillisecondsSinceEpoch(0);
   bool _prefetchedNext = false;
   Timer? _prefetchTimer;
@@ -519,11 +519,10 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
   DateTime? _playIssuedAt;
   bool _firstFrameSeen = false;
 
-  /// 稳定播放锁存（batch223）：首帧后位置连续两轮推进
-  /// 且不缓冲才置真，中央按钮在此之前只转圈不闪暂停；
+  /// 稳定播放锁存（batch223，batch224 一轮干净信号即
+  /// 置真及时收圈）：中央按钮在此之前只转圈不闪暂停；
   /// 切集/重播重置。用户主动暂停单独记，不被锁存挡住。
   bool _stablePlaying = false;
-  int _cleanPolls = 0;
   bool _userPaused = false;
   int _firstFrameRetries = 0;
 
@@ -1016,7 +1015,7 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
     _chapter = index.clamp(0, _metas.length - 1);
     _firstFrameSeen = false;
     _stablePlaying = false;
-    _cleanPolls = 0;
+    _lastPolledPositionMs = -1;
     _userPaused = false;
     _firstFrameRetries = 0;
     _playIssuedAt = null;
@@ -1740,18 +1739,6 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
         final positionAdvanced =
             _position.inMilliseconds > _lastPolledPositionMs;
         _lastPolledPositionMs = _position.inMilliseconds;
-        // 稳定播放锁存（batch223）：首帧已出、正在播、
-        // 不缓冲、位置在推进，连续两轮才算加载成功，
-        // 中央按钮在此之前只转圈，不闪暂停又回转圈。
-        if (_firstFrameSeen && _playing && !rawBuffering && positionAdvanced) {
-          _cleanPolls++;
-          if (_cleanPolls >= 2 && !_stablePlaying) {
-            _stablePlaying = true;
-            _spinnerTick.value++;
-          }
-        } else {
-          _cleanPolls = 0;
-        }
         // 首帧真渲染（原生 rendering start 信号）才撤海报
         // 交叉淡入（batch98）：旧判定在播不缓冲就撤，首帧
         // 未出时露出黑屏/噪点闪一帧。旧原生无信号时回退
@@ -1759,6 +1746,21 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
         final firstFrame =
             snap['firstFrame'] == true ||
             (_playing && _position.inMilliseconds > 0);
+        // 稳定播放锁存（batch223，batch224 收紧时序）：
+        // 首帧已出、正在播、不缓冲、位置在推进，这一轮
+        // 就算加载成功立即收圈。旧实现先判锁存后置首帧
+        // 标志、且要连续两轮（轮询 500ms），画面已出来
+        // 还要多转一两秒。一轮干净信号已足够：之后真
+        // 缓冲要连续两轮且位置停滞才再亮圈，不会闪暂停
+        // 又回转圈。
+        if ((firstFrame || _firstFrameSeen) &&
+            _playing &&
+            !rawBuffering &&
+            positionAdvanced &&
+            !_stablePlaying) {
+          _stablePlaying = true;
+          _spinnerTick.value++;
+        }
         if (firstFrame && !_firstFrameSeen) {
           _firstFrameSeen = true;
           _firstFrameTimer?.cancel();
@@ -2429,7 +2431,7 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
     _activeUrl = found;
     _firstFrameSeen = false;
     _stablePlaying = false;
-    _cleanPolls = 0;
+    _lastPolledPositionMs = -1;
     _userPaused = false;
     _firstFrameRetries = 0;
     _startPoller();

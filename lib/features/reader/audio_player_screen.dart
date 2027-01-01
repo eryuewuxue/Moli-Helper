@@ -122,9 +122,9 @@ class AudioPlayerController extends ChangeNotifier with WidgetsBindingObserver {
   AudioContent? content;
   bool loading = false;
 
-  /// 稳定播放锁存（batch223，同视频）：原生报 playing
-  /// 后位置连续两轮推进才算加载成功，按钮在此之前只
-  /// 转圈，不闪暂停又回转圈；切集重置，用户暂停不挡。
+  /// 稳定播放锁存（batch223，batch224 一轮干净信号即
+  /// 置真及时收圈，同视频）：按钮在此之前只转圈，不闪
+  /// 暂停又回转圈；切集重置，用户暂停不挡。
   bool _stablePlaying = false;
   int _cleanPolls = 0;
   int _lastPollPositionMs = 0;
@@ -466,7 +466,7 @@ class AudioPlayerController extends ChangeNotifier with WidgetsBindingObserver {
     loading = true;
     _stablePlaying = false;
     _cleanPolls = 0;
-    _lastPollPositionMs = position.inMilliseconds;
+    _lastPollPositionMs = position.inMilliseconds - 1;
     error = null;
     state = 'preparing';
     // 新集进度从目标位置起、时长/缓冲清零并立即同步
@@ -693,7 +693,7 @@ class AudioPlayerController extends ChangeNotifier with WidgetsBindingObserver {
       _syncStatsCounting();
       if (state == 'playing' && snapPosMs > _lastPollPositionMs) {
         _cleanPolls++;
-        if (_cleanPolls >= 2) _stablePlaying = true;
+        if (_cleanPolls >= 1) _stablePlaying = true;
       } else if (state != 'playing') {
         _cleanPolls = 0;
       }

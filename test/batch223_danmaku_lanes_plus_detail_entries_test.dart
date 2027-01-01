@@ -133,7 +133,7 @@ void main() {
     final audio = File('lib/features/reader/audio_player_screen.dart')
         .readAsStringSync();
     expect(audio, contains('bool get buttonSpinning'));
-    expect(audio, contains('_cleanPolls >= 2'));
+    expect(audio, contains('_cleanPolls >= 1'));
   });
 
   test('扩展+加载圈同位置接力不往下跳（源码）', () {

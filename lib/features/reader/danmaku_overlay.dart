@@ -72,6 +72,15 @@ Rect danmakuAreaRect({
   );
 }
 
+/// 区域高能容下的轨道数（batch224）：区域高按
+/// 条数×行高+12 规划时，(高-12)/行高 在浮点下可能
+/// 是 2.9999999999999996（字号 16 三行档实测），直接
+/// floor 就少一行——三行显示只有两行。加微小容差
+/// 吸收浮点误差，不改变真实不足一行的判定。
+@visibleForTesting
+int danmakuMaxLanes(double areaHeight, double fontSize) =>
+    ((areaHeight - 12) / (fontSize * 1.4) + 1e-6).floor().clamp(1, 24);
+
 /// 视频弹幕层：滚动弹幕右→左、顶部/底部固定弹幕居中停留。
 /// 自带 Ticker 按播放位置推算帧间位置（轮询只有 500ms，
 /// 直接用会一跳一跳）；只画当前时间窗内的弹幕。滚动弹幕
@@ -511,7 +520,7 @@ class DanmakuPainter extends CustomPainter {
     // 区域高度已由用户所选比例（1/4、1/3、1/2、全屏）决定，
     // 轨道用满整个区域，不再二次压缩——旧实现再乘 0.6，
     // 四分之一区域只剩一两条轨，弹幕全叠在一起。
-    final maxLanes = ((size.height - 12) / laneHeight).floor().clamp(1, 24);
+    final maxLanes = danmakuMaxLanes(size.height, fontSize);
     final placements = laneCache.placementsFor(
       items: items,
       posMs: posMs,

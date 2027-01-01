@@ -1,5 +1,5 @@
 // batch222：扩展+全屏上下模糊带、非全屏只有下面一条；
-// 其它设置「扩展+进入默认全屏」开关默认关，开启进页即
+// 其它设置·扩展+设置板块「扩展+进入默认全屏」开关默认关，开启进页即
 // 全屏且返回直接退页（不先退全屏）。
 import 'dart:io';
 import 'dart:ui' as ui;
@@ -176,7 +176,7 @@ void main() {
     expect(find.text('进扩展+'), findsOneWidget);
   });
 
-  testWidgets('其它设置开关默认关，可开并保存', (tester) async {
+  testWidgets('其它设置·扩展+设置板块开关默认关，可开并保存', (tester) async {
     tester.view.physicalSize = const Size(412 * 2, 915 * 2);
     tester.view.devicePixelRatio = 2;
     addTearDown(tester.view.reset);
@@ -197,6 +197,7 @@ void main() {
       scrollable: find.byType(Scrollable).last,
     );
     await tester.pump(const Duration(milliseconds: 300));
+    expect(find.text('扩展+设置'), findsOneWidget);
     expect(find.text('扩展+进入默认全屏'), findsOneWidget);
     expect(tester.widget<Switch>(finder).value, isFalse);
     await _shot(tester, 'shot222s', 'batch222-other-settings.png');

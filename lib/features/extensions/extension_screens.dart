@@ -1114,7 +1114,7 @@ class _ExtensionPlusPageState extends State<ExtensionPlusPage> {
   /// 全屏（batch214）：右上角全屏钮进入，顶部那一行
   /// （返回/标题/全屏钮）整行不显示、网页占满；侧滑
   /// 返回先退出全屏，再侧滑才退页（PopScope 拦截）。
-  /// batch222：其它设置「扩展+进入默认全屏」开启时
+  /// batch222：其它设置·扩展+设置「扩展+进入默认全屏」开启时
   /// 进页即全屏，此时返回直接退页、不先退全屏。
   bool _fullscreen = false;
   bool _fullscreenByDefault = false;
