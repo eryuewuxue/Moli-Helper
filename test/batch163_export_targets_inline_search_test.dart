@@ -144,7 +144,7 @@ void main() {
     expect(loaded.single.linkMode, 'plainUrl');
   });
 
-  testWidgets('扩展页无悬浮搜索/+，标题行搜索输入过滤，× 关闭截图', (tester) async {
+  testWidgets('扩展列表无搜索框，只留扩展工具截图', (tester) async {
     tester.view.physicalSize = const Size(412 * 2, 915 * 2);
     tester.view.devicePixelRatio = 2;
     addTearDown(tester.view.reset);
@@ -171,53 +171,19 @@ void main() {
       await tester.pump(const Duration(milliseconds: 100));
       if (find.text('书旗小说').evaluate().isNotEmpty) break;
     }
+    // batch183：扩展列表不放搜索框/搜索图标，输入搜索只在
+    // 单个扩展发现页；标题行只留扩展工具。
     expect(find.byKey(const ValueKey('extension-plus')), findsNothing);
     expect(find.byKey(const ValueKey('extension-search')), findsNothing);
-    // 搜索图标在扩展工具左边。
-    final searchX = tester
-        .getCenter(find.byKey(const ValueKey('extension-inline-search-open')))
-        .dx;
-    final toolsX = tester
-        .getCenter(find.byKey(const ValueKey('extension-tools')))
-        .dx;
-    expect(searchX, lessThan(toolsX));
-
-    await tester.tap(
-      find.byKey(const ValueKey('extension-inline-search-open')),
-    );
-    await tester.pump(const Duration(milliseconds: 300));
     expect(
-      find.byKey(const ValueKey('extension-inline-search')),
-      findsOneWidget,
+      find.byKey(const ValueKey('extension-inline-search-open')),
+      findsNothing,
     );
-    // × 在最右边（输入框右边）。
-    final inputRight = tester
-        .getTopRight(find.byKey(const ValueKey('extension-inline-search')))
-        .dx;
-    final closeX = tester
-        .getCenter(find.byKey(const ValueKey('extension-inline-search-close')))
-        .dx;
-    expect(closeX, greaterThan(inputRight));
-
-    await tester.enterText(
-      find.descendant(
-        of: find.byKey(const ValueKey('extension-inline-search')),
-        matching: find.byType(TextField),
-      ),
-      '书旗',
-    );
-    await tester.pump(const Duration(milliseconds: 300));
-    expect(find.text('书旗小说'), findsOneWidget);
-    expect(find.text('番茄小说'), findsNothing);
-    expect(find.text('七猫小说'), findsNothing);
-    await shot(tester, 'batch163-extension-inline-search.png');
-
-    await tester.tap(
-      find.byKey(const ValueKey('extension-inline-search-close')),
-    );
-    await tester.pump(const Duration(milliseconds: 300));
     expect(find.byKey(const ValueKey('extension-inline-search')), findsNothing);
+    expect(find.byType(TextField), findsNothing);
+    expect(find.byKey(const ValueKey('extension-tools')), findsOneWidget);
     expect(find.text('番茄小说'), findsOneWidget);
+    await shot(tester, 'batch183-extension-list-no-search.png');
   });
 
   testWidgets('设置导出直链页默认知秋可删可添加截图', (tester) async {

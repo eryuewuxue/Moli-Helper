@@ -35,7 +35,8 @@ import '../extensions/extension_store.dart';
 import 'audio_player_screen.dart';
 import 'change_source.dart';
 import 'contents_sheet.dart';
-import 'player_settings.dart' show playerSettingsCache, loadPlayerSettings;
+import 'player_settings.dart'
+    show playerSettingsCache, loadPlayerSettings, precacheChapterIndices;
 import 'reader_screen.dart';
 import 'stats_banking.dart';
 import 'video_player_screen.dart';
@@ -750,7 +751,7 @@ class _ComicReaderScreenState extends State<ComicReaderScreen>
     // （引用计数见 ComicImageCacheBoost，batch114）。
     ComicImageCacheBoost.acquire();
     _imageCacheBoostHeld = true;
-    // 预缓存页数/图片缓存上限（其它设置）冷启动补读。
+    // 章节预缓存/图片缓存上限（其它设置）冷启动补读。
     unawaited(
       loadPlayerSettings(widget.repository).catchError((_) {
         return playerSettingsCache.value;
@@ -997,8 +998,7 @@ class _ComicReaderScreenState extends State<ComicReaderScreen>
       _neighborChapterTimer?.cancel();
       _neighborChapterTimer = Timer(const Duration(seconds: 2), () {
         if (mounted && !_motionNotifier.value) {
-          unawaited(_prefetchNeighborChapter(1));
-          unawaited(_prefetchNeighborChapter(-1));
+          unawaited(_precacheChapters());
         }
       });
     } catch (e) {
@@ -1357,18 +1357,15 @@ class _ComicReaderScreenState extends State<ComicReaderScreen>
         _schedulePrefetch(center, delay: const Duration(milliseconds: 300));
         return;
       }
-      // 向前/向后预缓存页数（其它设置，默认各 1，可 0，
-      // 最多 30）：向前优先、逐页串行。
-      final settings = playerSettingsCache.value;
-      final offsets = <int>[
-        for (var i = 1; i <= settings.forwardPrecache; i++) i,
-        for (var i = 1; i <= settings.backwardPrecache; i++) -i,
-      ];
+      // 邻页预解码是容器内部手感优化（固定前后各 1 页），
+      // 与用户「向前/向后预缓存」无关——那按目录章节算，
+      // 见 _precacheChapters。逐页串行、向前优先。
+      const offsets = <int>[1, -1];
       for (final off in offsets) {
         if (!mounted || gen != _prefetchGen) return;
         // 预缓存途中开始滚动立即停（batch181）：解码不与
         // 滚动光栅抢帧，停稳后由落页调度续预取。预缓存
-        // 页数调大（最多 30）时尤其重要。
+        // 章节预缓存调大时尤其重要。
         if (_motionNotifier.value) return;
         // 条漫预取跨章：以拼接全局序号取邻条目，章界后
         // 的首图提前就绪，滚过去不转圈。
@@ -1525,9 +1522,39 @@ class _ComicReaderScreenState extends State<ComicReaderScreen>
   /// 连续滚动无缝跨章，不等加载、不整章切换。
   void _ensureStripNeighbors() {
     if (_mode != 'scroll') return;
+    // 按章节预缓存设置：向前/向后为 0 时不提前拼邻章，
+    // 滚到章界提示条再点按加载（_ensureStripSegment）。
+    final settings = playerSettingsCache.value;
     for (final delta in const [-1, 1]) {
+      if (delta > 0 && settings.forwardPrecache == 0) continue;
+      if (delta < 0 && settings.backwardPrecache == 0) continue;
       final target = _adjacentChapter(delta);
       if (target != null) unawaited(_ensureStripSegment(target));
+    }
+  }
+
+  /// 按目录章节预缓存（batch182）：向前/向后各 N 章，
+  /// 逐章串行取图片列表落章节缓存；最近邻章另预边界图
+  /// （_prefetchNeighborChapter）。失败静默，打开时再拉。
+  Future<void> _precacheChapters() async {
+    final forChapter = _chapter;
+    final indices = precacheChapterIndices(
+      isVolume: [for (final m in _metas) m.isVolume],
+      current: forChapter,
+      settings: playerSettingsCache.value,
+    );
+    for (final index in indices) {
+      if (!mounted || _chapter != forChapter || _motionNotifier.value) {
+        return;
+      }
+      final delta = index > forChapter ? 1 : -1;
+      if (_adjacentChapter(delta) == index) {
+        await _prefetchNeighborChapter(delta);
+      } else if (!_neighborChapterImages.containsKey(index)) {
+        try {
+          _neighborChapterImages[index] = await _loadChapterImages(index);
+        } catch (_) {}
+      }
     }
   }
 

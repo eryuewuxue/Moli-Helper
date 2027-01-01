@@ -56,6 +56,8 @@ import 'moli_page_scroll_physics.dart';
 import 'page_curl.dart';
 import 'page_turn_intent.dart';
 import 'pagination.dart';
+import 'player_settings.dart'
+    show loadPlayerSettings, playerSettingsCache, precacheChapterIndices;
 import 'reader_menu_preferences.dart';
 import 'text_selection.dart';
 import 'tts_engine.dart';
@@ -1807,6 +1809,11 @@ class _ReaderScreenState extends State<ReaderScreen>
       // content frame (deferred to after it, below).
       final settingsFuture = widget.repository.getSetting('reader_settings');
       final bubbleFuture = loadBubbleRuleConfig(widget.repository);
+      unawaited(
+        loadPlayerSettings(widget.repository).catchError((_) {
+          return playerSettingsCache.value;
+        }),
+      );
       final menuPrefsFuture = widget.repository.getSetting(readerMenuPrefsKey);
       final tableHintSeenFuture = widget.repository.getSetting(
         _tableHintSeenKey,
@@ -2717,6 +2724,33 @@ class _ReaderScreenState extends State<ReaderScreen>
     _lastSelectionBoxes = const [];
     _lastSelectionBoxesKey = null;
     unawaited(_ensureEmbeddedFonts(fetched.loaded, fetched.index, generation));
+    _scheduleChapterPrecache(fetched.index, generation);
+  }
+
+  Timer? _chapterPrecacheTimer;
+
+  /// 按目录章节预缓存（batch182）：向前/向后各 N 章，
+  /// 延后逐章串行落章节缓存（仓库 LRU 封顶，不进阅读器
+  /// 本地缓存防内存膨胀）；换章作废。失败静默，打开再拉。
+  void _scheduleChapterPrecache(int current, int generation) {
+    _chapterPrecacheTimer?.cancel();
+    _chapterPrecacheTimer = Timer(const Duration(seconds: 2), () async {
+      final indices = precacheChapterIndices(
+        isVolume: [for (final m in _metas) m.isVolume],
+        current: current,
+        settings: playerSettingsCache.value,
+      );
+      for (final index in indices) {
+        if (!mounted || _disposed || generation != _chapterGeneration) {
+          return;
+        }
+        try {
+          final row = await _chapterRowFor(index);
+          if (row == null) continue;
+          await widget.repository.loadChapterContent(widget.book, row);
+        } catch (_) {}
+      }
+    });
   }
 
   // --- Vertical long-scroll window (1.0.21) ------------------------------
@@ -3242,6 +3276,7 @@ class _ReaderScreenState extends State<ReaderScreen>
     _sleepTimer?.cancel();
     _keepOnTimer?.cancel();
     _pendingChapterTimer?.cancel();
+    _chapterPrecacheTimer?.cancel();
     _statsTimer?.cancel();
     _sessionPersistTimer?.cancel();
     _brightnessThrottleTimer?.cancel();
@@ -12547,6 +12582,10 @@ class _ReaderPageView extends StatelessWidget {
                   )
                 : Image.network(
                     headerUrl!,
+                    cacheWidth:
+                        (layout.width * MediaQuery.devicePixelRatioOf(context))
+                            .round()
+                            .clamp(320, 1920),
                     fit: BoxFit.cover,
                     alignment: Alignment.topRight,
                     gaplessPlayback: true,
@@ -13995,6 +14034,12 @@ class _BlockImage extends StatelessWidget {
       if (url != null && url.isNotEmpty) {
         return Image.network(
           url,
+          // 网络兜底图限解码宽，防原图位图占内存（batch182）。
+          cacheWidth:
+              ((displayWidth ?? MediaQuery.sizeOf(context).width) *
+                      MediaQuery.devicePixelRatioOf(context))
+                  .round()
+                  .clamp(320, 1920),
           fit: fit,
           alignment: Alignment.center,
           filterQuality: FilterQuality.medium,
@@ -14655,6 +14700,11 @@ class _BoxWrap extends StatelessWidget {
               child: backgroundBytes == null
                   ? Image.network(
                       backgroundUrl!,
+                      cacheWidth:
+                          (MediaQuery.sizeOf(context).width *
+                                  MediaQuery.devicePixelRatioOf(context))
+                              .round()
+                              .clamp(320, 1920),
                       fit: block.backgroundSize == 'cover'
                           ? BoxFit.cover
                           : BoxFit.contain,

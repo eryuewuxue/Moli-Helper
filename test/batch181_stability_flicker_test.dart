@@ -11,9 +11,9 @@ void main() {
     expect(comic, contains('if (wasSync || _motionNotifier.value)'));
     expect(comic, contains('预缓存途中开始滚动立即停'));
     expect(comic, contains('while (_aspectCache.length > 512)'));
-    // 向前/向后预缓存页数接设置（默认各 1）。
+    // 向前/向后预缓存按目录章节接设置（batch182）。
+    expect(comic, contains('precacheChapterIndices'));
     expect(comic, contains('settings.forwardPrecache'));
-    expect(comic, contains('settings.backwardPrecache'));
 
     final history = File('lib/features/library/browse_history_screen.dart')
         .readAsStringSync();

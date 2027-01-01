@@ -27,6 +27,8 @@ import '../library/book_detail_opener.dart';
 import 'change_source.dart';
 import 'contents_sheet.dart';
 import 'cover_artwork.dart';
+import 'player_settings.dart'
+    show loadPlayerSettings, playerSettingsCache, precacheChapterIndices;
 import 'stats_banking.dart';
 import 'tts_engine.dart';
 
@@ -364,6 +366,11 @@ class AudioPlayerController extends ChangeNotifier with WidgetsBindingObserver {
       'audio_skip_outro:${book.id}',
     );
     final speedFuture = repository.getSetting('audio_speed:${book.id}');
+    unawaited(
+      loadPlayerSettings(repository).catchError((_) {
+        return playerSettingsCache.value;
+      }),
+    );
     metas = await metasFuture;
     if (sameBook && initialChapter == null && isActive) {
       // 退出重进自愈（batch150）：进程未被杀时控制器还是
@@ -517,6 +524,12 @@ class AudioPlayerController extends ChangeNotifier with WidgetsBindingObserver {
         state = 'paused';
       }
       _startPoller();
+      // 地址已下达，延后按章节预缓存，不抢当前集首播。
+      unawaited(
+        Future<void>.delayed(const Duration(seconds: 2), () {
+          if (generation == _loadGeneration) return _precacheChapters();
+        }),
+      );
     } on MissingPluginException {
       if (generation != _loadGeneration) return;
       // 测试/无原生通道：保留内容供截图与交互验证，
@@ -695,7 +708,7 @@ class AudioPlayerController extends ChangeNotifier with WidgetsBindingObserver {
       if (state == 'playing' &&
           duration > Duration.zero &&
           duration - position < const Duration(seconds: 60)) {
-        unawaited(_prefetchNext());
+        unawaited(_precacheChapters());
       }
       if (++_saveTick >= 10) {
         _saveTick = 0;
@@ -716,17 +729,30 @@ class AudioPlayerController extends ChangeNotifier with WidgetsBindingObserver {
     } catch (_) {}
   }
 
-  Future<void> _prefetchNext() async {
-    final next = _nextPlayable(chapter + 1, 1);
-    if (next == null || _prefetchingNext || _nextContentChapter == next) {
-      return;
-    }
+  /// 按目录章节预缓存（batch182）：向前/向后各 N 集，
+  /// 逐集串行预解析播放地址进章节缓存；最近下一集另留
+  /// 内存供无缝接播。失败不打扰当前播放，切集时再拉。
+  Future<void> _precacheChapters() async {
+    if (_prefetchingNext || book == null || repository == null) return;
+    final forChapter = chapter;
+    final indices = precacheChapterIndices(
+      isVolume: [for (final m in metas) m.isVolume],
+      current: forChapter,
+      settings: playerSettingsCache.value,
+    );
+    if (indices.isEmpty) return;
     _prefetchingNext = true;
     try {
-      _nextContent = await _fetch(next);
-      _nextContentChapter = next;
-    } catch (_) {
-      // 预解析失败不打扰当前播放，切章时再正式拉并报错。
+      for (final index in indices) {
+        if (chapter != forChapter) return;
+        try {
+          final content = await _fetch(index);
+          if (index == _nextPlayable(forChapter + 1, 1)) {
+            _nextContent = content;
+            _nextContentChapter = index;
+          }
+        } catch (_) {}
+      }
     } finally {
       _prefetchingNext = false;
     }
@@ -1089,6 +1115,8 @@ class _AudioPlayerScreenState extends State<AudioPlayerScreen> {
           fit: BoxFit.cover,
           width: double.infinity,
           height: double.infinity,
+          // 封面显示位有限，限解码宽防原图位图占内存（batch182）。
+          cacheWidth: 720,
           headers: _c.content?.headers,
           gaplessPlayback: true,
           loadingBuilder: (_, child, progress) =>
@@ -2163,6 +2191,7 @@ class _AudioMiniPlayerState extends State<AudioMiniPlayer> {
         fit: BoxFit.cover,
         width: 44,
         height: 66,
+        cacheWidth: 176,
         headers: _controller.content?.headers,
         gaplessPlayback: true,
         loadingBuilder: (_, child, progress) =>

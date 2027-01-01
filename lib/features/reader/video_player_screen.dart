@@ -1645,7 +1645,7 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
     _scheduleNeighborPrefetch();
   }
 
-  /// 预加载邻集地址进章节缓存：上下滑落位直接命中不现取
+  /// 按章节预缓存地址进章节缓存：上下滑落位直接命中不现取
   /// 转圈。首帧已出且缓冲有余量才启动，下一集优先、串行
   /// 再上一集——旧实现加载完 500ms 双邻集并发，与当前集
   /// 首片抢带宽和扩展 worker，当前集反而一直转圈。
@@ -1666,18 +1666,24 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
         _prefetchedNext = false;
         return;
       }
-      for (final i in [forChapter + 1, forChapter - 1]) {
+      // 按目录章节预缓存（batch182）：向前/向后各 N 集，
+      // 逐集串行预解析地址进章节缓存，不并发抢当前集带宽；
+      // 只给最近下一集预热首片。
+      final indices = precacheChapterIndices(
+        isVolume: [for (final m in _metas) m.isVolume],
+        current: forChapter,
+        settings: _playerSettings,
+      );
+      for (final i in indices) {
         if (!mounted || gen != _loadGen || _chapter != forChapter) return;
-        if (i < 0 || i >= _metas.length) continue;
         final locator = _metas[i].locator;
         if (locator == null) continue;
         try {
           final content = await ExtensionStore(widget.repository)
               .fetchChapterVideo(widget.book.id, locator);
-          // 地址到手顺带预热首片：暖连接与 CDN 边缘，上下滑
-          // 落位首帧更快；加密/网页形态无直链不预热。
           final url = content.url;
-          if (url != null &&
+          if (i == forChapter + 1 &&
+              url != null &&
               content.decryptKey == null &&
               !content.needsWebViewSniff) {
             unawaited(ExtensionHttp.warmup(url, content.headers));

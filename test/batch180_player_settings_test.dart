@@ -189,7 +189,8 @@ void main() {
     expect(find.text('最大 60 MB'), findsOneWidget);
 
     // 向前预缓存默认 1，滚轮滑到 0；向后滑到 2。
-    expect(find.text('1 页'), findsNWidgets(2));
+    expect(find.text('1'), findsNWidgets(2));
+    expect(find.text('1 页'), findsNothing);
     await tester.tap(find.byKey(const ValueKey('other-forward-precache')));
     await tester.pumpAndSettle();
     await tester.drag(

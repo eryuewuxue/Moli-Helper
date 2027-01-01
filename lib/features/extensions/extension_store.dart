@@ -3656,8 +3656,9 @@ class ExtensionStore {
   }
 
   /// 点段评气泡：打开方式完全尊重扩展声明，软件不根据普通
-  /// `url` 猜浏览器。顺序：气泡显式 open 声明 → paragraphComment.tap
-  /// 自定义事件 → getParagraphComments(chapter,item,paragraph) →
+  /// `url` 猜浏览器。顺序：paragraphComment.tap 自定义事件
+  /// （当前扩展逻辑，压过旧缓存声明）→ 气泡显式 open 声明 →
+  /// getParagraphComments(chapter,item,paragraph) →
   /// 气泡内联 comments。扩展返回评论走原生抽屉，只有显式
   /// `{openUrl}`/`open:{mode:"browser",url}` 才进内置浏览器；
   /// 也可返回提示、复制或 preventDefault。无声明且扩展不处理时
@@ -3704,6 +3705,19 @@ class ExtensionStore {
       return result.copyWith(cookies: cookies, baseUrl: baseUrl);
     }
 
+    final paragraph = ref.toJson();
+    // 扩展当前版本的 tap 处理优先于气泡里缓存的旧声明
+    // （batch182）：旧章节缓存可能还写着 open:"browser"，
+    // 扩展更新后声明抽屉，点气泡应按新逻辑走抽屉，不被
+    // 旧缓存送进整页浏览器。tap 无返回再用气泡声明。
+    final eventValue = await emitEvent(ctx.ext, 'paragraphComment.tap', {
+      'item': jsItemJson(ctx.item),
+      'chapter': ctx.chapter.toJson(),
+      'paragraph': paragraph,
+    });
+    final eventResult = parseParagraphCommentResult(eventValue);
+    if (eventResult != null) return finish(eventResult);
+
     final declared = paragraphCommentDeclaredResult(ref);
     if (declared != null) {
       if (ref.openMode == ParagraphCommentOpenMode.browser &&
@@ -3716,15 +3730,6 @@ class ExtensionStore {
       }
       return finish(declared);
     }
-
-    final paragraph = ref.toJson();
-    final eventValue = await emitEvent(ctx.ext, 'paragraphComment.tap', {
-      'item': jsItemJson(ctx.item),
-      'chapter': ctx.chapter.toJson(),
-      'paragraph': paragraph,
-    });
-    final eventResult = parseParagraphCommentResult(eventValue);
-    if (eventResult != null) return finish(eventResult);
 
     Object? lastError;
     for (final name in [

@@ -17,6 +17,7 @@ class ExtensionConfig {
     this.permissions = const [],
     this.categories = const [],
     this.searchPlaceholder,
+    this.discoverSearch = false,
     this.hotKeywords = const [],
     this.login,
     this.filters = const [],
@@ -120,6 +121,11 @@ class ExtensionConfig {
   final List<String> permissions;
   final List<ExtensionCategory> categories;
   final String? searchPlaceholder;
+
+  /// 发现页搜索输入框（batch183）：扩展自己声明才有，不是
+  /// 每个都有。`config.discoverSearch:true` 或
+  /// `config.search:{discover:true}`；只写 placeholder 不算声明。
+  final bool discoverSearch;
   final List<String> hotKeywords;
 
   /// 登录面板声明：{title, fields:[{id,type,label,...}], submitText}
@@ -200,6 +206,11 @@ class ExtensionConfig {
       searchPlaceholder: search is Map
           ? search['placeholder'] as String?
           : null,
+      discoverSearch:
+          json['discoverSearch'] == true ||
+          json['searchInput'] == true ||
+          (search is Map &&
+              (search['discover'] == true || search['input'] == true)),
       hotKeywords: search is Map
           ? _stringList(search['hotKeywords'])
           : const [],
@@ -233,6 +244,7 @@ class ExtensionConfig {
     permissions: permissions,
     categories: categories,
     searchPlaceholder: searchPlaceholder,
+    discoverSearch: discoverSearch,
     hotKeywords: hotKeywords,
     login: login,
     filters: filters,

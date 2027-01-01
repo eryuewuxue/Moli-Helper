@@ -43,10 +43,11 @@ class PlayerSettings {
   /// 图片绘制缓存上限 MB，默认 50，每档 ±10。
   final int imageCacheMaxMb;
 
-  /// 向前预缓存页数（漫画邻页预取+预解码），默认 1，可 0，最多 30。
+  /// 向前预缓存：按目录章节数（小说/漫画/音频/视频通用），
+  /// 默认 1，可 0，最多 30。
   final int forwardPrecache;
 
-  /// 向后预缓存页数，默认 1，可 0，最多 30。
+  /// 向后预缓存：按目录章节数，默认 1，可 0，最多 30。
   final int backwardPrecache;
 
   PlayerSettings copyWith({
@@ -105,6 +106,48 @@ class PlayerSettings {
       return const PlayerSettings();
     }
   }
+}
+
+/// 按目录算预缓存章节下标（batch182）：向前/向后各数
+/// 非卷章节，卷行跳过不占数；顺序 +1,-1,+2,-2… 向前优先，
+/// 四容器（小说/漫画/音频/视频）共用同一口径。
+List<int> precacheChapterIndices({
+  required List<bool> isVolume,
+  required int current,
+  required PlayerSettings settings,
+}) {
+  int? step(int from, int delta) {
+    var i = from + delta;
+    while (i >= 0 && i < isVolume.length) {
+      if (!isVolume[i]) return i;
+      i += delta;
+    }
+    return null;
+  }
+
+  final out = <int>[];
+  var forward = current;
+  var backward = current;
+  final maxCount = settings.forwardPrecache > settings.backwardPrecache
+      ? settings.forwardPrecache
+      : settings.backwardPrecache;
+  for (var n = 0; n < maxCount; n++) {
+    if (n < settings.forwardPrecache) {
+      final next = step(forward, 1);
+      if (next != null) {
+        out.add(next);
+        forward = next;
+      }
+    }
+    if (n < settings.backwardPrecache) {
+      final prev = step(backward, -1);
+      if (prev != null) {
+        out.add(prev);
+        backward = prev;
+      }
+    }
+  }
+  return out;
 }
 
 /// 会话缓存：设置页改完、视频页读过后都在此，视频进页
@@ -544,7 +587,7 @@ class _OtherSettingsPageState extends State<OtherSettingsPage> {
                     key: 'other-forward-precache',
                     icon: Icons.skip_next_outlined,
                     title: '向前预缓存',
-                    value: '${_settings.forwardPrecache} 页',
+                    value: '${_settings.forwardPrecache}',
                     onTap: () => _pickPrecache(forward: true),
                   ),
                   _divider(semantic),
@@ -552,7 +595,7 @@ class _OtherSettingsPageState extends State<OtherSettingsPage> {
                     key: 'other-backward-precache',
                     icon: Icons.skip_previous_outlined,
                     title: '向后预缓存',
-                    value: '${_settings.backwardPrecache} 页',
+                    value: '${_settings.backwardPrecache}',
                     onTap: () => _pickPrecache(forward: false),
                   ),
                 ],

@@ -258,25 +258,6 @@ class _ExtensionDiscoverPageState extends State<ExtensionDiscoverPage> {
     ('aggregate', '聚合', Icons.hub_outlined),
   ];
 
-  /// batch163: title-row inline search. Tapping the search icon
-  /// (left of 扩展工具） turns the space right of 「我的扩展」 into
-  /// an input with × at the far right; typing filters the list
-  /// in place for quick locating. The old floating search/+ are
-  /// deleted.
-  bool _searching = false;
-  String _searchQuery = '';
-  final _searchController = TextEditingController();
-  final _searchFocus = FocusNode();
-
-  bool _matchesSearch(InstalledExtension ext) {
-    final q = _searchQuery.trim().toLowerCase();
-    if (q.isEmpty) return true;
-    final c = ext.config;
-    return c.name.toLowerCase().contains(q) ||
-        c.id.toLowerCase().contains(q) ||
-        (c.author ?? '').toLowerCase().contains(q);
-  }
-
   bool _inFixedGroup(InstalledExtension ext, String group) {
     final config = ext.config;
     return switch (group) {
@@ -337,7 +318,7 @@ class _ExtensionDiscoverPageState extends State<ExtensionDiscoverPage> {
 
   List<InstalledExtension> get _visibleExtensions => [
     for (final e in _extensions)
-      if (_isVisible(e) && _matchesSearch(e)) e,
+      if (_isVisible(e)) e,
   ];
 
   int _customGroupCount(String groupId) => _extensions
@@ -388,8 +369,6 @@ class _ExtensionDiscoverPageState extends State<ExtensionDiscoverPage> {
     _listenedStore?.listRevision.removeListener(_onListRevision);
     _scrollController.removeListener(_onScroll);
     _scrollController.dispose();
-    _searchController.dispose();
-    _searchFocus.dispose();
     _scrolling.dispose();
     super.dispose();
   }
@@ -697,86 +676,15 @@ class _ExtensionDiscoverPageState extends State<ExtensionDiscoverPage> {
                                   ),
                                 ),
                               ),
-                              const SizedBox(width: 12),
-                              if (_searching) ...[
-                                // batch163: 「我的扩展」右边全变输入框，
-                                // 最右边 × 关闭并清空过滤。
-                                Expanded(
-                                  child: Container(
-                                    key: const ValueKey(
-                                      'extension-inline-search',
-                                    ),
-                                    height: 44,
-                                    padding: const EdgeInsets.symmetric(
-                                      horizontal: 14,
-                                    ),
-                                    decoration: BoxDecoration(
-                                      color: scheme.surfaceContainerHighest
-                                          .withValues(alpha: 0.76),
-                                      borderRadius: BorderRadius.circular(999),
-                                      border: Border.all(
-                                        color: scheme.outlineVariant.withValues(
-                                          alpha: 0.56,
-                                        ),
-                                      ),
-                                    ),
-                                    child: TextField(
-                                      controller: _searchController,
-                                      focusNode: _searchFocus,
-                                      autofocus: true,
-                                      textInputAction: TextInputAction.search,
-                                      decoration: const InputDecoration(
-                                        hintText: '搜索扩展',
-                                        filled: false,
-                                        border: InputBorder.none,
-                                        enabledBorder: InputBorder.none,
-                                        focusedBorder: InputBorder.none,
-                                        isDense: true,
-                                        contentPadding: EdgeInsets.symmetric(
-                                          vertical: 12,
-                                        ),
-                                      ),
-                                      onChanged: (value) =>
-                                          setState(() => _searchQuery = value),
-                                    ),
-                                  ),
-                                ),
-                                const SizedBox(width: 8),
-                                ShelfRoundAction(
-                                  key: const ValueKey(
-                                    'extension-inline-search-close',
-                                  ),
-                                  tooltip: '关闭搜索',
-                                  icon: Icons.close_rounded,
-                                  onTap: () => setState(() {
-                                    _searching = false;
-                                    _searchQuery = '';
-                                    _searchController.clear();
-                                  }),
-                                ),
-                              ] else ...[
-                                const Spacer(),
-                                // 搜索图标在扩展工具左边（batch163）。
-                                ShelfRoundAction(
-                                  key: const ValueKey(
-                                    'extension-inline-search-open',
-                                  ),
-                                  tooltip: '搜索扩展',
-                                  icon: Icons.search_rounded,
-                                  onTap: () => setState(() {
-                                    _searching = true;
-                                  }),
-                                ),
-                                const SizedBox(width: 8),
-                                // 右上角扩展工具：位置、高度、图标
-                                // 与「我的工具」一致，随页面滚动。
-                                ShelfRoundAction(
-                                  key: const ValueKey('extension-tools'),
-                                  tooltip: '扩展工具',
-                                  icon: Icons.widgets_rounded,
-                                  onTap: _openExtensionTools,
-                                ),
-                              ],
+                              const Spacer(),
+                              // 扩展列表不放搜索框（batch183）：输入框
+                              // 搜索只在单个扩展发现页支持。
+                              ShelfRoundAction(
+                                key: const ValueKey('extension-tools'),
+                                tooltip: '扩展工具',
+                                icon: Icons.widgets_rounded,
+                                onTap: _openExtensionTools,
+                              ),
                             ],
                           ),
                         ),
@@ -894,9 +802,7 @@ class _ExtensionDiscoverPageState extends State<ExtensionDiscoverPage> {
           .where((e) => e.key == _selectedGroupKey)
           .map((e) => e.label)
           .firstOrNull;
-      final label = _searchQuery.trim().isNotEmpty
-          ? '没有找到「${_searchQuery.trim()}」'
-          : '${entryLabel ?? ''}分组还没有扩展';
+      final label = '${entryLabel ?? ''}分组还没有扩展';
       return SliverToBoxAdapter(
         child: Padding(
           padding: const EdgeInsets.only(top: 64),
@@ -3867,9 +3773,11 @@ class _ExtensionHomePageState extends State<ExtensionHomePage> {
     ),
   );
 
-  /// 发现页顶部搜索框（batch174）：输入关键词回车/点搜索图标，
+  /// 发现页顶部搜索框（batch174/183）：扩展声明
+  /// discoverSearch 才有；输入关键词回车/点搜索图标，
   /// 跳转本扩展搜索页并带词直接搜索。
   Widget _discoverSearchRow() {
+    if (!ext.config.discoverSearch) return const SizedBox.shrink();
     final scheme = Theme.of(context).colorScheme;
     return Padding(
       padding: const EdgeInsets.only(bottom: 12),

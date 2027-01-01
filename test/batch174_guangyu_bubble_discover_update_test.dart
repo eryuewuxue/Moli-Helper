@@ -97,7 +97,7 @@ void main() {
       ext = await store.importScript('''
 var config = { id: "com.demo.disc174", name: "演示聚合", version: "1", type: "aggregate",
   sources: [{id:"小说",name:"小说",type:"book"}],
-  search: { placeholder: "搜书名或作者" },
+  discoverSearch: true, search: { placeholder: "搜书名或作者" },
   categories: [{ id: "d|小说|都市|type=1", title: "都市", sourceId: "小说" }] };
 async function search(k, p, ctx) { return [{ id: "1", title: "结果:" + k, author: "甲", type: "book" }]; }
 async function explore(c, f, p, ctx) { return [{ id: "2", title: "发现书", author: "乙", type: "book" }]; }
