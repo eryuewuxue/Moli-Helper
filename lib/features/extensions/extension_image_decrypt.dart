@@ -13,10 +13,44 @@ Future<Uint8List> decryptExtensionImageBytes(
   Uint8List bytes,
   ExtensionImageDecrypt? decrypt,
 ) async {
-  if (decrypt == null || bytes.isEmpty || _looksLikeImage(bytes)) {
+  if (bytes.isEmpty || _looksLikeImage(bytes)) return bytes;
+  // base64 文本封面/图片（响应是纯 base64 文本、非图片字节）：
+  // 自动识别解码；解出仍是加密字节时再按声明解密。
+  final b64 = tryDecodeBase64ImageText(bytes);
+  if (b64 != null) {
+    if (_looksLikeImage(b64) || decrypt == null) return b64;
+    bytes = b64;
+  } else if (decrypt == null) {
     return bytes;
   }
   return compute(_decryptInIsolate, (bytes, decrypt.toJson()));
+}
+
+/// 响应字节是纯 base64 文本时解码（可带 data:image 前缀/
+/// 空白换行）；不是严格 base64 或解出太短返回 null，不误伤
+/// HTML/JSON 错误页。
+Uint8List? tryDecodeBase64ImageText(Uint8List bytes) {
+  if (bytes.length < 16) return null;
+  String text;
+  try {
+    text = ascii.decode(bytes).trim();
+  } catch (_) {
+    return null;
+  }
+  if (text.startsWith('data:')) {
+    final comma = text.indexOf(',');
+    if (comma < 0) return null;
+    text = text.substring(comma + 1).trim();
+  }
+  final compact = text.replaceAll(RegExp(r'\s'), '');
+  if (compact.length < 16 || compact.length % 4 != 0) return null;
+  if (!RegExp(r'^[A-Za-z0-9+/]+={0,2}$').hasMatch(compact)) return null;
+  try {
+    final out = base64Decode(compact);
+    return out.length < 12 ? null : out;
+  } catch (_) {
+    return null;
+  }
 }
 
 Uint8List _decryptInIsolate((Uint8List, Map<String, dynamic>) args) {
@@ -26,8 +60,11 @@ Uint8List _decryptInIsolate((Uint8List, Map<String, dynamic>) args) {
   final key = _decodeKeyMaterial(decl.key, decl.keyEncoding);
   if (decl.scheme == 'xor') {
     if (key.isEmpty) throw const FormatException('图片 xor key 为空');
-    final out = Uint8List(bytes.length);
-    for (var i = 0; i < bytes.length; i++) {
+    final out = Uint8List.fromList(bytes);
+    final limit = decl.prefixBytes == null
+        ? bytes.length
+        : (decl.prefixBytes! < bytes.length ? decl.prefixBytes! : bytes.length);
+    for (var i = 0; i < limit; i++) {
       out[i] = bytes[i] ^ key[i % key.length];
     }
     return out;

@@ -88,7 +88,7 @@ class ExtensionCoverImage extends StatefulWidget {
   static String _cacheKey(String url, ExtensionImageDecrypt? decrypt) =>
       decrypt == null
       ? url
-      : '$url#${decrypt.scheme}:${decrypt.key.hashCode}:${decrypt.iv?.hashCode}';
+      : '$url#${decrypt.scheme}:${decrypt.key.hashCode}:${decrypt.iv?.hashCode}:${decrypt.prefixBytes}';
 
   static Future<Uint8List> load(String url, {ExtensionImageDecrypt? decrypt}) {
     final key = _cacheKey(url, decrypt);

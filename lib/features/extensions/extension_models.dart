@@ -49,7 +49,9 @@ String? extensionCoverOf(Map<String, dynamic> json) {
 /// 漫画 {url,decrypt}、getContent {images,imageDecrypt}
 /// 可逐张覆盖。scheme: aes-cbc|aes-ecb|aes-ctr|aes-cfb|
 /// aes-ofb|xor；key/iv 默认 utf8，keyEncoding/ivEncoding
-/// 可声明 hex|base64|utf8。
+/// 可声明 hex|base64|utf8。prefixBytes（别名 length/
+/// prefixLength）只解前 N 字节（xor 前缀加密图，如前
+/// 100 字节加密、其余明文），缺省整张。
 class ExtensionImageDecrypt {
   const ExtensionImageDecrypt({
     required this.scheme,
@@ -57,12 +59,14 @@ class ExtensionImageDecrypt {
     this.iv,
     this.keyEncoding,
     this.ivEncoding,
+    this.prefixBytes,
   });
   final String scheme;
   final String key;
   final String? iv;
   final String? keyEncoding;
   final String? ivEncoding;
+  final int? prefixBytes;
 
   static ExtensionImageDecrypt? tryParse(Object? raw) {
     if (raw is! Map) return null;
@@ -84,12 +88,18 @@ class ExtensionImageDecrypt {
     final iv = (json['iv'] ?? json['aesIv'] ?? json['imageIv'])
         ?.toString()
         .trim();
+    final prefixRaw =
+        json['prefixBytes'] ?? json['length'] ?? json['prefixLength'];
+    final prefix = prefixRaw is num
+        ? prefixRaw.toInt()
+        : int.tryParse(prefixRaw?.toString().trim() ?? '');
     return ExtensionImageDecrypt(
       scheme: scheme,
       key: key,
       iv: iv == null || iv.isEmpty ? null : iv,
       keyEncoding: json['keyEncoding']?.toString().trim().toLowerCase(),
       ivEncoding: json['ivEncoding']?.toString().trim().toLowerCase(),
+      prefixBytes: prefix != null && prefix > 0 ? prefix : null,
     );
   }
 
@@ -99,6 +109,7 @@ class ExtensionImageDecrypt {
     if (iv != null) 'iv': iv,
     if (keyEncoding != null) 'keyEncoding': keyEncoding,
     if (ivEncoding != null) 'ivEncoding': ivEncoding,
+    if (prefixBytes != null) 'prefixBytes': prefixBytes,
   };
 }
 
@@ -1950,16 +1961,14 @@ List<DanmakuItem> parseDanmaku(Object? value) {
     for (final m in re.allMatches(text)) {
       final attrs = m.group(1)!;
       final c1 = attrs.indexOf(',');
-      final sec =
-          double.tryParse(c1 < 0 ? attrs : attrs.substring(0, c1)) ?? 0;
+      final sec = double.tryParse(c1 < 0 ? attrs : attrs.substring(0, c1)) ?? 0;
       var modeNum = '1';
       int? colorNum;
       if (c1 >= 0) {
         final c2 = attrs.indexOf(',', c1 + 1);
-        modeNum = (c2 < 0
-                ? attrs.substring(c1 + 1)
-                : attrs.substring(c1 + 1, c2))
-            .trim();
+        modeNum =
+            (c2 < 0 ? attrs.substring(c1 + 1) : attrs.substring(c1 + 1, c2))
+                .trim();
         if (c2 >= 0) {
           final c3 = attrs.indexOf(',', c2 + 1);
           if (c3 >= 0) {
