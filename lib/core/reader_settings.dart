@@ -1586,6 +1586,21 @@ class ReaderSettings {
         for (final raw in json['customBackgrounds'] as List)
           ?CustomReaderBackground.fromJson(raw),
     ];
+    // batch237: header/footer font defaults used to differ
+    // (11/10) and were persisted as explicit values, so raising
+    // the defaults to 12/12 never reached existing installs.
+    // Migrate exactly that old default pair; any other saved
+    // sizes are explicit choices and stay untouched.
+    final savedHeaderFontSize = numOr(
+      json['headerFontSize'],
+      defaults.headerFontSize,
+    );
+    final savedFooterFontSize = numOr(
+      json['footerFontSize'],
+      defaults.footerFontSize,
+    );
+    final oldInfoFontDefaults =
+        savedHeaderFontSize == 11 && savedFooterFontSize == 10;
     return ReaderSettings(
       // 'ink' （墨夜， removed) and unknown ids degrade to 素白.
       paletteId: normalizePaletteId(
@@ -1689,8 +1704,12 @@ class ReaderSettings {
       footerLeft: stringOr(json['footerLeft'], defaults.footerLeft),
       footerCenter: stringOr(json['footerCenter'], defaults.footerCenter),
       footerRight: stringOr(json['footerRight'], defaults.footerRight),
-      headerFontSize: numOr(json['headerFontSize'], defaults.headerFontSize),
-      footerFontSize: numOr(json['footerFontSize'], defaults.footerFontSize),
+      headerFontSize: oldInfoFontDefaults
+          ? defaults.headerFontSize
+          : savedHeaderFontSize,
+      footerFontSize: oldInfoFontDefaults
+          ? defaults.footerFontSize
+          : savedFooterFontSize,
       infoTextColorArgb: _argbOrNull(json['infoTextColorArgb']),
       infoDividerColorArgb: _argbOrNull(json['infoDividerColorArgb']),
       tocDescending: boolOr(json['tocDescending'], defaults.tocDescending),

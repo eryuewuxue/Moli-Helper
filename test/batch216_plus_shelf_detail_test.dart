@@ -169,7 +169,7 @@ void main() {
     await tester.pump(const Duration(seconds: 5));
   });
 
-  testWidgets('普通扩展有 getPlusPage 不算扩展+；手动移入扩展+后才走自有页', (tester) async {
+  testWidgets('普通扩展有 getPlusPage 不算扩展+，不走自有页（batch238）', (tester) async {
     final book = await shelve(tester, 't.manual', plus: false, plusPage: true);
     late BuildContext ctx;
     await tester.pumpWidget(
@@ -192,11 +192,6 @@ void main() {
       () => resolvePlusShelfDetailPage(ctx, book: book, repository: repo),
     );
     expect(before, isNull);
-    await tester.runAsync(() => store.setPlus('t.manual', true));
-    final after = await tester.runAsync(
-      () => resolvePlusShelfDetailPage(ctx, book: book, repository: repo),
-    );
-    expect(after, isA<ExtensionPlusPage>());
     await tester.pumpWidget(const SizedBox());
     await tester.pump(const Duration(seconds: 5));
   });

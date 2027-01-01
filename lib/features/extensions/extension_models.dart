@@ -264,7 +264,7 @@ class ExtensionConfig {
 
   /// 扩展+（增强版，batch184）：`config.plus:true`（兼容
   /// enhanced/extensionPlus）的扩展进「扩展+」板块，不进普通
-  /// 扩展页；用户也可在长按菜单手动移入/移出。
+  /// 扩展页。
   final bool plus;
   final List<String> hotKeywords;
 

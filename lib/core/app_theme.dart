@@ -425,196 +425,23 @@ class MoliType {
   );
 }
 
-/// Predictive-back builder with the unified duration token.
+/// Framework PredictiveBack builder with the unified duration
+/// token (1.0.17): only [transitionDuration] is overridden —
+/// gesture claiming, preview, commit/cancel and the
+/// FadeForwards fallback are the framework's own.
 ///
-/// batch233: the framework [PredictiveBackPageTransitionsBuilder]
-/// is the *shared-element* variant — the outgoing page only
-/// scales to 0.90 and shifts by about screenWidth/20, so the
-/// previous page showed as a ~5% sliver and the preview was
-/// almost invisible on device (all pages). Our pages are
-/// full-screen surfaces with no shared element, so the gesture
-/// preview follows the framework's full-screen variant
-/// (PredictiveBackFullscreenPageTransitionsBuilder constants:
-/// outgoing scales 1.0 -> 0.95 up to the commit point at
-/// animation 0.65, then fades out revealing the previous page
-/// in full; the previous page scales 0.95 -> 1.0 and settles
-/// from a screenWidth/20 offset). It is spelled out here
-/// instead of delegating to that builder because its
-/// non-gesture fallback is Zoom, which would change every
-/// push / programmatic pop; those keep the FadeForwards
-/// fallback exactly as before.
+/// batch237: the batch233 full-screen preview variant is
+/// reverted at the user's call — the small preview was
+/// occasional, not the steady state, and the hand-written
+/// full-screen variant composited two full-screen pages per
+/// gesture frame (giant jank on device). Fluency first: the
+/// stock shared-element preview is back exactly as before.
 class MoliPredictiveBackTransitionsBuilder
     extends PredictiveBackPageTransitionsBuilder {
   const MoliPredictiveBackTransitionsBuilder();
 
   @override
   Duration get transitionDuration => MoliMotion.pageTransition;
-
-  @override
-  Widget buildTransitions<T>(
-    PageRoute<T> route,
-    BuildContext context,
-    Animation<double> animation,
-    Animation<double> secondaryAnimation,
-    Widget child,
-  ) {
-    return _MoliPredictiveBackTransition<T>(
-      route: route,
-      animation: animation,
-      secondaryAnimation: secondaryAnimation,
-      child: child,
-    );
-  }
-}
-
-enum _MoliBackPhase { idle, start, update, commit, cancel }
-
-/// Gesture detector + full-screen preview for
-/// [MoliPredictiveBackTransitionsBuilder]. Mirrors the
-/// framework detector: only the current route claims the
-/// gesture (button events and routes whose entrance has not
-/// completed are refused, as stock), progress drives the route
-/// animation, cancel rebounds and commit pops once — all via
-/// the route's own handlers.
-class _MoliPredictiveBackTransition<T> extends StatefulWidget {
-  const _MoliPredictiveBackTransition({
-    required this.route,
-    required this.animation,
-    required this.secondaryAnimation,
-    required this.child,
-  });
-
-  final PageRoute<T> route;
-  final Animation<double> animation;
-  final Animation<double> secondaryAnimation;
-  final Widget child;
-
-  @override
-  State<_MoliPredictiveBackTransition<T>> createState() =>
-      _MoliPredictiveBackTransitionState<T>();
-}
-
-class _MoliPredictiveBackTransitionState<T>
-    extends State<_MoliPredictiveBackTransition<T>>
-    with WidgetsBindingObserver {
-  _MoliBackPhase _phase = _MoliBackPhase.idle;
-  bool _claimed = false;
-
-  @override
-  void initState() {
-    super.initState();
-    WidgetsBinding.instance.addObserver(this);
-  }
-
-  @override
-  void dispose() {
-    WidgetsBinding.instance.removeObserver(this);
-    super.dispose();
-  }
-
-  @override
-  bool handleStartBackGesture(PredictiveBackEvent backEvent) {
-    final route = widget.route;
-    if (backEvent.isButtonEvent ||
-        !route.isCurrent ||
-        !route.popGestureEnabled) {
-      return false;
-    }
-    _claimed = true;
-    route.handleStartBackGesture(progress: 1 - backEvent.progress);
-    if (mounted) setState(() => _phase = _MoliBackPhase.start);
-    return true;
-  }
-
-  @override
-  void handleUpdateBackGestureProgress(PredictiveBackEvent backEvent) {
-    if (!_claimed) return;
-    _phase = _MoliBackPhase.update;
-    widget.route.handleUpdateBackGestureProgress(
-      progress: 1 - backEvent.progress,
-    );
-  }
-
-  @override
-  void handleCancelBackGesture() {
-    if (!_claimed) return;
-    _claimed = false;
-    if (mounted) setState(() => _phase = _MoliBackPhase.cancel);
-    widget.route.handleCancelBackGesture();
-  }
-
-  @override
-  void handleCommitBackGesture() {
-    if (!_claimed) return;
-    _claimed = false;
-    if (mounted) setState(() => _phase = _MoliBackPhase.commit);
-    widget.route.handleCommitBackGesture();
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final route = widget.route;
-    if (!route.popGestureInProgress) {
-      // Push / programmatic pop: FadeForwards, unchanged.
-      return FadeForwardsPageTransitionsBuilder().buildTransitions(
-        route,
-        context,
-        widget.animation,
-        widget.secondaryAnimation,
-        widget.child,
-      );
-    }
-    // Full-screen preview (framework constants): the commit
-    // point is animation 0.65 (gesture progress 0.35).
-    const commitAt = 0.65;
-    final width = MediaQuery.widthOf(context);
-    final xShift = width / 20.0 - 8.0;
-    return AnimatedBuilder(
-      animation: Listenable.merge(<Listenable>[
-        widget.animation,
-        widget.secondaryAnimation,
-      ]),
-      builder: (context, child) {
-        final animation = widget.animation.value.clamp(0.0, 1.0);
-        final secondary = widget.secondaryAnimation.value.clamp(0.0, 1.0);
-        Widget result = child!;
-        if (route.isCurrent) {
-          // Outgoing page: scale 1.0 -> 0.95 by the commit
-          // point, then fade out so the previous page is
-          // fully revealed.
-          final t = ((1 - animation) / (1 - commitAt)).clamp(0.0, 1.0);
-          final scale = 1.0 - 0.05 * t;
-          final faded = _phase == _MoliBackPhase.commit || animation < commitAt;
-          result = Transform.scale(
-            scale: scale,
-            child: AnimatedOpacity(
-              opacity: faded ? 0.0 : 1.0,
-              duration: const Duration(milliseconds: 100),
-              child: result,
-            ),
-          );
-        } else {
-          // Previous page: settle from a slight offset/scale
-          // to full size as the gesture progresses.
-          final t = (secondary / (1 - commitAt)).clamp(0.0, 1.0);
-          result = Transform.translate(
-            offset: Offset(xShift * (1 - t), 0),
-            child: Transform.scale(
-              scale: 0.95 + 0.05 * t,
-              child: Opacity(opacity: 0.95 + 0.05 * t, child: result),
-            ),
-          );
-        }
-        return ClipRRect(
-          borderRadius:
-              MediaQuery.displayCornerRadiiOf(context) ??
-              const BorderRadius.all(Radius.circular(32)),
-          child: result,
-        );
-      },
-      child: widget.child,
-    );
-  }
 }
 
 /// Framework FadeForwards builder at the same unified duration

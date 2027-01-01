@@ -11713,11 +11713,12 @@ class _ReaderPageChrome extends StatelessWidget {
         // separator spaces that surrounded it behind.
         text = text.replaceAll(RegExp(r'\s+'), ' ').trim();
       }
-      // No ellipsis (1.0.18): oversized header/footer text
-      // shrinks to fit its slot (scaleDown) and stays complete,
-      // instead of truncating with ….
-      return FittedBox(
-        fit: BoxFit.scaleDown,
+      // Header and footer keep their configured font size
+      // (batch237): a long chapter title used to shrink inside
+      // its slot while short footer text stayed full size, so
+      // the two rows looked like different sizes. Overflow now
+      // ellipsizes at the same size instead of scaling down.
+      return Align(
         alignment: align == TextAlign.left
             ? Alignment.centerLeft
             : align == TextAlign.right
@@ -11727,14 +11728,14 @@ class _ReaderPageChrome extends StatelessWidget {
           text,
           maxLines: 1,
           softWrap: false,
+          overflow: TextOverflow.ellipsis,
           textAlign: align,
           style: style,
           textScaler: TextScaler.noScaling,
         ),
       );
     }
-    return FittedBox(
-      fit: BoxFit.scaleDown,
+    return Align(
       alignment: align == TextAlign.left
           ? Alignment.centerLeft
           : align == TextAlign.right
@@ -11792,10 +11793,42 @@ class _ReaderPageChrome extends StatelessWidget {
         ),
         maxLines: 1,
         softWrap: false,
+        overflow: TextOverflow.ellipsis,
         textAlign: align,
         textScaler: TextScaler.noScaling,
       ),
     );
+  }
+
+  double _slotIntrinsicWidth(
+    String template,
+    TextStyle style,
+    InfoTemplateContext ctx,
+  ) {
+    final segments = parseInfoTemplate(template, ctx);
+    final level = ctx.batteryPercent;
+    var width = 0.0;
+    for (final segment in segments) {
+      if (segment.isBatteryIcon) {
+        if (level == null) continue;
+        width += (style.fontSize ?? 11) * 1.3 + 2;
+        width += _textWidth('${level.clamp(0, 100)}%', style);
+      } else {
+        width += _textWidth(segment.text, style);
+      }
+    }
+    return width;
+  }
+
+  double _textWidth(String text, TextStyle style) {
+    if (text.isEmpty) return 0;
+    final painter = TextPainter(
+      text: TextSpan(text: text, style: style),
+      maxLines: 1,
+      textDirection: TextDirection.ltr,
+      textScaler: TextScaler.noScaling,
+    )..layout();
+    return painter.width;
   }
 
   Widget _row(
@@ -11803,14 +11836,80 @@ class _ReaderPageChrome extends StatelessWidget {
     String center,
     String right,
     TextStyle style,
-    InfoTemplateContext ctx,
-  ) {
-    return Row(
-      children: [
-        Expanded(flex: 4, child: _slot(left, style, TextAlign.left, ctx)),
-        Expanded(flex: 3, child: _slot(center, style, TextAlign.center, ctx)),
-        Expanded(flex: 4, child: _slot(right, style, TextAlign.right, ctx)),
-      ],
+    InfoTemplateContext ctx, {
+    bool leftPriority = false,
+  }) {
+    if (!leftPriority) {
+      return Row(
+        children: [
+          Expanded(flex: 4, child: _slot(left, style, TextAlign.left, ctx)),
+          Expanded(flex: 3, child: _slot(center, style, TextAlign.center, ctx)),
+          Expanded(flex: 4, child: _slot(right, style, TextAlign.right, ctx)),
+        ],
+      );
+    }
+    // Header (batch237 follow-up): a long chapter title extends
+    // right at full size instead of ellipsizing inside its old
+    // 4/11 slot, but only into empty space: centre/right info
+    // keep their full width and the title stops before them,
+    // never overlapping.
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final width = constraints.maxWidth;
+        if (!width.isFinite || width <= 0) {
+          return _slot(left, style, TextAlign.left, ctx);
+        }
+        const gap = 8.0;
+        final leftNeed = _slotIntrinsicWidth(left, style, ctx);
+        final centerNeed = _slotIntrinsicWidth(center, style, ctx);
+        final rightNeed = _slotIntrinsicWidth(right, style, ctx);
+        if (leftNeed <= width * 4 / 11 &&
+            centerNeed <= width * 3 / 11 &&
+            rightNeed <= width * 4 / 11) {
+          return Row(
+            children: [
+              Expanded(flex: 4, child: _slot(left, style, TextAlign.left, ctx)),
+              Expanded(
+                flex: 3,
+                child: _slot(center, style, TextAlign.center, ctx),
+              ),
+              Expanded(
+                flex: 4,
+                child: _slot(right, style, TextAlign.right, ctx),
+              ),
+            ],
+          );
+        }
+        final centerGap = centerNeed > 0 ? gap : 0.0;
+        final rightGap = rightNeed > 0 ? gap : 0.0;
+        final reserved = centerNeed + centerGap + rightNeed + rightGap;
+        final leftWidth = math.min(leftNeed, math.max(0.0, width - reserved));
+        final centerWidth = centerNeed;
+        final rightWidth = rightNeed;
+        return Row(
+          children: [
+            SizedBox(
+              width: leftWidth,
+              child: _slot(left, style, TextAlign.left, ctx),
+            ),
+            if (centerWidth > 0) ...[
+              SizedBox(width: centerGap),
+              SizedBox(
+                width: centerWidth,
+                child: _slot(center, style, TextAlign.center, ctx),
+              ),
+            ],
+            const Spacer(),
+            if (rightWidth > 0) ...[
+              SizedBox(width: rightGap),
+              SizedBox(
+                width: rightWidth,
+                child: _slot(right, style, TextAlign.right, ctx),
+              ),
+            ],
+          ],
+        );
+      },
     );
   }
 
@@ -11881,6 +11980,7 @@ class _ReaderPageChrome extends StatelessWidget {
                     settings.headerRight,
                     headerStyle,
                     ctx,
+                    leftPriority: true,
                   ),
                 ),
                 SizedBox(height: layout.headerDividerGap),

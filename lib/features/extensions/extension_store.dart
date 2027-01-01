@@ -181,7 +181,6 @@ class ExtensionStore {
   static String _groupRowKey(bool plus) =>
       plus ? plusGroupRowSettingKey : groupRowSettingKey;
   static const validationSettingKey = 'extension_validation_v1';
-  static const plusIdsSettingKey = 'extension_plus_ids_v1';
   static const exportTargetsSettingKey = 'extension_export_targets_v1';
 
   /// 导出指向（batch163）：从未设置过时默认知秋网盘一条；
@@ -198,36 +197,8 @@ class ExtensionStore {
     return const [ExportTarget.defaultTarget];
   }
 
-  /// 用户手动移入扩展+的扩展 id（batch184）；config.plus 声明
-  /// 的扩展不靠此表也进扩展+板块。
-  Future<Set<String>> plusIds() async {
-    try {
-      final decoded = jsonDecode(
-        await repository.getSetting(plusIdsSettingKey) ?? '[]',
-      );
-      if (decoded is List) {
-        return {
-          for (final e in decoded)
-            if (e is String) e,
-        };
-      }
-    } catch (_) {}
-    return {};
-  }
-
-  Future<void> setPlus(String id, bool plus) async {
-    final ids = await plusIds();
-    if (plus) {
-      ids.add(id);
-    } else {
-      ids.remove(id);
-    }
-    await repository.setSetting(plusIdsSettingKey, jsonEncode(ids.toList()));
-    listRevision.value++;
-  }
-
-  static bool isPlus(InstalledExtension ext, Set<String> plusIds) =>
-      ext.config.plus || plusIds.contains(ext.config.id);
+  /// 扩展+只认 config.plus 声明（batch238 删手动移入/移出）。
+  static bool isPlus(InstalledExtension ext) => ext.config.plus;
 
   Future<void> saveExportTargets(List<ExportTarget> targets) =>
       repository.setSetting(

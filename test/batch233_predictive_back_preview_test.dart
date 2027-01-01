@@ -1,12 +1,10 @@
-// batch233: predictive-back preview was almost invisible.
-//
-// The theme used the framework shared-element predictive-back
-// transition (outgoing page scales to 0.90 and shifts by about
-// screenWidth/20), so at 60% gesture progress only a ~5% strip
-// of the previous page showed. Full-screen pages must use the
-// full-screen predictive-back preview: past the commit point
-// the outgoing page fades away and the previous page is fully
-// revealed, while push / programmatic pop keep FadeForwards.
+// batch237: predictive back is the stock framework
+// shared-element preview again. The batch233 full-screen
+// variant was reverted at the user's call (the small preview
+// was occasional; the variant janked badly). The occasional
+// tiny preview is addressed natively: the back-callback
+// refresh cycle now runs only on the false->true edge, not
+// on every Navigator history change.
 import 'dart:async';
 
 import 'package:flutter/material.dart';
@@ -66,7 +64,7 @@ Future<BuildContext> _pushSecondPage(WidgetTester tester) async {
 }
 
 void main() {
-  testWidgets('预返回过提交点后上一页完整露出', (tester) async {
+  testWidgets('预返回原转场预览跟手且取消回弹', (tester) async {
     tester.view.physicalSize = const Size(412, 915);
     tester.view.devicePixelRatio = 1.0;
     addTearDown(tester.view.resetPhysicalSize);
@@ -83,17 +81,22 @@ void main() {
       'progress': 0.6,
       'swipeEdge': 0,
     });
-    // Let the 100ms commit-point fade finish.
-    await tester.pump(const Duration(milliseconds: 150));
+    await tester.pump();
 
-    // The outgoing page must be (nearly) fully faded so the
-    // previous page preview is actually visible, not a sliver.
-    final opacities = tester
-        .widgetList<AnimatedOpacity>(find.byType(AnimatedOpacity))
-        .map((w) => w.opacity)
-        .toList();
-    expect(opacities, contains(0.0), reason: 'outgoing page fades out');
+    // Stock shared-element preview: current page shrinks and
+    // shifts, previous page shows around it, nothing fades
+    // fully out before commit.
     expect(find.text('上一页'), findsOneWidget);
+    expect(find.text('当前页'), findsOneWidget);
+    final transforms = tester
+        .widgetList<Transform>(find.byType(Transform))
+        .map((w) => w.transform.storage[0])
+        .toList();
+    expect(
+      transforms.any((scale) => scale > 0.85 && scale < 1.0),
+      isTrue,
+      reason: 'outgoing page scales down with the gesture',
+    );
 
     // Cancel: current page comes back, nothing popped.
     await _backGesture(tester, 'cancelBackGesture');

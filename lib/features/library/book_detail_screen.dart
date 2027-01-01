@@ -559,7 +559,7 @@ class _BookDetailScreenState extends State<BookDetailScreen> {
     // 没设计页面才落软件默认详情（与其它入口一致）。
     final candidate = result.candidate;
     final plus =
-        ExtensionStore.isPlus(candidate.extension, await store.plusIds()) &&
+        ExtensionStore.isPlus(candidate.extension) &&
         ExtensionStore.hasPlusPage(candidate.extension);
     if (!mounted) return;
     await Navigator.of(context).pushReplacement(

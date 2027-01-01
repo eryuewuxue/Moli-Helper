@@ -341,7 +341,7 @@ class ExtensionDiscoverPage extends StatefulWidget {
   final bool active;
 
   /// 扩展+板块（batch184）：设计与扩展页一样，只显增强扩展
-  /// （config.plus 声明或用户手动移入）；普通扩展页不显它们。
+  /// （config.plus 声明）；普通扩展页不显它们。
   final bool plusOnly;
 
   /// Shell blur gate (batch142), same contract as stats/settings:
@@ -361,7 +361,6 @@ class ExtensionDiscoverPage extends StatefulWidget {
 
 class _ExtensionDiscoverPageState extends State<ExtensionDiscoverPage> {
   List<InstalledExtension> _extensions = const [];
-  Set<String> _plusIds = const {};
   bool _loading = true;
   String? _error;
 
@@ -394,7 +393,7 @@ class _ExtensionDiscoverPageState extends State<ExtensionDiscoverPage> {
   }
 
   bool _inBoard(InstalledExtension ext) =>
-      ExtensionStore.isPlus(ext, _plusIds) == widget.plusOnly;
+      ExtensionStore.isPlus(ext) == widget.plusOnly;
 
   List<InstalledExtension> get _boardExtensions => [
     for (final e in _extensions)
@@ -650,13 +649,10 @@ class _ExtensionDiscoverPageState extends State<ExtensionDiscoverPage> {
           final groups = await _store.groups(plus: widget.plusOnly);
           final members = await _store.extensionGroupIds(plus: widget.plusOnly);
           final row = await _store.groupRow(plus: widget.plusOnly);
-          final plusIds = await _store.plusIds();
           if (!mounted) return;
           // 内容没变不重建（排序落库广播等），防列表闪动。
           if (!_loading &&
               _error == null &&
-              plusIds.length == _plusIds.length &&
-              plusIds.containsAll(_plusIds) &&
               _listSignature(items, groups, members, row) ==
                   _listSignature(
                     _extensions,
@@ -672,7 +668,6 @@ class _ExtensionDiscoverPageState extends State<ExtensionDiscoverPage> {
             _extensionGroupIds = members;
             _groupRowOrder = row.$1;
             _groupRowHidden = row.$2;
-            _plusIds = plusIds;
             // Selection stays on a visible entry.
             final visible = _visibleGroupEntries;
             if (!visible.any((e) => e.key == _selectedGroupKey)) {
@@ -2341,19 +2336,10 @@ class _ExtensionGroupsPageState extends State<ExtensionGroupsPage> {
         _reloadQueued = false;
         try {
           var extensions = await widget.store.list();
-          if (widget.plusOnly) {
-            final plusIds = await widget.store.plusIds();
-            extensions = [
-              for (final e in extensions)
-                if (ExtensionStore.isPlus(e, plusIds)) e,
-            ];
-          } else {
-            final plusIds = await widget.store.plusIds();
-            extensions = [
-              for (final e in extensions)
-                if (!ExtensionStore.isPlus(e, plusIds)) e,
-            ];
-          }
+          extensions = [
+            for (final e in extensions)
+              if (ExtensionStore.isPlus(e) == widget.plusOnly) e,
+          ];
           final groups = await widget.store.groups(plus: widget.plusOnly);
           final members = await widget.store.extensionGroupIds(
             plus: widget.plusOnly,
@@ -3114,10 +3100,9 @@ class _ExtensionManagePageState extends State<ExtensionManagePage> {
         _reloadQueued = false;
         try {
           var extensions = await widget.store.list();
-          final plusIds = await widget.store.plusIds();
           extensions = [
             for (final e in extensions)
-              if (ExtensionStore.isPlus(e, plusIds) == widget.plusOnly) e,
+              if (ExtensionStore.isPlus(e) == widget.plusOnly) e,
           ];
           final groups = await widget.store.groups(plus: widget.plusOnly);
           final members = await widget.store.extensionGroupIds(
@@ -4054,9 +4039,6 @@ Future<void> showExtensionMenu(
   InstalledExtension ext,
   Future<void> Function() onChanged,
 ) async {
-  final plusIds = await store.plusIds();
-  final isPlus = ExtensionStore.isPlus(ext, plusIds);
-  if (!context.mounted) return;
   final action = await showMoliSheet<String>(
     context: context,
     builder: (ctx) => MoliMenuSheet(
@@ -4068,11 +4050,6 @@ Future<void> showExtensionMenu(
           onTap: () => Navigator.pop(ctx, 'log'),
         ),
         MoliMenuItem(
-          icon: Icons.extension_outlined,
-          label: isPlus ? '移出扩展+' : '移入扩展+',
-          onTap: () => Navigator.pop(ctx, 'plus'),
-        ),
-        MoliMenuItem(
           icon: Icons.delete_outline,
           label: '删除扩展',
           onTap: () => Navigator.pop(ctx, 'delete'),
@@ -4081,10 +4058,7 @@ Future<void> showExtensionMenu(
     ),
   );
   if (!context.mounted) return;
-  if (action == 'plus') {
-    await store.setPlus(ext.config.id, !isPlus);
-    await onChanged();
-  } else if (action == 'delete') {
+  if (action == 'delete') {
     await store.remove(ext.config.id);
     await onChanged();
   } else if (action == 'log') {
@@ -6453,7 +6427,7 @@ class _ExtensionSearchPageState extends State<ExtensionSearchPage> {
 }
 
 /// 打开条目详情的统一入口（batch223）：扩展+自己设计了
-/// 页面（plusPage/getPlusPage，含手动移入扩展+的）就进
+/// 页面（plusPage/getPlusPage）就进
 /// 它自己的详情网页；没设计页面的扩展+、普通扩展走软件
 /// 默认详情。搜索（全部/单扩展）、发现、详情内推荐、
 /// 换源等所有入口都走这里，不再各写一份直达默认详情。
@@ -6465,7 +6439,7 @@ Future<void> openExtensionItemDetail(
   bool replace = false,
 }) async {
   final plus =
-      ExtensionStore.isPlus(extension, await store.plusIds()) &&
+      ExtensionStore.isPlus(extension) &&
       ExtensionStore.hasPlusPage(extension);
   if (!context.mounted) return;
   final route = MoliPageRoute<void>(

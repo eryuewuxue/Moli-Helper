@@ -341,23 +341,25 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
-  testWidgets('页眉页脚大字体完整显示不省略，电量图标横向', (tester) async {
+  testWidgets('页眉页脚同字号不缩放，超长省略，电量图标横向', (tester) async {
     await openReader(
       tester,
       'bigchrome',
       PageTurnMode.slide,
       settings: const ReaderSettings(headerFontSize: 30, footerFontSize: 30),
     );
-    // Chrome slots shrink-to-fit: no ellipsis overflow anywhere
-    // in header/footer, FittedBox scaleDown present.
-    expect(find.byType(FittedBox), findsWidgets);
-    for (final e
-        in find
-            .descendant(of: find.byType(FittedBox), matching: find.byType(Text))
-            .evaluate()) {
-      final w = e.widget as Text;
-      expect(w.overflow, isNot(TextOverflow.ellipsis));
-    }
+    // batch237 supersedes 1.0.18 shrink-to-fit: long header text
+    // ellipsizes at the configured size instead of scaling down
+    // below the footer size.
+    final srcSlot = File('lib/features/reader/reader_screen.dart')
+        .readAsStringSync();
+    final slot = srcSlot.substring(
+      srcSlot.indexOf('Widget _slot('),
+      srcSlot.indexOf('Widget _row('),
+    );
+    expect(slot, isNot(contains('FittedBox')));
+    expect(slot, isNot(contains('BoxFit.scaleDown')));
+    expect(slot, contains('TextOverflow.ellipsis'));
     expect(tester.takeException(), isNull);
     // Battery glyph horizontal (1.0.20 supersedes 1.0.18): the
     // Material battery_* glyphs are vertical, rotated 90° CW so

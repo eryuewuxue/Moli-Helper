@@ -220,7 +220,6 @@ const backupSettingsWhitelist = <String>{
   'extension_plus_groups_v1',
   'extension_plus_group_members_v1',
   'extension_plus_group_row_v1',
-  'extension_plus_ids_v1',
   'browse_history_v1',
   'bubble_rules_v1',
   'dictionary_rules_v1',

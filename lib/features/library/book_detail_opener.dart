@@ -16,7 +16,7 @@ import 'book_detail_screen.dart';
 import 'library_controller.dart';
 
 /// 扩展+条目已加入宝藏后打开详情（batch216）：扩展+自己
-/// 设计了页面（plusPage/getPlusPage，含手动移入扩展+的）
+/// 设计了页面（plusPage/getPlusPage）
 /// 就进它自己的详情网页 [ExtensionPlusPage]（ctx 带
 /// action='detail' 与 item，同扩展+内点条目）；没设计
 /// 页面的扩展+、普通扩展、本地书返回 null，调用方走
@@ -49,7 +49,7 @@ Future<Widget?> resolvePlusShelfDetailPage(
       }
     }
     if (installed == null) return null;
-    if (!ExtensionStore.isPlus(installed, await store.plusIds())) return null;
+    if (!ExtensionStore.isPlus(installed)) return null;
     if (!ExtensionStore.hasPlusPage(installed)) return null;
     final item = await _loadExtensionItem(repository, book.id);
     if (item == null) return null;

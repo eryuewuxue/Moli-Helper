@@ -223,11 +223,23 @@ class MainActivity : FlutterActivity() {
     }
 
     override fun setFrameworkHandlesBack(frameworkHandlesBack: Boolean) {
+        val wasHandling = lastFrameworkHandlesBack
         lastFrameworkHandlesBack = frameworkHandlesBack
         logBack("setFrameworkHandlesBack($frameworkHandlesBack) pre")
         super.setFrameworkHandlesBack(frameworkHandlesBack)
         logBack("setFrameworkHandlesBack($frameworkHandlesBack) post")
-        if (frameworkHandlesBack) scheduleBackCallbackRefresh()
+        // batch237: refresh only on the false->true edge.
+        // WidgetsApp re-sends true on EVERY Navigator history
+        // change, and each refresh unregister/register cycle
+        // resets the system gesture side; a cycle landing
+        // around a swipe restart made the delivered progress
+        // restart near zero, so the preview stayed tiny until
+        // the app was restarted (occasional, all pages). The
+        // latch only needs priming when handling first turns
+        // on; later pushes keep the live callback untouched.
+        if (frameworkHandlesBack && wasHandling != true) {
+            scheduleBackCallbackRefresh()
+        }
     }
 
     /**

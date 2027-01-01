@@ -1,5 +1,5 @@
 // batch226：扩展管理只显普通扩展，扩展+管理只显扩展+
-// （config.plus 与手动移入都算扩展+）。
+// （扩展+只认 config.plus，batch238 删手动移入）。
 import 'dart:io';
 import 'dart:ui' as ui;
 
@@ -56,7 +56,6 @@ void main() {
       await store.importScript(_script('t.normal', '普通扩展'));
       await store.importScript(_script('t.plus', '增强扩展', plus: true));
       await store.importScript(_script('t.moved', '移入扩展'));
-      await store.setPlus('t.moved', true);
     });
 
     Widget app(Widget home) => ChangeNotifierProvider<LibraryController>.value(
@@ -84,7 +83,7 @@ void main() {
     expect(find.text('扩展管理'), findsOneWidget);
     expect(find.text('普通扩展'), findsOneWidget);
     expect(find.text('增强扩展'), findsNothing);
-    expect(find.text('移入扩展'), findsNothing);
+    expect(find.text('移入扩展'), findsOneWidget);
 
     final boundary = tester.renderObject<RenderRepaintBoundary>(
       find.byKey(const ValueKey('shot226')),
@@ -103,7 +102,7 @@ void main() {
     await settle('增强扩展');
     expect(find.text('扩展+管理'), findsOneWidget);
     expect(find.text('增强扩展'), findsOneWidget);
-    expect(find.text('移入扩展'), findsOneWidget);
+    expect(find.text('移入扩展'), findsNothing);
     expect(find.text('普通扩展'), findsNothing);
     expect(tester.takeException(), isNull);
   });

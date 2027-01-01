@@ -68,7 +68,7 @@ void main() {
     expect(RootTab.extensionsPlus.label, '扩展+');
   });
 
-  test('config.plus 与手动移入都进扩展+，移出恢复', () async {
+  test('扩展+只认 config.plus 声明（batch238 删手动移入）', () async {
     final cfg = ExtensionConfig.fromJson({
       'id': 't.plus',
       'name': '增强扩展',
@@ -79,27 +79,15 @@ void main() {
     expect(cfg.plus, isTrue);
     await store.importScript(_script('t.plus', '增强扩展', plus: true));
     await store.importScript(_script('t.normal', '普通扩展'));
-    var ids = await store.plusIds();
     final list = await store.list();
     expect(
-      ExtensionStore.isPlus(
-        list.firstWhere((e) => e.config.id == 't.plus'),
-        ids,
-      ),
+      ExtensionStore.isPlus(list.firstWhere((e) => e.config.id == 't.plus')),
       isTrue,
     );
     expect(
-      ExtensionStore.isPlus(
-        list.firstWhere((e) => e.config.id == 't.normal'),
-        ids,
-      ),
+      ExtensionStore.isPlus(list.firstWhere((e) => e.config.id == 't.normal')),
       isFalse,
     );
-    await store.setPlus('t.normal', true);
-    ids = await store.plusIds();
-    expect(ids, contains('t.normal'));
-    await store.setPlus('t.normal', false);
-    expect(await store.plusIds(), isNot(contains('t.normal')));
   });
 
   testWidgets('扩展+页同扩展页设计、只显增强；设置扩展+管理在扩展管理下', (tester) async {
