@@ -148,16 +148,9 @@ class _MoliFloatingScaffoldState extends State<MoliFloatingScaffold> {
                       widget.center ??
                       MoliFloatingCapsule(
                         alignment: Alignment.center,
-                        child: Text(
-                          widget.title,
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          textAlign: TextAlign.center,
-                          style: MoliType.serif(
-                            fontSize: 16,
-                            fontWeight: FontWeight.w700,
-                            color: scheme.onSurface,
-                          ),
+                        child: _ScrollableTitle(
+                          title: widget.title,
+                          color: scheme.onSurface,
                         ),
                       ),
                 ),
@@ -186,6 +179,65 @@ class _MoliFloatingScaffoldState extends State<MoliFloatingScaffold> {
               child: widget.bottomBar!,
             ),
         ],
+      ),
+    );
+  }
+}
+
+/// 顶部标题药丸内的标题：短标题居中，长标题不省略号截断，
+/// 可左右滑动看全（扩展/扩展+详情等长名字同此规则）。
+/// 标题变化时回到开头，不带着上一页的滑动位置。
+class _ScrollableTitle extends StatefulWidget {
+  const _ScrollableTitle({required this.title, required this.color});
+
+  final String title;
+  final Color color;
+
+  @override
+  State<_ScrollableTitle> createState() => _ScrollableTitleState();
+}
+
+class _ScrollableTitleState extends State<_ScrollableTitle> {
+  final _controller = ScrollController();
+
+  @override
+  void didUpdateWidget(_ScrollableTitle old) {
+    super.didUpdateWidget(old);
+    if (old.title != widget.title && _controller.hasClients) {
+      _controller.jumpTo(0);
+    }
+  }
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return LayoutBuilder(
+      builder: (context, constraints) => SingleChildScrollView(
+        key: const ValueKey('floating-title-scroll'),
+        controller: _controller,
+        scrollDirection: Axis.horizontal,
+        physics: const BouncingScrollPhysics(),
+        child: ConstrainedBox(
+          // 内容至少占满药丸宽度，短标题才能居中；
+          // 长标题超出后自然横向滚动。
+          constraints: BoxConstraints(minWidth: constraints.maxWidth),
+          child: Text(
+            widget.title,
+            maxLines: 1,
+            softWrap: false,
+            textAlign: TextAlign.center,
+            style: MoliType.serif(
+              fontSize: 16,
+              fontWeight: FontWeight.w700,
+              color: widget.color,
+            ),
+          ),
+        ),
       ),
     );
   }

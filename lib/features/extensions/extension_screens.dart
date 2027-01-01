@@ -1030,6 +1030,11 @@ class _ExtensionPlusPageState extends State<ExtensionPlusPage> {
   int _page = 1;
   bool _opening = false;
 
+  /// 网页图懒加载（batch201）：页面先渲染，图片逐张取图+
+  /// 解密后换 src。_loadGen 防旧页图片串到新页。
+  int _loadGen = 0;
+  Map<String, String> _imgReplacements = const {};
+
   Map<String, dynamic> get _detailCtx => widget.detailItem == null
       ? const {}
       : {'action': 'detail', 'item': widget.detailItem!.toJson()};
@@ -1041,9 +1046,11 @@ class _ExtensionPlusPageState extends State<ExtensionPlusPage> {
   }
 
   Future<void> _load(Map<String, dynamic> ctx) async {
+    final gen = ++_loadGen;
     setState(() {
       _loading = true;
       _error = null;
+      _imgReplacements = const {};
     });
     try {
       final result = await widget.store.plusPage(widget.extension, {
@@ -1052,8 +1059,11 @@ class _ExtensionPlusPageState extends State<ExtensionPlusPage> {
         ..._detailCtx,
         ...ctx,
       });
-      if (!mounted) return;
-      await _apply(await _inlineHtmlImages(result));
+      if (!mounted || gen != _loadGen) return;
+      // 页面先出（不再等全部图片内嵌完才渲染，batch201）；
+      // 图片后台逐张取图+解密，就绪一张换一张。
+      await _apply(result);
+      unawaited(_inlineHtmlImages(result, gen));
     } catch (e) {
       if (mounted) {
         setState(() {
@@ -1064,47 +1074,48 @@ class _ExtensionPlusPageState extends State<ExtensionPlusPage> {
     }
   }
 
-  /// 扩展+网页封面/图片（batch194）：网页里 <img> 直连取图
-  /// 不走系统代理/UA，防盗链图床整批空白（如一个APP封面）。
-  /// 软件先用原生取图通道（代理+UA+Referer 重试+缓存）把
-  /// 图片内嵌成 data URI 再渲染；失败保留原地址不挡页面。
-  Future<dynamic> _inlineHtmlImages(dynamic result) async {
+  /// 扩展+网页封面/图片（batch194，batch201 改懒加载）：
+  /// 网页里 <img> 直连取图不走系统代理/UA，防盗链图床整批
+  /// 空白（如一个APP封面），加密图直连还是密文。软件后台
+  /// 逐张用原生取图通道（代理+UA+Referer 重试+缓存）取图，
+  /// 按 config.imageDecrypt 解密，就绪一张经 JS 换一张 src，
+  /// 页面不等图、不整页重载；失败保留原地址不挡页面。
+  Future<void> _inlineHtmlImages(dynamic result, int gen) async {
     String? html;
     if (result is String && result.contains('<')) html = result;
     if (result is Map && result['html'] is String) {
       html = result['html'] as String;
     }
-    if (html == null || !html.contains('<img')) return result;
+    if (html == null || !html.contains('<img')) return;
     final srcPattern = RegExp(
-      r'''<img[^>]+src\s*=\s*["'](https?://[^"']+)["']''',
+      r"""<img[^>]+src\s*=\s*["'](https?://[^"']+)["']""",
       caseSensitive: false,
     );
     final urls = <String>{
       for (final m in srcPattern.allMatches(html)) m.group(1)!,
-    }.take(40).toList();
-    if (urls.isEmpty) return result;
-    final replacements = <String, String>{};
+    }.take(60).toList();
+    if (urls.isEmpty) return;
     await Future.wait([
       for (final url in urls)
         () async {
           try {
-            final bytes = await ExtensionCoverImage.load(url)
-                .timeout(const Duration(seconds: 8));
+            final bytes = await ExtensionCoverImage.load(
+              url,
+              decrypt: widget.extension.config.imageDecrypt,
+            ).timeout(const Duration(seconds: 8));
             if (bytes.isEmpty || bytes.length > 1536 * 1024) return;
-            replacements[url] =
-                'data:${_imageMime(bytes)};base64,${base64Encode(bytes)}';
+            if (!mounted || gen != _loadGen) return;
+            setState(() {
+              _imgReplacements = {
+                ..._imgReplacements,
+                url: 'data:${_imageMime(bytes)};base64,${base64Encode(bytes)}',
+              };
+            });
           } catch (_) {
             // 取图失败保留原 src，网页自己再试。
           }
         }(),
     ]);
-    if (replacements.isEmpty) return result;
-    var out = html;
-    replacements.forEach((url, dataUri) {
-      out = out.replaceAll(url, dataUri);
-    });
-    if (result is String) return out;
-    return {...(result as Map).cast<String, dynamic>(), 'html': out};
   }
 
   String _imageMime(Uint8List b) {
@@ -1323,7 +1334,11 @@ class _ExtensionPlusPageState extends State<ExtensionPlusPage> {
               padding: EdgeInsets.only(
                 top: MoliFloatingScaffold.topPadding(context),
               ),
-              child: EmbeddedWebPage(html: html, onBridge: _onBridge),
+              child: EmbeddedWebPage(
+                html: html,
+                onBridge: _onBridge,
+                imageSrcReplacements: _imgReplacements,
+              ),
             )
           : ListView(
               padding: EdgeInsets.fromLTRB(

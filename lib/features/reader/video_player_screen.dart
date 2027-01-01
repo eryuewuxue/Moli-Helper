@@ -3139,7 +3139,10 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
                   ),
               if (_seekHint != null)
                 Positioned(
-                  top: insets.top + 120,
+                  // 横屏长按倍速标识往上移（batch200）：横屏
+                  // 高度矮，距顶 120 落在画面中上部；上移到
+                  // 顶栏正下方。竖屏与快进/快退提示位置不变。
+                  top: insets.top + (_landscape && _boosting ? 56 : 120),
                   left: 0,
                   right: 0,
                   child: Center(

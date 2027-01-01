@@ -67,7 +67,7 @@ void main() {
     final one = File(
       '/home/hatch/workspace/your_files/extensions/one-app-plus.js',
     ).readAsStringSync();
-    expect(one, contains('plusDetailHtml'));
+    expect(one, contains('plusDetailPage'));
     expect(one, contains('moli://open?data='));
     expect(one, contains('action === "detail"'));
   });

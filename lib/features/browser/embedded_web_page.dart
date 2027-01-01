@@ -1,4 +1,5 @@
 import 'dart:async' show unawaited;
+import 'dart:convert' show jsonEncode;
 
 import 'package:flutter/material.dart';
 import 'package:webview_flutter/webview_flutter.dart';
@@ -16,7 +17,13 @@ class EmbeddedWebPage extends StatefulWidget {
     this.cookies,
     this.html,
     this.onBridge,
+    this.imageSrcReplacements = const {},
   });
+
+  /// 网页图懒加载（batch201）：原 src -> 已取图/解密的 data URI。
+  /// 页面先渲染，图片逐张就绪后 JS 换 src，不整页重载、不丢
+  /// 滚动位置。扩展+加密图（声明 imageDecrypt）走这条。
+  final Map<String, String> imageSrcReplacements;
 
   /// 网页地址；与 [html] 二选一。
   final String? url;
@@ -55,6 +62,7 @@ class _EmbeddedWebPageState extends State<EmbeddedWebPage> {
           NavigationDelegate(
             onPageFinished: (_) {
               if (mounted) setState(() => _loading = false);
+              _applyImageReplacements();
             },
             onWebResourceError: (error) {
               if (!mounted || error.isForMainFrame == false) return;
@@ -83,6 +91,31 @@ class _EmbeddedWebPageState extends State<EmbeddedWebPage> {
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (mounted) unawaited(_load(uri));
     });
+  }
+
+  @override
+  void didUpdateWidget(EmbeddedWebPage oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.html != oldWidget.html && widget.html != null) {
+      // html 变了整页重载（旧实现不重载会一直显示上一页）。
+      unawaited(
+        _controller
+            ?.loadHtmlString(widget.html!, baseUrl: widget.url)
+            .catchError((_) {}),
+      );
+    } else if (widget.imageSrcReplacements != oldWidget.imageSrcReplacements) {
+      _applyImageReplacements();
+    }
+  }
+
+  void _applyImageReplacements() {
+    final map = widget.imageSrcReplacements;
+    if (map.isEmpty || _controller == null) return;
+    unawaited(
+      _controller!
+          .runJavaScript(embeddedImageSwapScript(map))
+          .catchError((_) {}),
+    );
   }
 
   Future<void> _load(Uri? uri) async {
@@ -150,4 +183,16 @@ class _EmbeddedWebPageState extends State<EmbeddedWebPage> {
       ],
     );
   }
+}
+
+/// 生成换图脚本：按原 src 找 img，换成已解密 data URI 并
+/// 恢复显示（扩展页给未就绪图加了 onerror 隐藏）。纯函数，
+/// 可单测。map 经 JSON 编码进脚本，不拼用户字符串。
+String embeddedImageSwapScript(Map<String, String> replacements) {
+  final encoded = jsonEncode(replacements);
+  return '(function(){var m=$encoded;'
+      'document.querySelectorAll("img").forEach(function(im){'
+      'var src=im.getAttribute("src");'
+      'if(src&&m[src]){im.removeAttribute("onerror");'
+      'im.style.opacity="1";im.src=m[src];}});})();';
 }

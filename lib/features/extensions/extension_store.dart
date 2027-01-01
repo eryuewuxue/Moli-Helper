@@ -3680,7 +3680,12 @@ class ExtensionStore {
       if (cache.containsKey(url)) return cache[url];
       if (downloaded >= 24) return null;
       try {
-        final bytes = Uint8List.fromList(await runtimeFor(ext).fetchBytes(url));
+        // 正文图同封面/漫画（batch201）：扩展声明 imageDecrypt
+        // 时下载后解密，扩展不必把正文图预解密内嵌 data URI。
+        final bytes = await decryptExtensionImageBytes(
+          Uint8List.fromList(await runtimeFor(ext).fetchBytes(url)),
+          ext.config.imageDecrypt,
+        );
         if (bytes.isEmpty || bytes.length > 10 * 1024 * 1024) {
           cache[url] = null;
           return null;
