@@ -21,24 +21,48 @@ import 'moli_snackbar.dart';
 @visibleForTesting
 const exportSaveChannel = MethodChannel('com.moli.reader/native_files');
 
-/// MIME actually handed to the Android save picker. Exporting a
-/// `.js` file as `text/javascript` makes DocumentsUI (ColorOS
-/// included) rewrite the suggested name's suffix to
-/// `.javascript` — the canonical extension it maps that MIME to —
-/// so 「茉莉扩展+-一个APP.js」 landed as
-/// 「茉莉扩展+-一个APP.javascript」. `application/octet-stream`
-/// has no canonical extension, so the suggested `.js` name is
-/// kept verbatim. Covers every .js export (single/plus/bundle
-/// extensions, direct-link/dictionary/bubble rules) because they
-/// all save through [saveBytesViaNativeSavePicker].
+/// MIME actually handed to the Android save picker, chosen by
+/// the file name's extension so the MIME's canonical extension
+/// IS the file's extension. DocumentsUI rewrites the suggested
+/// name's suffix to the canonical extension of the MIME it is
+/// given: `text/javascript` landed as `.javascript` on ColorOS,
+/// and the batch212 workaround `application/octet-stream`
+/// landed as `.bin` — that IS octet-stream's canonical
+/// extension in Android's MimeTypeMap, so it must never be
+/// handed to the picker for a named export. The native side
+/// additionally renames the created document back to the
+/// suggested name if a provider still rewrites the suffix
+/// (MainActivity.onCreateDocumentResult), covering every export
+/// that saves through [saveBytesViaNativeSavePicker] or the
+/// backup channel: extensions/plus/bundles, direct-link /
+/// dictionary / bubble rules, backup and layout-pack ZIPs,
+/// text and images.
 @visibleForTesting
 String exportSaveMimeType(String fileName, String mimeType) {
-  final lower = fileName.toLowerCase();
-  if ((lower.endsWith('.js') || lower.endsWith('.mjs')) &&
-      mimeType.toLowerCase().contains('javascript')) {
-    return 'application/octet-stream';
-  }
-  return mimeType;
+  final dot = fileName.lastIndexOf('.');
+  final ext = dot < 0 ? '' : fileName.substring(dot + 1).toLowerCase();
+  const byExtension = <String, String>{
+    'js': 'application/javascript',
+    'mjs': 'application/javascript',
+    'json': 'application/json',
+    'zip': 'application/zip',
+    'txt': 'text/plain',
+    'md': 'text/markdown',
+    'png': 'image/png',
+    'jpg': 'image/jpeg',
+    'jpeg': 'image/jpeg',
+    'gif': 'image/gif',
+    'webp': 'image/webp',
+    'bmp': 'image/bmp',
+    'avif': 'image/avif',
+    'heic': 'image/heic',
+    'heif': 'image/heif',
+    'svg': 'image/svg+xml',
+  };
+  // Unknown extension: keep the caller's MIME; the native
+  // rename-back restores the suggested name if the provider
+  // rewrites its suffix.
+  return byExtension[ext] ?? mimeType;
 }
 
 /// Picks a save location natively and streams [bytes] into it via

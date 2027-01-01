@@ -1811,27 +1811,55 @@ class MainActivity : FlutterActivity() {
         } catch (error: Exception) {
             Log.w(TAG, "createDocument persistable grant refused", error)
         }
-        // Some providers rewrite a suggested ".js" name to
-        // ".javascript" (canonical extension of text/javascript).
-        // Undo exactly that rewrite so exports stay .js; a name
-        // the user typed themselves is left alone.
+        // Providers rewrite the suggested name's suffix to the
+        // canonical extension of the MIME they were given:
+        // text/javascript -> ".javascript" on ColorOS,
+        // application/octet-stream -> ".bin" (batch212's
+        // workaround, seen on device), image/jpeg -> ".jpg",
+        // and some append instead of replacing ("name.js.bin").
+        // Undo exactly that suffix rewrite for every export
+        // (extensions, rules, backup/layout ZIPs, text, images)
+        // so the file keeps its real extension. A name whose
+        // stem the user typed themselves is left alone, as is a
+        // duplicate suffix the provider added ("name (1).js").
         var finalUri = uri
-        if (suggestedName != null &&
-            suggestedName.lowercase().endsWith(".js")) {
+        if (suggestedName != null) {
             val displayName = queryDocumentDisplayName(uri)
-            val mangled = suggestedName.dropLast(3) + ".javascript"
-            if (displayName == mangled ||
-                displayName == "$suggestedName.javascript") {
+            if (displayName != null && displayName != suggestedName &&
+                isSuffixRewrite(displayName, suggestedName)) {
                 try {
                     DocumentsContract.renameDocument(
                         contentResolver, uri, suggestedName
                     )?.let { finalUri = it }
                 } catch (error: Exception) {
-                    Log.w(TAG, "createDocument rename to .js failed", error)
+                    Log.w(TAG, "createDocument rename back failed", error)
                 }
             }
         }
         result?.success(finalUri.toString())
+    }
+
+    /**
+     * True when [displayName] is [suggestedName] with only its
+     * suffix rewritten by the provider: same stem, different
+     * extension ("x.js" -> "x.bin" / "x.javascript"), the
+     * extension stripped ("x.js" -> "x"), or a canonical
+     * extension appended ("x.js" -> "x.js.bin").
+     */
+    private fun isSuffixRewrite(
+        displayName: String,
+        suggestedName: String
+    ): Boolean {
+        if (displayName.startsWith("$suggestedName.")) return true
+        val dot = suggestedName.lastIndexOf('.')
+        if (dot <= 0) return false
+        val stem = suggestedName.substring(0, dot)
+        if (displayName == stem) return true
+        val displayDot = displayName.lastIndexOf('.')
+        return displayDot > 0 &&
+            displayName.substring(0, displayDot) == stem &&
+            !displayName.substring(displayDot + 1)
+                .equals(suggestedName.substring(dot + 1), ignoreCase = true)
     }
 
     /** Streams [source] into [uri] in chunks; throws on short copy. */

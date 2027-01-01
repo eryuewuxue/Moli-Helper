@@ -35,7 +35,8 @@ void main() {
   });
 
   test('导出 .js 不以 text/javascript 交保存选择器', () {
-    // 根因：SAF 按 text/javascript 把后缀改成 .javascript。
+    // 根因：SAF 按 text/javascript 把后缀改成 .javascript；
+    // batch225：octet-stream 的标准后缀是 .bin，也不能用。
     for (final name in [
       '茉莉扩展-光遇聚合.js',
       '茉莉扩展+-一个APP.js',
@@ -47,7 +48,7 @@ void main() {
     ]) {
       expect(
         exportSaveMimeType(name, 'text/javascript'),
-        'application/octet-stream',
+        'application/javascript',
         reason: name,
       );
     }
@@ -58,7 +59,7 @@ void main() {
     expect(exportSaveMimeType('笔记.txt', 'text/plain'), 'text/plain');
   });
 
-  test('保存通道收到 .js 名 + octet-stream', () async {
+  test('保存通道收到 .js 名 + application/javascript', () async {
     TestWidgetsFlutterBinding.ensureInitialized();
     final calls = <MethodCall>[];
     const channel = MethodChannel('test/export-save');
@@ -80,6 +81,6 @@ void main() {
     expect(saved, isTrue);
     final create = calls.firstWhere((c) => c.method == 'createDocument');
     expect(create.arguments['suggestedName'], '茉莉扩展+-一个APP.js');
-    expect(create.arguments['mimeType'], 'application/octet-stream');
+    expect(create.arguments['mimeType'], 'application/javascript');
   });
 }

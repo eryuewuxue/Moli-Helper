@@ -1404,9 +1404,13 @@ class _ExtensionPlusPageState extends State<ExtensionPlusPage> {
       };
       var name = Uri.tryParse(url)?.pathSegments.lastOrNull ?? '';
       name = name.replaceAll(RegExp(r'[^A-Za-z0-9._-]'), '_');
-      if (name.isEmpty || !name.contains('.')) {
-        name = 'moli-${DateTime.now().millisecondsSinceEpoch}.$ext';
-      }
+      // The URL's suffix may not match the bytes (or be .bin);
+      // the saved name always carries the real image extension.
+      final dot = name.lastIndexOf('.');
+      final stem = dot > 0 ? name.substring(0, dot) : name;
+      name = stem.isEmpty
+          ? 'moli-${DateTime.now().millisecondsSinceEpoch}.$ext'
+          : '$stem.$ext';
       final status = await saveImageToGallery(bytes, name, mime);
       if (!mounted) return;
       showMoliSnackBar(
