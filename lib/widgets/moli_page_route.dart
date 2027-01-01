@@ -115,6 +115,71 @@ Future<void> waitForRouteTransition(BuildContext context) async {
   }
 }
 
+/// 入场重建门控（batch243，同 batch242 视频套路推广）：
+/// 数据照常与转场并行加载，晚到只存字段不重建——转场期
+/// 每次整页 setState 都让转场帧重绘整页抢帧。转场落定后
+/// 统一重建一次，晚到数据一帧全上；落定后的重建照常立即。
+/// 无转场（底栏根页/已落定）arm 时立即放行，不白等。
+/// 用法：didChangeDependencies 里 arm(context, rebuild)，
+/// 异步数据到达先赋值再 request(rebuild)。
+class EntranceRebuildGate {
+  bool _armed = false;
+  bool _settled = false;
+  bool _dirty = false;
+
+  bool get settled => _settled;
+
+  void arm(BuildContext context, VoidCallback rebuild) {
+    armWithAnimation(ModalRoute.of(context)?.animation, rebuild);
+  }
+
+  @visibleForTesting
+  void armWithAnimation(Animation<double>? animation, VoidCallback rebuild) {
+    if (_armed) return;
+    _armed = true;
+    if (animation == null || animation.isCompleted) {
+      _settled = true;
+      _flush(rebuild);
+      return;
+    }
+    void listener(AnimationStatus status) {
+      if (status == AnimationStatus.completed) {
+        animation.removeStatusListener(listener);
+        _settled = true;
+        _flush(rebuild);
+      }
+    }
+
+    animation.addStatusListener(listener);
+    // 转场异常未完成也不无限拦重建（同 waitForRouteTransition）。
+    unawaited(
+      Future<void>.delayed(const Duration(milliseconds: 600), () {
+        if (_settled) return;
+        animation.removeStatusListener(listener);
+        _settled = true;
+        _flush(rebuild);
+      }),
+    );
+  }
+
+  void _flush(VoidCallback rebuild) {
+    if (!_dirty) return;
+    _dirty = false;
+    // arm 可能在 didChangeDependencies（build 前）调用，
+    // 攒下的重建延到帧后，避免 build 期 setState。
+    WidgetsBinding.instance.addPostFrameCallback((_) => rebuild());
+  }
+
+  /// 转场期只记脏不重建，落定统一刷一次；已落定立即重建。
+  void request(VoidCallback rebuild) {
+    if (_settled) {
+      rebuild();
+    } else {
+      _dirty = true;
+    }
+  }
+}
+
 /// 等盖在本页上面的页面退场转场播完再做返回后的刷新
 /// （batch142）：push 的 future 在 pop 一开始就完成，立刻
 /// reload 会在退场动画中途重建底下整页，和退场帧抢帧、

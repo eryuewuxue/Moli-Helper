@@ -7,6 +7,7 @@ import '../../data/library_repository.dart';
 import '../../widgets/floating_button.dart';
 import '../../widgets/moli_dialog.dart';
 import '../../widgets/moli_floating_page.dart';
+import '../../widgets/moli_page_route.dart';
 import '../../widgets/moli_snackbar.dart';
 import '../../widgets/moli_spinner.dart';
 import '../extensions/extension_models.dart' show normalizeExtensionContentType;
@@ -127,6 +128,19 @@ class _CacheManagePageState extends State<CacheManagePage> {
   List<({int idx, String title, int bytes})> _expandedChapters = const [];
   bool _clearing = false;
 
+  /// batch243：入场转场期晚到数据只存不重建，落定统一刷。
+  final _entranceGate = EntranceRebuildGate();
+
+  void _rebuild() {
+    if (mounted) setState(() {});
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _entranceGate.arm(context, _rebuild);
+  }
+
   ExtensionStore get _store => ExtensionStore(
     widget.repository,
     comicCacheDirProvider: widget.comicCacheDirProvider,
@@ -148,10 +162,9 @@ class _CacheManagePageState extends State<CacheManagePage> {
     final entries = [for (final e in loaded) ?e]
       ..sort((a, b) => b.bytes.compareTo(a.bytes));
     if (!mounted) return;
-    setState(() {
-      _entries = entries;
-      _loading = false;
-    });
+    _entries = entries;
+    _loading = false;
+    _entranceGate.request(_rebuild);
   }
 
   Future<_CacheEntry?> _loadEntry(

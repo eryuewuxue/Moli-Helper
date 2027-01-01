@@ -42,6 +42,19 @@ class _BrowseHistoryPageState extends State<BrowseHistoryPage> {
   Map<int, Uint8List> _coverBytes = const {};
   Map<String, ExtensionImageDecrypt?> _extDecrypts = const {};
 
+  /// batch243：入场转场期晚到数据只存不重建，落定统一刷。
+  final _entranceGate = EntranceRebuildGate();
+
+  void _rebuild() {
+    if (mounted) setState(() {});
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _entranceGate.arm(context, _rebuild);
+  }
+
   LibraryRepository get _repository => widget.controller.repository;
   BrowseHistoryStore get _store => BrowseHistoryStore(_repository);
 
@@ -135,12 +148,11 @@ class _BrowseHistoryPageState extends State<BrowseHistoryPage> {
       if (marker != '0') onShelf.add(entry.key);
     }
     if (!mounted) return;
-    setState(() {
-      _entries = entries;
-      _onShelfKeys = onShelf;
-      _coverBytes = coverBytes;
-      _extDecrypts = extDecrypts;
-    });
+    _entries = entries;
+    _onShelfKeys = onShelf;
+    _coverBytes = coverBytes;
+    _extDecrypts = extDecrypts;
+    _entranceGate.request(_rebuild);
   }
 
   Future<void> _open(BrowseHistoryEntry entry) async {

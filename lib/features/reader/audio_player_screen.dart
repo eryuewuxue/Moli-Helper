@@ -1054,6 +1054,19 @@ class _AudioPlayerScreenState extends State<AudioPlayerScreen> {
     }());
   }
 
+  /// batch243：封面晚到不抢入场转场帧，落定统一刷。
+  final _entranceGate = EntranceRebuildGate();
+
+  void _rebuild() {
+    if (mounted) setState(() {});
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _entranceGate.arm(context, _rebuild);
+  }
+
   @override
   void initState() {
     super.initState();
@@ -1102,7 +1115,8 @@ class _AudioPlayerScreenState extends State<AudioPlayerScreen> {
               widget.book.id == bookId &&
               bytes != null &&
               bytes.isNotEmpty) {
-            setState(() => _coverBytes = bytes);
+            _coverBytes = bytes;
+            _entranceGate.request(_rebuild);
             return;
           }
         }
@@ -1116,7 +1130,8 @@ class _AudioPlayerScreenState extends State<AudioPlayerScreen> {
               widget.book.id == bookId &&
               cover != null &&
               cover.isNotEmpty) {
-            setState(() => _itemCoverUrl = cover);
+            _itemCoverUrl = cover;
+            _entranceGate.request(_rebuild);
           }
         }
       } catch (_) {}

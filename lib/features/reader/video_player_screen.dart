@@ -595,6 +595,16 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
   /// 退出重进白等一遍转场+串行查库，像重新加载。
   Future<void>? _entranceDone;
 
+  /// batch242：入场转场未播完时，封面/设置/目录晚到只存
+  /// 数据不 setState——每次整页重建都让转场帧重绘整页
+  /// （海报/渐变/控件），是任意页面进播放器掉帧主因之一。
+  /// 转场完成统一重建一次，晚到数据一帧全上。
+  bool _entranceSettled = false;
+
+  void _rebuildUnlessEntering() {
+    if (_entranceSettled && mounted) setState(() {});
+  }
+
   /// 海报交叉淡入层：首进/切集时封面海报盖住黑屏/旧集
   /// 最后一帧，新集首帧就绪（播放且不缓冲）后淡出到真
   /// 画面，不再海报→黑屏→画面的硬切闪动割裂。
@@ -944,6 +954,8 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
     WidgetsBinding.instance.addPostFrameCallback((_) {
       _entranceDone = () async {
         await waitForRouteTransition(context);
+        _entranceSettled = true;
+        if (mounted) setState(() {});
       }();
       if (mounted) unawaited(_init());
     });
@@ -1083,7 +1095,7 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
       _coverFuture!.then((bytes) {
         _coverBytes = bytes;
         // 海报层/邻集页等封面到了补图（首进海报先黑后图）。
-        if (mounted && bytes != null) setState(() {});
+        if (bytes != null) _rebuildUnlessEntering();
       }),
     );
     // 目录/进度/倍速/弹幕设置并行查库：旧实现 7 次串行
@@ -1138,7 +1150,7 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
               .catchError((_) {}),
         );
       }
-      if (mounted) setState(() {});
+      _rebuildUnlessEntering();
     }());
     await _loadChapter(
       start,
@@ -1222,7 +1234,7 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
         _channel.invokeMethod('pause', {'viewId': _viewId}).catchError((_) {}),
       );
     }
-    setState(() {
+    void applyLoadingState() {
       if (!keepSurface) _content = null;
       _loading = true;
       _error = null;
@@ -1234,7 +1246,15 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
         _subtitles = const [];
         _danmaku = const [];
       }
-    });
+    }
+
+    // 首进转场期只改字段不重建（batch242）：首帧已是
+    // 海报+加载态，目录标题等转场完成统一上屏。
+    if (firstLoad && !_entranceSettled) {
+      applyLoadingState();
+    } else {
+      setState(applyLoadingState);
+    }
     VideoContent? fetched;
     try {
       var content = debugContent;
@@ -3336,7 +3356,7 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
               setState(() => _posterChapter = null);
             }
           },
-          child: _posterArt(chapter),
+          child: RepaintBoundary(child: _posterArt(chapter)),
         ),
       ),
     );
@@ -3440,8 +3460,10 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
                   controller: _pageController,
                   scrollDirection: Axis.vertical,
                   // 预建上下邻集页：拖动首帧不再现建海报页
-                  // （解码/布局抢帧，上下滑掉帧）。
-                  allowImplicitScrolling: true,
+                  // （解码/布局抢帧，上下滑掉帧）。batch242：
+                  // 入场转场期不预建邻集（两张全屏海报解码+
+                  // 渐变与转场抢帧），转场完成统一重建时开启。
+                  allowImplicitScrolling: _entranceSettled,
                   physics: _locked
                       ? const NeverScrollableScrollPhysics()
                       : null,

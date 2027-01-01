@@ -1367,6 +1367,21 @@ class _ExtensionPlusPageState extends State<ExtensionPlusPage> {
   bool _fullscreen = false;
   bool _fullscreenByDefault = false;
 
+  /// batch243：推入详情时 JS 返回/WebView 创建不压转场期——
+  /// 结果先存、转场落定统一重建一次才建网页；底栏根页无
+  /// 转场，arm 立即放行照常。
+  final _entranceGate = EntranceRebuildGate();
+
+  void _rebuild() {
+    if (mounted) setState(() {});
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _entranceGate.arm(context, _rebuild);
+  }
+
   /// 网页图懒加载（batch201）：页面先渲染，图片逐张取图+
   /// 解密后换 src。_loadGen 防旧页图片串到新页。
   int _loadGen = 0;
@@ -1409,11 +1424,10 @@ class _ExtensionPlusPageState extends State<ExtensionPlusPage> {
     _imgFlushTimer?.cancel();
     _pendingImgBytes.clear();
     _pendingCachedImgs.clear();
-    setState(() {
-      _loading = true;
-      _error = null;
-      _imgReplacements = const {};
-    });
+    _loading = true;
+    _error = null;
+    _imgReplacements = const {};
+    _entranceGate.request(_rebuild);
     try {
       final result = await widget.store.plusPage(widget.extension, {
         'page': _page,
@@ -1428,10 +1442,9 @@ class _ExtensionPlusPageState extends State<ExtensionPlusPage> {
       unawaited(_inlineHtmlImages(result, gen));
     } catch (e) {
       if (!mounted || gen != _loadGen) return;
-      setState(() {
-        _loading = false;
-        _error = '$e';
-      });
+      _loading = false;
+      _error = '$e';
+      _entranceGate.request(_rebuild);
     }
   }
 
@@ -1532,9 +1545,8 @@ class _ExtensionPlusPageState extends State<ExtensionPlusPage> {
         _imgCacheChars -= _imgDataUriCache.remove(first)!.length;
       }
     }
-    setState(() {
-      _imgReplacements = {..._imgReplacements, ...cached, ...encoded};
-    });
+    _imgReplacements = {..._imgReplacements, ...cached, ...encoded};
+    _entranceGate.request(_rebuild);
   }
 
   Future<void> _apply(dynamic result) async {
@@ -1566,10 +1578,9 @@ class _ExtensionPlusPageState extends State<ExtensionPlusPage> {
       }
     }
     if (mounted) {
-      setState(() {
-        _result = result;
-        _loading = false;
-      });
+      _result = result;
+      _loading = false;
+      _entranceGate.request(_rebuild);
     }
   }
 
@@ -2295,6 +2306,19 @@ class _ExtensionGroupsPageState extends State<ExtensionGroupsPage> {
   bool _reloading = false;
   bool _reloadQueued = false;
 
+  /// batch243：入场转场期晚到数据只存不重建，落定统一刷。
+  final _entranceGate = EntranceRebuildGate();
+
+  void _rebuild() {
+    if (mounted) setState(() {});
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _entranceGate.arm(context, _rebuild);
+  }
+
   /// 长按多选删除自建分组（batch137），同我的分组。
   bool _selectionMode = false;
   final Set<String> _selectedIds = {};
@@ -2346,21 +2370,19 @@ class _ExtensionGroupsPageState extends State<ExtensionGroupsPage> {
           );
           final row = await widget.store.groupRow(plus: widget.plusOnly);
           if (!mounted) return;
-          setState(() {
-            _extensions = extensions;
-            _groups = groups;
-            _members = members;
-            _rowOrder = row.$1;
-            _rowHidden = row.$2;
-            _loading = false;
-            _error = null;
-          });
+          _extensions = extensions;
+          _groups = groups;
+          _members = members;
+          _rowOrder = row.$1;
+          _rowHidden = row.$2;
+          _loading = false;
+          _error = null;
+          _entranceGate.request(_rebuild);
         } catch (e) {
           if (!mounted) return;
-          setState(() {
-            _loading = false;
-            _error = '$e';
-          });
+          _loading = false;
+          _error = '$e';
+          _entranceGate.request(_rebuild);
         }
       } while (_reloadQueued && mounted);
     } finally {
@@ -3060,6 +3082,19 @@ class _ExtensionManagePageState extends State<ExtensionManagePage> {
 
   /// 批量校验（batch162）：结果按扩展 id，行内红绿徽标；
   /// 落盘在 store，重进页面仍显示（脚本更新自动作废）。
+  /// batch243：入场转场期晚到数据只存不重建，落定统一刷。
+  final _entranceGate = EntranceRebuildGate();
+
+  void _rebuild() {
+    if (mounted) setState(() {});
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _entranceGate.arm(context, _rebuild);
+  }
+
   Map<String, ExtensionValidationResult> _validation = const {};
   final Set<String> _validatingIds = {};
   bool _validating = false;
@@ -3110,28 +3145,26 @@ class _ExtensionManagePageState extends State<ExtensionManagePage> {
           );
           final validation = await widget.store.validationResults(extensions);
           if (!mounted) return;
-          setState(() {
-            _extensions = extensions;
-            _groups = groups;
-            _members = members;
-            // 校验进行中不被落盘旧结果覆盖正在跑的那几行。
-            _validation = {
-              ...validation,
-              for (final id in _validatingIds)
-                if (_validation[id] != null) id: _validation[id]!,
-            };
-            _selected.removeWhere(
-              (id) => !extensions.any((e) => e.config.id == id),
-            );
-            _loading = false;
-            _error = null;
-          });
+          _extensions = extensions;
+          _groups = groups;
+          _members = members;
+          // 校验进行中不被落盘旧结果覆盖正在跑的那几行。
+          _validation = {
+            ...validation,
+            for (final id in _validatingIds)
+              if (_validation[id] != null) id: _validation[id]!,
+          };
+          _selected.removeWhere(
+            (id) => !extensions.any((e) => e.config.id == id),
+          );
+          _loading = false;
+          _error = null;
+          _entranceGate.request(_rebuild);
         } catch (e) {
           if (!mounted) return;
-          setState(() {
-            _loading = false;
-            _error = '$e';
-          });
+          _loading = false;
+          _error = '$e';
+          _entranceGate.request(_rebuild);
         }
       } while (_reloadQueued && mounted);
     } finally {
@@ -6439,8 +6472,7 @@ Future<void> openExtensionItemDetail(
   bool replace = false,
 }) async {
   final plus =
-      ExtensionStore.isPlus(extension) &&
-      ExtensionStore.hasPlusPage(extension);
+      ExtensionStore.isPlus(extension) && ExtensionStore.hasPlusPage(extension);
   if (!context.mounted) return;
   final route = MoliPageRoute<void>(
     builder: (_) => plus

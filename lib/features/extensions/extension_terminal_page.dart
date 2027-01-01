@@ -592,6 +592,21 @@ class _ExtensionSourceEditPageState extends State<ExtensionSourceEditPage> {
   String? _saveError;
   bool _sourceDirty = false;
 
+  /// batch243：整份源码塞进编辑框的首帧文本布局不压转场期，
+  /// 转场落定才建编辑框（此前只出页眉+加载圈）。
+  final _entranceGate = EntranceRebuildGate();
+
+  void _rebuild() {
+    if (mounted) setState(() {});
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _entranceGate.arm(context, _rebuild);
+    if (!_entranceGate.settled) _entranceGate.request(_rebuild);
+  }
+
   /// 快速定位滚轮拖动中：显示行号/百分比气泡。
   bool _draggingThumb = false;
   int? _thumbPointer;
@@ -708,9 +723,10 @@ class _ExtensionSourceEditPageState extends State<ExtensionSourceEditPage> {
         setState(() => _sourceDirty = dirty);
       }
     });
-    // 首帧后滚动位置才挂上，刷新一次让快速定位滚轮按可滚动范围显隐。
+    // 编辑框建好后滚动位置才挂上，刷新一次让快速定位滚轮
+    // 按可滚动范围显隐（batch243：同走门控，不抢转场帧）。
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (mounted) setState(() {});
+      _entranceGate.request(_rebuild);
     });
   }
 
@@ -839,35 +855,41 @@ class _ExtensionSourceEditPageState extends State<ExtensionSourceEditPage> {
                   ),
                 ],
                 const SizedBox(height: 8),
-                TextField(
-                  key: const ValueKey('extension-terminal-source'),
-                  controller: _sourceController,
-                  maxLines: null,
-                  minLines: 12,
-                  // 边框随行数撑高、内部无可滚范围，明确关内部拖拽。
-                  scrollPhysics: const NeverScrollableScrollPhysics(),
-                  textAlignVertical: TextAlignVertical.top,
-                  style: mono,
-                  decoration: InputDecoration(
-                    filled: true,
-                    fillColor: scheme.surfaceContainerLow.withValues(
-                      alpha: 0.9,
-                    ),
-                    contentPadding: const EdgeInsets.all(12),
-                    border: OutlineInputBorder(
-                      borderRadius: BorderRadius.circular(14),
-                      borderSide: BorderSide(
-                        color: scheme.outlineVariant.withValues(alpha: 0.6),
+                if (!_entranceGate.settled)
+                  const Padding(
+                    padding: EdgeInsets.symmetric(vertical: 48),
+                    child: Center(child: MoliSpinner()),
+                  )
+                else
+                  TextField(
+                    key: const ValueKey('extension-terminal-source'),
+                    controller: _sourceController,
+                    maxLines: null,
+                    minLines: 12,
+                    // 边框随行数撑高、内部无可滚范围，明确关内部拖拽。
+                    scrollPhysics: const NeverScrollableScrollPhysics(),
+                    textAlignVertical: TextAlignVertical.top,
+                    style: mono,
+                    decoration: InputDecoration(
+                      filled: true,
+                      fillColor: scheme.surfaceContainerLow.withValues(
+                        alpha: 0.9,
                       ),
-                    ),
-                    enabledBorder: OutlineInputBorder(
-                      borderRadius: BorderRadius.circular(14),
-                      borderSide: BorderSide(
-                        color: scheme.outlineVariant.withValues(alpha: 0.6),
+                      contentPadding: const EdgeInsets.all(12),
+                      border: OutlineInputBorder(
+                        borderRadius: BorderRadius.circular(14),
+                        borderSide: BorderSide(
+                          color: scheme.outlineVariant.withValues(alpha: 0.6),
+                        ),
+                      ),
+                      enabledBorder: OutlineInputBorder(
+                        borderRadius: BorderRadius.circular(14),
+                        borderSide: BorderSide(
+                          color: scheme.outlineVariant.withValues(alpha: 0.6),
+                        ),
                       ),
                     ),
                   ),
-                ),
               ],
             ),
           ),

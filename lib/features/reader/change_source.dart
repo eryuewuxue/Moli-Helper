@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 
 import '../../data/library_repository.dart';
+import '../../widgets/moli_page_route.dart';
 import '../../widgets/moli_sheet.dart';
 import '../../widgets/moli_spinner.dart';
 import '../extensions/extension_aggregate.dart';
@@ -323,6 +324,19 @@ class _ChangeSourceSheetState extends State<_ChangeSourceSheet> {
   String? _switchingId;
   String? _switchError;
 
+  /// batch243：抽屉入场期快源多次返回只存不重建，落定统一刷。
+  final _entranceGate = EntranceRebuildGate();
+
+  void _rebuild() {
+    if (mounted) setState(() {});
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _entranceGate.arm(context, _rebuild);
+  }
+
   @override
   void initState() {
     super.initState();
@@ -332,11 +346,12 @@ class _ChangeSourceSheetState extends State<_ChangeSourceSheet> {
   Future<void> _search() async {
     final current = parseExtensionBookId(widget.book.id);
     if (current == null) return;
-    setState(() {
-      _pending = 1;
-      _errors.clear();
-      _switchError = null;
-    });
+    // 首进 initState 调用：直接赋值，首帧即搜索态；
+    // 重搜时已落定，request 立即重建。
+    _pending = 1;
+    _errors.clear();
+    _switchError = null;
+    _entranceGate.request(_rebuild);
     try {
       final result = await searchChangeSources(
         widget.store,
@@ -347,27 +362,25 @@ class _ChangeSourceSheetState extends State<_ChangeSourceSheet> {
         type: widget.type,
         onUpdate: (candidates, pending) {
           if (!mounted) return;
-          setState(() {
-            _candidates = candidates;
-            _pending = pending;
-          });
+          _candidates = candidates;
+          _pending = pending;
+          _entranceGate.request(_rebuild);
         },
         onError: (name, error) {
           if (!mounted) return;
-          setState(() => _errors.add('$name：$error'));
+          _errors.add('$name：$error');
+          _entranceGate.request(_rebuild);
         },
       );
       if (!mounted) return;
-      setState(() {
-        _candidates = result;
-        _pending = 0;
-      });
+      _candidates = result;
+      _pending = 0;
+      _entranceGate.request(_rebuild);
     } catch (e) {
       if (!mounted) return;
-      setState(() {
-        _pending = 0;
-        _errors.add('$e');
-      });
+      _pending = 0;
+      _errors.add('$e');
+      _entranceGate.request(_rebuild);
     }
   }
 
