@@ -17,24 +17,17 @@ void main() {
     expect(embeddedReadyFallbackDelay, const Duration(seconds: 4));
   });
 
-  test('加载圈收起不只靠 onPageFinished，兜底放行换图与下拉', () {
+  test('加载圈收起不只靠 onPageFinished，兜底放行换图', () {
     final src = File('lib/features/browser/embedded_web_page.dart')
         .readAsStringSync();
     expect(src, contains('onProgress:'));
     expect(src, contains('_armReadyFallback(_pageGen)'));
     expect(src, contains('void _markPageReady(int gen)'));
-    // 兜底与 finished 同出口：收圈+换图+注入下拉脚本。
+    // 兜底与 finished 同出口：收圈+换图。
     final mark = src.substring(src.indexOf('void _markPageReady'));
     expect(mark, contains('_loading = false'));
     expect(mark, contains('_applyImageReplacements()'));
-    expect(mark, contains('embeddedPullRefreshScript'));
     // Cookie 预置挂死不挡打开。
     expect(src, contains('timeout(const Duration(seconds: 3))'));
-  });
-
-  test('下拉刷新有防挂死上限，超时保留旧页收圈', () {
-    final src = File('lib/features/extensions/extension_screens.dart')
-        .readAsStringSync();
-    expect(src, contains('pageFuture.timeout(const Duration(seconds: 60))'));
   });
 }

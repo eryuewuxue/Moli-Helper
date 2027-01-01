@@ -55,13 +55,6 @@ void main() {
     );
   });
 
-  test('下拉刷新脚本：触发后旋转动画、不定时自隐、完成回调收起', () {
-    expect(embeddedPullRefreshScript, contains('moliPullSpin'));
-    expect(embeddedPullRefreshScript, contains('moli-pull-spinning'));
-    expect(embeddedPullRefreshScript, contains('__moliPullRefreshDone'));
-    expect(embeddedPullRefreshScript, isNot(contains('setTimeout(hide')));
-  });
-
   testWidgets('扩展+全屏内容顶到屏幕顶（状态栏下）', (tester) async {
     tester.view.physicalSize = const Size(412 * 2, 915 * 2);
     tester.view.devicePixelRatio = 2;

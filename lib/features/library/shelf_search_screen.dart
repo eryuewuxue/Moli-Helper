@@ -931,12 +931,12 @@ class _ShelfSearchScreenState extends State<ShelfSearchScreen> {
               for (final entry in filteredEntries)
                 AggregateEntryTile(
                   entry: entry,
-                  onTapSource: (source) => Navigator.of(context).push(
-                    MoliPageRoute<void>(
-                      builder: (_) => ExtensionDetailPage(
-                        extension: source.extension,
-                        item: source.item,
-                      ),
+                  onTapSource: (source) => unawaited(
+                    openExtensionItemDetail(
+                      context,
+                      store: extensionStoreOf(context),
+                      extension: source.extension,
+                      item: source.item,
                     ),
                   ),
                 ),

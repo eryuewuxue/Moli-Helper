@@ -122,6 +122,18 @@ class AudioPlayerController extends ChangeNotifier with WidgetsBindingObserver {
   AudioContent? content;
   bool loading = false;
 
+  /// 稳定播放锁存（batch223，同视频）：原生报 playing
+  /// 后位置连续两轮推进才算加载成功，按钮在此之前只
+  /// 转圈，不闪暂停又回转圈；切集重置，用户暂停不挡。
+  bool _stablePlaying = false;
+  int _cleanPolls = 0;
+  int _lastPollPositionMs = 0;
+  bool get buttonSpinning =>
+      state != 'error' &&
+      state != 'paused' &&
+      state != 'completed' &&
+      (loading || state == 'preparing' || !_stablePlaying);
+
   /// 已缓冲比例 0..1（batch98）：进度条缓存段可视化。
   double buffered = 0;
 
@@ -138,10 +150,10 @@ class AudioPlayerController extends ChangeNotifier with WidgetsBindingObserver {
         ),
       );
   final ValueNotifier<int> subtitleNotifier = ValueNotifier<int>(-1);
-  final ValueNotifier<({String state, bool loading})> playbackNotifier =
-      ValueNotifier<({String state, bool loading})>((
+  final ValueNotifier<({String state, bool spinning})> playbackNotifier =
+      ValueNotifier<({String state, bool spinning})>((
         state: 'idle',
-        loading: false,
+        spinning: false,
       ));
 
   /// 把当前字段同步到局部 notifier；值未变不通知。
@@ -156,7 +168,7 @@ class AudioPlayerController extends ChangeNotifier with WidgetsBindingObserver {
     if (subtitleNotifier.value != subtitleIndex) {
       subtitleNotifier.value = subtitleIndex;
     }
-    final playback = (state: state, loading: loading);
+    final playback = (state: state, spinning: buttonSpinning);
     if (playbackNotifier.value != playback) {
       playbackNotifier.value = playback;
     }
@@ -452,6 +464,9 @@ class AudioPlayerController extends ChangeNotifier with WidgetsBindingObserver {
       position = Duration(seconds: skipIntroSec);
     }
     loading = true;
+    _stablePlaying = false;
+    _cleanPolls = 0;
+    _lastPollPositionMs = position.inMilliseconds;
     error = null;
     state = 'preparing';
     // 新集进度从目标位置起、时长/缓冲清零并立即同步
@@ -676,6 +691,13 @@ class AudioPlayerController extends ChangeNotifier with WidgetsBindingObserver {
       }
       state = newState;
       _syncStatsCounting();
+      if (state == 'playing' && snapPosMs > _lastPollPositionMs) {
+        _cleanPolls++;
+        if (_cleanPolls >= 2) _stablePlaying = true;
+      } else if (state != 'playing') {
+        _cleanPolls = 0;
+      }
+      _lastPollPositionMs = snapPosMs;
       if (state == 'playing') {
         _miniPlayerSuppressed = false;
         _retryCount = 0;
@@ -1691,13 +1713,11 @@ class _AudioPlayerScreenState extends State<AudioPlayerScreen> {
                           ),
                           const SizedBox(width: 8),
                           ValueListenableBuilder<
-                            ({String state, bool loading})
+                            ({String state, bool spinning})
                           >(
                             valueListenable: _c.playbackNotifier,
                             builder: (context, playback, _) {
-                              final preparing =
-                                  playback.state == 'preparing' ||
-                                  playback.loading;
+                              final preparing = playback.spinning;
                               return FilledButton(
                                 style: FilledButton.styleFrom(
                                   shape: const CircleBorder(),
@@ -2340,7 +2360,7 @@ class _AudioMiniPlayerState extends State<AudioMiniPlayer> {
     final playing = c.isPlaying;
     // 与播放页一致（batch214）：取址 loading 期间也只
     // 显示加载圈，不先闪播放/暂停按钮。
-    final preparing = c.state == 'preparing' || c.loading;
+    final preparing = c.buttonSpinning;
     return TweenAnimationBuilder<double>(
       tween: Tween(begin: 0, end: 1),
       duration: MoliMotion.normal,

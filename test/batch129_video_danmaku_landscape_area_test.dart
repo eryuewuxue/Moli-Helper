@@ -32,14 +32,15 @@ void main() {
   test('区域比例按整屏可用高度算，左右避刘海', () {
     const size = Size(915, 412); // 横屏
     const viewPadding = EdgeInsets.fromLTRB(32, 24, 32, 20);
-    // 可用高度 412-24-20=368。
+    // 可用高度 412-24-20=368。前两档 batch223 改固定
+    // 条数：三条高 3*16*1.4+12，五条高 5*16*1.4+12。
     expect(
       danmakuAreaRect(
         screenSize: size,
         viewPadding: viewPadding,
         areaFraction: 0.25,
       ),
-      const Rect.fromLTWH(32, 24, 851, 92),
+      const Rect.fromLTWH(32, 24, 851, 3 * 16 * 1.4 + 12),
     );
     expect(
       danmakuAreaRect(
@@ -47,7 +48,7 @@ void main() {
         viewPadding: viewPadding,
         areaFraction: 1 / 3,
       ).height,
-      closeTo(368 / 3, 0.001),
+      closeTo(5 * 16 * 1.4 + 12, 0.001),
     );
     expect(
       danmakuAreaRect(

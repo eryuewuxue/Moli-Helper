@@ -152,12 +152,12 @@ double videoChromeOpacity({
   required bool rotating,
 }) => (controlsVisible && !pageDragging && !rotating) ? 1 : 0;
 
-/// 中央按钮是否只显示加载圈（batch214）：取址/缓冲中，
-/// 以及 play 已下达但首帧未出时都转圈——旧判定只看
-/// loading/buffering，play 下达瞬间 loading 变 false、
-/// 原生 onPrepared 又把 buffering 清掉，首帧出来前
-/// 暂停图标先闪一下才真播放。首帧就绪（或用户已暂停）
-/// 后才显示播放/暂停状态；出错/兜底不转圈。
+/// 中央按钮是否只显示加载圈（batch214，batch223 修订）：
+/// 取址/缓冲中、play 已下达但首帧未出、以及首帧已出
+/// 但还没稳定播放（位置连续推进且不缓冲）时都只转圈。
+/// 旧判定首帧信号一到就变暂停图标，下一轮缓冲判定
+/// 又变回转圈，加载成功前来回闪。稳定播放锁存后才
+/// 显示播放/暂停状态；用户主动暂停、出错/兜底不转圈。
 bool videoButtonSpinning({
   required bool loading,
   required bool buffering,
@@ -165,10 +165,13 @@ bool videoButtonSpinning({
   required bool playing,
   required bool hasError,
   required bool fallbackVisible,
+  bool stablePlaying = true,
+  bool userPaused = false,
 }) =>
     !hasError &&
     !fallbackVisible &&
-    (loading || buffering || (playing && !firstFrameSeen));
+    !userPaused &&
+    (loading || buffering || (playing && !firstFrameSeen) || !stablePlaying);
 
 /// 首帧看门狗动作：play 已下达但长时间无首帧（原生卡在
 /// prepare/首片请求挂死）时先自动重播一次，仍无首帧就
@@ -324,7 +327,8 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
   double _danmakuOpacity = 0.85;
   double _danmakuFontSize = 16;
 
-  /// 弹幕区域占画面区高度比例：1/4、1/3、1/2、全屏可选。
+  /// 弹幕区域档位：三条、五条、半屏、全屏可选（前两档
+  /// 存量值仍为 0.25、1/3，区域按固定条数规划）。
   double _danmakuArea = 1.0;
 
   /// 弹幕稳定安全区缓存（batch214）：按横/竖屏各一份，
@@ -449,6 +453,8 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
     playing: _playing,
     hasError: _error != null,
     fallbackVisible: _fallbackVisible,
+    stablePlaying: _stablePlaying,
+    userPaused: _userPaused,
   );
 
   /// 入场转场完成 Future：数据/缓存/嗅探立即开始与转场
@@ -512,6 +518,13 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
   Timer? _firstFrameTimer;
   DateTime? _playIssuedAt;
   bool _firstFrameSeen = false;
+
+  /// 稳定播放锁存（batch223）：首帧后位置连续两轮推进
+  /// 且不缓冲才置真，中央按钮在此之前只转圈不闪暂停；
+  /// 切集/重播重置。用户主动暂停单独记，不被锁存挡住。
+  bool _stablePlaying = false;
+  int _cleanPolls = 0;
+  bool _userPaused = false;
   int _firstFrameRetries = 0;
 
   /// 字幕/弹幕延后取：不与首帧抢扩展 worker 与带宽。
@@ -1002,6 +1015,9 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
     final firstLoad = _content == null && debugContent == null;
     _chapter = index.clamp(0, _metas.length - 1);
     _firstFrameSeen = false;
+    _stablePlaying = false;
+    _cleanPolls = 0;
+    _userPaused = false;
     _firstFrameRetries = 0;
     _playIssuedAt = null;
     _firstFrameTimer?.cancel();
@@ -1255,6 +1271,7 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
         }
         // 出错/兜底/测试环境海报立即撤，不盖错误页与截图画面；
         // 正常播放等首帧信号（poller）淡出。
+        if (debugContent != null) _stablePlaying = true;
         if (_error != null || _fallbackVisible || debugContent != null) {
           _posterVisible = false;
           _posterChapter = null;
@@ -1546,8 +1563,8 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
                           child: Column(
                             children: [
                               for (final row in const [
-                                [('四分之一', 0.25), ('三分之一', 1 / 3)],
-                                [('半屏', 0.5), ('全屏', 1.0)],
+                                [('三行显示', 0.25), ('五行显示', 1 / 3)],
+                                [('半屏显示', 0.5), ('满屏显示', 1.0)],
                               ]) ...[
                                 if (row.first.$2 != 0.25)
                                   const SizedBox(height: 8),
@@ -1720,7 +1737,21 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
           lastPositionMs: _lastPolledPositionMs,
           consecutivePolls: _bufferingPolls,
         );
+        final positionAdvanced =
+            _position.inMilliseconds > _lastPolledPositionMs;
         _lastPolledPositionMs = _position.inMilliseconds;
+        // 稳定播放锁存（batch223）：首帧已出、正在播、
+        // 不缓冲、位置在推进，连续两轮才算加载成功，
+        // 中央按钮在此之前只转圈，不闪暂停又回转圈。
+        if (_firstFrameSeen && _playing && !rawBuffering && positionAdvanced) {
+          _cleanPolls++;
+          if (_cleanPolls >= 2 && !_stablePlaying) {
+            _stablePlaying = true;
+            _spinnerTick.value++;
+          }
+        } else {
+          _cleanPolls = 0;
+        }
         // 首帧真渲染（原生 rendering start 信号）才撤海报
         // 交叉淡入（batch98）：旧判定在播不缓冲就撤，首帧
         // 未出时露出黑屏/噪点闪一帧。旧原生无信号时回退
@@ -1840,6 +1871,7 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
           // 此前视频 finished 恒 false，统计永远数不到）。
           _finishedWork = true;
           _playing = false;
+          _stablePlaying = true;
           _syncStatsCounting();
           claimFinishedWork(widget.repository, 'video', widget.book.id);
           _saveProgress();
@@ -1970,6 +2002,7 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
     // 乐观更新：图标先变，通道后发（等通道回包才变图标
     // 点按/双击暂停显得不跟手）。
     final target = !_playing;
+    _userPaused = !target;
     setState(() => _playing = target);
     if (!target) _saveProgress();
     _armHide();
@@ -2395,6 +2428,9 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
     _onVideoSize(content.width, content.height);
     _activeUrl = found;
     _firstFrameSeen = false;
+    _stablePlaying = false;
+    _cleanPolls = 0;
+    _userPaused = false;
     _firstFrameRetries = 0;
     _startPoller();
     try {
@@ -3264,6 +3300,7 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
                       viewPadding: _stableDanmakuPadding(context, landscape),
                       areaFraction: _danmakuArea,
                       topReserve: landscape ? 0 : danmakuTopMenuReserve,
+                      fontSize: _danmakuFontSize,
                     );
                   }(),
                   child: IgnorePointer(

@@ -15,6 +15,7 @@ import '../extensions/extension_models.dart';
 import '../extensions/extension_buttons.dart';
 import '../extensions/extension_cover_image.dart';
 import '../extensions/extension_open_url.dart';
+import '../extensions/extension_screens.dart' show ExtensionPlusPage;
 import '../extensions/extension_store.dart';
 import '../reader/contents_sheet.dart';
 import '../reader/comic_reader_screen.dart';
@@ -554,13 +555,26 @@ class _BookDetailScreenState extends State<BookDetailScreen> {
     if (result == null || !mounted) return;
     await controller.reload();
     if (!mounted) return;
+    // batch223：换到扩展+且它有自有页，进它自己的详情页；
+    // 没设计页面才落软件默认详情（与其它入口一致）。
+    final candidate = result.candidate;
+    final plus =
+        ExtensionStore.isPlus(candidate.extension, await store.plusIds()) &&
+        ExtensionStore.hasPlusPage(candidate.extension);
+    if (!mounted) return;
     await Navigator.of(context).pushReplacement(
       MoliPageRoute<void>(
-        builder: (_) => BookDetailScreen(
-          bookId: result.bookId,
-          onRead: widget.onRead,
-          onReadChapter: widget.onReadChapter,
-        ),
+        builder: (_) => plus
+            ? ExtensionPlusPage(
+                store: store,
+                extension: candidate.extension,
+                detailItem: candidate.item,
+              )
+            : BookDetailScreen(
+                bookId: result.bookId,
+                onRead: widget.onRead,
+                onReadChapter: widget.onReadChapter,
+              ),
       ),
     );
   }

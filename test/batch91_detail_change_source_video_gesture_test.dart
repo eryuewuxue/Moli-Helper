@@ -46,10 +46,10 @@ void main() {
     expect(video, contains('_handleTapUp'));
     expect(video, isNot(contains('onDoubleTapDown')));
     expect(video, contains('cacheWidth: 720'));
-    expect(video, contains("('四分之一', 0.25)"));
-    expect(video, contains("('三分之一', 1 / 3)"));
-    expect(video, contains("('半屏', 0.5)"));
-    expect(video, contains("('全屏', 1.0)"));
+    expect(video, contains("('三行显示', 0.25)"));
+    expect(video, contains("('五行显示', 1 / 3)"));
+    expect(video, contains("('半屏显示', 0.5)"));
+    expect(video, contains("('满屏显示', 1.0)"));
     expect(video, contains('video_danmaku_area'));
     // 双击暂停/播放，不再快进退。
     expect(video, contains('双击暂停/播放，不再快进退'));
@@ -223,10 +223,10 @@ void main() {
     await _settle(tester);
     await tester.tap(find.text('弹幕设置'));
     await _settle(tester);
-    for (final label in ['四分之一', '三分之一', '半屏', '全屏']) {
+    for (final label in ['三行显示', '五行显示', '半屏显示', '满屏显示']) {
       expect(find.text(label), findsOneWidget);
     }
-    await tester.tap(find.text('半屏'));
+    await tester.tap(find.text('半屏显示'));
     await tester.pump(const Duration(milliseconds: 300));
     await tester.tapAt(const Offset(457, 40));
     await _settle(tester);

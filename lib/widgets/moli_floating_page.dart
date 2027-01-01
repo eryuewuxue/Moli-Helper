@@ -22,6 +22,8 @@ class MoliFloatingScaffold extends StatefulWidget {
     this.center,
     this.edgeBlurEnabled = true,
     this.chromeVisible = true,
+    this.topBlurBandVisible,
+    this.bottomBlurBandVisible,
   });
 
   final String title;
@@ -51,6 +53,12 @@ class MoliFloatingScaffold extends StatefulWidget {
   /// 切换不重建 body（扩展+网页 WebView 不重载、不丢
   /// 滚动位置）。默认显示，其它页面不受影响。
   final bool chromeVisible;
+
+  /// batch222：上下模糊带单独控制（null = 跟随
+  /// [chromeVisible]）。扩展+全屏时顶部行隐藏但上下
+  /// 模糊带都在；非全屏只有下面一条。
+  final bool? topBlurBandVisible;
+  final bool? bottomBlurBandVisible;
 
   /// 正文顶部留白：状态栏 + 悬浮头高。
   static double topPadding(BuildContext context) =>
@@ -100,7 +108,7 @@ class _MoliFloatingScaffoldState extends State<MoliFloatingScaffold> {
               child: widget.body,
             ),
           ),
-          if (widget.chromeVisible)
+          if (widget.topBlurBandVisible ?? widget.chromeVisible)
             Positioned(
               key: const ValueKey('floating-top-band'),
               top: 0,
@@ -120,7 +128,8 @@ class _MoliFloatingScaffoldState extends State<MoliFloatingScaffold> {
               ),
             ),
           // 键盘弹起时隐藏底模糊带，避免糊住键盘上方内容。
-          if (widget.chromeVisible && !keyboardOpen)
+          if ((widget.bottomBlurBandVisible ?? widget.chromeVisible) &&
+              !keyboardOpen)
             Positioned(
               key: const ValueKey('floating-bottom-band'),
               left: 0,

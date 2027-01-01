@@ -1,7 +1,7 @@
 // batch216：扩展+的东西加入宝藏后打开详情页是扩展+自己的
 // 详情页；扩展+没有详情页（未设计 plusPage/getPlusPage）
-// 才是软件默认详情页。未入架预览仍走默认详情（加入宝藏
-// 入口在那里，扩展+自有页没有）。
+// 才是软件默认详情页。batch223 起未入架预览同样走
+// 扩展+自己的详情页（加入宝藏走 moli://shelf）。
 import 'dart:io';
 import 'dart:ui' as ui;
 
@@ -201,7 +201,7 @@ void main() {
     await tester.pump(const Duration(seconds: 5));
   });
 
-  testWidgets('未入架预览仍走默认扩展详情（保留加入宝藏入口）', (tester) async {
+  testWidgets('未入架预览也走扩展+自己的详情页（batch223）', (tester) async {
     final book = await shelve(
       tester,
       't.preview',
@@ -211,9 +211,9 @@ void main() {
     );
     await tester.pumpWidget(app(book));
     await tester.tap(find.byKey(const ValueKey('open-detail')));
-    await pumpUntil(tester, find.byType(ExtensionDetailPage));
-    expect(find.byType(ExtensionDetailPage), findsOneWidget);
-    expect(find.byType(ExtensionPlusPage), findsNothing);
+    await pumpUntil(tester, find.byType(ExtensionPlusPage));
+    expect(find.byType(ExtensionPlusPage), findsOneWidget);
+    expect(find.byType(ExtensionDetailPage), findsNothing);
     await tester.pumpWidget(const SizedBox());
     await tester.pump(const Duration(seconds: 5));
   });

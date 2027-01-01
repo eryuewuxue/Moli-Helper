@@ -4,7 +4,7 @@
 // 3 横屏呼出菜单（padding 与 viewPadding 都变）弹幕区域
 //   不下移、轨道不重排；
 // 8 扩展+右上角改全屏钮，全屏隐藏顶部那一行，侧滑先退
-//   全屏再退页；刷新钮删除，顶部下拉刷新网页/列表。
+//   全屏再退页；无刷新钮、无软件下拉刷新。
 import 'dart:io';
 import 'dart:ui' as ui;
 
@@ -122,7 +122,8 @@ void main() {
     expect(quarter.top, 36 + danmakuTopMenuReserve);
     expect(quarter.top, greaterThan(36 + 10 + 48));
     // 菜单下方可用高 915-36-20-66=793。
-    expect(quarter.height, closeTo(793 * 0.25, 0.001));
+    // batch223：四分之一档改固定三条（行高 16*1.4，上下边距 12）。
+    expect(quarter.height, closeTo(3 * 16 * 1.4 + 12, 0.001));
     final full = danmakuAreaRect(
       screenSize: size,
       viewPadding: vp,
@@ -326,14 +327,6 @@ void main() {
     }
   });
 
-  test('下拉刷新注入脚本契约：顶部判定/阈值/通道/幂等', () {
-    expect(embeddedPullRefreshScript, contains('__moliPullRefresh'));
-    expect(embeddedPullRefreshScript, contains('MoliPullRefresh'));
-    expect(embeddedPullRefreshScript, contains('72'));
-    expect(embeddedPullRefreshScript, contains('scrollTop'));
-    expect(embeddedPullRefreshScript, contains('touchmove'));
-  });
-
   testWidgets('竖屏弹幕在顶部菜单下方；区域胶囊等宽等高两个一行', (tester) async {
     tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
       SystemChannels.platform,
@@ -467,7 +460,7 @@ void main() {
     );
   });
 
-  testWidgets('扩展+全屏隐顶行、侧滑先退全屏再退页、下拉刷新', (tester) async {
+  testWidgets('扩展+全屏隐顶行、侧滑先退全屏再退页、无下拉刷新', (tester) async {
     tester.view.physicalSize = const Size(412 * 2, 915 * 2);
     tester.view.devicePixelRatio = 2;
     addTearDown(tester.view.reset);
@@ -518,7 +511,7 @@ async function getPlusPage(ctx){ loads++; return {title:"全屏测试", items:[{
       if (find.textContaining('条目第').evaluate().isNotEmpty) break;
     }
     // 导入校验可能已调用过 getPlusPage，计数以实际为准，
-    // 下拉刷新后应恰好 +1。
+    // 下拉不应刷新，计数不变。
     int loadCount() {
       final text = tester.widget<Text>(find.textContaining('条目第')).data!;
       return int.parse(RegExp(r'第(\d+)次').firstMatch(text)!.group(1)!);
@@ -535,27 +528,24 @@ async function getPlusPage(ctx){ loads++; return {title:"全屏测试", items:[{
     expect(find.byKey(const ValueKey('floating-header')), findsOneWidget);
     await _shot(tester, 'batch214-extension-plus.png');
 
-    // 下拉刷新（声明式列表）：顶部往下拖触发重拉。
+    // 无软件下拉刷新：顶部往下拖不重拉。
     await tester.drag(find.byType(ListView), const Offset(0, 320));
-    for (var i = 0; i < 30; i++) {
-      await _settle(tester, 2);
-      if (find.text('条目第${before + 1}次').evaluate().isNotEmpty) break;
-    }
-    expect(find.text('条目第${before + 1}次'), findsOneWidget, reason: '下拉应刷新重拉');
+    await _settle(tester, 4);
+    expect(find.text('条目第$before次'), findsOneWidget, reason: '下拉不刷新');
 
     // 全屏：顶部那一行整行消失。
     await tester.tap(fullscreenBtn);
     await tester.pump(const Duration(milliseconds: 300));
     expect(find.byKey(const ValueKey('floating-header')), findsNothing);
     expect(fullscreenBtn, findsNothing);
-    expect(find.text('条目第${before + 1}次'), findsOneWidget);
+    expect(find.text('条目第$before次'), findsOneWidget);
     await _shot(tester, 'batch214-extension-plus-fullscreen.png');
 
     // 侧滑返回先退全屏，不退页。
     await tester.binding.handlePopRoute();
     await tester.pump(const Duration(milliseconds: 300));
     expect(find.byKey(const ValueKey('floating-header')), findsOneWidget);
-    expect(find.text('条目第${before + 1}次'), findsOneWidget);
+    expect(find.text('条目第$before次'), findsOneWidget);
 
     // 再侧滑才退页。
     await tester.binding.handlePopRoute();
@@ -563,6 +553,6 @@ async function getPlusPage(ctx){ loads++; return {title:"全屏测试", items:[{
       await tester.pump(const Duration(milliseconds: 100));
     }
     expect(find.text('打开扩展+'), findsOneWidget);
-    expect(find.text('条目第${before + 1}次'), findsNothing);
+    expect(find.text('条目第$before次'), findsNothing);
   });
 }

@@ -34,6 +34,7 @@ import '../../widgets/moli_snackbar.dart';
 import '../browser/embedded_web_page.dart';
 import '../reader/change_source.dart';
 import '../reader/contents_sheet.dart';
+import '../reader/player_settings.dart' show playerSettingsCache;
 import '../reader/comic_reader_screen.dart';
 import 'extension_aggregate.dart';
 import 'extension_buttons.dart';
@@ -983,14 +984,18 @@ String? plusBridgeSave(Uri uri) {
   return url;
 }
 
-/// moli://shelf?data=<JSON> -> 加入宝藏（batch220）：提示
-/// 成功/已在宝藏，不导航。
-ExtensionItem? plusBridgeShelf(Uri uri) {
+/// moli://shelf?data=<JSON> -> 加入宝藏（batch220）；
+/// moli://shelf?action=remove&data=<JSON> -> 移除宝藏
+/// （batch223，扩展+自己的详情页也能移除）：提示
+/// 已加入/已在宝藏/已移除/不在宝藏，不导航。
+({ExtensionItem item, bool remove})? plusBridgeShelf(Uri uri) {
   if (uri.scheme != 'moli' || uri.host != 'shelf') return null;
   final data = uri.queryParameters['data'];
   if (data == null || data.isEmpty) return null;
   try {
-    return ExtensionItem.tryFromJson(jsonDecode(data));
+    final item = ExtensionItem.tryFromJson(jsonDecode(data));
+    if (item == null) return null;
+    return (item: item, remove: uri.queryParameters['action'] == 'remove');
   } catch (_) {
     return null;
   }
@@ -1109,14 +1114,10 @@ class _ExtensionPlusPageState extends State<ExtensionPlusPage> {
   /// 全屏（batch214）：右上角全屏钮进入，顶部那一行
   /// （返回/标题/全屏钮）整行不显示、网页占满；侧滑
   /// 返回先退出全屏，再侧滑才退页（PopScope 拦截）。
+  /// batch222：其它设置「扩展+进入默认全屏」开启时
+  /// 进页即全屏，此时返回直接退页、不先退全屏。
   bool _fullscreen = false;
-
-  /// 下拉刷新中（batch214）：保留当前网页/列表不闪
-  /// 加载页，顶部小光圈提示，拉完原位换新内容。
-  bool _refreshing = false;
-
-  /// 下拉刷新强制网页重载计数（batch217）。
-  int _webReloadNonce = 0;
+  bool _fullscreenByDefault = false;
 
   /// 网页图懒加载（batch201）：页面先渲染，图片逐张取图+
   /// 解密后换 src。_loadGen 防旧页图片串到新页。
@@ -1141,6 +1142,8 @@ class _ExtensionPlusPageState extends State<ExtensionPlusPage> {
   @override
   void initState() {
     super.initState();
+    _fullscreenByDefault = playerSettingsCache.value.plusDefaultFullscreen;
+    _fullscreen = _fullscreenByDefault;
     _load(const {});
   }
 
@@ -1150,70 +1153,36 @@ class _ExtensionPlusPageState extends State<ExtensionPlusPage> {
     super.dispose();
   }
 
-  /// [keepContent] 下拉刷新用：已有内容时不切加载页、
-  /// 不清已换图，失败保留旧页只弹提示；无内容时同普通
-  /// 加载。语义同旧刷新按钮：当前页/筛选原样重拉。
-  Future<void> _load(
-    Map<String, dynamic> ctx, {
-    bool keepContent = false,
-  }) async {
+  Future<void> _load(Map<String, dynamic> ctx) async {
     final gen = ++_loadGen;
     _imgFlushTimer?.cancel();
     _pendingImgBytes.clear();
     _pendingCachedImgs.clear();
-    final refreshing = keepContent && _result != null && !_loading;
     setState(() {
-      _refreshing = refreshing;
-      if (!refreshing) {
-        _loading = true;
-        _error = null;
-        _imgReplacements = const {};
-      }
+      _loading = true;
+      _error = null;
+      _imgReplacements = const {};
     });
     try {
-      var pageFuture = widget.store.plusPage(widget.extension, {
+      final result = await widget.store.plusPage(widget.extension, {
         'page': _page,
         'values': _values,
         ..._detailCtx,
         ...ctx,
       });
-      if (refreshing) {
-        // batch218：下拉刷新防挂死宽松上限，超时保留旧页
-        // 收起指示圈，不在已加载页面上一直转。
-        pageFuture = pageFuture.timeout(const Duration(seconds: 60));
-      }
-      final result = await pageFuture;
       if (!mounted || gen != _loadGen) return;
       // 页面先出（不再等全部图片内嵌完才渲染，batch201）；
       // 图片后台逐张取图+解密，就绪一张换一张。
-      final oldHtml = _htmlOf(_result);
       await _apply(result);
-      if (mounted && gen == _loadGen && _refreshing) {
-        setState(() {
-          _refreshing = false;
-          // 拉回 HTML 相同也要整页重载（batch217），
-          // 否则刷新看起来没生效；不同已由 html 变化重载。
-          if (_htmlOf(result) != null && _htmlOf(result) == oldHtml) {
-            _webReloadNonce++;
-          }
-        });
-      }
       unawaited(_inlineHtmlImages(result, gen));
     } catch (e) {
       if (!mounted || gen != _loadGen) return;
-      if (refreshing) {
-        setState(() => _refreshing = false);
-        showMoliSnackBar(context, '刷新失败：$e');
-      } else {
-        setState(() {
-          _loading = false;
-          _error = '$e';
-        });
-      }
+      setState(() {
+        _loading = false;
+        _error = '$e';
+      });
     }
   }
-
-  Future<void> _pullRefresh() => _load(const {}, keepContent: true);
 
   /// 扩展+网页封面/图片（batch194，batch201 改懒加载）：
   /// 网页里 <img> 直连取图不走系统代理/UA，防盗链图床整批
@@ -1353,9 +1322,11 @@ class _ExtensionPlusPageState extends State<ExtensionPlusPage> {
   /// 直达最终容器；moli://action?action=..&keyword=.. 页签/
   /// 搜索/下一页回扩展 getPlusPage 重出网页。
   void _onBridge(Uri uri) {
-    final shelfItem = plusBridgeShelf(uri);
-    if (shelfItem != null) {
-      unawaited(_addToShelf(shelfItem));
+    final shelf = plusBridgeShelf(uri);
+    if (shelf != null) {
+      unawaited(
+        shelf.remove ? _removeFromShelf(shelf.item) : _addToShelf(shelf.item),
+      );
       return;
     }
     final saveUrl = plusBridgeSave(uri);
@@ -1399,6 +1370,22 @@ class _ExtensionPlusPageState extends State<ExtensionPlusPage> {
       if (mounted) showMoliSnackBar(context, '已加入宝藏');
     } catch (e) {
       if (mounted) showMoliSnackBar(context, '加入宝藏失败：$e');
+    }
+  }
+
+  Future<void> _removeFromShelf(ExtensionItem item) async {
+    try {
+      final ext = widget.extension;
+      if (!await widget.store.isOnShelf(ext.config.id, item.id)) {
+        if (mounted) showMoliSnackBar(context, '不在宝藏');
+        return;
+      }
+      await widget.store.removeFromShelf(ext.config.id, item.id);
+      if (!mounted) return;
+      await context.read<LibraryController>().reload();
+      if (mounted) showMoliSnackBar(context, '已移除宝藏');
+    } catch (e) {
+      if (mounted) showMoliSnackBar(context, '移除宝藏失败：$e');
     }
   }
 
@@ -1506,12 +1493,6 @@ class _ExtensionPlusPageState extends State<ExtensionPlusPage> {
     }
   }
 
-  String? _htmlOf(dynamic result) => result is String && result.contains('<')
-      ? result
-      : result is Map
-      ? result['html'] as String?
-      : null;
-
   List<ExtensionItem> _itemsOf(dynamic result) {
     final raw = result is List
         ? result
@@ -1549,21 +1530,23 @@ class _ExtensionPlusPageState extends State<ExtensionPlusPage> {
         ? 0.0
         : MoliFloatingScaffold.topPadding(context);
     return PopScope(
-      // batch214：全屏时侧滑/系统返回先退全屏不退页，
-      // 退出全屏后再侧滑才正常退页。
-      canPop: !_fullscreen,
+      // batch214：手动全屏时侧滑/系统返回先退全屏不退页，
+      // 退出全屏后再侧滑才正常退页。batch222：默认全屏
+      // 进来的返回直接退页，不拦截。
+      canPop: !_fullscreen || _fullscreenByDefault,
       onPopInvokedWithResult: (didPop, _) {
-        if (!didPop && _fullscreen) {
+        if (!didPop && _fullscreen && !_fullscreenByDefault) {
           setState(() => _fullscreen = false);
         }
       },
       child: MoliFloatingScaffold(
         title: title,
-        // batch207：网页 body 上停边缘模糊带 backdrop（见
-        // MoliFloatingScaffold.edgeBlurEnabled），防滚动掉帧。
-        edgeBlurEnabled: html == null || html.isEmpty,
-        // batch214：全屏不显示顶部那一行（返回/标题/全屏
-        // 钮）与边缘模糊带，body 不重建、网页不重载。
+        // batch222：模糊带真模糊（用户定版要上下模糊效果）；
+        // 非全屏只有下面一条，全屏上下都有。顶部行仍只在
+        // 非全屏显示，body 不重建、网页不重载。
+        edgeBlurEnabled: true,
+        topBlurBandVisible: _fullscreen,
+        bottomBlurBandVisible: true,
         chromeVisible: !_fullscreen,
         trailing: [
           MoliFloatingButton(
@@ -1576,8 +1559,11 @@ class _ExtensionPlusPageState extends State<ExtensionPlusPage> {
         body: Stack(
           children: [
             Positioned.fill(
-              child: _loading
-                  ? const Center(child: MoliSpinner())
+              // batch223：重载时旧页面留屏、圈盖在整屏中心，
+              // 不先空白再出页；首进无旧页才空白等圈。圈与
+              // 网页内圈同位置（见 spinnerOffsetY），不跳。
+              child: _loading && _result == null
+                  ? const SizedBox.expand()
                   : _error != null
                   ? Center(
                       child: Padding(
@@ -1602,105 +1588,76 @@ class _ExtensionPlusPageState extends State<ExtensionPlusPage> {
                         html: html,
                         onBridge: _onBridge,
                         imageSrcReplacements: _imgReplacements,
-                        // batch214：刷新按钮已删，网页顶部下拉刷新
-                        // （页内触摸监听经 JS 通道回调）。
-                        onPullRefresh: _pullRefresh,
-                        reloadNonce: _webReloadNonce,
+                        spinnerOffsetY: -contentTop / 2,
                       ),
                     )
-                  : MoliRefreshIndicator(
-                      // batch214：声明式列表同样顶部下拉刷新。
-                      onRefresh: _pullRefresh,
-                      displacement: contentTop + 8,
-                      child: ListView(
-                        physics: const AlwaysScrollableScrollPhysics(),
-                        padding: EdgeInsets.fromLTRB(18, contentTop, 18, 120),
-                        children: [
-                          if (result is String && result.isNotEmpty)
-                            Text(result),
-                          if (fields.isNotEmpty)
-                            ExtensionPanelGrid(
-                              fields: fields,
-                              values: _values,
-                              keyPrefix: 'plus-page',
-                              onValueChanged: (field, value) {
-                                setState(
-                                  () => _values = {..._values, field.id: value},
-                                );
-                                _load({'action': field.id, 'value': value});
-                              },
-                              onButton: (field) => _load({'action': field.id}),
-                            ),
-                          if (fields.isNotEmpty && items.isNotEmpty)
-                            const SizedBox(height: 16),
-                          for (final item in items)
-                            Card(
-                              margin: const EdgeInsets.only(bottom: 12),
-                              child: ListTile(
-                                leading: ClipRRect(
-                                  borderRadius: BorderRadius.circular(8),
-                                  child: ExtensionCoverImage(
-                                    url: item.cover,
-                                    decrypt:
-                                        item.coverDecrypt ??
-                                        widget.extension.config.imageDecrypt,
+                  : ListView(
+                      physics: const AlwaysScrollableScrollPhysics(),
+                      padding: EdgeInsets.fromLTRB(18, contentTop, 18, 120),
+                      children: [
+                        if (result is String && result.isNotEmpty) Text(result),
+                        if (fields.isNotEmpty)
+                          ExtensionPanelGrid(
+                            fields: fields,
+                            values: _values,
+                            keyPrefix: 'plus-page',
+                            onValueChanged: (field, value) {
+                              setState(
+                                () => _values = {..._values, field.id: value},
+                              );
+                              _load({'action': field.id, 'value': value});
+                            },
+                            onButton: (field) => _load({'action': field.id}),
+                          ),
+                        if (fields.isNotEmpty && items.isNotEmpty)
+                          const SizedBox(height: 16),
+                        for (final item in items)
+                          Card(
+                            margin: const EdgeInsets.only(bottom: 12),
+                            child: ListTile(
+                              leading: ClipRRect(
+                                borderRadius: BorderRadius.circular(8),
+                                child: ExtensionCoverImage(
+                                  url: item.cover,
+                                  decrypt:
+                                      item.coverDecrypt ??
+                                      widget.extension.config.imageDecrypt,
+                                  width: 48,
+                                  height: 64,
+                                  cacheWidth: 144,
+                                  cacheHeight: 192,
+                                  fallback: const SizedBox(
                                     width: 48,
                                     height: 64,
-                                    cacheWidth: 144,
-                                    cacheHeight: 192,
-                                    fallback: const SizedBox(
-                                      width: 48,
-                                      height: 64,
-                                      child: Icon(Icons.extension_outlined),
-                                    ),
+                                    child: Icon(Icons.extension_outlined),
                                   ),
                                 ),
-                                title: Text(item.title, maxLines: 2),
-                                subtitle: Text(
-                                  [
-                                    if (item.author != null) item.author!,
-                                    if (item.intro != null) item.intro!,
-                                  ].join(' · '),
-                                  maxLines: 2,
-                                  overflow: TextOverflow.ellipsis,
-                                ),
-                                trailing: const Icon(
-                                  Icons.chevron_right_rounded,
-                                ),
-                                onTap: () => _openItem(item),
                               ),
+                              title: Text(item.title, maxLines: 2),
+                              subtitle: Text(
+                                [
+                                  if (item.author != null) item.author!,
+                                  if (item.intro != null) item.intro!,
+                                ].join(' · '),
+                                maxLines: 2,
+                                overflow: TextOverflow.ellipsis,
+                              ),
+                              trailing: const Icon(Icons.chevron_right_rounded),
+                              onTap: () => _openItem(item),
                             ),
-                          if (items.isNotEmpty)
-                            FilledButton(
-                              onPressed: () {
-                                _page++;
-                                _load(const {});
-                              },
-                              child: const Text('下一页'),
-                            ),
-                        ],
-                      ),
+                          ),
+                        if (items.isNotEmpty)
+                          FilledButton(
+                            onPressed: () {
+                              _page++;
+                              _load(const {});
+                            },
+                            child: const Text('下一页'),
+                          ),
+                      ],
                     ),
             ),
-            // 下拉刷新中：顶部小光圈（列表分支自带指示，
-            // 网页分支靠这层；两处同现也只叠一个位置）。
-            if (_refreshing)
-              Positioned(
-                top:
-                    (_fullscreen
-                        ? MediaQuery.paddingOf(context).top
-                        : contentTop) +
-                    8,
-                left: 0,
-                right: 0,
-                child: const IgnorePointer(
-                  child: Center(
-                    child: MoliPageSpinner(
-                      key: ValueKey('extension-plus-refreshing'),
-                    ),
-                  ),
-                ),
-              ),
+            if (_loading) const Center(child: MoliSpinner()),
           ],
         ),
       ),
@@ -5472,9 +5429,12 @@ class _ExtensionHomePageState extends State<ExtensionHomePage> {
           final item = _items[index];
           return ExtensionItemTile(
             item: item,
-            onTap: () => Navigator.of(context).push(
-              MoliPageRoute<void>(
-                builder: (_) => ExtensionDetailPage(extension: ext, item: item),
+            onTap: () => unawaited(
+              openExtensionItemDetail(
+                context,
+                store: _store,
+                extension: ext,
+                item: item,
               ),
             ),
             onLongPress: () => showExtensionItemLongPressMenu(
@@ -5909,9 +5869,12 @@ class _ExtensionSearchPageState extends State<ExtensionSearchPage> {
         final item = _items[i - 1];
         return ExtensionItemTile(
           item: item,
-          onTap: () => Navigator.of(context).push(
-            MoliPageRoute<void>(
-              builder: (_) => ExtensionDetailPage(extension: ext, item: item),
+          onTap: () => unawaited(
+            openExtensionItemDetail(
+              context,
+              store: _storeOf(context),
+              extension: ext,
+              item: item,
             ),
           ),
           onLongPress: () => showExtensionItemLongPressMenu(
@@ -5924,6 +5887,38 @@ class _ExtensionSearchPageState extends State<ExtensionSearchPage> {
         );
       },
     );
+  }
+}
+
+/// 打开条目详情的统一入口（batch223）：扩展+自己设计了
+/// 页面（plusPage/getPlusPage，含手动移入扩展+的）就进
+/// 它自己的详情网页；没设计页面的扩展+、普通扩展走软件
+/// 默认详情。搜索（全部/单扩展）、发现、详情内推荐、
+/// 换源等所有入口都走这里，不再各写一份直达默认详情。
+Future<void> openExtensionItemDetail(
+  BuildContext context, {
+  required ExtensionStore store,
+  required InstalledExtension extension,
+  required ExtensionItem item,
+  bool replace = false,
+}) async {
+  final plus =
+      ExtensionStore.isPlus(extension, await store.plusIds()) &&
+      ExtensionStore.hasPlusPage(extension);
+  if (!context.mounted) return;
+  final route = MoliPageRoute<void>(
+    builder: (_) => plus
+        ? ExtensionPlusPage(
+            store: store,
+            extension: extension,
+            detailItem: item,
+          )
+        : ExtensionDetailPage(extension: extension, item: item),
+  );
+  if (replace) {
+    await Navigator.of(context).pushReplacement(route);
+  } else {
+    await Navigator.of(context).push(route);
   }
 }
 
@@ -6518,13 +6513,12 @@ class _ExtensionDetailPageState extends State<ExtensionDetailPage> {
     if (result == null || !mounted) return;
     await controller.reload();
     if (!mounted) return;
-    await Navigator.of(context).pushReplacement(
-      MoliPageRoute<void>(
-        builder: (_) => ExtensionDetailPage(
-          extension: result.candidate.extension,
-          item: result.candidate.item,
-        ),
-      ),
+    await openExtensionItemDetail(
+      context,
+      store: _store,
+      extension: result.candidate.extension,
+      item: result.candidate.item,
+      replace: true,
     );
   }
 
@@ -6663,10 +6657,12 @@ class _ExtensionDetailPageState extends State<ExtensionDetailPage> {
                 for (final item in section.items)
                   ExtensionItemTile(
                     item: item,
-                    onTap: () => Navigator.of(context).push(
-                      MoliPageRoute<void>(
-                        builder: (_) =>
-                            ExtensionDetailPage(extension: ext, item: item),
+                    onTap: () => unawaited(
+                      openExtensionItemDetail(
+                        context,
+                        store: _store,
+                        extension: ext,
+                        item: item,
                       ),
                     ),
                   ),

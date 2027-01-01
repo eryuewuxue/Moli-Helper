@@ -18,9 +18,13 @@ class EmbeddedWebPage extends StatefulWidget {
     this.html,
     this.onBridge,
     this.imageSrcReplacements = const {},
-    this.onPullRefresh,
-    this.reloadNonce = 0,
+    this.spinnerOffsetY = 0,
   });
+
+  /// 加载圈纵向偏移（batch223）：扩展+网页在避开悬浮头
+  /// 的区域里渲染，其中心比整屏中心低半个顶部留白；
+  /// 调用方传负偏移把圈拉回整屏中心，与页面出来前
+  /// 软件那圈同位置，接力不往下跳。
 
   /// 网页图懒加载（batch201）：原 src -> 已取图/解密的 data URI。
   /// 页面先渲染，图片逐张就绪后 JS 换 src，不整页重载、不丢
@@ -37,16 +41,7 @@ class EmbeddedWebPage extends StatefulWidget {
   /// 网页内 `moli://` 链接的回调（扩展+自有网页点条目/搜索/页签
   /// 回软件处理，不真的导航）。未传时 moli:// 一律拦截不放行。
   final void Function(Uri uri)? onBridge;
-
-  /// 下拉刷新（batch214，扩展+网页）：WebView 触摸不进
-  /// Flutter 手势竞技场，RefreshIndicator 套不上；页内
-  /// 注入触摸监听，滚动在顶部时下拉超阈值经 JS 通道
-  /// 回调这里。未传不注入、不建通道，其它内嵌网页不变。
-  final Future<void> Function()? onPullRefresh;
-
-  /// 强制重载计数（batch217）：下拉刷新拉回的 HTML 与当前
-  /// 相同也要整页重载，否则看起来刷新没生效。
-  final int reloadNonce;
+  final double spinnerOffsetY;
 
   @override
   State<EmbeddedWebPage> createState() => _EmbeddedWebPageState();
@@ -74,8 +69,7 @@ class _EmbeddedWebPageState extends State<EmbeddedWebPage> {
   /// onPageFinished 会等子资源迟迟不回调（内容早已可见），
   /// 旧实现加载圈只靠它收起、换图与下拉脚本也只靠它
   /// 放行，于是圈一直转、图不换。现进度到 80 先收圈，
-  /// 加载后 4 秒仍无 finished 按已就绪处理（收圈+换图+
-  /// 注入下拉），页面在底下继续加载不受影响。
+  /// 加载后 4 秒仍无 finished 按已就绪处理（收圈+换图），页面在底下继续加载不受影响。
   Timer? _readyFallback;
 
   @override
@@ -121,29 +115,6 @@ class _EmbeddedWebPageState extends State<EmbeddedWebPage> {
             },
           ),
         );
-      if (widget.onPullRefresh != null) {
-        _controller!.addJavaScriptChannel(
-          'MoliPullRefresh',
-          onMessageReceived: (_) {
-            final refresh = widget.onPullRefresh;
-            if (refresh == null) return;
-            // 刷新真正完成才通知页内指示圈收起（batch217）；
-            // 整页已重载时旧页脚本不存在，调用自然无-op。
-            unawaited(() async {
-              try {
-                await refresh();
-              } finally {
-                await _controller
-                    ?.runJavaScript(
-                      'window.__moliPullRefreshDone&&'
-                      'window.__moliPullRefreshDone()',
-                    )
-                    .catchError((_) {});
-              }
-            }());
-          },
-        );
-      }
     } catch (_) {
       _controller = null;
       _loading = false;
@@ -155,8 +126,7 @@ class _EmbeddedWebPageState extends State<EmbeddedWebPage> {
   }
 
   /// 页面就绪统一出口：finished 回调与超时兜底都走这里，
-  /// 收圈、放行换图、注入下拉刷新脚本。重复调用无害
-  /// （换图增量、脚本幂等）。
+  /// 收圈、放行换图。重复调用无害。
   void _markPageReady(int gen) {
     if (gen != _pageGen) return;
     _readyFallback?.cancel();
@@ -164,13 +134,6 @@ class _EmbeddedWebPageState extends State<EmbeddedWebPage> {
     _pageReady = true;
     if (mounted && _loading) setState(() => _loading = false);
     _applyImageReplacements();
-    if (widget.onPullRefresh != null) {
-      unawaited(
-        _controller
-            ?.runJavaScript(embeddedPullRefreshScript)
-            .catchError((_) {}),
-      );
-    }
   }
 
   void _armReadyFallback(int gen) {
@@ -189,12 +152,11 @@ class _EmbeddedWebPageState extends State<EmbeddedWebPage> {
   @override
   void didUpdateWidget(EmbeddedWebPage oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (widget.html != null &&
-        (widget.html != oldWidget.html ||
-            widget.reloadNonce != oldWidget.reloadNonce)) {
+    if (widget.html != null && widget.html != oldWidget.html) {
       // html 变了整页重载（旧实现不重载会一直显示上一页）。
       _pageGen++;
       _pageReady = false;
+      _loading = true;
       _appliedSrcs.clear();
       _armReadyFallback(_pageGen);
       unawaited(
@@ -302,7 +264,13 @@ class _EmbeddedWebPageState extends State<EmbeddedWebPage> {
     return Stack(
       children: [
         WebViewWidget(controller: controller),
-        if (_loading) const Center(child: MoliSpinner()),
+        if (_loading)
+          Center(
+            child: Transform.translate(
+              offset: Offset(0, widget.spinnerOffsetY),
+              child: const MoliSpinner(),
+            ),
+          ),
       ],
     );
   }
@@ -338,84 +306,3 @@ Map<String, String> embeddedImageSwapDelta(
   for (final e in replacements.entries)
     if (!appliedSrcs.contains(e.key)) e.key: e.value,
 };
-
-/// 下拉刷新注入脚本（batch214）：滚动在顶部（主文档与
-/// 触摸所在的嵌套滚动容器都到顶）时下拉，指示圆钮跟手
-/// 下移+旋转，越过 72px 即触发一次（不等松手）经
-/// MoliPullRefresh
-/// 通道回调 Flutter 重拉网页。幂等：整页重载后重新注入，
-/// 同页重复注入直接返回。纯字符串，可单测关键契约。
-const embeddedPullRefreshScript = r'''
-(function(){
-  if (window.__moliPullRefresh) return;
-  window.__moliPullRefresh = true;
-  var THRESHOLD = 72;
-  var startX = 0, startY = 0, tracking = false, fired = false;
-  var badge = document.createElement('div');
-  badge.style.cssText = 'position:fixed;top:10px;left:50%;width:36px;height:36px;'
-    + 'margin-left:-18px;border-radius:50%;background:#fff;color:#333;'
-    + 'box-shadow:0 2px 10px rgba(0,0,0,.25);display:none;z-index:2147483647;'
-    + 'align-items:center;justify-content:center;font-size:18px;'
-    + 'pointer-events:none;font-family:sans-serif;';
-  badge.textContent = '↓';
-  var style = document.createElement('style');
-  style.textContent = '@keyframes moliPullSpin{from{transform:translateY(52px) rotate(0)}'
-    + 'to{transform:translateY(52px) rotate(360deg)}}'
-    + '.moli-pull-spinning{animation:moliPullSpin .8s linear infinite}';
-  (document.head || document.documentElement).appendChild(style);
-  window.__moliPullRefreshDone = function(){
-    badge.classList.remove('moli-pull-spinning'); hide();
-  };
-  function mount(){ if (document.body && !badge.parentNode) document.body.appendChild(badge); }
-  mount();
-  function docTop(){
-    var el = document.scrollingElement || document.documentElement;
-    return (el ? el.scrollTop : 0) <= 0 && (window.scrollY || 0) <= 0;
-  }
-  function nestedScrolled(node){
-    while (node && node !== document.body && node !== document.documentElement) {
-      if (node.scrollHeight > node.clientHeight + 4 && node.scrollTop > 0) return true;
-      node = node.parentElement;
-    }
-    return false;
-  }
-  function hide(){
-    badge.style.display = 'none'; badge.textContent = '↓';
-    badge.classList.remove('moli-pull-spinning');
-  }
-  document.addEventListener('touchstart', function(e){
-    if (e.touches.length !== 1) { tracking = false; return; }
-    tracking = docTop() && !nestedScrolled(e.target);
-    fired = false;
-    startX = e.touches[0].clientX;
-    startY = e.touches[0].clientY;
-  }, {passive: true});
-  document.addEventListener('touchmove', function(e){
-    if (!tracking || fired || e.touches.length !== 1) return;
-    var dx = e.touches[0].clientX - startX;
-    var dy = e.touches[0].clientY - startY;
-    if (dy <= 0 || Math.abs(dx) > dy * 0.8 || !docTop()) { hide(); return; }
-    mount();
-    var p = Math.min(dy / THRESHOLD, 1);
-    badge.style.display = 'flex';
-    badge.style.opacity = String(0.35 + p * 0.65);
-    badge.style.transform = 'translateY(' + Math.min(dy * 0.5, 52) + 'px) rotate(' + (p * 180) + 'deg)';
-    if (dy >= THRESHOLD) {
-      fired = true;
-      badge.textContent = '↻';
-      badge.style.transform = 'translateY(52px)';
-      badge.classList.add('moli-pull-spinning');
-      if (window.MoliPullRefresh) MoliPullRefresh.postMessage('refresh');
-      // 不再定时自隐：等 Flutter 刷新完成回调 Done 收起。
-    }
-  }, {passive: true});
-  document.addEventListener('touchend', function(){
-    tracking = false;
-    if (!fired) hide();
-  }, {passive: true});
-  document.addEventListener('touchcancel', function(){
-    tracking = false;
-    if (!fired) hide();
-  }, {passive: true});
-})();
-''';

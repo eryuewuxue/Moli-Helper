@@ -23,8 +23,8 @@ import 'library_controller.dart';
 /// 软件默认详情。扩展已卸载/条目元数据缺失同样返回
 /// null 回默认详情（书架行还在，默认详情能打开），不挡路。
 /// 只判「是不是扩展+ + 有没有自有页」，不查入架状态：
-/// 入架与否由调用方把关（未入架预览保留默认详情，
-/// 那里才有加入宝藏的入口，扩展+自有页没有）。
+/// 宝藏、预览、容器更多功能等入口一致（batch223），
+/// 加入宝藏走扩展+自己的 moli://shelf 接口。
 Future<Widget?> resolvePlusShelfDetailPage(
   BuildContext context, {
   required Book book,
@@ -86,8 +86,9 @@ Future<ExtensionItem?> _loadExtensionItem(
 
 /// 从阅读器/漫画/音频/TTS 的「更多功能」进入详情页，任何
 /// 入口同一逻辑、只差 onShelf：
-/// - 已入架的扩展+条目且扩展+有自有页：扩展+自己的
-///   详情网页（batch216，[resolvePlusShelfDetailPage]）；
+/// - 扩展+条目且扩展+有自有页（入架与否都一样）：
+///   扩展+自己的详情网页（batch216/223，
+///   [resolvePlusShelfDetailPage]）；
 /// - 已入架其余（本地书恒入架）：书架详情
 ///   [BookDetailScreen]，其「开始阅读」再 push 容器，
 ///   返回仍回详情；
@@ -108,9 +109,9 @@ Future<void> openBookDetailPage(
   }
   final onShelf =
       controller?.allItems.any((e) => e.book.id == book.id) ?? false;
-  if (onShelf && book.format == 'extension') {
-    // batch216：已入宝藏的扩展+条目进扩展+自己的详情页；
-    // 扩展+没设计页面（或已卸载/元数据缺失）才落默认详情。
+  if (book.format == 'extension') {
+    // batch216/223：扩展+条目进扩展+自己的详情页，入架
+    // 与否一致；没设计页面（或已卸载/元数据缺失）才落默认。
     final plusPage = await resolvePlusShelfDetailPage(
       context,
       book: book,

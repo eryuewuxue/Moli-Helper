@@ -9,9 +9,16 @@ void main() {
     final data = Uri.encodeComponent(
       jsonEncode({'id': 'x1', 'title': '测试剧', 'type': 'video'}),
     );
-    final item = plusBridgeShelf(Uri.parse('moli://shelf?data=$data'));
-    expect(item?.id, 'x1');
-    expect(item?.title, '测试剧');
+    final shelf = plusBridgeShelf(Uri.parse('moli://shelf?data=$data'));
+    expect(shelf?.item.id, 'x1');
+    expect(shelf?.item.title, '测试剧');
+    expect(shelf?.remove, isFalse);
+    // batch223：action=remove 移除宝藏。
+    final remove = plusBridgeShelf(
+      Uri.parse('moli://shelf?action=remove&data=$data'),
+    );
+    expect(remove?.item.id, 'x1');
+    expect(remove?.remove, isTrue);
     expect(plusBridgeShelf(Uri.parse('moli://item?data=$data')), isNull);
     expect(plusBridgeShelf(Uri.parse('moli://shelf')), isNull);
     expect(plusBridgeShelf(Uri.parse('moli://shelf?data=bad')), isNull);

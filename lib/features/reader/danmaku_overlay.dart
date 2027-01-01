@@ -35,13 +35,17 @@ EdgeInsets danmakuStableViewPadding(EdgeInsets? cached, EdgeInsets current) {
 /// 原始值，呼出/隐藏菜单弹幕不挪动、不重排；左右避开
 /// 横屏刘海。[topReserve] 为顶部菜单预留（竖屏传
 /// [danmakuTopMenuReserve]，横屏传 0 保持原样）：区域
-/// 从菜单下方起，1/4、1/3、1/2、全屏为菜单下方可用
-/// 高度的对应比例，全屏正好到手势条上方为止。
+/// 从菜单下方起。前两档（batch223）按固定条数规划：
+/// 四分之一档显示三条、三分之一档显示五条，区域高 =
+/// 条数×行高+上下边距，不随屏高比例漂移；半屏、全屏
+/// 形式不变，仍为菜单下方可用高度的对应比例，全屏
+/// 正好到手势条上方为止。
 Rect danmakuAreaRect({
   required Size screenSize,
   required EdgeInsets viewPadding,
   required double areaFraction,
   double topReserve = 0,
+  double fontSize = 16,
 }) {
   final fraction = areaFraction.clamp(0.0, 1.0);
   final usableHeight =
@@ -49,11 +53,22 @@ Rect danmakuAreaRect({
           .clamp(0.0, double.infinity);
   final usableWidth = (screenSize.width - viewPadding.left - viewPadding.right)
       .clamp(0.0, double.infinity);
+  // batch223：前两档固定条数（三条/五条），行高与绘制层
+  // 一致（fontSize*1.4，上下各留 6），区域正好容下该条数；
+  // 半屏/全屏仍按比例。存量设置值 0.25、1/3 不变。
+  final fixedLanes = fraction <= 0.26
+      ? 3
+      : fraction <= 0.34
+      ? 5
+      : null;
+  final height = fixedLanes == null
+      ? usableHeight * fraction
+      : (fixedLanes * fontSize * 1.4 + 12).clamp(0.0, usableHeight);
   return Rect.fromLTWH(
     viewPadding.left,
     viewPadding.top + topReserve,
     usableWidth,
-    usableHeight * fraction,
+    height,
   );
 }
 

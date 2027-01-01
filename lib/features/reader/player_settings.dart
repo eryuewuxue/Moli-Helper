@@ -26,6 +26,7 @@ class PlayerSettings {
     this.imageCacheMaxMb = 50,
     this.forwardPrecache = 1,
     this.backwardPrecache = 1,
+    this.plusDefaultFullscreen = false,
   });
 
   /// 默认横屏（false = 竖屏，默认）。
@@ -50,6 +51,10 @@ class PlayerSettings {
   /// 向后预缓存：按目录章节数，默认 1，可 0，最多 30。
   final int backwardPrecache;
 
+  /// 扩展+进入默认全屏（batch222），默认关闭。开启后进
+  /// 扩展+页面直接全屏，返回直接退页不先退全屏。
+  final bool plusDefaultFullscreen;
+
   PlayerSettings copyWith({
     bool? defaultLandscape,
     double? longPressSpeed,
@@ -58,6 +63,7 @@ class PlayerSettings {
     int? imageCacheMaxMb,
     int? forwardPrecache,
     int? backwardPrecache,
+    bool? plusDefaultFullscreen,
   }) => PlayerSettings(
     defaultLandscape: defaultLandscape ?? this.defaultLandscape,
     longPressSpeed: longPressSpeed ?? this.longPressSpeed,
@@ -66,6 +72,7 @@ class PlayerSettings {
     imageCacheMaxMb: imageCacheMaxMb ?? this.imageCacheMaxMb,
     forwardPrecache: forwardPrecache ?? this.forwardPrecache,
     backwardPrecache: backwardPrecache ?? this.backwardPrecache,
+    plusDefaultFullscreen: plusDefaultFullscreen ?? this.plusDefaultFullscreen,
   );
 
   String encode() => jsonEncode({
@@ -76,6 +83,7 @@ class PlayerSettings {
     'imageCacheMaxMb': imageCacheMaxMb,
     'forwardPrecache': forwardPrecache,
     'backwardPrecache': backwardPrecache,
+    'plusDefaultFullscreen': plusDefaultFullscreen,
   });
 
   static PlayerSettings decode(String? raw) {
@@ -101,6 +109,7 @@ class PlayerSettings {
         ),
         backwardPrecache: ((map['backwardPrecache'] as num?)?.toInt() ?? 1)
             .clamp(0, 30),
+        plusDefaultFullscreen: map['plusDefaultFullscreen'] == true,
       );
     } catch (_) {
       return const PlayerSettings();
@@ -598,6 +607,15 @@ class _OtherSettingsPageState extends State<OtherSettingsPage> {
                     value: '${_settings.backwardPrecache}',
                     onTap: () => _pickPrecache(forward: false),
                   ),
+                  _divider(semantic),
+                  _switchRow(
+                    key: 'other-plus-default-fullscreen',
+                    icon: Icons.fullscreen_rounded,
+                    title: '扩展+进入默认全屏',
+                    value: _settings.plusDefaultFullscreen,
+                    onChanged: (v) =>
+                        _update(_settings.copyWith(plusDefaultFullscreen: v)),
+                  ),
                 ],
               ),
             ),
@@ -613,6 +631,42 @@ class _OtherSettingsPageState extends State<OtherSettingsPage> {
     endIndent: MoliSpace.lg,
     color: semantic.hairline,
   );
+
+  Widget _switchRow({
+    required String key,
+    required IconData icon,
+    required String title,
+    required bool value,
+    required ValueChanged<bool> onChanged,
+  }) {
+    final scheme = Theme.of(context).colorScheme;
+    return ConstrainedBox(
+      constraints: const BoxConstraints(minHeight: 56),
+      child: Padding(
+        padding: const EdgeInsets.symmetric(
+          horizontal: MoliSpace.lg,
+          vertical: MoliSpace.md,
+        ),
+        child: Row(
+          children: [
+            Icon(icon, size: 22, color: scheme.onSurfaceVariant),
+            const SizedBox(width: MoliSpace.md),
+            Expanded(
+              child: Text(
+                title,
+                style: MoliType.sans(
+                  fontSize: 15,
+                  fontWeight: FontWeight.w500,
+                  color: scheme.onSurface,
+                ),
+              ),
+            ),
+            Switch(key: ValueKey(key), value: value, onChanged: onChanged),
+          ],
+        ),
+      ),
+    );
+  }
 
   Widget _row({
     required String key,
