@@ -43,10 +43,7 @@ void main() {
     expect(embedded, contains('NavigationDecision.prevent'));
     final screens = File('lib/features/extensions/extension_screens.dart')
         .readAsStringSync();
-    expect(
-      screens,
-      contains('EmbeddedWebPage(html: html, onBridge: _onBridge)'),
-    );
+    expect(screens, contains('onBridge: _onBridge'));
     expect(screens, contains('_openItem(item)'));
   });
 }

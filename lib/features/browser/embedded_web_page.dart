@@ -1,5 +1,5 @@
 import 'dart:async' show Timer, unawaited;
-import 'dart:convert' show jsonEncode;
+import 'dart:convert' show jsonDecode, jsonEncode;
 
 import 'package:flutter/material.dart';
 import 'package:webview_flutter/webview_flutter.dart';
@@ -17,6 +17,7 @@ class EmbeddedWebPage extends StatefulWidget {
     this.cookies,
     this.html,
     this.onBridge,
+    this.onPlusBridgeRequest,
     this.imageSrcReplacements = const {},
     this.spinnerOffsetY = 0,
   });
@@ -41,13 +42,20 @@ class EmbeddedWebPage extends StatefulWidget {
   /// 网页内 `moli://` 链接的回调（扩展+自有网页点条目/搜索/页签
   /// 回软件处理，不真的导航）。未传时 moli:// 一律拦截不放行。
   final void Function(Uri uri)? onBridge;
+
+  /// MoliPlusBridge（batch231）：非空才给网页注入
+  /// `window.MoliPlusBridge.request({...})` Promise 桥，
+  /// 筛选/搜索/加载更多局部 append/replace 不整页重载。
+  /// 只扩展+自有网页传；段评抽屉/普通网页不传、无此桥。
+  final Future<Map<String, dynamic>> Function(Map<String, dynamic> request)?
+  onPlusBridgeRequest;
   final double spinnerOffsetY;
 
   @override
-  State<EmbeddedWebPage> createState() => _EmbeddedWebPageState();
+  State<EmbeddedWebPage> createState() => EmbeddedWebPageState();
 }
 
-class _EmbeddedWebPageState extends State<EmbeddedWebPage> {
+class EmbeddedWebPageState extends State<EmbeddedWebPage> {
   WebViewController? _controller;
   bool _loading = true;
   String? _error;
@@ -115,6 +123,13 @@ class _EmbeddedWebPageState extends State<EmbeddedWebPage> {
             },
           ),
         );
+      if (widget.onPlusBridgeRequest != null) {
+        _controller!.addJavaScriptChannel(
+          'MoliPlusBridge',
+          onMessageReceived: (message) =>
+              unawaited(_handlePlusBridge(message.message)),
+        );
+      }
     } catch (_) {
       _controller = null;
       _loading = false;
@@ -123,6 +138,67 @@ class _EmbeddedWebPageState extends State<EmbeddedWebPage> {
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (mounted) unawaited(_load(uri));
     });
+  }
+
+  String _htmlForLoad(String html) =>
+      widget.onPlusBridgeRequest == null ? html : embeddedPlusBridgeHtml(html);
+
+  /// MoliPlusBridge 请求（batch231）：校验后交扩展+处理，
+  /// 结果经 Promise 回网页；ok=false 时网页侧 reject。
+  Future<void> _handlePlusBridge(String message) async {
+    final parsed = embeddedPlusBridgeRequest(message);
+    final id = parsed?.id ?? '';
+    Map<String, dynamic> payload;
+    if (parsed == null) {
+      payload = {'ok': false, 'error': 'MoliPlusBridge 请求无效'};
+    } else {
+      try {
+        payload = await widget.onPlusBridgeRequest!(parsed.request);
+      } catch (e) {
+        payload = {'ok': false, 'error': '$e'};
+      }
+    }
+    if (!mounted || _controller == null || id.isEmpty) return;
+    try {
+      await _controller!.runJavaScript(
+        embeddedPlusBridgeResolveScript(id, payload),
+      );
+    } catch (_) {
+      // 页面已换掉时回调无处可去，丢弃。
+    }
+  }
+
+  /// 局部片段插入（batch231）：append 追加到 target 末尾，
+  /// replace 换 target 内容；不 loadHtmlString、不丢滚动
+  /// 与输入状态。target 不存在返回 false（调用方不提交
+  /// 页码/筛选状态）。片段里的图清掉已应用标记，换图
+  /// 通道会对新节点重换（缓存命中直接换、未取的取完换）。
+  Future<bool> applyPlusFragment({
+    String? appendHtml,
+    String? replaceHtml,
+    required String target,
+  }) async {
+    final controller = _controller;
+    if (controller == null || !_pageReady) return false;
+    final fragment = appendHtml ?? replaceHtml ?? '';
+    try {
+      final raw = await controller.runJavaScriptReturningResult(
+        embeddedPlusFragmentScript(
+          appendHtml: appendHtml,
+          replaceHtml: replaceHtml,
+          target: target,
+        ),
+      );
+      final ok = raw == true || raw == 'true' || raw == 1 || raw == '"true"';
+      if (!ok) return false;
+    } catch (_) {
+      return false;
+    }
+    for (final url in embeddedFragmentImageUrls(fragment)) {
+      _appliedSrcs.remove(url);
+    }
+    _applyImageReplacements();
+    return true;
   }
 
   /// 页面就绪统一出口：finished 回调与超时兜底都走这里，
@@ -161,7 +237,7 @@ class _EmbeddedWebPageState extends State<EmbeddedWebPage> {
       _armReadyFallback(_pageGen);
       unawaited(
         _controller
-            ?.loadHtmlString(widget.html!, baseUrl: widget.url)
+            ?.loadHtmlString(_htmlForLoad(widget.html!), baseUrl: widget.url)
             .catchError((_) {}),
       );
     } else if (widget.imageSrcReplacements != oldWidget.imageSrcReplacements) {
@@ -227,7 +303,10 @@ class _EmbeddedWebPageState extends State<EmbeddedWebPage> {
     if (!mounted) return;
     _armReadyFallback(_pageGen);
     if (widget.html != null) {
-      await _controller?.loadHtmlString(widget.html!, baseUrl: widget.url);
+      await _controller?.loadHtmlString(
+        _htmlForLoad(widget.html!),
+        baseUrl: widget.url,
+      );
     } else if (uri != null) {
       await _controller?.loadRequest(uri);
     }
@@ -306,3 +385,107 @@ Map<String, String> embeddedImageSwapDelta(
   for (final e in replacements.entries)
     if (!appliedSrcs.contains(e.key)) e.key: e.value,
 };
+
+/// MoliPlusBridge Promise 包装注入（batch231）：原生通道
+/// 只有 postMessage，注入脚本把它包成
+/// `window.MoliPlusBridge.request(req) -> Promise`。
+/// 插在 `</head>` 前保证扩展页面脚本调用前就绪；无 head
+/// 时插 `<body>` 后，再无则放最前。已注入不重复。
+String embeddedPlusBridgeHtml(String html) {
+  if (html.contains('__moliPlusResolve')) return html;
+  const script =
+      '<script>(function(){'
+      'var raw=window.MoliPlusBridge;if(!raw||!raw.postMessage)return;'
+      'var pending={},seq=0;'
+      'window.__moliPlusResolve=function(id,payload){'
+      'var p=pending[id];if(!p)return;delete pending[id];'
+      'if(payload&&payload.ok===false){'
+      'p.reject(new Error(payload.error||"MoliPlusBridge 请求失败"));}'
+      'else{p.resolve(payload||{});}};'
+      'window.MoliPlusBridge={'
+      'postMessage:function(m){raw.postMessage(m);},'
+      'request:function(req){return new Promise(function(resolve,reject){'
+      'var id="m"+(++seq)+"_"+Date.now();pending[id]={resolve:resolve,reject:reject};'
+      'var body=Object.assign({},req||{},{id:id});'
+      'try{raw.postMessage(JSON.stringify(body));}'
+      'catch(e){delete pending[id];reject(e);}});}};'
+      '})();</script>';
+  final headEnd = RegExp(r'</head\s*>', caseSensitive: false).firstMatch(html);
+  if (headEnd != null) {
+    return html.replaceRange(headEnd.start, headEnd.start, script);
+  }
+  final bodyStart = RegExp(
+    r'<body[^>]*>',
+    caseSensitive: false,
+  ).firstMatch(html);
+  if (bodyStart != null) {
+    return html.replaceRange(bodyStart.end, bodyStart.end, script);
+  }
+  return '$script$html';
+}
+
+/// MoliPlusBridge 请求校验（batch231）：消息大小封顶，
+/// action 必填，keyword/values/page 类型收紧。纯函数。
+({String id, Map<String, dynamic> request})? embeddedPlusBridgeRequest(
+  String message,
+) {
+  if (message.length > 256 * 1024) return null;
+  try {
+    final decoded = jsonDecode(message);
+    if (decoded is! Map) return null;
+    final map = decoded.cast<String, dynamic>();
+    final id = '${map['id'] ?? ''}';
+    final action = '${map['action'] ?? ''}'.trim();
+    if (id.isEmpty || id.length > 64) return null;
+    if (action.isEmpty || action.length > 128) return null;
+    final keyword = '${map['keyword'] ?? ''}';
+    if (keyword.length > 500) return null;
+    final values = map['values'];
+    if (values != null && values is! Map) return null;
+    final page = map['page'];
+    if (page != null && page is! num) return null;
+    return (
+      id: id,
+      request: {
+        'action': action,
+        'keyword': keyword,
+        if (values is Map) 'values': values.cast<String, dynamic>(),
+        if (page is num) 'page': page.toInt(),
+      },
+    );
+  } catch (_) {
+    return null;
+  }
+}
+
+/// Promise 回调脚本（batch231）。payload 经 JSON 编码。
+String embeddedPlusBridgeResolveScript(
+  String id,
+  Map<String, dynamic> payload,
+) =>
+    'window.__moliPlusResolve&&window.__moliPlusResolve('
+    '${jsonEncode(id)},${jsonEncode(payload)});';
+
+/// 局部片段插入脚本（batch231）：append/replace 二选一，
+/// 返回 true/false 表示 target 是否存在。纯函数。
+String embeddedPlusFragmentScript({
+  String? appendHtml,
+  String? replaceHtml,
+  required String target,
+}) {
+  final fragment = appendHtml ?? replaceHtml ?? '';
+  final append = appendHtml != null;
+  return '(function(){var t=document.querySelector(${jsonEncode(target)});'
+      'if(!t)return false;'
+      '${append ? 't.insertAdjacentHTML("beforeend",${jsonEncode(fragment)});' : 't.innerHTML=${jsonEncode(fragment)};'}'
+      'return true;})()';
+}
+
+/// 片段内图片地址（batch231）：插入后清已应用标记重换图。
+List<String> embeddedFragmentImageUrls(String fragment) {
+  final pattern = RegExp(
+    r"""<img[^>]+src\s*=\s*["'](https?://[^"']+)["']""",
+    caseSensitive: false,
+  );
+  return {for (final m in pattern.allMatches(fragment)) m.group(1)!}.toList();
+}

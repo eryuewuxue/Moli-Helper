@@ -57,12 +57,12 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          # 版本基线由维护者在 pubspec.yaml 设定（如 0.1.0+208）：
-          # 该版本尚无 tag 时原样产出 v0.1.0；已有 tag 时在同一
-          # major.minor 线上递增 patch（0.1.1、0.1.2…），绝不
-          # 回到旧的 0.0.N 线。build 号 = pubspec 的 +N 基数 +
-          # patch 序号，照常递增、保证覆盖安装（0.1.0 为 208，
-          # 大于上一包 0.0.96 的 207）。
+          # 版本基线由维护者在 pubspec.yaml 设定（如 0.2.0+217）：
+          # 该版本尚无 tag 时原样产出 v0.2.0；已有 tag 时在同一
+          # major.minor 线上递增 patch（0.2.1、0.2.2…），绝不
+          # 回到旧线。build 号 = pubspec 的 +N 基数 + patch 序号，
+          # 照常递增、保证覆盖安装（0.2.0 为 217，大于上一包
+          # 0.1.8 的 216）。
           base_version=$(sed -n 's/^version: \([0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\)+.*/\1/p' pubspec.yaml)
           base_code=$(sed -n 's/^version: .*+\([0-9][0-9]*\)$/\1/p' pubspec.yaml)
           if [[ -z "$base_version" || -z "$base_code" ]]; then
@@ -156,7 +156,7 @@ jobs:
             预发行版本：**${{ steps.version.outputs.version }}**（自动构建，不是正式版）
 
             本 APK 由 GitHub Actions 自动构建，属于提前试用版本。
-            版本号以 pubspec 基线为准（当前 0.1.0），同线每个新预发行递增 patch；新基线由项目维护者设定。
+            版本号以 pubspec 基线为准（当前 0.2.0），同线每个新预发行递增 patch；新基线由项目维护者设定。
 
             提交：${{ github.sha }}
           files: ${{ steps.apk.outputs.name }}

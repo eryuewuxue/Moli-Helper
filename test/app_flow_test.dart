@@ -69,17 +69,19 @@ void main() {
   }
 
   testWidgets(
-    'empty shelf → sample import → open reader → gestures, bookmarks, interface, TOC and back',
+    'empty treasure → sample import → open reader → gestures, bookmarks, interface, TOC and back',
     (tester) async {
       await usePhone(tester);
       await pumpApp(tester);
 
       expect(find.byType(LibraryScreen), findsOneWidget);
-      expect(find.textContaining('书架还是空的'), findsOneWidget);
+      expect(find.textContaining('宝藏还是空的'), findsOneWidget);
       expect(controller.allItems, isEmpty);
 
-      // Import the bundled original sample (the same path as the UI button).
-      await tester.tap(find.text('试读示例《茉莉与旧书页》'));
+      // 空宝藏页已无试读示例入口（batch230）；直接走控制器导入示例，
+      // 后续打开阅读器流程不变。
+      expect(find.textContaining('试读示例'), findsNothing);
+      await tester.runAsync(() => controller.importSample());
       await settle(tester);
       expect(controller.allItems, hasLength(1));
       expect(find.text('我的宝藏'), findsOneWidget);
@@ -310,7 +312,7 @@ void main() {
       await tester.pump(const Duration(milliseconds: 400));
       expect(controller.allItems, isEmpty);
       expect(await repo.listShelf(), isEmpty);
-      expect(find.textContaining('书架还是空的'), findsOneWidget);
+      expect(find.textContaining('宝藏还是空的'), findsOneWidget);
       expect(tester.takeException(), isNull);
       await tester.pump(const Duration(milliseconds: 1300));
     },

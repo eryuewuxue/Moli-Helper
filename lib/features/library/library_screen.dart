@@ -384,13 +384,6 @@ class _LibraryScreenState extends State<LibraryScreen> {
     await showMoliImportDrawer(context, onImportBook: _importLocal);
   }
 
-  Future<void> _importSample() async {
-    final controller = context.read<LibraryController>();
-    final outcomes = await controller.importSample();
-    if (!mounted) return;
-    await _openFirstImported(controller, outcomes);
-  }
-
   void _announceOutcomes(List<ImportOutcome> outcomes) {
     if (outcomes.isEmpty) return; // file picker was cancelled
     String message;
@@ -834,11 +827,35 @@ class _LibraryScreenState extends State<LibraryScreen> {
                                 ),
                               )
                             else if (all.isEmpty)
+                              // batch230：整片空宝藏区域（图案+文案+
+                              // 按钮整组）在标题以下、底栏以上的页面
+                              // 区域上下左右居中，不再贴在标题下方。
+                              // 最小高度按页面剩余空间算（扣顶部留白、
+                              // 标题行、底栏留白），内容更高时按内容
+                              // 撑开仍可滚动，不截断。
                               SliverToBoxAdapter(
-                                child: _EmptyShelf(
-                                  importing: controller.importing,
-                                  onImport: _importLocal,
-                                  onSample: _importSample,
+                                child: ConstrainedBox(
+                                  constraints: BoxConstraints(
+                                    minHeight: math.max(
+                                      0,
+                                      constraints.maxHeight -
+                                          (insets.top + 74) -
+                                          (math.max(
+                                                42,
+                                                (width < 560 ? 31 : 36) * 1.2,
+                                              ) +
+                                              12) -
+                                          (insets.bottom +
+                                              MoliSpace.bottomBarClearance),
+                                    ),
+                                  ),
+                                  child: Center(
+                                    child: _EmptyShelf(
+                                      importing: controller.importing,
+                                      onImport: _importLocal,
+                                      width: contentWidth,
+                                    ),
+                                  ),
                                 ),
                               )
                             else ...[
@@ -2084,98 +2101,93 @@ class _EmptyShelf extends StatelessWidget {
   const _EmptyShelf({
     required this.importing,
     required this.onImport,
-    required this.onSample,
+    required this.width,
   });
 
   final bool importing;
   final VoidCallback onImport;
-  final VoidCallback onSample;
+
+  /// 内容区宽度由外层传入，与标题行同一基准。
+  final double width;
 
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
     final isDark = Theme.of(context).brightness == Brightness.dark;
-    return LayoutBuilder(
-      builder: (context, constraints) {
-        final wide = constraints.maxWidth >= 860;
-        final textBlock = _EmptyText(
-          importing: importing,
-          onImport: onImport,
-          onSample: onSample,
-          centered: !wide,
-          compact: constraints.maxWidth < 520,
-        );
-        return Container(
-          decoration: BoxDecoration(
-            borderRadius: MoliRadius.largeBorder,
-            gradient: LinearGradient(
-              begin: Alignment.topLeft,
-              end: Alignment.bottomRight,
-              colors: [
-                MoliSemanticColors.of(context).card,
-                Theme.of(context).colorScheme.surfaceContainer,
-              ],
-            ),
-            border: Border.all(
-              color: scheme.outlineVariant.withValues(alpha: 0.86),
-            ),
-            boxShadow: [
-              BoxShadow(
-                color: MoliColors.accent.withValues(
-                  alpha: isDark ? 0.18 : 0.08,
+    final wide = width >= 860;
+    final textBlock = _EmptyText(
+      importing: importing,
+      onImport: onImport,
+      centered: !wide,
+      compact: width < 520,
+    );
+    return Container(
+      decoration: BoxDecoration(
+        borderRadius: MoliRadius.largeBorder,
+        gradient: LinearGradient(
+          begin: Alignment.topLeft,
+          end: Alignment.bottomRight,
+          colors: [
+            MoliSemanticColors.of(context).card,
+            Theme.of(context).colorScheme.surfaceContainer,
+          ],
+        ),
+        border: Border.all(
+          color: scheme.outlineVariant.withValues(alpha: 0.86),
+        ),
+        boxShadow: [
+          BoxShadow(
+            color: MoliColors.accent.withValues(alpha: isDark ? 0.18 : 0.08),
+            blurRadius: 42,
+            offset: const Offset(0, 20),
+            spreadRadius: -18,
+          ),
+        ],
+      ),
+      child: ClipRRect(
+        borderRadius: MoliRadius.largeBorder,
+        child: Stack(
+          children: [
+            Positioned(
+              right: wide ? -90 : -170,
+              top: -110,
+              child: IgnorePointer(
+                child: MoliMark(
+                  size: 360,
+                  foreground: scheme.onSurface.withValues(alpha: 0.034),
                 ),
-                blurRadius: 42,
-                offset: const Offset(0, 20),
-                spreadRadius: -18,
               ),
-            ],
-          ),
-          child: ClipRRect(
-            borderRadius: MoliRadius.largeBorder,
-            child: Stack(
-              children: [
-                Positioned(
-                  right: wide ? -90 : -170,
-                  top: -110,
-                  child: IgnorePointer(
-                    child: MoliMark(
-                      size: 360,
-                      foreground: scheme.onSurface.withValues(alpha: 0.034),
-                    ),
-                  ),
-                ),
-                Padding(
-                  padding: EdgeInsets.fromLTRB(
-                    wide ? 56 : 26,
-                    wide ? 48 : 30,
-                    wide ? 46 : 26,
-                    wide ? 48 : 30,
-                  ),
-                  child: wide
-                      ? Row(
-                          children: [
-                            Expanded(child: textBlock),
-                            const SizedBox(width: 26),
-                            const ExcludeSemantics(
-                              child: _CoverShowcase(compact: false),
-                            ),
-                          ],
-                        )
-                      : Column(
-                          children: [
-                            const ExcludeSemantics(
-                              child: _CoverShowcase(compact: true),
-                            ),
-                            const SizedBox(height: 24),
-                            textBlock,
-                          ],
-                        ),
-                ),
-              ],
             ),
-          ),
-        );
-      },
+            Padding(
+              padding: EdgeInsets.fromLTRB(
+                wide ? 56 : 26,
+                wide ? 48 : 30,
+                wide ? 46 : 26,
+                wide ? 48 : 30,
+              ),
+              child: wide
+                  ? Row(
+                      children: [
+                        Expanded(child: textBlock),
+                        const SizedBox(width: 26),
+                        const ExcludeSemantics(
+                          child: _TypeShowcase(compact: false),
+                        ),
+                      ],
+                    )
+                  : Column(
+                      children: [
+                        const ExcludeSemantics(
+                          child: _TypeShowcase(compact: true),
+                        ),
+                        const SizedBox(height: 24),
+                        textBlock,
+                      ],
+                    ),
+            ),
+          ],
+        ),
+      ),
     );
   }
 }
@@ -2184,14 +2196,12 @@ class _EmptyText extends StatelessWidget {
   const _EmptyText({
     required this.importing,
     required this.onImport,
-    required this.onSample,
     required this.centered,
     required this.compact,
   });
 
   final bool importing;
   final VoidCallback onImport;
-  final VoidCallback onSample;
   final bool centered;
   final bool compact;
 
@@ -2205,30 +2215,8 @@ class _EmptyText extends StatelessWidget {
     return Column(
       crossAxisAlignment: align,
       children: [
-        Row(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Container(
-              width: 22,
-              height: 1,
-              color: scheme.onSurface.withValues(alpha: 0.55),
-            ),
-            const SizedBox(width: 9),
-            Flexible(
-              child: Text(
-                'A QUIET PLACE FOR READING',
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: MoliType.overline.copyWith(
-                  color: scheme.onSurfaceVariant,
-                ),
-              ),
-            ),
-          ],
-        ),
-        const SizedBox(height: 17),
         Text(
-          '书架还是空的，\n先放一本书进来。',
+          '宝藏还是空的，\n先放点喜欢的进来。',
           textAlign: alignText,
           style: MoliType.serif(
             fontSize: compact ? 31 : (centered ? 35 : 43),
@@ -2242,7 +2230,7 @@ class _EmptyText extends StatelessWidget {
         ConstrainedBox(
           constraints: const BoxConstraints(maxWidth: 470),
           child: Text(
-            '导入书籍、音频、视频或漫画。文件、书签与进度，都只保存在这台设备上。',
+            '小说、漫画、音频、视频，还有本地文件、在线链接、扩展和扩展+，都收在这里。',
             textAlign: alignText,
             style: MoliType.sans(
               fontSize: 13.5,
@@ -2273,36 +2261,6 @@ class _EmptyText extends StatelessWidget {
                   : const Icon(Icons.add_rounded, size: 19),
               label: Text(importing ? '正在导入…' : '导入本地文件'),
             ),
-            TextButton.icon(
-              onPressed: importing ? null : onSample,
-              icon: const Icon(Icons.auto_stories_outlined, size: 17),
-              label: const Text('试读示例《茉莉与旧书页》'),
-            ),
-          ],
-        ),
-        const SizedBox(height: 22),
-        Wrap(
-          alignment: centered ? WrapAlignment.center : WrapAlignment.start,
-          crossAxisAlignment: WrapCrossAlignment.center,
-          spacing: 8,
-          runSpacing: 8,
-          children: [
-            _FeatureTag(label: 'TXT'),
-            _FeatureTag(label: 'EPUB'),
-            const SizedBox(width: 3),
-            Icon(
-              Icons.lock_outline_rounded,
-              size: 13,
-              color: scheme.onSurfaceVariant.withValues(alpha: 0.7),
-            ),
-            Text(
-              '纯本地 · 离线可用 · 无网络权限',
-              style: MoliType.sans(
-                fontSize: 11,
-                color: scheme.onSurfaceVariant,
-                letterSpacing: 0.3,
-              ),
-            ),
           ],
         ),
       ],
@@ -2310,121 +2268,233 @@ class _EmptyText extends StatelessWidget {
   }
 }
 
-class _FeatureTag extends StatelessWidget {
-  const _FeatureTag({required this.label});
-  final String label;
+/// 空宝藏展示（batch230）：小说、漫画、音频、视频四类，
+/// 只保留图案和名字，不再是书本外形的卡片。
+class _TypeShowcase extends StatelessWidget {
+  const _TypeShowcase({required this.compact});
+
+  final bool compact;
+
+  // 每项用能代表自身的图像：翻开的书页 / 漫画格 / 耳机声波 / 放映画面。
+  static const _types = [
+    (_TypeArt.novel, '小说', Color(0xFF33506B)),
+    (_TypeArt.comic, '漫画', Color(0xFF2E5560)),
+    (_TypeArt.audio, '音频', Color(0xFF3D4468)),
+    (_TypeArt.video, '视频', Color(0xFF2F5D5A)),
+  ];
 
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
-    return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 4),
-      decoration: BoxDecoration(
-        border: Border.all(color: scheme.outlineVariant),
-        borderRadius: BorderRadius.circular(6),
-      ),
-      child: Text(
-        label,
-        style: MoliType.overline.copyWith(
-          fontSize: 9,
-          letterSpacing: 1.5,
-          color: scheme.onSurfaceVariant,
-        ),
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    return Center(
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        mainAxisAlignment: MainAxisAlignment.center,
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          for (var i = 0; i < _types.length; i++) ...[
+            if (i > 0) SizedBox(width: compact ? 8 : 12),
+            SizedBox(
+              width: compact ? 44 : 64,
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.center,
+                children: [
+                  CustomPaint(
+                    size: Size(compact ? 40 : 58, compact ? 36 : 52),
+                    painter: _TypeArtPainter(
+                      _types[i].$1,
+                      isDark
+                          ? Color.lerp(_types[i].$3, Colors.white, 0.45)!
+                          : _types[i].$3,
+                    ),
+                  ),
+                  SizedBox(height: compact ? 8 : 12),
+                  Text(
+                    _types[i].$2,
+                    textAlign: TextAlign.center,
+                    style: MoliType.sans(
+                      fontSize: compact ? 13 : 16,
+                      fontWeight: FontWeight.w700,
+                      color: scheme.onSurface,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ],
+        ],
       ),
     );
   }
 }
 
-class _CoverShowcase extends StatelessWidget {
-  const _CoverShowcase({required this.compact});
+enum _TypeArt { novel, comic, audio, video }
 
-  final bool compact;
+/// 空宝藏四类图像（batch230）：直接绘制，不靠图标字体。
+/// 小说=翻开的书页，漫画=分格+对话气泡，音频=耳机+声波，
+/// 视频=放映画面+播放键。
+class _TypeArtPainter extends CustomPainter {
+  const _TypeArtPainter(this.art, this.color);
+
+  final _TypeArt art;
+  final Color color;
 
   @override
-  Widget build(BuildContext context) {
-    final w = compact ? 86.0 : 128.0;
-    final h = w * 1.5;
-    final dx = compact ? 60.0 : 93.0;
-    final dy = compact ? 11.0 : 17.0;
-    return SizedBox(
-      width: compact ? 270 : 390,
-      height: compact ? 170 : 292,
-      child: Stack(
-        alignment: Alignment.center,
-        clipBehavior: Clip.none,
-        children: [
-          Positioned(
-            bottom: compact ? 2 : 6,
-            child: Container(
-              width: w * 2.8,
-              height: w * 0.5,
-              decoration: BoxDecoration(
-                borderRadius: MoliRadius.pillBorder,
-                gradient: RadialGradient(
-                  colors: [
-                    MoliColors.accent.withValues(alpha: 0.16),
-                    MoliColors.accent.withValues(alpha: 0),
-                  ],
-                ),
-              ),
+  void paint(Canvas canvas, Size size) {
+    final w = size.width;
+    final h = size.height;
+    final fill = Paint()..color = color.withValues(alpha: 0.92);
+    final soft = Paint()..color = color.withValues(alpha: 0.45);
+    final line = Paint()
+      ..color = color.withValues(alpha: 0.92)
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = w * 0.055
+      ..strokeCap = StrokeCap.round
+      ..strokeJoin = StrokeJoin.round;
+    final dark = Paint()..color = Colors.white;
+
+    switch (art) {
+      case _TypeArt.novel:
+        // 翻开的书：左右两页 + 书脊 + 文字行。
+        final left = Path()
+          ..moveTo(w * 0.5, h * 0.22)
+          ..quadraticBezierTo(w * 0.3, h * 0.08, w * 0.06, h * 0.16)
+          ..lineTo(w * 0.06, h * 0.84)
+          ..quadraticBezierTo(w * 0.3, h * 0.74, w * 0.5, h * 0.88)
+          ..close();
+        final right = Path()
+          ..moveTo(w * 0.5, h * 0.22)
+          ..quadraticBezierTo(w * 0.7, h * 0.08, w * 0.94, h * 0.16)
+          ..lineTo(w * 0.94, h * 0.84)
+          ..quadraticBezierTo(w * 0.7, h * 0.74, w * 0.5, h * 0.88)
+          ..close();
+        canvas.drawPath(left, fill);
+        canvas.drawPath(right, soft);
+        canvas.drawLine(
+          Offset(w * 0.5, h * 0.22),
+          Offset(w * 0.5, h * 0.88),
+          dark..strokeWidth = w * 0.04,
+        );
+        final text = Paint()
+          ..color = Colors.white.withValues(alpha: 0.85)
+          ..strokeWidth = w * 0.045
+          ..strokeCap = StrokeCap.round;
+        for (var i = 0; i < 3; i++) {
+          final y = h * (0.36 + i * 0.17);
+          canvas.drawLine(Offset(w * 0.16, y), Offset(w * 0.4, y), text);
+          canvas.drawLine(Offset(w * 0.6, y), Offset(w * 0.84, y), text);
+        }
+      case _TypeArt.comic:
+        // 漫画分格：大小格错落 + 对话气泡。
+        final frame = RRect.fromRectAndRadius(
+          Rect.fromLTWH(w * 0.05, h * 0.06, w * 0.9, h * 0.88),
+          Radius.circular(w * 0.08),
+        );
+        canvas.drawRRect(frame, fill);
+        final cell = Paint()..color = Colors.white.withValues(alpha: 0.85);
+        canvas.drawRect(
+          Rect.fromLTWH(w * 0.13, h * 0.15, w * 0.42, h * 0.4),
+          cell,
+        );
+        canvas.drawRect(
+          Rect.fromLTWH(w * 0.61, h * 0.15, w * 0.26, h * 0.4),
+          soft,
+        );
+        canvas.drawRect(
+          Rect.fromLTWH(w * 0.13, h * 0.62, w * 0.74, h * 0.23),
+          Paint()..color = Colors.white.withValues(alpha: 0.5),
+        );
+        // 气泡尾巴 + 气泡。
+        final bubble = Path()
+          ..addOval(
+            Rect.fromCenter(
+              center: Offset(w * 0.68, h * 0.34),
+              width: w * 0.42,
+              height: h * 0.34,
             ),
-          ),
-          Transform.translate(
-            offset: Offset(-dx, dy),
-            child: Transform.rotate(
-              angle: -0.16,
-              alignment: Alignment.bottomCenter,
-              child: _sampleCover('夜航札记', '沈知白', 'sample-1', w, h),
+          );
+        canvas.drawPath(bubble, Paint()..color = Colors.white);
+        final tail = Path()
+          ..moveTo(w * 0.58, h * 0.46)
+          ..lineTo(w * 0.5, h * 0.62)
+          ..lineTo(w * 0.72, h * 0.48)
+          ..close();
+        canvas.drawPath(tail, Paint()..color = Colors.white);
+        for (var i = 0; i < 3; i++) {
+          canvas.drawCircle(
+            Offset(w * (0.58 + i * 0.1), h * 0.34),
+            w * 0.028,
+            Paint()..color = color,
+          );
+        }
+      case _TypeArt.audio:
+        // 耳机：头梁 + 两侧耳罩，中间声波。
+        canvas.drawArc(
+          Rect.fromLTWH(w * 0.14, h * 0.04, w * 0.72, h * 0.92),
+          math.pi,
+          math.pi,
+          false,
+          line..strokeWidth = w * 0.09,
+        );
+        for (final x in [w * 0.08, w * 0.8]) {
+          canvas.drawRRect(
+            RRect.fromRectAndRadius(
+              Rect.fromLTWH(x, h * 0.42, w * 0.12, h * 0.4),
+              Radius.circular(w * 0.06),
             ),
-          ),
-          Transform.translate(
-            offset: Offset(dx, dy + 2),
-            child: Transform.rotate(
-              angle: 0.15,
-              alignment: Alignment.bottomCenter,
-              child: _sampleCover('山海集', '青禾', 'sample-2', w, h),
-            ),
-          ),
-          Transform.translate(
-            offset: const Offset(0, -4),
-            child: Transform.rotate(
-              angle: 0.012,
-              child: _sampleCover('给未来的信', '林屿', 'sample-3', w, h),
-            ),
-          ),
-        ],
-      ),
-    );
+            fill,
+          );
+        }
+        const bars = [0.18, 0.34, 0.52, 0.34, 0.18];
+        for (var i = 0; i < bars.length; i++) {
+          final bh = h * bars[i];
+          final x = w * (0.34 + i * 0.08);
+          canvas.drawLine(
+            Offset(x, h * 0.62 - bh / 2),
+            Offset(x, h * 0.62 + bh / 2),
+            Paint()
+              ..color = color.withValues(alpha: 0.92)
+              ..strokeWidth = w * 0.05
+              ..strokeCap = StrokeCap.round,
+          );
+        }
+      case _TypeArt.video:
+        // 放映画面：屏幕框 + 播放三角 + 底部进度。
+        final screen = RRect.fromRectAndRadius(
+          Rect.fromLTWH(w * 0.04, h * 0.1, w * 0.92, h * 0.68),
+          Radius.circular(w * 0.09),
+        );
+        canvas.drawRRect(screen, fill);
+        final play = Path()
+          ..moveTo(w * 0.42, h * 0.28)
+          ..lineTo(w * 0.42, h * 0.6)
+          ..lineTo(w * 0.66, h * 0.44)
+          ..close();
+        canvas.drawPath(play, Paint()..color = Colors.white);
+        canvas.drawLine(
+          Offset(w * 0.12, h * 0.9),
+          Offset(w * 0.88, h * 0.9),
+          soft
+            ..strokeWidth = w * 0.06
+            ..strokeCap = StrokeCap.round,
+        );
+        canvas.drawLine(
+          Offset(w * 0.12, h * 0.9),
+          Offset(w * 0.52, h * 0.9),
+          Paint()
+            ..color = Colors.white.withValues(alpha: 0.92)
+            ..strokeWidth = w * 0.06
+            ..strokeCap = StrokeCap.round,
+        );
+        canvas.drawCircle(Offset(w * 0.52, h * 0.9), w * 0.055, fill);
+    }
   }
 
-  Widget _sampleCover(
-    String title,
-    String author,
-    String seed,
-    double w,
-    double h,
-  ) {
-    return SizedBox(
-      width: w,
-      height: h,
-      child: BookCover(
-        title: title,
-        author: author,
-        seed: seed,
-        borderRadius: BorderRadius.circular(compactRadius(w)),
-        shadows: [
-          BoxShadow(
-            color: MoliColors.accent.withValues(alpha: 0.24),
-            blurRadius: 24,
-            offset: const Offset(0, 14),
-            spreadRadius: -6,
-          ),
-        ],
-      ),
-    );
-  }
-
-  double compactRadius(double w) => w < 100 ? 7 : 11;
+  @override
+  bool shouldRepaint(_TypeArtPainter oldDelegate) =>
+      oldDelegate.art != art || oldDelegate.color != color;
 }
 
 class _LoadingView extends StatelessWidget {
@@ -2460,7 +2530,7 @@ class _ErrorView extends StatelessWidget {
           Semantics(
             liveRegion: true,
             child: Text(
-              '书架没能打开',
+              '宝藏没能打开',
               style: MoliType.serif(
                 fontSize: 24,
                 fontWeight: FontWeight.w700,

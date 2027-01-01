@@ -1081,6 +1081,52 @@ ExtensionItem? plusBridgeItem(Uri uri) {
   return (action: action, keyword: uri.queryParameters['keyword'] ?? '');
 }
 
+/// MoliPlusBridge 局部请求候选状态（batch231）：先算不提交，
+/// 扩展返回成功且片段插入成功才落 _page/_values，失败
+/// 页码不提前涨、筛选不提前变。next 页码+1；其余默认
+/// 回第 1 页（请求带 page 时用请求的）；values 合并，
+/// keyword/tab 与旧 moli://action 语义一致。纯函数。
+({int page, Map<String, dynamic> values}) plusPartialCandidate({
+  required String action,
+  required String keyword,
+  required Map<String, dynamic>? requestValues,
+  required int? requestPage,
+  required int currentPage,
+  required Map<String, dynamic> currentValues,
+}) {
+  final values = {...currentValues, ...?requestValues};
+  if (keyword.isNotEmpty || action == 'search') {
+    values['keyword'] = keyword;
+  }
+  if (action != 'next' && action != 'search' && values['tab'] == null) {
+    values['tab'] = action;
+  }
+  final page = action == 'next'
+      ? currentPage + 1
+      : (requestPage != null && requestPage > 0 ? requestPage : 1);
+  return (page: page, values: values);
+}
+
+/// MoliPlusBridge 局部片段（batch231）：getPlusPage 对
+/// partial 请求返回 {appendHtml|replaceHtml, target}。
+/// target 缺省 #list；片段封顶 2MB。纯函数。
+({String? appendHtml, String? replaceHtml, String target})? plusPartialFragment(
+  dynamic result,
+) {
+  if (result is! Map) return null;
+  final append = result['appendHtml'];
+  final replace = result['replaceHtml'];
+  final fragment = append is String ? append : replace;
+  if (fragment is! String || fragment.length > 2 * 1024 * 1024) return null;
+  final target = '${result['target'] ?? '#list'}'.trim();
+  if (target.isEmpty || target.length > 200) return null;
+  return (
+    appendHtml: append is String ? append : null,
+    replaceHtml: append is String ? null : replace as String,
+    target: target,
+  );
+}
+
 /// moli://save?url=<原图地址> -> 存相册（batch208）：软件走
 /// 扩展取图通道取原图、按 config.imageDecrypt 解密后存相册，
 /// 不导航、不关大图层，成功/失败弹提示。
@@ -1218,6 +1264,13 @@ class _ExtensionPlusPageState extends State<ExtensionPlusPage> {
   int _page = 1;
   bool _opening = false;
 
+  /// MoliPlusBridge（batch231）：局部请求代次，快速连点
+  /// 筛选/搜索时旧响应过期丢弃；next 进行中重复请求
+  /// 直接拒绝，防重复追加同一页。
+  int _partialSeq = 0;
+  bool _partialNextBusy = false;
+  final _plusWebKey = GlobalKey<EmbeddedWebPageState>();
+
   /// 全屏（batch214）：右上角全屏钮进入，顶部那一行
   /// （返回/标题/全屏钮）整行不显示、网页占满；侧滑
   /// 返回先退出全屏，再侧滑才退页（PopScope 拦截）。
@@ -1262,6 +1315,9 @@ class _ExtensionPlusPageState extends State<ExtensionPlusPage> {
 
   Future<void> _load(Map<String, dynamic> ctx) async {
     final gen = ++_loadGen;
+    // 整页重载让在途局部请求过期（batch231）。
+    _partialSeq++;
+    _partialNextBusy = false;
     _imgFlushTimer?.cancel();
     _pendingImgBytes.clear();
     _pendingCachedImgs.clear();
@@ -1302,6 +1358,11 @@ class _ExtensionPlusPageState extends State<ExtensionPlusPage> {
     if (result is String && result.contains('<')) html = result;
     if (result is Map && result['html'] is String) {
       html = result['html'] as String;
+    }
+    // 局部片段图片同样换图（batch231）。
+    if (result is Map && html == null) {
+      final fragment = result['appendHtml'] ?? result['replaceHtml'];
+      if (fragment is String) html = fragment;
     }
     if (html == null || !html.contains('<img')) return;
     final srcPattern = RegExp(
@@ -1421,6 +1482,112 @@ class _ExtensionPlusPageState extends State<ExtensionPlusPage> {
         _result = result;
         _loading = false;
       });
+    }
+  }
+
+  /// MoliPlusBridge 局部请求（batch231）：筛选/搜索/加载
+  /// 更多不整页重载。扩展 getPlusPage 收 ctx.partial=true，
+  /// 返回 {appendHtml|replaceHtml,target} 软件插入片段，
+  /// 或返回数据对象由网页自己渲染；返回整页 html 则降级
+  /// 整页重出。旧 moli://action 保留不变。
+  Future<Map<String, dynamic>> _onPlusBridgeRequest(
+    Map<String, dynamic> request,
+  ) async {
+    final action = '${request['action']}';
+    final keyword = '${request['keyword'] ?? ''}';
+    if (action == 'next' && _partialNextBusy) {
+      return {'ok': false, 'error': '加载更多进行中'};
+    }
+    final seq = ++_partialSeq;
+    if (action == 'next') _partialNextBusy = true;
+    final candidate = plusPartialCandidate(
+      action: action,
+      keyword: keyword,
+      requestValues: (request['values'] as Map?)?.cast<String, dynamic>(),
+      requestPage: (request['page'] as num?)?.toInt(),
+      currentPage: _page,
+      currentValues: _values,
+    );
+    try {
+      final result = await widget.store.plusPage(widget.extension, {
+        'page': candidate.page,
+        'values': candidate.values,
+        ..._detailCtx,
+        'action': action,
+        'keyword': keyword,
+        'partial': true,
+      });
+      if (!mounted || seq != _partialSeq) {
+        return {'ok': false, 'error': '请求已过期', 'stale': true};
+      }
+      final fragment = plusPartialFragment(result);
+      if (fragment != null) {
+        final inserted =
+            await _plusWebKey.currentState?.applyPlusFragment(
+              appendHtml: fragment.appendHtml,
+              replaceHtml: fragment.replaceHtml,
+              target: fragment.target,
+            ) ??
+            false;
+        if (!mounted || seq != _partialSeq) {
+          return {'ok': false, 'error': '请求已过期', 'stale': true};
+        }
+        if (!inserted) {
+          return {'ok': false, 'error': '局部目标不存在：${fragment.target}'};
+        }
+        _commitPartial(candidate, result);
+        unawaited(_inlineHtmlImages(result, _loadGen));
+        return {
+          'ok': true,
+          'page': _page,
+          'values': _values,
+          if (result is Map && result['data'] != null) 'data': result['data'],
+        };
+      }
+      final isFullHtml =
+          (result is String && result.contains('<')) ||
+          (result is Map && result['html'] is String);
+      if (isFullHtml) {
+        // 扩展没适配局部：降级整页重出，状态照常提交。
+        _commitPartial(candidate, result);
+        await _apply(result);
+        unawaited(_inlineHtmlImages(result, _loadGen));
+        return {'ok': true, 'full': true, 'page': _page, 'values': _values};
+      }
+      // 数据返回：网页自己渲染，软件只同步状态。
+      _commitPartial(candidate, result);
+      if (result is Map && result['toast'] != null) {
+        showMoliSnackBar(context, '${result['toast']}');
+      }
+      return {
+        'ok': true,
+        'page': _page,
+        'values': _values,
+        'data': result is Map ? (result['data'] ?? result) : result,
+      };
+    } catch (e) {
+      return {'ok': false, 'error': '$e'};
+    } finally {
+      if (action == 'next' && seq == _partialSeq) {
+        _partialNextBusy = false;
+      }
+    }
+  }
+
+  void _commitPartial(
+    ({int page, Map<String, dynamic> values}) candidate,
+    dynamic result,
+  ) {
+    _page = candidate.page;
+    _values = candidate.values;
+    if (result is Map && result['values'] is Map) {
+      _values = {
+        ..._values,
+        ...(result['values'] as Map).cast<String, dynamic>(),
+      };
+    }
+    if (result is Map && result['toast'] != null && mounted) {
+      showMoliSnackBar(context, '${result['toast']}');
     }
   }
 
@@ -1696,8 +1863,10 @@ class _ExtensionPlusPageState extends State<ExtensionPlusPage> {
                   ? Padding(
                       padding: EdgeInsets.only(top: contentTop),
                       child: EmbeddedWebPage(
+                        key: _plusWebKey,
                         html: html,
                         onBridge: _onBridge,
+                        onPlusBridgeRequest: _onPlusBridgeRequest,
                         imageSrcReplacements: _imgReplacements,
                         spinnerOffsetY: -contentTop / 2,
                       ),
