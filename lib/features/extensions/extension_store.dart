@@ -375,23 +375,64 @@ class ExtensionStore {
     'com.moli.reader/video_prewarm',
   );
   static bool _nativeVideoPrewarmed = false;
+  static Future<void>? _nativeVideoPrewarmInFlight;
 
   /// 原生视频视图预创建（batch258）：详情页先建备用
   /// MediaPlayer 并加载 TextureView 类，首次进播放页
   /// 不再在首帧窗口付原生库/播放器构造。失败静默，
-  /// 播放页照常现建。进程内只发一次。
-  static Future<void> prewarmNativeVideoView() async {
-    if (_nativeVideoPrewarmed) return;
-    _nativeVideoPrewarmed = true;
-    try {
-      await _videoPrewarmChannel.invokeMethod<void>('prewarm');
-    } catch (_) {
-      // 测试/非安卓无通道：不影响播放。
-    }
+  /// 播放页照常现建。成功后才置位（batch260）：通道
+  /// 未就绪那一瞬失败不锁死，后续进详情/播放页重试；
+  /// 并发调用共享同一次在途请求。
+  static Future<void> prewarmNativeVideoView() {
+    if (_nativeVideoPrewarmed) return Future.value();
+    final flying = _nativeVideoPrewarmInFlight;
+    if (flying != null) return flying;
+    late final Future<void> future;
+    future = () async {
+      try {
+        await _videoPrewarmChannel.invokeMethod<void>('prewarm');
+        _nativeVideoPrewarmed = true;
+      } catch (_) {
+        // 测试/非安卓无通道：不影响播放，下次再试。
+      } finally {
+        if (identical(_nativeVideoPrewarmInFlight, future)) {
+          _nativeVideoPrewarmInFlight = null;
+        }
+      }
+    }();
+    _nativeVideoPrewarmInFlight = future;
+    return future;
   }
 
   @visibleForTesting
-  static void debugResetNativeVideoPrewarm() => _nativeVideoPrewarmed = false;
+  static bool get debugNativeVideoPrewarmed => _nativeVideoPrewarmed;
+
+  @visibleForTesting
+  static void debugResetNativeVideoPrewarm() {
+    _nativeVideoPrewarmed = false;
+    _nativeVideoPrewarmInFlight = null;
+  }
+
+  /// 预热定型代表性（batch260）：片花/预告/花絮等非正片
+  /// 章探测出的类型不写定型，避免打开详情页就把聚合条目
+  /// 定偏；正片章（进度章/首个可播章且非片花）才写。
+  @visibleForTesting
+  static bool isPreviewChapterForTyping(ExtensionChapter chapter) {
+    bool flag(Object? v) => v == true || v == 1 || '$v'.toLowerCase() == 'true';
+    if (flag(chapter.extra['isPreview']) ||
+        flag(chapter.extra['preview']) ||
+        flag(chapter.extra['isTrailer']) ||
+        flag(chapter.extra['trailer'])) {
+      return true;
+    }
+    final text = '${chapter.title} ${chapter.id}'.toLowerCase();
+    return text.contains('片花') ||
+        text.contains('预告') ||
+        text.contains('花絮') ||
+        text.contains('preview') ||
+        text.contains('trailer') ||
+        text.contains('#preview');
+  }
 
   /// 详情页预热首章（batch258）：目录到手后后台取
   /// 进度章（无进度首个可播章）视频地址进会话缓存并
@@ -419,6 +460,18 @@ class ExtensionStore {
         chapter = chapters[idx];
       }
     } catch (_) {}
+    // 宝藏详情传的是 getChapterMetas 拼的章节（无 extra）：
+    // 依赖 chapter.extra 的扩展预热会静默失败（batch260）。
+    // extra 为空时从 ext_book 元数据恢复完整章节，与真正
+    // 播放 _resolveChapter 同口径；恢复失败保留原章节。
+    if (chapter.extra.isEmpty) {
+      try {
+        final resolved = await _resolveChapter(bookId, chapter.id);
+        if (resolved.chapter.extra.isNotEmpty) {
+          chapter = resolved.chapter;
+        }
+      } catch (_) {}
+    }
     unawaited(prewarmNativeVideoView());
     final key = '$bookId|${chapter.id}';
     final mem = _videoMemCache[key];
@@ -441,8 +494,12 @@ class ExtensionStore {
       if (detected == null) {
         throw ExtensionException('聚合条目正文判不出容器类型');
       }
-      await repository.setSetting(typeKey(bookId), detected);
-      rememberBookType(bookId, detected);
+      // 仅正片章写定型（batch260）：片花/预告章只取址缓存，
+      // 不把聚合条目定偏，后续打开仍走 resolveBookType。
+      if (!isPreviewChapterForTyping(chapter)) {
+        await repository.setSetting(typeKey(bookId), detected);
+        rememberBookType(bookId, detected);
+      }
       if (detected != 'video') {
         throw ExtensionException('聚合条目不是视频：$detected');
       }

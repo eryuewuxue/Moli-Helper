@@ -1192,6 +1192,233 @@ class URL {
 globalThis.URL = URL;
 globalThis.URLSearchParams = URLSearchParams;
 
+// ---- DOMException / AbortController / AbortSignal（batch260） ----
+class DOMException extends Error {
+  constructor(message, name) {
+    super(message === undefined ? '' : String(message));
+    this.name = name === undefined ? 'Error' : String(name);
+  }
+}
+globalThis.DOMException = DOMException;
+function __moliAbortReason(reason) {
+  return reason === undefined
+    ? new DOMException('The operation was aborted', 'AbortError')
+    : reason;
+}
+class AbortSignal {
+  constructor() {
+    this.aborted = false;
+    this.reason = undefined;
+    this.onabort = null;
+    this._listeners = [];
+  }
+  _fire(reason) {
+    if (this.aborted) return;
+    this.aborted = true;
+    this.reason = __moliAbortReason(reason);
+    var ev = { type: 'abort', target: this };
+    if (typeof this.onabort === 'function') {
+      try { this.onabort(ev); } catch (e) {}
+    }
+    var ls = this._listeners.slice();
+    this._listeners = [];
+    for (var i = 0; i < ls.length; i++) {
+      try { ls[i](ev); } catch (e) {}
+    }
+  }
+  addEventListener(type, fn, options) {
+    if (type !== 'abort' || typeof fn !== 'function') return;
+    if (this.aborted) return;
+    this._listeners.push(fn);
+  }
+  removeEventListener(type, fn) {
+    if (type !== 'abort') return;
+    this._listeners = this._listeners.filter(function (f) { return f !== fn; });
+  }
+  throwIfAborted() { if (this.aborted) throw this.reason; }
+  static abort(reason) {
+    var s = new AbortSignal();
+    s._fire(reason);
+    return s;
+  }
+  static timeout(ms) {
+    var s = new AbortSignal();
+    setTimeout(function () {
+      s._fire(new DOMException('The operation timed out', 'TimeoutError'));
+    }, Math.max(0, Number(ms) || 0));
+    return s;
+  }
+  static any(signals) {
+    var s = new AbortSignal();
+    var list = Array.prototype.slice.call(signals || []);
+    for (var i = 0; i < list.length; i++) {
+      var sig = list[i];
+      if (!sig) continue;
+      if (sig.aborted) { s._fire(sig.reason); return s; }
+      if (typeof sig.addEventListener === 'function') {
+        (function (src) {
+          src.addEventListener('abort', function () { s._fire(src.reason); });
+        })(sig);
+      }
+    }
+    return s;
+  }
+}
+class AbortController {
+  constructor() { this.signal = new AbortSignal(); }
+  abort(reason) { this.signal._fire(reason); }
+}
+globalThis.AbortSignal = AbortSignal;
+globalThis.AbortController = AbortController;
+
+// ---- Blob / File / FormData（batch260） ----
+function __moliPartBytes(part) {
+  if (typeof part === 'string') return new TextEncoder().encode(part);
+  if (part instanceof Blob) return part._bytes;
+  if (part instanceof ArrayBuffer) return new Uint8Array(part);
+  if (ArrayBuffer.isView(part)) {
+    return new Uint8Array(part.buffer, part.byteOffset, part.byteLength);
+  }
+  return new TextEncoder().encode(String(part));
+}
+class Blob {
+  constructor(parts, options) {
+    options = options || {};
+    this.type = options.type ? String(options.type).toLowerCase() : '';
+    var chunks = [], total = 0;
+    var list = parts === undefined || parts === null ? [] : parts;
+    for (var i = 0; i < list.length; i++) {
+      var b = __moliPartBytes(list[i]);
+      chunks.push(b);
+      total += b.length;
+    }
+    this._bytes = new Uint8Array(total);
+    var off = 0;
+    for (var j = 0; j < chunks.length; j++) {
+      this._bytes.set(chunks[j], off);
+      off += chunks[j].length;
+    }
+    this.size = total;
+  }
+  slice(start, end, contentType) {
+    var len = this.size;
+    var s = start === undefined ? 0 : Number(start);
+    var e = end === undefined ? len : Number(end);
+    if (s < 0) s = Math.max(len + s, 0); else s = Math.min(s, len);
+    if (e < 0) e = Math.max(len + e, 0); else e = Math.min(e, len);
+    var out = new Blob([], { type: contentType || '' });
+    out._bytes = this._bytes.slice(s, Math.max(s, e));
+    out.size = out._bytes.length;
+    return out;
+  }
+  async text() { return new TextDecoder('utf-8').decode(this._bytes); }
+  async arrayBuffer() { return this._bytes.slice().buffer; }
+}
+class File extends Blob {
+  constructor(parts, name, options) {
+    super(parts, options);
+    this.name = String(name);
+    this.lastModified = options && options.lastModified !== undefined
+      ? Number(options.lastModified) : Date.now();
+  }
+}
+globalThis.Blob = Blob;
+globalThis.File = File;
+class FormData {
+  constructor() { this._pairs = []; }
+  append(name, value, filename) {
+    this._pairs.push([String(name), __moliFormValue(value, filename)]);
+  }
+  set(name, value, filename) {
+    name = String(name);
+    var done = false, next = [];
+    for (var i = 0; i < this._pairs.length; i++) {
+      if (this._pairs[i][0] === name) {
+        if (!done) {
+          next.push([name, __moliFormValue(value, filename)]);
+          done = true;
+        }
+      } else next.push(this._pairs[i]);
+    }
+    if (!done) next.push([name, __moliFormValue(value, filename)]);
+    this._pairs = next;
+  }
+  get(name) {
+    name = String(name);
+    for (var i = 0; i < this._pairs.length; i++) {
+      if (this._pairs[i][0] === name) return this._pairs[i][1];
+    }
+    return null;
+  }
+  getAll(name) {
+    name = String(name);
+    return this._pairs.filter(function (p) { return p[0] === name; })
+      .map(function (p) { return p[1]; });
+  }
+  has(name) { return this.get(name) !== null; }
+  delete(name) {
+    name = String(name);
+    this._pairs = this._pairs.filter(function (p) { return p[0] !== name; });
+  }
+  entries() {
+    return this._pairs.map(function (p) { return [p[0], p[1]]; })[Symbol.iterator]();
+  }
+  keys() { return this._pairs.map(function (p) { return p[0]; })[Symbol.iterator](); }
+  values() { return this._pairs.map(function (p) { return p[1]; })[Symbol.iterator](); }
+  forEach(cb, thisArg) {
+    var self = this;
+    this._pairs.forEach(function (p) { cb.call(thisArg, p[1], p[0], self); });
+  }
+  [Symbol.iterator]() { return this.entries(); }
+}
+function __moliFormValue(value, filename) {
+  if (value instanceof Blob) {
+    if (filename !== undefined && !(value instanceof File)) {
+      var f = new File([value], String(filename), { type: value.type });
+      return f;
+    }
+    if (filename !== undefined && value instanceof File) {
+      return new File([value], String(filename),
+        { type: value.type, lastModified: value.lastModified });
+    }
+    return value instanceof File ? value : new File([value], 'blob',
+      { type: value.type });
+  }
+  return String(value);
+}
+function __moliMultipart(fd) {
+  var boundary = '----MoliFormBoundary' +
+    Math.random().toString(16).slice(2) + Date.now().toString(16);
+  var enc = new TextEncoder();
+  var chunks = [], total = 0;
+  function push(b) { chunks.push(b); total += b.length; }
+  function esc(s) { return String(s).replace(/"/g, '%22').replace(/[\r\n]/g, ''); }
+  for (var i = 0; i < fd._pairs.length; i++) {
+    var name = fd._pairs[i][0], value = fd._pairs[i][1];
+    if (value instanceof Blob) {
+      push(enc.encode('--' + boundary + '\r\n' +
+        'Content-Disposition: form-data; name="' + esc(name) +
+        '"; filename="' + esc(value.name || 'blob') + '"\r\n' +
+        'Content-Type: ' + (value.type || 'application/octet-stream') +
+        '\r\n\r\n'));
+      push(value._bytes);
+      push(enc.encode('\r\n'));
+    } else {
+      push(enc.encode('--' + boundary + '\r\n' +
+        'Content-Disposition: form-data; name="' + esc(name) +
+        '"\r\n\r\n' + value + '\r\n'));
+    }
+  }
+  push(enc.encode('--' + boundary + '--\r\n'));
+  var out = new Uint8Array(total), off = 0;
+  for (var j = 0; j < chunks.length; j++) {
+    out.set(chunks[j], off);
+    off += chunks[j].length;
+  }
+  return { bytes: out, contentType: 'multipart/form-data; boundary=' + boundary };
+}
+globalThis.FormData = FormData;
+
 // ---- fetch / Response / Request ----
 class Response {
   constructor(body, init) {
@@ -1203,18 +1430,34 @@ class Response {
     this.headers = new Headers(init.headers);
     this.redirected = !!init.redirected;
     this.bodyUsed = false;
-    this._body = body === undefined || body === null ? '' : String(body);
+    this._bodyBlob = body instanceof Blob ? body : null;
+    this._body = body === undefined || body === null || body instanceof Blob
+      ? '' : String(body);
     this._bytesB64 = init._bytesB64 || null;
   }
-  async text() { this.bodyUsed = true; return this._body; }
+  async text() {
+    this.bodyUsed = true;
+    if (this._bodyBlob) return this._bodyBlob.text();
+    if (this._bytesB64 && !this._body) {
+      return new TextDecoder('utf-8').decode(__moliB64ToBytes(this._bytesB64));
+    }
+    return this._body;
+  }
   async json() { return JSON.parse(await this.text()); }
   async arrayBuffer() {
     this.bodyUsed = true;
+    if (this._bodyBlob) return this._bodyBlob.arrayBuffer();
     if (this._bytesB64) return __moliB64ToBytes(this._bytesB64).buffer;
     return new TextEncoder().encode(this._body).buffer;
   }
+  async blob() {
+    this.bodyUsed = true;
+    if (this._bodyBlob) return this._bodyBlob;
+    var type = this.headers.get('content-type') || '';
+    return new Blob([await this.arrayBuffer()], { type: type });
+  }
   clone() {
-    var r = new Response(this._body, {
+    var r = new Response(this._bodyBlob || this._body, {
       status: this.status, statusText: this.statusText, url: this.url,
       headers: this.headers, redirected: this.redirected
     });
@@ -1250,6 +1493,8 @@ class Request {
       : (input && typeof input === 'object' ? input.cookies : undefined);
     this.timeout = init.timeout !== undefined ? init.timeout
       : (input && typeof input === 'object' ? input.timeout : undefined);
+    this.signal = init.signal !== undefined ? init.signal
+      : (input && typeof input === 'object' ? input.signal : undefined);
     this.method = String(this.method).toUpperCase();
   }
 }
@@ -1295,6 +1540,17 @@ async function fetch(input, init) {
         options.headers['content-type'] =
           'application/x-www-form-urlencoded;charset=UTF-8';
       }
+    } else if (body instanceof FormData) {
+      var mp = __moliMultipart(body);
+      options.bodyBase64 = __moliBytesToB64(mp.bytes);
+      if (!hdrs.has('content-type')) {
+        options.headers['content-type'] = mp.contentType;
+      }
+    } else if (body instanceof Blob) {
+      options.bodyBase64 = __moliBytesToB64(body._bytes);
+      if (body.type && !hdrs.has('content-type')) {
+        options.headers['content-type'] = body.type;
+      }
     } else if (body instanceof ArrayBuffer) {
       options.bodyBase64 = __moliBytesToB64(new Uint8Array(body));
     } else if (ArrayBuffer.isView(body)) {
@@ -1302,10 +1558,28 @@ async function fetch(input, init) {
         new Uint8Array(body.buffer, body.byteOffset, body.byteLength));
     } else {
       throw new TypeError(
-        'fetch body 只支持 string / URLSearchParams / ArrayBuffer / TypedArray');
+        'fetch body 只支持 string / URLSearchParams / FormData / Blob / ArrayBuffer / TypedArray');
     }
   }
-  var r = await __moliHost('http', { method: method, url: url, options: options });
+  var signal = init.signal !== undefined ? init.signal
+    : (input && typeof input === 'object' ? input.signal : undefined);
+  if (signal && signal.aborted) throw __moliAbortReason(signal.reason);
+  var hostPromise = __moliHost('http',
+    { method: method, url: url, options: options });
+  var r;
+  if (signal && typeof signal.addEventListener === 'function') {
+    // 中止只让 JS 侧立即 reject，宿主请求可能已发出无法撤回。
+    r = await Promise.race([
+      hostPromise,
+      new Promise(function (_, reject) {
+        signal.addEventListener('abort', function () {
+          reject(__moliAbortReason(signal.reason));
+        });
+      })
+    ]);
+  } else {
+    r = await hostPromise;
+  }
   if (options.redirectError && r.status >= 300 && r.status < 400) {
     throw new TypeError('fetch redirect=error 遇到重定向 HTTP ' + r.status);
   }

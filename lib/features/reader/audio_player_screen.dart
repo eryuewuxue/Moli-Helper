@@ -132,6 +132,11 @@ class AudioPlayerController extends ChangeNotifier with WidgetsBindingObserver {
   /// 暂停又回转圈；切集重置，用户暂停不挡。
   bool _stablePlaying = false;
   int _cleanPolls = 0;
+
+  /// 连续 playing 轮询数（batch259）：位置冻结/直播恒 0
+  /// 时位置推进判据永远不成立，按钮一直转圈；原生已报
+  /// playing（真出声）连续两轮即收圈变暂停图标。
+  int _playingPolls = 0;
   int _lastPollPositionMs = 0;
   bool get buttonSpinning =>
       state != 'error' &&
@@ -471,6 +476,7 @@ class AudioPlayerController extends ChangeNotifier with WidgetsBindingObserver {
     loading = true;
     _stablePlaying = false;
     _cleanPolls = 0;
+    _playingPolls = 0;
     _lastPollPositionMs = position.inMilliseconds - 1;
     error = null;
     state = 'preparing';
@@ -697,11 +703,15 @@ class AudioPlayerController extends ChangeNotifier with WidgetsBindingObserver {
       }
       state = newState;
       _syncStatsCounting();
-      if (state == 'playing' && snapPosMs > _lastPollPositionMs) {
-        _cleanPolls++;
-        if (_cleanPolls >= 1) _stablePlaying = true;
-      } else if (state != 'playing') {
+      if (state == 'playing') {
+        _playingPolls++;
+        if (snapPosMs > _lastPollPositionMs) _cleanPolls++;
+        if (_cleanPolls >= 1 || _playingPolls >= 2) {
+          _stablePlaying = true;
+        }
+      } else {
         _cleanPolls = 0;
+        _playingPolls = 0;
       }
       _lastPollPositionMs = snapPosMs;
       if (state == 'playing') {
@@ -2381,10 +2391,9 @@ class _AudioMiniPlayerState extends State<AudioMiniPlayer> {
     final c = _controller;
     final semantic = MoliSemanticColors.of(context);
     final scheme = Theme.of(context).colorScheme;
-    final playing = c.isPlaying;
-    // 与播放页一致（batch214）：取址 loading 期间也只
-    // 显示加载圈，不先闪播放/暂停按钮。
-    final preparing = c.buttonSpinning;
+    // 与播放页一致（batch214/259）：取址 loading 期间只
+    // 显示加载圈；按钮听 playbackNotifier 局部通知，稳定
+    // 播放锁存翻转（不走整页通知）也能收圈变暂停图标。
     return TweenAnimationBuilder<double>(
       tween: Tween(begin: 0, end: 1),
       duration: MoliMotion.normal,
@@ -2425,51 +2434,63 @@ class _AudioMiniPlayerState extends State<AudioMiniPlayer> {
                 ),
               ),
               const SizedBox(width: 8),
-              IconButton(
-                key: const ValueKey('audio-mini-player-toggle'),
-                tooltip: playing ? '暂停播放' : '继续播放',
-                onPressed: preparing ? null : () => c.toggle(),
-                style: IconButton.styleFrom(
-                  backgroundColor: semantic.accent,
-                  foregroundColor: scheme.onPrimary,
-                  disabledBackgroundColor: semantic.accent.withValues(
-                    alpha: 0.35,
-                  ),
-                  minimumSize: const Size(44, 44),
-                  maximumSize: const Size(44, 44),
-                  padding: EdgeInsets.zero,
-                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                ),
-                icon: preparing
-                    ? SizedBox(
-                        width: 18,
-                        height: 18,
-                        child: MoliSpinner(
-                          strokeWidth: 2.2,
-                          color: scheme.onPrimary,
+              ValueListenableBuilder<({String state, bool spinning})>(
+                valueListenable: c.playbackNotifier,
+                builder: (context, playback, _) {
+                  final playing = playback.state == 'playing';
+                  final preparing = playback.spinning;
+                  return Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      IconButton(
+                        key: const ValueKey('audio-mini-player-toggle'),
+                        tooltip: playing ? '暂停播放' : '继续播放',
+                        onPressed: preparing ? null : () => c.toggle(),
+                        style: IconButton.styleFrom(
+                          backgroundColor: semantic.accent,
+                          foregroundColor: scheme.onPrimary,
+                          disabledBackgroundColor: semantic.accent.withValues(
+                            alpha: 0.35,
+                          ),
+                          minimumSize: const Size(44, 44),
+                          maximumSize: const Size(44, 44),
+                          padding: EdgeInsets.zero,
+                          tapTargetSize: MaterialTapTargetSize.shrinkWrap,
                         ),
-                      )
-                    : Icon(
-                        playing
-                            ? Icons.pause_rounded
-                            : Icons.play_arrow_rounded,
-                        size: 24,
+                        icon: preparing
+                            ? SizedBox(
+                                width: 18,
+                                height: 18,
+                                child: MoliSpinner(
+                                  strokeWidth: 2.2,
+                                  color: scheme.onPrimary,
+                                ),
+                              )
+                            : Icon(
+                                playing
+                                    ? Icons.pause_rounded
+                                    : Icons.play_arrow_rounded,
+                                size: 24,
+                              ),
                       ),
-              ),
-              IconButton(
-                key: const ValueKey('audio-mini-player-next'),
-                tooltip: '下一章',
-                onPressed: preparing || !c.canNextChapter
-                    ? null
-                    : () => c.skipChapter(1),
-                style: IconButton.styleFrom(
-                  foregroundColor: scheme.onSurface,
-                  minimumSize: const Size(40, 44),
-                  maximumSize: const Size(40, 44),
-                  padding: EdgeInsets.zero,
-                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                ),
-                icon: const Icon(Icons.skip_next_rounded, size: 26),
+                      IconButton(
+                        key: const ValueKey('audio-mini-player-next'),
+                        tooltip: '下一章',
+                        onPressed: preparing || !c.canNextChapter
+                            ? null
+                            : () => c.skipChapter(1),
+                        style: IconButton.styleFrom(
+                          foregroundColor: scheme.onSurface,
+                          minimumSize: const Size(40, 44),
+                          maximumSize: const Size(40, 44),
+                          padding: EdgeInsets.zero,
+                          tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                        ),
+                        icon: const Icon(Icons.skip_next_rounded, size: 26),
+                      ),
+                    ],
+                  );
+                },
               ),
               IconButton(
                 key: const ValueKey('audio-mini-player-close'),

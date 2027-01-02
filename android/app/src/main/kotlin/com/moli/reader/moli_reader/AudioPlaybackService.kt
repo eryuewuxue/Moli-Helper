@@ -308,7 +308,15 @@ class AudioPlaybackService : Service() {
                     }
                     MediaPlayer.MEDIA_INFO_BUFFERING_END -> {
                         buffering = false
-                        if (wantPlaying && prepared) state = "playing"
+                        if (wantPlaying && prepared) {
+                            state = "playing"
+                        } else if (prepared && state == "preparing") {
+                            // 缓冲中已暂停（batch259）：缓冲结束
+                            // 不得自行出声而状态仍 paused，图标
+                            // 与实际播放不一致，真停播放器。
+                            try { infoPlayer.pause() } catch (_: Exception) {}
+                            state = "paused"
+                        }
                     }
                 }
                 try { updateSession(); notifyUpdate() } catch (_: Exception) {}
@@ -412,7 +420,10 @@ class AudioPlaybackService : Service() {
         }
         wantPlaying = false
         try {
-            if (player?.isPlaying == true) player?.pause()
+            // 缓冲中 isPlaying 可能为 false（batch259）：已
+            // prepared 就真停，否则缓冲结束自行出声而状态
+            // 已落 paused，图标显示暂停态却在播放。
+            if (prepared) player?.pause()
         } catch (_: Exception) {
         }
         // 缓冲中暂停也落 paused，缓冲结束监听凭 wantPlaying

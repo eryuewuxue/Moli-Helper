@@ -1309,6 +1309,56 @@ class LibraryRepository {
       for (final row in typeRows)
         row.key.substring('ext_type:'.length): row.value,
     };
+    // 扩展封面 URL（batch260）：封面只在入宝藏时落库，
+    // 未入宝藏/落库失败的条目统计列表无图。从 ext_item
+    // 小键读 cover 现取，解密声明一并带出。
+    final itemRows = await (db.select(
+      db.appSettings,
+    )..where((t) => t.key.like('ext\\_item:%', escapeChar: r'\'))).get();
+    final extCovers =
+        <String, ({String? url, Map<String, dynamic>? decrypt})>{};
+    for (final row in itemRows) {
+      try {
+        final item = (jsonDecode(row.value) as Map).cast<String, dynamic>();
+        String? pick(Object? v) {
+          if (v is Map) return pick(v['url'] ?? v['src'] ?? v['href']);
+          final s = v?.toString().trim() ?? '';
+          if (s.isEmpty || s == 'null' || s == 'undefined') return null;
+          return s.startsWith('//') ? 'https:$s' : s;
+        }
+
+        String? url;
+        for (final key in const [
+          'cover',
+          'coverUrl',
+          'image',
+          'poster',
+          'pic',
+          'thumbnail',
+        ]) {
+          url = pick(item[key]);
+          if (url != null) break;
+        }
+        Map<String, dynamic>? decrypt;
+        for (final key in const ['coverDecrypt', 'imageDecrypt', 'decrypt']) {
+          final v = item[key];
+          if (v is Map) {
+            decrypt = v.cast<String, dynamic>();
+            break;
+          }
+        }
+        if (decrypt == null && item['cover'] is Map) {
+          final v = (item['cover'] as Map)['decrypt'];
+          if (v is Map) decrypt = v.cast<String, dynamic>();
+        }
+        if (url != null) {
+          extCovers[row.key.substring('ext_item:'.length)] = (
+            url: url,
+            decrypt: decrypt,
+          );
+        }
+      } catch (_) {}
+    }
     final books = <String, StatsBook>{};
     final derivedFinished = {for (final type in statsContentTypes) type: 0};
     for (final book in allBooks) {
@@ -1321,6 +1371,8 @@ class LibraryRepository {
         title: book.title,
         author: book.author,
         coverAssetId: book.coverAssetId,
+        coverUrl: extCovers[book.id]?.url,
+        coverDecrypt: extCovers[book.id]?.decrypt,
         type: type,
         finished: finished,
       );

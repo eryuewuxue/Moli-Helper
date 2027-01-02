@@ -9,6 +9,8 @@ import '../../core/duration_format.dart';
 import '../../data/library_repository.dart';
 import '../../data/reading_stats.dart';
 import '../../widgets/book_cover.dart';
+import '../extensions/extension_cover_image.dart';
+import '../extensions/extension_models.dart' show ExtensionImageDecrypt;
 import '../../widgets/moli_dialog.dart';
 import '../../widgets/edge_blur_band.dart';
 import '../../widgets/moli_sheet.dart';
@@ -111,6 +113,7 @@ bool _statsSnapshotEquals(ReadingStatsSnapshot a, ReadingStatsSnapshot b) {
         other.title != book.title ||
         other.author != book.author ||
         other.coverAssetId != book.coverAssetId ||
+        other.coverUrl != book.coverUrl ||
         other.type != book.type ||
         other.finished != book.finished) {
       return false;
@@ -1301,14 +1304,36 @@ class _BookDurationRow extends StatelessWidget {
                   SizedBox(
                     width: 44,
                     height: 62,
-                    child: BookCover(
-                      title: item.book.title,
-                      author: item.book.author,
-                      seed: item.book.id,
-                      imageBytes: item.coverBytes,
-                      borderRadius: BorderRadius.circular(6),
-                      shadows: const [],
-                    ),
+                    // 落库封面优先；没有则按扩展封面 URL 现取
+                    // （batch260，未入宝藏条目此前无图）。
+                    child: item.coverBytes != null || item.book.coverUrl == null
+                        ? BookCover(
+                            title: item.book.title,
+                            author: item.book.author,
+                            seed: item.book.id,
+                            imageBytes: item.coverBytes,
+                            borderRadius: BorderRadius.circular(6),
+                            shadows: const [],
+                          )
+                        : ClipRRect(
+                            borderRadius: BorderRadius.circular(6),
+                            child: ExtensionCoverImage(
+                              url: item.book.coverUrl,
+                              width: 44,
+                              height: 62,
+                              cacheWidth: 132,
+                              decrypt: ExtensionImageDecrypt.tryParse(
+                                item.book.coverDecrypt,
+                              ),
+                              fallback: BookCover(
+                                title: item.book.title,
+                                author: item.book.author,
+                                seed: item.book.id,
+                                borderRadius: BorderRadius.circular(6),
+                                shadows: const [],
+                              ),
+                            ),
+                          ),
                   ),
                   const SizedBox(width: MoliSpace.md),
                   Expanded(

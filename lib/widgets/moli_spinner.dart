@@ -2,12 +2,15 @@ import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
 
-/// One full turn of every in-app loading spinner (batch235).
+/// One full turn of every in-app loading spinner (batch261).
 ///
-/// 200ms per turn at constant speed — half the old 100ms speed
-/// (10 turns/second aliased against the display refresh and read as
-/// segmented flicker), per the user's final call.
-const Duration moliSpinnerPeriod = Duration(milliseconds: 200);
+/// 500ms per turn at constant speed, per the user's latest call
+/// (supersedes the batch235 200ms period).
+const Duration moliSpinnerPeriod = Duration(milliseconds: 500);
+
+/// Arc length of every in-app loading spinner: exactly one third of
+/// the circle (120°), round caps at both ends (batch261).
+const double moliSpinnerSweepRadians = math.pi * 2 / 3;
 
 /// A lightweight circular loading spinner painting one rotating arc.
 ///
@@ -105,8 +108,8 @@ class _MoliSpinnerPainter extends CustomPainter {
       ..strokeCap = StrokeCap.round
       ..strokeJoin = StrokeJoin.round
       ..isAntiAlias = true;
-    // A 3/4 arc leaves a clear gap so the turn reads as motion.
-    canvas.drawArc(rect, -math.pi / 2, math.pi * 1.5, false, paint);
+    // 三分之一圆弧（120°），其余三分之二留空，转动一目了然。
+    canvas.drawArc(rect, -math.pi / 2, moliSpinnerSweepRadians, false, paint);
   }
 
   @override

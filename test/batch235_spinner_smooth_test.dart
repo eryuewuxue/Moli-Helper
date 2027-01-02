@@ -2,8 +2,8 @@
 // period aliased against the display refresh (60° per 60Hz frame)
 // and read as segmented flicker; colours could also mix with the
 // background when a caller passed a translucent colour. Now every
-// ring is MoliSpinner: 200ms constant speed (half the old
-// speed, user-final), one solid opaque
+// ring is MoliSpinner: 500ms constant speed (batch261,
+// user-final; was 200ms in batch235), one solid opaque
 // round-capped arc, no track/gradient/second colour. The last
 // framework CircularProgressIndicator (browse history) is replaced;
 // pull-to-refresh already shares MoliPageSpinner and benefits too.
@@ -16,8 +16,8 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:moli_reader/widgets/moli_spinner.dart';
 
 void main() {
-  test('周期 200ms 匀速，原 100ms 速度砍一半', () {
-    expect(moliSpinnerPeriod, const Duration(milliseconds: 200));
+  test('周期 500ms 匀速（batch261）', () {
+    expect(moliSpinnerPeriod, const Duration(milliseconds: 500));
   });
 
   testWidgets('纯色不透明：半透明入参也被拉满，色相不变', (tester) async {

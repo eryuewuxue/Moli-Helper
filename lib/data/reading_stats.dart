@@ -92,6 +92,8 @@ class StatsBook {
     required this.title,
     required this.author,
     this.coverAssetId,
+    this.coverUrl,
+    this.coverDecrypt,
     this.type,
     this.finished = false,
   });
@@ -100,6 +102,14 @@ class StatsBook {
   final String title;
   final String author;
   final int? coverAssetId;
+
+  /// 扩展条目封面 URL（batch260）：未入宝藏/封面未落库时
+  /// 统计时长列表靠它现取封面，不再只剩生成封面。
+  final String? coverUrl;
+
+  /// 封面解密声明原始 JSON（扩展 item 里的 coverDecrypt
+  /// 等），统计页解析后传给封面组件。
+  final Map<String, dynamic>? coverDecrypt;
 
   /// One of [statsContentTypes], or null when not settled yet.
   final String? type;
