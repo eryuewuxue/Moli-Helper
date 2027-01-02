@@ -106,6 +106,7 @@ class AudioPlaybackService : Service() {
                 "positionMs" to 0, "durationMs" to 0,
                 "speed" to 1.0, "title" to "", "bookTitle" to "",
                 "error" to "", "pendingChapterDelta" to pendingChapterDelta,
+                "foregroundFailed" to false, "notificationsEnabled" to true,
             )
             return s.snapshotInternal()
         }
@@ -136,6 +137,9 @@ class AudioPlaybackService : Service() {
     private var artwork: Bitmap? = null
     private var cencProxy: CencDecryptProxy? = null
     private var externalMode = false
+    /// startForeground 失败（batch317）：snapshot 回报，
+    /// Dart 提示用户，不再静默不上岛。
+    private var foregroundFailed = false
 
     override fun onCreate() {
         super.onCreate()
@@ -180,9 +184,14 @@ class AudioPlaybackService : Service() {
                 startForeground(NOTIFICATION_ID, notification)
             }
         } catch (_: Exception) {
-            // 前台化失败时不崩进程；播放仍尝试，状态经 snapshot 回报。
+            // 前台化失败时不崩进程；播放仍尝试，状态经
+            // snapshot 回报 Dart 提示（batch317），区分
+            // 通知权限未授予与系统限制后台启动。
+            foregroundFailed = true
             state = "error"
-            error = "后台播放服务启动失败，请检查通知权限后重试"
+            error = if (!notificationsEnabled())
+                "通知权限未授予，后台播放无法显示播放通知"
+            else "系统限制后台启动播放服务，退后台可能暂停"
         }
     }
 
@@ -241,6 +250,11 @@ class AudioPlaybackService : Service() {
         }
     }
 
+    private fun notificationsEnabled(): Boolean = try {
+        getSystemService(NotificationManager::class.java)
+            ?.areNotificationsEnabled() ?: true
+    } catch (_: Exception) { true }
+
     private fun attachExternal(intent: Intent) {
         // 同一视频播放器继续播：只挂前台服务/岛，不创建第二个播放器。
         releasePlayer()
@@ -251,7 +265,7 @@ class AudioPlaybackService : Service() {
             ?.let { artwork = it }
         speed = intent.getDoubleExtra(EXTRA_SPEED, 1.0).toFloat()
             .coerceIn(0.5f, 3.0f)
-        error = ""
+        if (!foregroundFailed) error = ""
         requestFocus()
         syncExternalState()
         try { updateSession(); notifyUpdate() } catch (_: Exception) {}
@@ -268,6 +282,7 @@ class AudioPlaybackService : Service() {
 
     private fun syncExternalState() {
         val snap = try { externalControl?.snapshot() } catch (_: Exception) { null }
+        if (foregroundFailed) return
         state = when {
             snap == null -> "preparing"
             snap["error"] == true -> "error"
@@ -556,6 +571,8 @@ class AudioPlaybackService : Service() {
         "bufferedPercent" to ((externalSnap?.get("bufferedPercent") as? Number)
             ?.toInt() ?: bufferedPercent),
         "external" to externalMode,
+        "foregroundFailed" to foregroundFailed,
+        "notificationsEnabled" to notificationsEnabled(),
         )
     }
 

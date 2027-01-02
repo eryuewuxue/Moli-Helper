@@ -114,6 +114,22 @@ class ReaderChromeGeometry {
     return (height / unit).floor() * unit;
   }
 
+  /// Safe-area anchor pad for one edge (batch322): fixed 24dp
+  /// floor, else inset + 10. Single source for [compute] and
+  /// the margin sliders' real minimum, so the slider never
+  /// offers a dead zone below what geometry can paint.
+  static double edgePadFor(double inset) => math.max(24.0, inset + 10);
+
+  /// Most negative 页眉上边距 that still moves the header on a
+  /// device with this top inset: eats the whole pad, sits at
+  /// the screen edge.
+  static double minHeaderMarginTopFor(double topInset) =>
+      -edgePadFor(topInset);
+
+  /// Most negative 页脚下边距 likewise for the bottom inset.
+  static double minFooterMarginBottomFor(double bottomInset) =>
+      -edgePadFor(bottomInset);
+
   static ReaderChromeGeometry compute(
     double width,
     double height, {
@@ -138,8 +154,8 @@ class ReaderChromeGeometry {
     // borrowing autoSideMargin(width) coupled the top/bottom
     // safe area to the side margins. Fixed 24dp anchor,
     // symmetric top/bottom, independent of every margin.
-    final topPadBase = math.max(24.0, topInset + 10);
-    final bottomPadBase = math.max(24.0, bottomInset + 10);
+    final topPadBase = edgePadFor(topInset);
+    final bottomPadBase = edgePadFor(bottomInset);
     // Negative edge margins (batch236) eat into the pads:
     // clamp at the pad size so the header/footer can reach
     // the screen edge (plus the grid remainder half added to

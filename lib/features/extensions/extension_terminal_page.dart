@@ -316,6 +316,8 @@ class _ExtensionDebugPageState extends State<ExtensionDebugPage> {
   /// 行号/百分比气泡；面板宽高供分类定位估算与底部留白。
   bool _draggingThumb = false;
   int? _thumbPointer;
+  double _thumbGrabDy = 0;
+  double? _thumbDragTop;
   double _panelWidth = 0;
   double _panelHeight = 0;
 
@@ -664,9 +666,19 @@ class _ExtensionDebugPageState extends State<ExtensionDebugPage> {
                   pos.viewportDimension /
                   (pos.viewportDimension + effectiveMax);
               final thumbH = (trackH * viewportRatio).clamp(40.0, 96.0);
-              final thumbTop = fraction * (trackH - thumbH);
+              // batch320：拖动中手柄位置由手指直接驱动。
+              final thumbTop = (_draggingThumb && _thumbDragTop != null)
+                  ? _thumbDragTop!.clamp(0.0, trackH - thumbH)
+                  : fraction * (trackH - thumbH);
               void handleAt(double localDy) {
-                _jumpToFraction((localDy - thumbH / 2) / (trackH - thumbH));
+                final top = (localDy - _thumbGrabDy).clamp(
+                  0.0,
+                  trackH - thumbH,
+                );
+                _thumbDragTop = top;
+                _jumpToFraction(
+                  trackH - thumbH <= 0 ? 0 : top / (trackH - thumbH),
+                );
               }
 
               return Stack(
@@ -714,7 +726,14 @@ class _ExtensionDebugPageState extends State<ExtensionDebugPage> {
                       onPointerDown: (e) {
                         _thumbPointer = e.pointer;
                         setState(() => _draggingThumb = true);
-                        handleAt(e.localPosition.dy);
+                        final dy = e.localPosition.dy;
+                        if (dy >= thumbTop && dy <= thumbTop + thumbH) {
+                          _thumbGrabDy = dy - thumbTop;
+                          _thumbDragTop = thumbTop;
+                        } else {
+                          _thumbGrabDy = thumbH / 2;
+                          handleAt(dy);
+                        }
                       },
                       onPointerMove: (e) {
                         if (e.pointer == _thumbPointer) {
@@ -724,12 +743,14 @@ class _ExtensionDebugPageState extends State<ExtensionDebugPage> {
                       onPointerUp: (e) {
                         if (e.pointer == _thumbPointer) {
                           _thumbPointer = null;
+                          _thumbDragTop = null;
                           setState(() => _draggingThumb = false);
                         }
                       },
                       onPointerCancel: (e) {
                         if (e.pointer == _thumbPointer) {
                           _thumbPointer = null;
+                          _thumbDragTop = null;
                           setState(() => _draggingThumb = false);
                         }
                       },
@@ -1084,6 +1105,12 @@ class _ExtensionSourceEditPageState extends State<ExtensionSourceEditPage> {
   bool _draggingThumb = false;
   int? _thumbPointer;
   int _thumbTargetLine = 1;
+  // batch320：抓取偏移（按下点在手柄内的位置）与拖动中手柄
+  // 顶部位置。按下手柄不跳，手柄跟手指 1:1。
+  double _thumbGrabDy = 0;
+  double? _thumbDragTop;
+  // 逐行视觉行数缓存（真实排版口径，度量变化时清）。
+  final Map<String, int> _lineVisualCache = {};
 
   // 整页滚动手动接管（同 batch272 前口径）：ListView 禁用自身
   // 拖拽，由 Listener 判定纵向拖动后手动滚动；长按进入选区
@@ -1199,6 +1226,34 @@ class _ExtensionSourceEditPageState extends State<ExtensionSourceEditPage> {
     return visual;
   }
 
+  /// 一逻辑行视觉行数（真实排版口径，同 _measureChunk）：
+  /// batch320 行高统一，_lineAtY 不再用旧贪心估算，
+  /// 与块高同一 TextPainter 口径。度量未就绪退回贪心。
+  int _visualLinesMeasured(String line) {
+    if (_contentWidth <= 0 || _metricsScale <= 0) {
+      return _visualLinesOfLine(line);
+    }
+    final cached = _lineVisualCache[line];
+    if (cached != null) return cached;
+    final painter = TextPainter(
+      text: TextSpan(
+        text: line.isEmpty ? ' ' : line,
+        style: TextStyle(
+          fontFamily: 'monospace',
+          fontSize: 12.5 * _metricsScale,
+          height: 1.45,
+        ),
+      ),
+      textDirection: TextDirection.ltr,
+      textScaler: TextScaler.noScaling,
+    )..layout(maxWidth: _contentWidth);
+    final visual = painter.computeLineMetrics().length;
+    painter.dispose();
+    if (_lineVisualCache.length > 20000) _lineVisualCache.clear();
+    _lineVisualCache[line] = visual;
+    return visual;
+  }
+
   void _measureChunk(_SourceChunk chunk) {
     // batch286：用真实 TextPainter 按编辑框同字体/同宽排版
     // 数视觉行，块高与 TextField 实际排版一致。旧贪心模拟
@@ -1249,7 +1304,7 @@ class _ExtensionSourceEditPageState extends State<ExtensionSourceEditPage> {
       final chunkVisualHeight = _chunks[i].visualLines * _lineHeight;
       if (remaining < chunkVisualHeight || i == _chunks.length - 1) {
         for (final text in _chunks[i].text.split('\n')) {
-          final visual = _visualLinesOfLine(text);
+          final visual = _visualLinesMeasured(text);
           final h = visual * _lineHeight;
           if (remaining < h) return (line: line, yInLine: remaining);
           remaining -= h;
@@ -1263,33 +1318,13 @@ class _ExtensionSourceEditPageState extends State<ExtensionSourceEditPage> {
     return (line: _totalLines, yInLine: 0);
   }
 
-  /// 逻辑行（1 基）顶部的编辑区内 y 像素。
-  double _yOfLine(int targetLine) {
-    var y = 12.0;
-    var line = 1;
-    for (var i = 0; i < _chunks.length; i++) {
-      if (targetLine >= line + _chunks[i].lineCount &&
-          i != _chunks.length - 1) {
-        y += _chunks[i].visualLines * _lineHeight;
-        line += _chunks[i].lineCount;
-        continue;
-      }
-      for (final text in _chunks[i].text.split('\n')) {
-        if (line >= targetLine) return y;
-        y += _visualLinesOfLine(text) * _lineHeight;
-        line++;
-      }
-      return y;
-    }
-    return y;
-  }
-
   void _ensureMetrics(BuildContext context) {
     final width = MediaQuery.sizeOf(context).width;
     final scale = MediaQuery.textScalerOf(context).scale(12.5) / 12.5;
     if (width == _metricsWidth && scale == _metricsScale) return;
     _metricsWidth = width;
     _metricsScale = scale;
+    _lineVisualCache.clear();
     _lineHeight = 12.5 * scale * 1.45;
     final painter = TextPainter(
       text: TextSpan(
@@ -1832,26 +1867,19 @@ class _ExtensionSourceEditPageState extends State<ExtensionSourceEditPage> {
     super.dispose();
   }
 
-  /// 滚轮拖到轨道比例处：按行精准定位，气泡行号即落点行。
+  /// 滚轮拖到轨道比例处（batch320）：手柄与手指同一像素
+  /// 比例口径，滚动像素 = 比例 × 最大滚动，手柄落点即手指
+  /// 位置 1:1；气泡行号按滚动后编辑区顶部实际行计算。
   void _jumpToFraction(double fraction) {
     if (!_pageScroll.hasClients) return;
     final pos = _pageScroll.position;
     if (!pos.hasContentDimensions || pos.maxScrollExtent <= 0) return;
-    final targetLine =
-        (fraction.clamp(0.0, 1.0) * (_totalLines - 1)).round() + 1;
-    _thumbTargetLine = targetLine;
+    _pageScroll.jumpTo(fraction.clamp(0.0, 1.0) * pos.maxScrollExtent);
     final box = _editorKey.currentContext?.findRenderObject() as RenderBox?;
-    if (box == null || !box.hasSize) {
-      _pageScroll.jumpTo(fraction.clamp(0.0, 1.0) * pos.maxScrollExtent);
-      return;
+    if (box != null && box.hasSize) {
+      final relTop = -box.localToGlobal(Offset.zero).dy;
+      _thumbTargetLine = _lineAtY(relTop).line.clamp(1, _totalLines);
     }
-    final editorTop = box.localToGlobal(Offset.zero).dy;
-    final editorContentTop = pos.pixels - (-editorTop);
-    final target = (editorContentTop + _yOfLine(targetLine)).clamp(
-      pos.minScrollExtent,
-      pos.maxScrollExtent,
-    );
-    _pageScroll.jumpTo(target);
     _updateVisible();
   }
 
@@ -2085,9 +2113,6 @@ class _ExtensionSourceEditPageState extends State<ExtensionSourceEditPage> {
           }
           final fraction = (pos.pixels / pos.maxScrollExtent).clamp(0.0, 1.0);
           final line = _thumbTargetLine.clamp(1, _totalLines);
-          final lineFraction = _totalLines <= 1
-              ? 0.0
-              : (line - 1) / (_totalLines - 1);
           return LayoutBuilder(
             builder: (context, constraints) {
               final trackH = constraints.maxHeight;
@@ -2095,9 +2120,21 @@ class _ExtensionSourceEditPageState extends State<ExtensionSourceEditPage> {
                   pos.viewportDimension /
                   (pos.viewportDimension + pos.maxScrollExtent);
               final thumbH = (trackH * viewportRatio).clamp(40.0, 96.0);
-              final thumbTop = fraction * (trackH - thumbH);
+              final thumbTop = (_draggingThumb && _thumbDragTop != null)
+                  ? _thumbDragTop!.clamp(0.0, trackH - thumbH)
+                  : fraction * (trackH - thumbH);
+              final lineFraction = trackH - thumbH <= 0
+                  ? 0.0
+                  : thumbTop / (trackH - thumbH);
               void handleAt(double localDy) {
-                _jumpToFraction((localDy - thumbH / 2) / (trackH - thumbH));
+                final top = (localDy - _thumbGrabDy).clamp(
+                  0.0,
+                  trackH - thumbH,
+                );
+                _thumbDragTop = top;
+                _jumpToFraction(
+                  trackH - thumbH <= 0 ? 0 : top / (trackH - thumbH),
+                );
               }
 
               return Stack(
@@ -2146,7 +2183,15 @@ class _ExtensionSourceEditPageState extends State<ExtensionSourceEditPage> {
                       onPointerDown: (e) {
                         _thumbPointer = e.pointer;
                         setState(() => _draggingThumb = true);
-                        handleAt(e.localPosition.dy);
+                        final dy = e.localPosition.dy;
+                        if (dy >= thumbTop && dy <= thumbTop + thumbH) {
+                          // batch320：抓手柄不跳，记抓取偏移。
+                          _thumbGrabDy = dy - thumbTop;
+                          _thumbDragTop = thumbTop;
+                        } else {
+                          _thumbGrabDy = thumbH / 2;
+                          handleAt(dy);
+                        }
                       },
                       onPointerMove: (e) {
                         if (e.pointer == _thumbPointer) {
@@ -2156,12 +2201,14 @@ class _ExtensionSourceEditPageState extends State<ExtensionSourceEditPage> {
                       onPointerUp: (e) {
                         if (e.pointer == _thumbPointer) {
                           _thumbPointer = null;
+                          _thumbDragTop = null;
                           setState(() => _draggingThumb = false);
                         }
                       },
                       onPointerCancel: (e) {
                         if (e.pointer == _thumbPointer) {
                           _thumbPointer = null;
+                          _thumbDragTop = null;
                           setState(() => _draggingThumb = false);
                         }
                       },

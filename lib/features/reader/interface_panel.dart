@@ -16,6 +16,7 @@ import 'custom_background.dart';
 import 'custom_font_import.dart';
 import 'reader_layout_pack.dart';
 import 'pagination.dart' show convertChineseText;
+import 'reader_chrome_geometry.dart';
 
 /// 界面面板 (1.0.10): the reader's appearance/typography panel,
 /// structured after the reference screenshots but in 茉莉白/黛蓝
@@ -408,12 +409,9 @@ class _ReaderInterfacePanelState extends State<ReaderInterfacePanel> {
         _SliderRow(
           immersive: _immersive,
           label: '字距',
-          // batch284: default 0.25 is off the 0.1 step grid —
-          // readout showed 0.3 while + jumped to 0.4 and − to
-          // 0.2. Snap the slider value to the grid so readout,
-          // thumb and steppers agree (stored value untouched
-          // until the user actually adjusts).
-          value: (settings.letterSpacing * 10).round() / 10,
+          // batch322: stored value is snapped to the 0.1 grid
+          // at load/copyWith, so readout shows storage as-is.
+          value: settings.letterSpacing,
           min: ReaderSettings.minLetterSpacing,
           max: ReaderSettings.maxLetterSpacing,
           step: 0.1,
@@ -1190,6 +1188,23 @@ class _ReaderInterfacePanelState extends State<ReaderInterfacePanel> {
   ) {
     final width = MediaQuery.sizeOf(context).width;
     final scheme = Theme.of(context).colorScheme;
+    // batch322: negative edge-margin sliders stop at the real
+    // geometry limit for this device's safe area (same inset
+    //口径 as readerStableInsets: max of padding/viewPadding),
+    // instead of the -48 storage floor whose tail was a dead
+    // zone — value changed, header/footer did not move.
+    final padding = MediaQuery.paddingOf(context);
+    final viewPadding = MediaQuery.viewPaddingOf(context);
+    final topInset = padding.top > viewPadding.top
+        ? padding.top
+        : viewPadding.top;
+    final bottomInset = padding.bottom > viewPadding.bottom
+        ? padding.bottom
+        : viewPadding.bottom;
+    final minHeaderTop = ReaderChromeGeometry.minHeaderMarginTopFor(topInset);
+    final minFooterBottom = ReaderChromeGeometry.minFooterMarginBottomFor(
+      bottomInset,
+    );
     Widget marginRow(
       String label,
       double value,
@@ -1197,13 +1212,14 @@ class _ReaderInterfacePanelState extends State<ReaderInterfacePanel> {
       String? hint,
       ReaderSettings Function()? reset,
       double min = 0,
+      double max = ReaderSettings.maxMargin,
     }) {
       return _SliderRow(
         immersive: _immersive,
         label: label,
         value: value,
         min: min,
-        max: ReaderSettings.maxMargin,
+        max: max,
         step: 1,
         format: (v) => v.round().toString(),
         hint: hint,
@@ -1268,7 +1284,7 @@ class _ReaderInterfacePanelState extends State<ReaderInterfacePanel> {
           '上边距',
           settings.headerMarginTop,
           (v) => settings.copyWith(headerMarginTop: v),
-          min: ReaderSettings.minEdgeMargin,
+          min: minHeaderTop,
           reset: () => settings.copyWith(headerMarginTop: -8),
         ),
         marginRow(
@@ -1296,6 +1312,7 @@ class _ReaderInterfacePanelState extends State<ReaderInterfacePanel> {
           '上边距',
           settings.effectiveMarginTop,
           (v) => settings.copyWith(marginTop: v),
+          max: ReaderSettings.maxBodyVerticalMargin,
           hint: settings.marginTop == null ? '自动' : null,
           reset: () => settings.copyWith(clearMarginTop: true),
         ),
@@ -1303,6 +1320,7 @@ class _ReaderInterfacePanelState extends State<ReaderInterfacePanel> {
           '下边距',
           settings.effectiveMarginBottom,
           (v) => settings.copyWith(marginBottom: v),
+          max: ReaderSettings.maxBodyVerticalMargin,
           hint: settings.marginBottom == null ? '自动' : null,
           reset: () => settings.copyWith(clearMarginBottom: true),
         ),
@@ -1337,7 +1355,7 @@ class _ReaderInterfacePanelState extends State<ReaderInterfacePanel> {
           '下边距',
           settings.footerMarginBottom,
           (v) => settings.copyWith(footerMarginBottom: v),
-          min: ReaderSettings.minEdgeMargin,
+          min: minFooterBottom,
           reset: () => settings.copyWith(footerMarginBottom: -8),
         ),
         marginRow(

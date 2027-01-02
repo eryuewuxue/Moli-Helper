@@ -162,6 +162,15 @@ class VideoPlayerView(
 
     /// 岛/通知上用户主动暂停：回前台不得自动恢复播放。
     private var pausedByExternalControl = false
+    /// 系统焦点丢失暂停（batch317）：与岛上用户暂停区分，
+    /// 回前台自动续播；snapshot 回传 Dart 判定。
+    private var pausedBySystem = false
+    /// resume 未 prepared 时重载用的实际播放地址/头
+    /// （CENC 代理地址/防盗链头，batch317）。
+    private var reloadUrl = ""
+    private var reloadHeaders: Map<String, String> = emptyMap()
+    private var standbyPlayUrl = ""
+    private var standbyHeaders: Map<String, String> = emptyMap()
 
     init {
         channel.setMethodCallHandler(this)
@@ -480,6 +489,9 @@ class VideoPlayerView(
         fixedSurfaceWidth = 0
         fixedSurfaceHeight = 0
         pausedByExternalControl = false
+        pausedBySystem = false
+        reloadUrl = url
+        reloadHeaders = headers
         desiredPlaying = autoplay
         val mp = createPlayer()
         player = mp
@@ -541,6 +553,8 @@ class VideoPlayerView(
         standbyDecryptKey = ""
         cencProxy = standbyProxy
         standbyProxy = null
+        reloadUrl = standbyPlayUrl
+        reloadHeaders = standbyHeaders
         prepared = true
         completed = false
         playbackError = false
@@ -608,6 +622,8 @@ class VideoPlayerView(
         standbyProxy = proxy
         standbyUrl = url
         standbyDecryptKey = decryptKey
+        standbyPlayUrl = playUrl
+        standbyHeaders = playHeaders
         standbyResult = result
         standbySeekStage = 0
         // 20 秒准备超时自动取消，旧画质继续播不无限等。
@@ -684,6 +700,7 @@ class VideoPlayerView(
             // 焦点丢失不是用户在岛上暂停（batch277）：不标
             // pausedByExternalControl，回前台可自动恢复。
             pausedByExternalControl = false
+            pausedBySystem = true
             if (prepared) try { player?.pause() } catch (_: Exception) {}
             AudioPlaybackService.notifyExternalStateChanged()
         }
@@ -692,6 +709,7 @@ class VideoPlayerView(
     // ExternalControl：岛/通知控制同一个视频播放器。
     override fun pause() {
         pausedByExternalControl = true
+        pausedBySystem = false
         desiredPlaying = false
         if (prepared) try { player?.pause() } catch (_: Exception) {}
     }
@@ -700,14 +718,27 @@ class VideoPlayerView(
         // 系统焦点丢失暂停：与岛上用户暂停区分，回前台自动续。
         desiredPlaying = false
         pausedByExternalControl = false
+        pausedBySystem = true
         if (prepared) try { player?.pause() } catch (_: Exception) {}
     }
 
     override fun resume() {
         requestFocus()
         pausedByExternalControl = false
+        pausedBySystem = false
         desiredPlaying = true
-        if (prepared) try { player?.start() } catch (_: Exception) {}
+        if (prepared) {
+            try { player?.start() } catch (_: Exception) {}
+        } else if (reloadUrl.isNotEmpty()) {
+            // 未 prepared（播放器已死/从未准备，batch317）：
+            // 从已记位置按实际地址/头重载并自动播，第一次
+            // 点按即播，不再只改意图等第二次。
+            pendingPositionMs = pendingPositionMs.coerceAtLeast(
+                try { player?.currentPosition ?: 0 } catch (_: Exception) { 0 }
+            )
+            autoplay = true
+            try { startPlayer(reloadUrl, reloadHeaders) } catch (_: Exception) {}
+        }
     }
 
     override fun seek(positionMs: Int) {
@@ -748,6 +779,8 @@ class VideoPlayerView(
             "currentUrl" to currentUrl,
             "speed" to speed.toDouble(),
             "pausedByExternalControl" to pausedByExternalControl,
+            "desiredPlaying" to desiredPlaying,
+            "pausedBySystem" to pausedBySystem,
             "switchingQuality" to (standbyPlayer != null),
             "surfaceKind" to "texture"
         )
@@ -823,14 +856,12 @@ class VideoPlayerView(
                 }
                 "pause" -> {
                     desiredPlaying = false
+                    pausedBySystem = false
                     if (prepared) try { player?.pause() } catch (_: Exception) {}
                     result.success(null)
                 }
                 "resume" -> {
-                    requestFocus()
-                    pausedByExternalControl = false
-                    desiredPlaying = true
-                    if (prepared) try { player?.start() } catch (_: Exception) {}
+                    resume()
                     result.success(null)
                 }
                 "seek" -> {
@@ -852,6 +883,9 @@ class VideoPlayerView(
                 "stop" -> {
                     currentUrl = ""
                     currentDecryptKey = ""
+                    reloadUrl = ""
+                    reloadHeaders = emptyMap()
+                    pausedBySystem = false
                     cancelStandby()
                     releaseRetained()
                     releasePlayer()

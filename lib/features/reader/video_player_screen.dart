@@ -289,6 +289,26 @@ VideoResumeVerifyAction videoResumeVerifyAction({
       : VideoResumeVerifyAction.reload;
 }
 
+/// 后台挂岛意图（batch317）：本地 _playing 轮询可能滞后，
+/// 缓冲/系统焦点暂停时以原生 desiredPlaying/pausedBySystem
+/// 为准；用户主动暂停不挂。
+bool videoBackgroundAttachWanted({
+  required bool playing,
+  required bool loading,
+  required bool userPaused,
+  bool desiredPlaying = false,
+  bool pausedBySystem = false,
+}) => !userPaused && (playing || loading || desiredPlaying || pausedBySystem);
+
+/// 回前台是否自动续播（batch317）：系统暂停不冒充岛上
+/// 用户暂停；pausedByExternalControl 为真永不自动续。
+bool videoResumeWantPlaying({
+  required bool wasPlayingBeforeBg,
+  bool desiredPlaying = false,
+  bool pausedBySystem = false,
+  required bool pausedByUser,
+}) => !pausedByUser && (wasPlayingBeforeBg || desiredPlaying || pausedBySystem);
+
 /// 缓冲看门狗动作（batch190）：首帧后中途缓冲且位置
 /// 15 秒不推进，先自动重播一次，再 15 秒仍不动明确报错
 /// 停圈——旧实现只有首帧看门狗，中途缓冲挂死无限转圈。
@@ -917,6 +937,7 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
   bool _backgrounded = false;
   Duration _resumePosition = Duration.zero;
   bool _wasPlayingBeforeBg = false;
+  String? _pendingBackgroundNotice;
 
   /// 换源后旧书已删，dispose 不再回写旧进度。
   bool _switchedAway = false;
@@ -965,9 +986,7 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
           _backgroundActive = false;
           _bgGen++;
           unawaited(
-            _audioChannel
-                .invokeMethod<void>('detachVideo')
-                .catchError((_) {}),
+            _audioChannel.invokeMethod<void>('detachVideo').catchError((_) {}),
           );
         }
         return;
@@ -1017,12 +1036,32 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
   /// 自定义播放器兜底页不挂。
   Future<void> _attachBackgroundSession() async {
     final content = _content;
-    // 缓冲中 _playing 可能暂假，但用户意图在播，同样预挂。
-    if (_backgroundActive ||
-        (!_playing && !(_loading && !_userPaused)) ||
-        _fallbackVisible ||
-        content == null) {
-      return;
+    if (_backgroundActive || _fallbackVisible || content == null) return;
+    // 缓冲中 _playing 可能暂假；本地判定不挂时再查原生
+    // 意图（batch317），desiredPlaying/pausedBySystem 为真
+    // 同样预挂，避免缓冲/焦点暂停退后台跳过挂岛。
+    if (!videoBackgroundAttachWanted(
+      playing: _playing,
+      loading: _loading,
+      userPaused: _userPaused,
+    )) {
+      Map<String, dynamic>? snap;
+      if (_viewId >= 0) {
+        try {
+          snap = await _channel
+              .invokeMapMethod<String, dynamic>('snapshot', {'viewId': _viewId})
+              .timeout(const Duration(milliseconds: 300));
+        } catch (_) {}
+      }
+      if (!videoBackgroundAttachWanted(
+        playing: _playing,
+        loading: _loading,
+        userPaused: _userPaused,
+        desiredPlaying: snap?['desiredPlaying'] == true,
+        pausedBySystem: snap?['pausedBySystem'] == true,
+      )) {
+        return;
+      }
     }
     final gen = _bgGen;
     _backgroundActive = true;
@@ -1064,6 +1103,29 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
       await _audioChannel.invokeMethod<void>('detachVideo').catchError((_) {});
       return;
     }
+    // 前台服务失败可见（batch317）：attach 后查服务状态，
+    // 通知权限关/前台化失败不再静默；后台时先记下，
+    // 回前台再提示（后台弹 SnackBar 用户看不到）。
+    unawaited(() async {
+      await Future<void>.delayed(const Duration(milliseconds: 600));
+      if (gen != _bgGen) return;
+      Map<String, dynamic>? svc;
+      try {
+        svc = await _audioChannel.invokeMapMethod<String, dynamic>('snapshot');
+      } catch (_) {}
+      final failed =
+          svc?['foregroundFailed'] == true ||
+          svc?['notificationsEnabled'] == false ||
+          (svc?['state'] == 'error' &&
+              (svc?['error'] as String? ?? '').isNotEmpty);
+      if (!failed || !mounted) return;
+      const msg = '请开启通知权限，否则视频退后台会暂停且无法显示播放通知';
+      if (_backgrounded) {
+        _pendingBackgroundNotice = msg;
+      } else {
+        showMoliSnackBar(context, msg);
+      }
+    }());
     // 封面后台补：不阻塞挂岛，到了更新通知/岛封面。
     if (_coverBytes == null || _coverBytes!.length > 700 * 1024) {
       unawaited(() async {
@@ -1121,12 +1183,18 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
       );
       final nativePos = (snap?['positionMs'] as num?)?.toInt() ?? 0;
       final pausedByUser = snap?['pausedByExternalControl'] == true;
+      final wantPlaying = videoResumeWantPlaying(
+        wasPlayingBeforeBg: _wasPlayingBeforeBg,
+        desiredPlaying: snap?['desiredPlaying'] == true,
+        pausedBySystem: snap?['pausedBySystem'] == true,
+        pausedByUser: pausedByUser,
+      );
       var playing = snap?['playing'] == true;
       if (!needsReload) {
         // 同一播放器位置即真相，直接同步 UI；仅系统意外暂停
         // 且用户没在岛上暂停时原地 start，仍不 seek。
         if (nativePos > 0) _position = Duration(milliseconds: nativePos);
-        if (_wasPlayingBeforeBg && !playing && !pausedByUser) {
+        if (wantPlaying && !playing) {
           // resume 后以原生 snapshot 复查（batch277）：失败
           // 重试一次，仍未真播走重载，UI 不写假播放态。
           for (var retry = 0; retry < 2; retry++) {
@@ -1181,7 +1249,7 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
             ? nativePos
             : _resumePosition.inMilliseconds;
         _position = Duration(milliseconds: posMs);
-        playing = _wasPlayingBeforeBg && !pausedByUser;
+        playing = wantPlaying;
         await _channel
             .invokeMethod('play', {
               'viewId': _viewId,
@@ -1200,6 +1268,9 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
       }
       if (mounted) setState(() => _playing = playing);
       _progressTick.value++;
+      final notice = _pendingBackgroundNotice;
+      _pendingBackgroundNotice = null;
+      if (notice != null && mounted) showMoliSnackBar(context, notice);
       _startPoller();
     } finally {
       _resuming = false;

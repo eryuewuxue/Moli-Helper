@@ -16,7 +16,6 @@ import 'features/extensions/extension_store.dart';
 import 'features/library/search_history.dart';
 import 'features/reader/player_settings.dart';
 import 'import/import_service.dart';
-import 'widgets/moli_color_panel.dart';
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
@@ -70,7 +69,6 @@ Future<void> main() async {
   try {
     await Future.wait([
       controller.preload(),
-      MoliColorStore.instance.load(repository),
       SearchHistoryStore.instance.load(repository),
       loadPlayerSettings(repository),
       // 导航栏配置首帧前读好（batch188）：首帧后再读会让

@@ -1,7 +1,7 @@
 name: moli_reader
 description: "茉莉助手 · 以扩展为核心的内容软件"
 publish_to: 'none'
-version: 0.5.8+236
+version: 0.5.9+237
 
 environment:
   sdk: ^3.14.4

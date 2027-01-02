@@ -755,7 +755,9 @@ class ReaderSettings {
     this.fontId = 'serif',
     this.fontSize = 19,
     this.lineHeight = 1.9,
-    this.letterSpacing = 0.25,
+    // batch322: on the 0.1 slider grid (was 0.25, readout
+    // showed 0.3 while storage held 0.25).
+    this.letterSpacing = 0.3,
     // Chinese book typography defaults to indentation only (no extra gap
     // between paragraphs). A zero gap also keeps every full text page on the
     // same line grid: the bottom baseline stays fixed from page to page.
@@ -1070,14 +1072,28 @@ class ReaderSettings {
   static const maxParagraphSpacing = 1.5;
   static const maxLetterSpacing = 2.0;
   static const minLetterSpacing = -0.2;
+
+  /// Letter spacing snapped to the 0.1 slider grid (batch322),
+  /// so readout, thumb, steppers and stored value always agree.
+  /// Legacy stored 0.25 loads as 0.3.
+  static double snapLetterSpacing(double value) =>
+      ((value * 10).round() / 10).clamp(minLetterSpacing, maxLetterSpacing);
   static const maxMargin = 64.0;
+
+  /// Body top/bottom margins may go further (batch321) for
+  /// larger vertical whitespace; side and header/footer
+  /// margins keep [maxMargin].
+  static const maxBodyVerticalMargin = 128.0;
 
   /// Header top / footer bottom may go negative (batch236) to
   /// eat into the fixed safe-area pad, so the header can move
   /// further up and the footer further down, right to the
   /// screen edge. Geometry clamps the painted position at the
   /// edge, so the most negative value never pushes text off
-  /// screen on a device with a smaller inset.
+  /// screen on a device with a smaller inset. Storage floor
+  /// only (batch322): the sliders stop at the device's real
+  /// limit, ReaderChromeGeometry.minHeaderMarginTopFor /
+  /// minFooterMarginBottomFor, so no dead zone is offered.
   static const minEdgeMargin = -48.0;
   static const minTitleFontSize = 16.0;
   static const maxTitleFontSize = 48.0;
@@ -1351,11 +1367,13 @@ class ReaderSettings {
         minLineHeight,
         maxLineHeight,
       ),
-      letterSpacing: _finiteClamp(
-        letterSpacing ?? this.letterSpacing,
-        defaults.letterSpacing,
-        minLetterSpacing,
-        maxLetterSpacing,
+      letterSpacing: snapLetterSpacing(
+        _finiteClamp(
+          letterSpacing ?? this.letterSpacing,
+          defaults.letterSpacing,
+          minLetterSpacing,
+          maxLetterSpacing,
+        ),
       ),
       paragraphSpacing: _finiteClamp(
         paragraphSpacing ?? this.paragraphSpacing,
@@ -1375,13 +1393,17 @@ class ReaderSettings {
       showDividers: nextHeaderDivider && nextFooterDivider,
       marginTop: clearMargins || clearMarginTop
           ? null
-          : _finiteOptionalClamp(marginTop ?? this.marginTop, 0.0, maxMargin),
+          : _finiteOptionalClamp(
+              marginTop ?? this.marginTop,
+              0.0,
+              maxBodyVerticalMargin,
+            ),
       marginBottom: clearMargins || clearMarginBottom
           ? null
           : _finiteOptionalClamp(
               marginBottom ?? this.marginBottom,
               0.0,
-              maxMargin,
+              maxBodyVerticalMargin,
             ),
       marginLeft: clearMargins || clearMarginLeft
           ? null
@@ -1637,7 +1659,9 @@ class ReaderSettings {
       ),
       fontSize: numOr(json['fontSize'], defaults.fontSize),
       lineHeight: numOr(json['lineHeight'], defaults.lineHeight),
-      letterSpacing: numOr(json['letterSpacing'], defaults.letterSpacing),
+      letterSpacing: snapLetterSpacing(
+        numOr(json['letterSpacing'], defaults.letterSpacing),
+      ),
       // v1 silently defaulted to 0.42em gaps, which made the last line sit at
       // a different height on nearly every page. Migrate old saved settings
       // to the line-grid default; a later explicit choice still persists.
