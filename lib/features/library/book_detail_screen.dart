@@ -352,6 +352,27 @@ class _BookDetailScreenState extends State<BookDetailScreen> {
         store.tocUpdates.addListener(_onTocUpdated);
       }
       unawaited(store.refreshBookTocInBackground(widget.bookId));
+      // 详情预热首章（batch258）：视频/聚合后台取进度章
+      // 地址+原生视图预创建，点开始阅读直接命中。
+      final prewarmStore = store;
+      final prewarmExt = installed;
+      final prewarmItem = extItem;
+      unawaited(() async {
+        try {
+          final metas = await controller.repository.getChapterMetas(
+            widget.bookId,
+          );
+          if (metas.isEmpty) return;
+          await prewarmStore.prewarmDetailVideo(prewarmExt, prewarmItem, [
+            for (final m in metas)
+              ExtensionChapter(
+                id: m.locator ?? '${m.index}',
+                title: m.title,
+                isVolume: m.isVolume,
+              ),
+          ]);
+        } catch (_) {}
+      }());
     }
   }
 

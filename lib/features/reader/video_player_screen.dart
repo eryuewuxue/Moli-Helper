@@ -3286,10 +3286,10 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
           Image.memory(
             _coverBytes!,
             fit: BoxFit.cover,
-            // 横屏全屏铺放大低清封面会糊成噪点（batch98）：
-            // 解码宽提到 1280 + 高质量过滤。
-            cacheWidth: 1280,
-            filterQuality: FilterQuality.high,
+            // 海报只是压暗背景（batch258）：解码宽 640
+            // 足够，首次进入不付 1280 全宽解码抢首帧。
+            cacheWidth: 640,
+            filterQuality: FilterQuality.medium,
           )
         else
           // 无封面黑底（batch235）：邻集页/海报层上下滑

@@ -6,6 +6,7 @@ import 'dart:typed_data';
 import 'package:drift/drift.dart' show OrderingTerm, Value;
 import 'package:flutter/foundation.dart'
     show ValueNotifier, compute, visibleForTesting;
+import 'package:flutter/services.dart' show MethodChannel;
 import 'package:path_provider/path_provider.dart';
 
 import '../../core/content_block.dart';
@@ -317,6 +318,11 @@ class ExtensionStore {
   /// 打开」骨架再等查库。未命中返回 null 走异步解析。
   static String? cachedBookType(String bookId) => _bookTypeMemCache[bookId];
 
+  /// 详情页已知定型时同步种子（batch258）：点开始阅读
+  /// 首帧直建容器，不再 await 查类型小键/探测。
+  static void rememberBookType(String bookId, String type) =>
+      _rememberBookType(bookId, type);
+
   static void _rememberBookType(String bookId, String type) {
     if (type.isEmpty || type == 'aggregate') return;
     _bookTypeMemCache[bookId] = type;
@@ -363,6 +369,114 @@ class ExtensionStore {
       }
     }
     return false;
+  }
+
+  static const _videoPrewarmChannel = MethodChannel(
+    'com.moli.reader/video_prewarm',
+  );
+  static bool _nativeVideoPrewarmed = false;
+
+  /// 原生视频视图预创建（batch258）：详情页先建备用
+  /// MediaPlayer 并加载 TextureView 类，首次进播放页
+  /// 不再在首帧窗口付原生库/播放器构造。失败静默，
+  /// 播放页照常现建。进程内只发一次。
+  static Future<void> prewarmNativeVideoView() async {
+    if (_nativeVideoPrewarmed) return;
+    _nativeVideoPrewarmed = true;
+    try {
+      await _videoPrewarmChannel.invokeMethod<void>('prewarm');
+    } catch (_) {
+      // 测试/非安卓无通道：不影响播放。
+    }
+  }
+
+  @visibleForTesting
+  static void debugResetNativeVideoPrewarm() => _nativeVideoPrewarmed = false;
+
+  /// 详情页预热首章（batch258）：目录到手后后台取
+  /// 进度章（无进度首个可播章）视频地址进会话缓存并
+  /// 预热连接，点开始阅读直接命中，不等进播放页才
+  /// 冷启扩展解析大 JS + 取址。聚合未定型顺带探测
+  /// 定型（同 resolveBookType 口径）；非视频不取。
+  /// 不建预览记录、不落章节缓存：只进会话内存，
+  /// 存储规则不变。失败静默，播放页正常重试。
+  Future<bool> prewarmDetailVideo(
+    InstalledExtension ext,
+    ExtensionItem item,
+    List<ExtensionChapter> chapters,
+  ) async {
+    final type = effectiveBookType(ext, item);
+    if (type != 'video' && type != 'aggregate') return false;
+    final playable = chapters.where((c) => !c.isVolume).toList();
+    if (playable.isEmpty) return false;
+    final bookId = shelfBookId(ext.config.id, item.id);
+    rememberBookType(bookId, type);
+    var chapter = playable.first;
+    try {
+      final progress = await repository.getProgress(bookId);
+      final idx = progress?.chapterIndex ?? -1;
+      if (idx >= 0 && idx < chapters.length && !chapters[idx].isVolume) {
+        chapter = chapters[idx];
+      }
+    } catch (_) {}
+    unawaited(prewarmNativeVideoView());
+    final key = '$bookId|${chapter.id}';
+    final mem = _videoMemCache[key];
+    if (mem != null && !mem.cacheExpired) return true;
+    final flying = _videoInFlight[key];
+    if (flying != null &&
+        DateTime.now().difference(flying.startedAt) <= inFlightStaleAfter) {
+      try {
+        await flying.future;
+        return true;
+      } catch (_) {
+        return false;
+      }
+    }
+    final future = () async {
+      if (type == 'video') return getVideoContent(ext, chapter, item);
+      final value = await runtimeFor(ext)
+          .call('getContent', [chapter.toJson(), jsItemJson(item), null]);
+      final detected = classifyExtensionContent(value);
+      if (detected == null) {
+        throw ExtensionException('聚合条目正文判不出容器类型');
+      }
+      await repository.setSetting(typeKey(bookId), detected);
+      rememberBookType(bookId, detected);
+      if (detected != 'video') {
+        throw ExtensionException('聚合条目不是视频：$detected');
+      }
+      final baseText =
+          ext.config.homepage ??
+          (ext.config.raw['baseUrl'] ?? ext.config.raw['url'])?.toString();
+      final video = parseVideoContent(
+        value,
+        base: baseText == null ? null : Uri.tryParse(baseText),
+      );
+      if (video == null) throw ExtensionException('视频地址解析失败');
+      return video;
+    }();
+    _videoInFlight[key] = (future: future, startedAt: DateTime.now());
+    try {
+      final video = await future;
+      if (identical(_videoInFlight[key]?.future, future)) {
+        _videoInFlight.remove(key);
+        _videoMemCache[key] = video;
+        while (_videoMemCache.length > 64) {
+          _videoMemCache.remove(_videoMemCache.keys.first);
+        }
+      }
+      final url = video.url;
+      if (url != null && url.startsWith('http')) {
+        unawaited(ExtensionHttp.warmup(url, video.headers));
+      }
+      return true;
+    } catch (_) {
+      if (identical(_videoInFlight[key]?.future, future)) {
+        _videoInFlight.remove(key);
+      }
+      return false;
+    }
   }
 
   static String _storageKey(String id) => 'ext_storage:$id';

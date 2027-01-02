@@ -6955,6 +6955,21 @@ class _ExtensionDetailPageState extends State<ExtensionDetailPage> {
   Future<void>? _chaptersFuture;
   int _chaptersGeneration = 0;
 
+  /// 详情预热首章只发一次（batch258）。
+  bool _videoPrewarmStarted = false;
+
+  void _maybePrewarmVideo() {
+    if (_videoPrewarmStarted || _chapters.isEmpty) return;
+    final type = ExtensionStore.effectiveBookType(ext, _item);
+    if (type != 'video' && type != 'aggregate') return;
+    _videoPrewarmStarted = true;
+    ExtensionStore.rememberBookType(
+      ExtensionStore.shelfBookId(ext.config.id, _item.id),
+      type,
+    );
+    unawaited(_store.prewarmDetailVideo(ext, _item, _chapters));
+  }
+
   ExtensionStore get _store => _storeOf(context);
   InstalledExtension get ext => widget.extension;
 
@@ -7025,6 +7040,7 @@ class _ExtensionDetailPageState extends State<ExtensionDetailPage> {
           // 详情补全后回写浏览记录（batch208）：列表条目无
           // 封面、详情才有封面时，浏览列表不再空白。
           _recordHistory(detail);
+          _maybePrewarmVideo();
         }
       } catch (e) {
         if (mounted) {
@@ -7079,6 +7095,7 @@ class _ExtensionDetailPageState extends State<ExtensionDetailPage> {
             if (!mounted || generation != _chaptersGeneration) return;
             if (partial.length > _chapters.length) {
               setState(() => _chapters = partial);
+              _maybePrewarmVideo();
             }
           },
         );
@@ -7088,6 +7105,7 @@ class _ExtensionDetailPageState extends State<ExtensionDetailPage> {
           _chapters = chapters;
           _loadingChapters = false;
         });
+        _maybePrewarmVideo();
         unawaited(
           _store.runtimeFor(ext).emit('chapters.loaded', {
             'item': _item.toJson(),

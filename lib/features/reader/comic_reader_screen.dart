@@ -136,15 +136,22 @@ Future<Widget> buildReaderForBook({
   Future<String?> Function()? onReselectSource,
 }) async {
   // 本地媒体 format 即容器类型；扩展书查扩展声明类型。
+  // 已定型（会话缓存命中）跳过 await 直接建容器
+  // （batch258），未定型 aggregate 才走探测。
+  final cachedType = book.format == 'extension'
+      ? ExtensionStore.cachedBookType(book.id)
+      : null;
   final bookType = book.format == 'extension'
-      ? await ExtensionStore(repository)
-            .resolveBookType(book.id, chapterIndex: initialChapter)
+      ? (cachedType ??
+            await ExtensionStore(repository)
+                .resolveBookType(book.id, chapterIndex: initialChapter))
       : (book.format == 'audio' ||
             book.format == 'video' ||
             book.format == 'comic')
       ? book.format
       : 'book';
   if (bookType == 'video') {
+    unawaited(ExtensionStore.prewarmNativeVideoView());
     // 进页并行预取地址（batch98）：转场期间先取当前集
     // 地址进内存/章节缓存，播放页取址直接命中，不等进页
     // 后才开始签名取流。失败静默，播放页会正常重试。

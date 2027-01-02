@@ -120,6 +120,23 @@ class VideoPlayerView(
         private var retainedTexture: SurfaceTexture? = null
         private var retainedSurface: Surface? = null
 
+        /// 备用播放器（batch258）：详情页预创建，首次进
+        /// 播放页 createPlayer 直接领养，不在首帧窗口付
+        /// MediaPlayer 构造/原生库加载。只备一台，未用
+        /// 不占解码器（未 setDataSource）。
+        private var sparePlayer: MediaPlayer? = null
+
+        fun prewarm(context: Context) {
+            // 加载 TextureView 类（不挂载、不建纹理）。
+            try { TextureView(context) } catch (_: Exception) {}
+            if (sparePlayer != null || retainedPlayer != null) return
+            try {
+                sparePlayer = MediaPlayer()
+            } catch (_: Exception) {
+                sparePlayer = null
+            }
+        }
+
         private fun releaseRetained() {
             try { retainedPlayer?.setSurface(null) } catch (_: Exception) {}
             try { retainedPlayer?.stop() } catch (_: Exception) {}
@@ -369,7 +386,8 @@ class VideoPlayerView(
     }
 
     private fun createPlayer(): MediaPlayer {
-        val mp = MediaPlayer()
+        // 领养详情页预创建的备用播放器（batch258）。
+        val mp = sparePlayer?.also { sparePlayer = null } ?: MediaPlayer()
         try {
             mp.setWakeMode(
                 context.applicationContext, PowerManager.PARTIAL_WAKE_LOCK

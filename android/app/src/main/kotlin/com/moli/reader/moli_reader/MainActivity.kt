@@ -339,6 +339,20 @@ class MainActivity : FlutterActivity() {
             "moli/video_view",
             VideoPlayerViewFactory(flutterEngine.dartExecutor.binaryMessenger)
         )
+        // 视频原生视图预创建（batch258）：详情页先备好
+        // MediaPlayer，首次进播放页不付构造开销。
+        MethodChannel(
+            flutterEngine.dartExecutor.binaryMessenger,
+            "com.moli.reader/video_prewarm"
+        ).setMethodCallHandler { call, result ->
+            when (call.method) {
+                "prewarm" -> {
+                    VideoPlayerView.prewarm(this)
+                    result.success(null)
+                }
+                else -> result.notImplemented()
+            }
+        }
         // Default folder for third-party (VIEW / SEND) imports.
         // getImportDir reports the saved tree grant; pickImportDir
         // always opens the folder picker so Settings can change it.

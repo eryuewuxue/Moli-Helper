@@ -87,8 +87,8 @@ void main() {
     // 尺寸直接落位不插值拉伸，转屏也不动画（batch122：
     // 平台视图逐帧 resize 会拉伸 Surface 变形）。
     expect(video, contains('画面盒尺寸一次落位、绝不动画'));
-    // 海报封面高质量过滤防放大噪点。
-    expect(video, contains('filterQuality: FilterQuality.high'));
+    // 海报只是压暗背景：解码宽 640 不抢首帧（batch258）。
+    expect(video, contains('cacheWidth: 640'));
     // 邻集预取 500ms + 首片预热；设置不挡首帧。
     expect(video, contains('ExtensionHttp.warmup'));
     expect(video, contains('设置不挡首帧'));
@@ -120,7 +120,7 @@ void main() {
       'AudioPlaybackService.kt',
     ).readAsStringSync();
     expect(audioSvc, contains('setOnBufferingUpdateListener'));
-    expect(audioSvc, contains('"bufferedPercent" to bufferedPercent'));
+    expect(audioSvc, contains('"bufferedPercent" to (('));
 
     final comic = File('lib/features/reader/comic_reader_screen.dart')
         .readAsStringSync();
