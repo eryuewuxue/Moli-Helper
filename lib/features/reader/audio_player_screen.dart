@@ -50,6 +50,26 @@ String formatAudioTime(Duration d) {
   return h > 0 ? '$h:${two(m)}:${two(sec)}' : '${two(m)}:${two(sec)}';
 }
 
+/// 音频状态以原生播放器真相为准（batch278）：snapshot 的
+/// state 是服务状态变量，缓冲开始/结束事件偶发丢失时它会
+/// 停在 preparing/paused，而 MediaPlayer 已在出声，按钮
+/// 图标停在播放三角没变成两竖杠。原生另报 isPlaying 真值：
+/// 真在播一律 playing；状态变量报 playing 但播放器没在播
+/// 且位置没推进，降为 preparing 转圈等真出声，不闪竖杠。
+String audioStateFromSnapshot({
+  required String reportedState,
+  required bool? nativePlaying,
+  required bool positionAdvanced,
+}) {
+  if (nativePlaying == true) return 'playing';
+  if (reportedState == 'playing' &&
+      nativePlaying == false &&
+      !positionAdvanced) {
+    return 'preparing';
+  }
+  return reportedState;
+}
+
 /// 进度局部快照（batch114）：500ms 轮询只推进它，
 /// 进度条/时间叶节点监听它局部刷新，不再整页重建。
 /// 值相等时 ValueNotifier 不通知（暂停轮询零刷新）。
@@ -552,6 +572,7 @@ class AudioPlayerController extends ChangeNotifier with WidgetsBindingObserver {
         state = 'paused';
       }
       _startPoller();
+      unawaited(_poll());
       // 地址已下达，延后按章节预缓存，不抢当前集首播。
       unawaited(
         Future<void>.delayed(const Duration(seconds: 2), () {
@@ -651,7 +672,12 @@ class AudioPlayerController extends ChangeNotifier with WidgetsBindingObserver {
         await skipChapter(delta);
         return;
       }
-      final newState = '${snap['state'] ?? state}';
+      final snapPosForState = (snap['positionMs'] as num?)?.toInt() ?? 0;
+      final newState = audioStateFromSnapshot(
+        reportedState: '${snap['state'] ?? state}',
+        nativePlaying: snap['playing'] as bool?,
+        positionAdvanced: snapPosForState > _lastPollPositionMs,
+      );
       // 本次加载已终局报错：原生那台停滞的 preparing 快照
       // 不得把状态冲回转圈（batch150），等用户重试/重进
       // 发起新加载；原生真播起来（岛上播放）仍放行同步。
@@ -855,6 +881,9 @@ class AudioPlayerController extends ChangeNotifier with WidgetsBindingObserver {
   }
 
   Future<void> toggle({bool fromPlayerPage = false}) async {
+    // 点按前先同步原生真相（batch278）：图标状态与出声
+    // 脱节时按旧 state 算目标会走错分支要点两下。
+    await _poll();
     if (isPlaying) {
       await pause(fromPlayerPage: fromPlayerPage);
     } else {
@@ -874,6 +903,8 @@ class AudioPlayerController extends ChangeNotifier with WidgetsBindingObserver {
     _syncStatsCounting();
     await saveProgress();
     notifyListeners();
+    _startPoller();
+    unawaited(_poll());
   }
 
   Future<void> resume() async {
@@ -899,6 +930,8 @@ class AudioPlayerController extends ChangeNotifier with WidgetsBindingObserver {
     state = 'playing';
     _syncStatsCounting();
     notifyListeners();
+    _startPoller();
+    unawaited(_poll());
   }
 
   Future<void> seek(Duration target) async {

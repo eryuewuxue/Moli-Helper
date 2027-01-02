@@ -198,6 +198,52 @@ VideoFirstFrameAction videoFirstFrameAction({
   return retries < 1 ? VideoFirstFrameAction.retry : VideoFirstFrameAction.fail;
 }
 
+/// 有声无画判定（batch277）：原生已在播、位置推进、确有
+/// 视频轨（宽>0），但原生首帧信号（rendering start/纹理
+/// 更新）迟迟不来 = Surface 没真正上屏。旧判定拿「位置
+/// 推进」冒充首帧，海报撤掉、看门狗取消，黑屏有声永不
+/// 自愈。持续 3 秒先重挂 Surface（最多两次），仍无画
+/// 强制重播一次。
+enum VideoNoPictureAction { wait, rebindSurface, reload }
+
+VideoNoPictureAction videoNoPictureAction({
+  required bool playing,
+  required int positionMs,
+  required int videoWidth,
+  required bool nativeFirstFrame,
+  required Duration? noPictureFor,
+  required int rebinds,
+}) {
+  if (!playing || positionMs <= 0 || videoWidth <= 0 || nativeFirstFrame) {
+    return VideoNoPictureAction.wait;
+  }
+  if (noPictureFor == null || noPictureFor < const Duration(seconds: 3)) {
+    return VideoNoPictureAction.wait;
+  }
+  return rebinds < 2
+      ? VideoNoPictureAction.rebindSurface
+      : VideoNoPictureAction.reload;
+}
+
+/// 回前台恢复判定（batch277）：resume 下达后必须以原生
+/// snapshot 复查为准，旧实现 resume 失败被吞仍写
+/// _playing=true，UI 以为在播、原生已暂停，用户第一下
+/// 点按走暂停分支无事发生、第二下才播。
+enum VideoResumeVerifyAction { done, retryResume, reload }
+
+VideoResumeVerifyAction videoResumeVerifyAction({
+  required bool wantPlaying,
+  required bool nativePlaying,
+  required bool prepared,
+  required int retries,
+}) {
+  if (!wantPlaying || nativePlaying) return VideoResumeVerifyAction.done;
+  if (!prepared) return VideoResumeVerifyAction.reload;
+  return retries < 1
+      ? VideoResumeVerifyAction.retryResume
+      : VideoResumeVerifyAction.reload;
+}
+
 /// 缓冲看门狗动作（batch190）：首帧后中途缓冲且位置
 /// 15 秒不推进，先自动重播一次，再 15 秒仍不动明确报错
 /// 停圈——旧实现只有首帧看门狗，中途缓冲挂死无限转圈。
@@ -667,6 +713,8 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
   bool _stablePlaying = false;
   bool _userPaused = false;
   int _firstFrameRetries = 0;
+  DateTime? _noPictureSince;
+  int _surfaceRebinds = 0;
 
   /// 字幕/弹幕延后取：不与首帧抢扩展 worker 与带宽。
   Timer? _auxTimer;
@@ -792,40 +840,59 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
     }
     final gen = _bgGen;
     _backgroundActive = true;
-    try {
-      // 封面等待期间同一播放器照常推进，不存在旧位置交接。
-      var cover = _coverBytes;
-      if (cover == null && _coverFuture != null) {
-        cover = await _coverFuture!.timeout(
-          const Duration(seconds: 3),
-          onTimeout: () => null,
-        );
-        _coverBytes = cover;
+    // 先挂岛再补封面（batch277）：旧实现等封面最长 6 秒
+    // 才 attachVideo，这段时间没有前台服务，后台启动
+    // 前台服务受限/进程被回收时后台播放直接被打断，
+    // 且失败被静默吞掉。封面晚到走 updateCover 补。
+    var attached = false;
+    for (var attempt = 0; attempt < 2 && !attached; attempt++) {
+      try {
+        await _audioChannel.invokeMethod<void>('attachVideo', {
+          'title': _metas.isEmpty ? '' : _metas[_chapter].title,
+          'bookTitle': widget.book.title,
+          'coverBytes': await artworkBytes(_coverBytes),
+          'speed': _speed,
+        });
+        attached = true;
+      } catch (_) {
+        if (attempt == 0) {
+          await Future<void>.delayed(const Duration(milliseconds: 500));
+          if (gen != _bgGen || !_backgrounded) break;
+        }
       }
-      cover ??= await downloadCoverBytes(
-        content.cover,
-        headers: content.headers,
-      ).timeout(const Duration(seconds: 3), onTimeout: () => null);
-      if (cover != null) _coverBytes = cover;
-      if (gen != _bgGen || !_backgrounded) {
-        _backgroundActive = false;
-        return;
-      }
-      await _audioChannel.invokeMethod<void>('attachVideo', {
-        'title': _metas.isEmpty ? '' : _metas[_chapter].title,
-        'bookTitle': widget.book.title,
-        'coverBytes': await artworkBytes(cover),
-        'speed': _speed,
-      });
-      if (gen != _bgGen || !_backgrounded) {
-        _backgroundActive = false;
-        await _audioChannel
-            .invokeMethod<void>('detachVideo')
-            .catchError((_) {});
-      }
-    } catch (_) {
-      // 挂岛失败也不暂停同一播放器，后台声音尽量连续。
+    }
+    if (!attached) {
+      // 挂岛失败也不暂停同一播放器，后台声音尽量连续；
+      // _backgroundActive 复位，回前台不误撤岛。
       _backgroundActive = false;
+      return;
+    }
+    if (gen != _bgGen || !_backgrounded) {
+      _backgroundActive = false;
+      await _audioChannel.invokeMethod<void>('detachVideo').catchError((_) {});
+      return;
+    }
+    // 封面后台补：不阻塞挂岛，到了更新通知/岛封面。
+    if (_coverBytes == null) {
+      unawaited(() async {
+        var cover = _coverFuture == null
+            ? null
+            : await _coverFuture!.timeout(
+                const Duration(seconds: 3),
+                onTimeout: () => null,
+              );
+        cover ??= await downloadCoverBytes(
+          content.cover,
+          headers: content.headers,
+        ).timeout(const Duration(seconds: 3), onTimeout: () => null);
+        if (cover == null || gen != _bgGen || !_backgrounded) return;
+        _coverBytes = cover;
+        await _audioChannel
+            .invokeMethod<void>('updateCover', {
+              'coverBytes': await artworkBytes(cover),
+            })
+            .catchError((_) {});
+      }());
     }
   }
 
@@ -868,10 +935,53 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
         // 且用户没在岛上暂停时原地 start，仍不 seek。
         if (nativePos > 0) _position = Duration(milliseconds: nativePos);
         if (_wasPlayingBeforeBg && !playing && !pausedByUser) {
-          await _channel
-              .invokeMethod('resume', {'viewId': _viewId})
-              .catchError((_) {});
-          playing = true;
+          // resume 后以原生 snapshot 复查（batch277）：失败
+          // 重试一次，仍未真播走重载，UI 不写假播放态。
+          for (var retry = 0; retry < 2; retry++) {
+            await _channel
+                .invokeMethod('resume', {'viewId': _viewId})
+                .catchError((_) {});
+            await Future<void>.delayed(const Duration(milliseconds: 300));
+            Map<String, dynamic>? verify;
+            try {
+              verify = await _channel.invokeMapMethod<String, dynamic>(
+                'snapshot',
+                {'viewId': _viewId},
+              );
+            } catch (_) {}
+            playing = verify?['playing'] == true;
+            final action = videoResumeVerifyAction(
+              wantPlaying: true,
+              nativePlaying: playing,
+              prepared: verify?['prepared'] == true,
+              retries: retry,
+            );
+            if (action == VideoResumeVerifyAction.done) break;
+            if (action == VideoResumeVerifyAction.reload) {
+              final posMs = nativePos > _resumePosition.inMilliseconds
+                  ? nativePos
+                  : _resumePosition.inMilliseconds;
+              await _channel
+                  .invokeMethod('play', {
+                    'viewId': _viewId,
+                    'url': expectedUrl,
+                    'headers': content!.headers,
+                    'positionMs': posMs,
+                    'speed': _speed,
+                    'autoplay': true,
+                    'decryptScheme':
+                        _activeDecryptScheme ?? content.decryptScheme ?? '',
+                    'decryptKey': _activeDecryptKey ?? content.decryptKey ?? '',
+                    'decryptKid': _activeDecryptKid ?? content.decryptKid ?? '',
+                  })
+                  .catchError((_) {});
+              if (expectedUrl != null) {
+                _markPlayed(_viewId, _chapter, expectedUrl);
+              }
+              playing = true;
+              break;
+            }
+          }
         }
       } else {
         // 播放器真死了才兜底重载，位置只进不退。
@@ -1198,6 +1308,8 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
     _lastPolledPositionMs = -1;
     _userPaused = false;
     _firstFrameRetries = 0;
+    _noPictureSince = null;
+    _surfaceRebinds = 0;
     _playIssuedAt = null;
     _firstFrameTimer?.cancel();
     _auxTimer?.cancel();
@@ -1932,9 +2044,67 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
         // 交叉淡入（batch98）：旧判定在播不缓冲就撤，首帧
         // 未出时露出黑屏/噪点闪一帧。旧原生无信号时回退
         // 位置推进判定。
+        final nativeFirstFrame = snap['firstFrame'] == true;
+        final snapVideoWidth = (snap['videoWidth'] as num?)?.toInt() ?? 0;
+        // 首帧只认原生信号（batch277）：位置推进只证明有声，
+        // 拿它冒充首帧会撤海报、取消看门狗，黑屏有声不自愈。
+        // 无视频轨（宽 0）已准备在播才按首帧处理，不误杀。
         final firstFrame =
-            snap['firstFrame'] == true ||
-            (_playing && _position.inMilliseconds > 0);
+            nativeFirstFrame ||
+            (snap['prepared'] == true &&
+                snapVideoWidth <= 0 &&
+                _playing &&
+                _position.inMilliseconds > 0);
+        // 有声无画自愈：持续 3 秒重挂 Surface，两次仍无画
+        // 强制重播，不靠用户点按。
+        if (_playing &&
+            _position.inMilliseconds > 0 &&
+            snapVideoWidth > 0 &&
+            !nativeFirstFrame &&
+            !_backgrounded &&
+            _error == null &&
+            !_fallbackVisible) {
+          _noPictureSince ??= DateTime.now();
+          final action = videoNoPictureAction(
+            playing: _playing,
+            positionMs: _position.inMilliseconds,
+            videoWidth: snapVideoWidth,
+            nativeFirstFrame: nativeFirstFrame,
+            noPictureFor: DateTime.now().difference(_noPictureSince!),
+            rebinds: _surfaceRebinds,
+          );
+          if (action == VideoNoPictureAction.rebindSurface) {
+            _surfaceRebinds++;
+            _noPictureSince = DateTime.now();
+            unawaited(
+              _channel
+                  .invokeMethod('rebindSurface', {'viewId': _viewId})
+                  .catchError((_) {}),
+            );
+          } else if (action == VideoNoPictureAction.reload) {
+            _surfaceRebinds = 0;
+            _noPictureSince = null;
+            _firstFrameSeen = false;
+            final url = _activeUrl ?? _content?.url;
+            if (url != null) {
+              unawaited(
+                _issuePlay(
+                  url: url,
+                  headers: _content?.headers ?? const {},
+                  position: _position,
+                  decryptScheme:
+                      _activeDecryptScheme ?? _content?.decryptScheme,
+                  decryptKey: _activeDecryptKey ?? _content?.decryptKey,
+                  decryptKid: _activeDecryptKid ?? _content?.decryptKid,
+                  force: true,
+                ).catchError((_) {}),
+              );
+            }
+          }
+        } else {
+          _noPictureSince = null;
+          if (nativeFirstFrame) _surfaceRebinds = 0;
+        }
         // 稳定播放锁存（batch223，batch224 收紧时序）：
         // 首帧已出、正在播、不缓冲、位置在推进，这一轮
         // 就算加载成功立即收圈。旧实现先判锁存后置首帧
@@ -2209,6 +2379,17 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
   }
 
   Future<void> _togglePlay() async {
+    // 点按前先同步原生真相（batch277）：回前台等状态不同步
+    // 时按旧 _playing 算目标，第一下会走错分支要点两下。
+    // snapshot 通道快，超时回退本地状态不挡点按。
+    try {
+      final snap = await _channel
+          .invokeMapMethod<String, dynamic>('snapshot', {'viewId': _viewId})
+          .timeout(const Duration(milliseconds: 800));
+      if (snap != null && snap['prepared'] == true) {
+        _playing = snap['playing'] == true;
+      }
+    } catch (_) {}
     // 乐观更新：图标先变，通道后发（等通道回包才变图标
     // 点按/双击暂停显得不跟手）。
     final target = !_playing;

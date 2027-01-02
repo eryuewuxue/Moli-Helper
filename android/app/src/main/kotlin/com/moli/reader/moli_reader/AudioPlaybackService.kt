@@ -70,6 +70,7 @@ class AudioPlaybackService : Service() {
          * 播放器交接（交接必然暂停、旧位置重播、回前台再 seek）。 */
         interface ExternalControl {
             fun pause()
+            fun pauseByFocus()
             fun resume()
             fun seek(positionMs: Int)
             fun snapshot(): Map<String, Any?>
@@ -228,7 +229,13 @@ class AudioPlaybackService : Service() {
     /// 音频开播 owner=audio，抢焦点时旧视频自动暂停。
     private fun requestFocus(): Boolean {
         return if (externalMode) {
-            MediaAudioFocus.request(this, "video") { pauseInternal() }
+            // 焦点丢失走 pauseByFocus（batch277）：不冒充用户
+            // 在岛上暂停，回前台 Dart 可自动恢复播放。
+            MediaAudioFocus.request(this, "video") {
+                try { externalControl?.pauseByFocus() } catch (_: Exception) {}
+                syncExternalState()
+                try { updateSession(); notifyUpdate() } catch (_: Exception) {}
+            }
         } else {
             MediaAudioFocus.request(this, "audio") { pauseInternal() }
         }
@@ -518,10 +525,24 @@ class AudioPlaybackService : Service() {
         val externalSnap = if (externalMode) {
             try { externalControl?.snapshot() } catch (_: Exception) { null }
         } else null
+        // 状态以播放器真值为准（batch278）：缓冲事件丢失时
+        // state 变量会停在 preparing/paused 而实际已出声，
+        // 图标停在播放三角。isPlaying 为真一律报 playing。
+        val nativePlaying = if (externalMode) {
+            externalSnap?.get("playing") == true
+        } else {
+            try { prepared && player?.isPlaying == true }
+            catch (_: Exception) { false }
+        }
+        if (nativePlaying && state != "playing" && !externalMode) {
+            state = "playing"
+            buffering = false
+        }
         return hashMapOf(
         // 服务已建但 play intent 还在队列：报 preparing
         // 不报 idle（batch266，同 companion snapshot）。
         "state" to if (playPending && state == "idle") "preparing" else state,
+        "playing" to nativePlaying,
         "positionMs" to currentPosition(),
         "durationMs" to ((externalSnap?.get("durationMs") as? Number)?.toInt()
             ?: (try {

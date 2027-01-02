@@ -181,9 +181,18 @@ class VideoPlayerView(
                     val keep = surfaceTexture
                     if (keep != null && keep !== st) {
                         // 回前台框架给了新纹理：装回保留的
-                        // 同一纹理，播放器 Surface 不动。
-                        try { textureView.setSurfaceTexture(keep) }
-                        catch (_: Exception) {}
+                        // 同一纹理，播放器 Surface 不动。装回
+                        // 失败必须改用新纹理（batch277）：旧实现
+                        // 吞掉失败，播放器还绑旧纹理、视图显示
+                        // 新纹理，有声无画且 bindSurface 因
+                        // Surface 相同不再重挂。
+                        try {
+                            textureView.setSurfaceTexture(keep)
+                        } catch (_: Exception) {
+                            surfaceTexture = st
+                            surface = Surface(st)
+                            playerSurface = null
+                        }
                     } else if (keep == null) {
                         surfaceTexture = st
                         surface = Surface(st)
@@ -208,7 +217,12 @@ class VideoPlayerView(
                     return st !== surfaceTexture
                 }
 
-                override fun onSurfaceTextureUpdated(st: SurfaceTexture) {}
+                override fun onSurfaceTextureUpdated(st: SurfaceTexture) {
+                    // 纹理真收到一帧才是首帧真相（batch277）：
+                    // rendering start 信号偶发丢失时靠它兜底，
+                    // Dart 不再拿位置推进冒充首帧。
+                    if (st === surfaceTexture) firstFrame = true
+                }
             }
         // 领养会话保留的播放器（同集重进零缓冲）。
         if (retainedPlayer != null) {
@@ -235,13 +249,32 @@ class VideoPlayerView(
 
     /// 只在 Surface 真变了才 setSurface：同一纹理回前台
     /// 不重挂，解码输出不中断。
-    private fun bindSurface(mp: MediaPlayer) {
+    private fun bindSurface(mp: MediaPlayer, force: Boolean = false) {
         val target = surface ?: return
-        if (playerSurface === target && player === mp) return
+        if (!force && playerSurface === target && player === mp) return
         try {
+            if (force) {
+                try { mp.setSurface(null) } catch (_: Exception) {}
+            }
             mp.setSurface(target)
             if (player === mp) playerSurface = target
-        } catch (_: Exception) {}
+        } catch (_: Exception) {
+            if (player === mp) playerSurface = null
+        }
+    }
+
+    /// 有声无画自愈（batch277）：强制摘挂 Surface 逼解码器
+    /// 往当前纹理出帧；暂停态 seek 当前位置逼出一帧。
+    private fun rebindSurface() {
+        val mp = player ?: return
+        firstFrame = false
+        bindSurface(mp, force = true)
+        if (prepared) {
+            try {
+                if (desiredPlaying) mp.start()
+                else mp.seekTo(mp.currentPosition)
+            } catch (_: Exception) {}
+        }
     }
 
     /// 纹理缓冲固定为视频比例（batch122/batch235）：
@@ -644,7 +677,9 @@ class VideoPlayerView(
     private fun requestFocus() {
         MediaAudioFocus.request(context, "video") {
             desiredPlaying = false
-            pausedByExternalControl = true
+            // 焦点丢失不是用户在岛上暂停（batch277）：不标
+            // pausedByExternalControl，回前台可自动恢复。
+            pausedByExternalControl = false
             if (prepared) try { player?.pause() } catch (_: Exception) {}
             AudioPlaybackService.notifyExternalStateChanged()
         }
@@ -654,6 +689,13 @@ class VideoPlayerView(
     override fun pause() {
         pausedByExternalControl = true
         desiredPlaying = false
+        if (prepared) try { player?.pause() } catch (_: Exception) {}
+    }
+
+    override fun pauseByFocus() {
+        // 系统焦点丢失暂停：与岛上用户暂停区分，回前台自动续。
+        desiredPlaying = false
+        pausedByExternalControl = false
         if (prepared) try { player?.pause() } catch (_: Exception) {}
     }
 
@@ -733,7 +775,11 @@ class VideoPlayerView(
                         cancelStandby()
                         desiredPlaying = autoplay
                         pausedByExternalControl = false
-                        player?.let { bindSurface(it) }
+                        // 同地址重播也强制重挂（batch277）：有声
+                        // 无画时 Surface 相同旧逻辑不重挂，黑屏
+                        // 原样保留；首帧等纹理更新信号再置真。
+                        firstFrame = false
+                        player?.let { bindSurface(it, force = true) }
                         try {
                             val cur = player?.currentPosition ?: 0
                             if (kotlin.math.abs(cur - pendingPositionMs) > 1500) {
@@ -746,7 +792,6 @@ class VideoPlayerView(
                                 player?.start()
                             } else player?.pause()
                         } catch (_: Exception) {}
-                        firstFrame = true
                         buffering = false
                         AudioPlaybackService.externalControl = this
                         result.success(null)
@@ -808,6 +853,10 @@ class VideoPlayerView(
                     releasePlayer()
                     cencProxy?.stop()
                     cencProxy = null
+                    result.success(null)
+                }
+                "rebindSurface" -> {
+                    rebindSurface()
                     result.success(null)
                 }
                 "snapshot" -> result.success(snapshotMap())
