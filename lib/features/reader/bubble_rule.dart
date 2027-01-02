@@ -520,9 +520,26 @@ Path svgPathToFlutter(SvgBubbleShape shape, Size size) {
 /// 宽高保持原比例（原 1.85em × 1.30em）。
 Size paragraphCommentBubbleSize(double em) => Size(em * 1.67, em * 1.17);
 
-/// 气泡数量字号：比初版小一档（高×0.36，原 0.44），
-/// 999+ 也装得下、不贴边不超出。
-double paragraphCommentBubbleFontSize(Size size) => size.height * 0.36;
+/// 气泡数量字号（batch285 按位数自适应）：旧版一刀切高×0.36
+/// 按最宽的 999+ 保守定，1–2 位数也跟着小（正文 19 时只有
+/// 8dp）。气泡尺寸不变，位数越少字越大：1 位高×0.62、
+/// 2 位×0.56、3 位×0.50、999+×0.46；painter 再按 body
+/// 可用宽兜底收缩，任何字体下都不超出。
+double paragraphCommentBubbleFontSize(Size size, [String label = '999+']) {
+  final factor = switch (label.length) {
+    <= 1 => 0.62,
+    2 => 0.56,
+    3 => 0.50,
+    _ => 0.46,
+  };
+  return size.height * factor;
+}
+
+/// 数量文字可用宽占气泡宽的比例（batch285）：默认气泡 body
+/// 实际可用约 74%（尖角在左侧 body 外，body 左右边映射后
+/// 约在总宽 21%–96%、数量中心约 59%），旧上限 64% 留白
+/// 过多；68% 两侧各留约 1dp 不贴边，尖角区不侵入。
+const paragraphCommentBubbleMaxTextWidthFactor = 0.68;
 
 /// 气泡数量显示（batch179 用户定版）：超过 999 显示 999+，
 /// 1.8万/2843 都显示 999+；999 及以下原样。
@@ -600,24 +617,29 @@ class _BubblePainter extends CustomPainter {
         ..color = stroke,
     );
     final textColor = parseBubbleColor(rule.textColor) ?? stroke;
-    // 字号小一档（高×0.36）；再按 body 可用宽兜底，
-    // 任何字体下数量都不超出气泡。
+    // batch285：按位数分档字号 + 等宽数字 + 适度加粗；
+    // 字距清零（正文 runStyle 带阅读器字距会把数量撑宽）。
+    // 再按 body 可用宽兜底收缩，任何字体下都不超出气泡。
+    final label = paragraphCommentBubbleLabel(count);
     TextPainter layoutLabel(double fontSize) => TextPainter(
       text: TextSpan(
-        text: paragraphCommentBubbleLabel(count),
+        text: label,
         style: style.copyWith(
           color: textColor,
           decoration: TextDecoration.none,
           height: 1,
           fontSize: fontSize,
+          fontWeight: FontWeight.w600,
+          letterSpacing: 0,
+          fontFeatures: const [FontFeature.tabularFigures()],
         ),
       ),
       textDirection: TextDirection.ltr,
       textScaler: TextScaler.noScaling,
     )..layout();
-    var fontSize = paragraphCommentBubbleFontSize(size);
+    var fontSize = paragraphCommentBubbleFontSize(size, label);
     var textPainter = layoutLabel(fontSize);
-    final maxTextWidth = size.width * 0.64;
+    final maxTextWidth = size.width * paragraphCommentBubbleMaxTextWidthFactor;
     if (textPainter.width > maxTextWidth && textPainter.width > 0) {
       fontSize *= maxTextWidth / textPainter.width;
       textPainter.dispose();

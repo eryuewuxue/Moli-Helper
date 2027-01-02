@@ -407,7 +407,12 @@ class _ReaderInterfacePanelState extends State<ReaderInterfacePanel> {
         _SliderRow(
           immersive: _immersive,
           label: '字距',
-          value: settings.letterSpacing,
+          // batch284: default 0.25 is off the 0.1 step grid —
+          // readout showed 0.3 while + jumped to 0.4 and − to
+          // 0.2. Snap the slider value to the grid so readout,
+          // thumb and steppers agree (stored value untouched
+          // until the user actually adjusts).
+          value: (settings.letterSpacing * 10).round() / 10,
           min: ReaderSettings.minLetterSpacing,
           max: ReaderSettings.maxLetterSpacing,
           step: 0.1,
@@ -1467,10 +1472,15 @@ class _ReaderInterfacePanelState extends State<ReaderInterfacePanel> {
           ),
         ),
         const SizedBox(height: MoliSpace.sm),
+        // batch284: title effective values are fractional
+        // (fontSize×1.42, ×0.55, ×1.35+2) but step=1 and the
+        // readout rounds — the stepper jumped 27→29 / 28→26.
+        // Round the slider value so readout, thumb and steppers
+        // agree; long-press still restores 跟随字号.
         _SliderRow(
           immersive: _immersive,
           label: '字号',
-          value: settings.effectiveTitleFontSize,
+          value: settings.effectiveTitleFontSize.roundToDouble(),
           min: ReaderSettings.minTitleFontSize,
           max: ReaderSettings.maxTitleFontSize,
           step: 1,
@@ -1486,7 +1496,7 @@ class _ReaderInterfacePanelState extends State<ReaderInterfacePanel> {
         _SliderRow(
           immersive: _immersive,
           label: '上边距',
-          value: settings.effectiveTitleMarginTop,
+          value: settings.effectiveTitleMarginTop.roundToDouble(),
           min: 0,
           max: ReaderSettings.maxTitleMargin,
           step: 1,
@@ -1504,7 +1514,7 @@ class _ReaderInterfacePanelState extends State<ReaderInterfacePanel> {
         _SliderRow(
           immersive: _immersive,
           label: '下边距',
-          value: settings.effectiveTitleMarginBottom,
+          value: settings.effectiveTitleMarginBottom.roundToDouble(),
           min: 0,
           max: ReaderSettings.maxTitleMargin,
           step: 1,

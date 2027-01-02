@@ -6,6 +6,7 @@ import 'dart:ui' as ui;
 
 import 'package:flutter/foundation.dart' show compute;
 import 'package:flutter/material.dart';
+import 'package:flutter/scheduler.dart' show SchedulerPhase;
 import 'package:flutter/services.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:provider/provider.dart';
@@ -119,8 +120,20 @@ int videoResolveStartChapter({
   if (initialChapter == null &&
       progressLocator != null &&
       progressLocator.isNotEmpty) {
-    final byLocator = metas.indexWhere((m) => m.locator == progressLocator);
-    if (byLocator >= 0) start = byLocator;
+    // 重复 locator（batch287）：部分源每集 id 相同靠 extra
+    // 区分，indexWhere 取第一个会永远跳回第 1 集；取离
+    // 进度下标最近的一集，目录小幅增删时仍落回原集附近。
+    var best = -1;
+    var bestDistance = 1 << 30;
+    for (var i = 0; i < metas.length; i++) {
+      if (metas[i].locator != progressLocator) continue;
+      final distance = (i - start).abs();
+      if (distance < bestDistance) {
+        bestDistance = distance;
+        best = i;
+      }
+    }
+    if (best >= 0) start = best;
   }
   start = start.clamp(0, metas.length - 1);
   if (metas[start].isVolume) {
@@ -576,6 +589,19 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
 
   List<ChapterMeta> _metas = const [];
   int _chapter = 0;
+
+  /// 起始集已解析（batch287）：_init 查完目录/进度/locator
+  /// 前 _chapter 只是初始 0，此时 dispose/切后台/音频仲裁
+  /// 的 _saveProgress 会把进度覆盖回第 1 集（locator 也
+  /// 可能被第 1 集覆盖）。解析完成前禁止落盘进度。
+  bool _startResolved = false;
+
+  /// 进度 locator 在当前目录找不到（batch287）：多半是目录
+  /// 懒加载未补全就进了容器、落点被夹到末集。此时退出/
+  /// 节流保存会把原进度覆盖成夹到的错集，目录补全后也
+  /// 回不去。用户明确切集前禁止落盘，保留原进度/locator。
+  bool _preserveUnresolvedProgress = false;
+  int _unresolvedStartChapter = -1;
 
   /// 目录后台刷新（batch140）：新集追加时原位扩选集，
   /// 正在播放的集与进度不动。
@@ -1216,7 +1242,7 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
     _hideTimer?.cancel();
     _seekHintTimer?.cancel();
     _saveProgress();
-    if (_content?.url != null && _duration > Duration.zero) {
+    if (_startResolved && _content?.url != null && _duration > Duration.zero) {
       _retainedHint = (
         bookId: widget.book.id,
         chapter: _chapter,
@@ -1377,6 +1403,13 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
       progressLocator: progressLocator,
     );
     _chapter = start;
+    _startResolved = true;
+    _preserveUnresolvedProgress =
+        widget.initialChapter == null &&
+        progressLocator != null &&
+        progressLocator.isNotEmpty &&
+        !_metas.any((m) => m.locator == progressLocator);
+    _unresolvedStartChapter = start;
     // 保留会话同集重进（batch279）：位置/时长用退出时
     // 真值，不按旧进度 seek 回去；明确偏移（书签）优先。
     // 同集判定以 locator 为准（batch281），下标漂移不误判。
@@ -1487,6 +1520,18 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
         (_pageController.page?.round() ?? _chapter) != _chapter) {
       _pageController.jumpToPage(_chapter);
     }
+    // batch287：首进时 PageView 可能还没挂载或 itemCount
+    // 仍是空目录的 1，jumpToPage 被夹回第 0 页后页码与
+    // _chapter 脱节（画面停邻集海报、滑动落位切错集）。
+    // 帧后复查补跳，落点恒与当前集一致。
+    final syncChapter = _chapter;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || _chapter != syncChapter) return;
+      if (_pageController.hasClients &&
+          (_pageController.page?.round() ?? syncChapter) != syncChapter) {
+        _pageController.jumpToPage(syncChapter);
+      }
+    });
     _fallbackTried = false;
     // 先不亮圈（缓存命中快切无闪烁），取地址超 450ms
     // 才在海报/旧画面上亮同一光圈，不再全程无指示。
@@ -2422,11 +2467,20 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
           (snap['videoWidth'] as num?)?.toInt(),
           (snap['videoHeight'] as num?)?.toInt(),
         );
-        if (snap['completed'] == true && _chapter + 1 < _metas.length) {
+        // batch287：保留播放器上一集的 completed 残留不得
+        // 在本集首帧前触发自动下一集（重进就跳集）；本集
+        // 真播完必已出首帧且不在加载中。
+        if (snap['completed'] == true &&
+            _firstFrameSeen &&
+            !_loading &&
+            _chapter + 1 < _metas.length) {
           await _loadChapter(_chapter + 1);
           return;
         }
-        if (snap['completed'] == true && !_finishedWork) {
+        if (snap['completed'] == true &&
+            _firstFrameSeen &&
+            !_loading &&
+            !_finishedWork) {
           // 最后一集播完：看完视频计数 + 进度 finished（batch144，
           // 此前视频 finished 恒 false，统计永远数不到）。
           _finishedWork = true;
@@ -2532,7 +2586,10 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
   }
 
   void _saveProgress() {
-    if (_switchedAway) return;
+    if (_switchedAway || !_startResolved) return;
+    if (_preserveUnresolvedProgress && _chapter == _unresolvedStartChapter) {
+      return;
+    }
     // 进度另存 locator（batch281）：目录插入片花/卷后下标
     // 漂移，继续播放按 locator 找回同一集。
     final locator = _chapter < _metas.length ? _metas[_chapter].locator : null;
@@ -3834,17 +3891,33 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
               // 邻集地址已预取进缓存，落位直接播不转圈。
               NotificationListener<ScrollNotification>(
                 onNotification: (n) {
-                  if (n is ScrollStartNotification && n.dragDetails != null) {
-                    if (!_pageDragging) {
-                      setState(() => _pageDragging = true);
+                  // batch287：jumpToPage 在布局期同步派发滚动
+                  // 通知时，handler 里 setState/通知 tick 会
+                  // 在 build 期调度重建（断言/掉帧）；延后到
+                  // 帧后处理，拖动状态语义不变。
+                  void handle() {
+                    if (!mounted) return;
+                    if (n is ScrollStartNotification && n.dragDetails != null) {
+                      if (!_pageDragging) {
+                        setState(() => _pageDragging = true);
+                      }
+                      _spinnerTick.value++;
+                    } else if (n is ScrollEndNotification) {
+                      if (_pageDragging) {
+                        setState(() => _pageDragging = false);
+                      }
+                      _spinnerTick.value++;
+                      _armHide();
                     }
-                    _spinnerTick.value++;
-                  } else if (n is ScrollEndNotification) {
-                    if (_pageDragging) {
-                      setState(() => _pageDragging = false);
-                    }
-                    _spinnerTick.value++;
-                    _armHide();
+                  }
+
+                  if (WidgetsBinding.instance.schedulerPhase ==
+                      SchedulerPhase.persistentCallbacks) {
+                    WidgetsBinding.instance.addPostFrameCallback(
+                      (_) => handle(),
+                    );
+                  } else {
+                    handle();
                   }
                   return false;
                 },

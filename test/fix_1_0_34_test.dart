@@ -73,10 +73,10 @@ void main() {
     palette: readingPalettes.first,
   );
 
-  test('缓存版本同步 layout-v12', () {
+  test('缓存版本同步 layout-v15', () {
     final src = File('lib/features/reader/reader_screen.dart')
         .readAsStringSync();
-    expect(src, contains("'layout-v12'"));
+    expect(src, contains("'layout-v15-exact-gap'"));
     expect(src, contains("'pagination_cache_v11'"));
   });
 
@@ -170,13 +170,12 @@ void main() {
       expect(st.lineUnit, 37);
     });
 
-    test('段距入网格：plain gap 为整行倍数', () {
+    test('段距精确（batch284 取代入网格）：gap = 字号×段距', () {
       const s = ReaderSettings(paragraphSpacing: 0.7);
       final st = ReaderStyles(settings: s, palette: readingPalettes.first);
       const a = ContentBlock.paragraph('甲');
       const b = ContentBlock.paragraph('乙');
-      final gap = st.gapBetween(a, b);
-      expect(gap % st.lineUnit, closeTo(0, 0.001));
+      expect(st.gapBetween(a, b), closeTo(19 * 0.7, 0.001));
     });
 
     test('原子块后普通流相位垫回网格，满页末行同底边', () {

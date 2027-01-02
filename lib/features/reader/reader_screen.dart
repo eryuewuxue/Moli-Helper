@@ -1529,7 +1529,9 @@ class _ReaderScreenState extends State<ReaderScreen>
   double? _pendingViewportFraction;
 
   /// Paragraph gap spliced between pages in vertical mode: exactly
-  /// the trailing gap a body paragraph carries in pagination.
+  /// the trailing gap a body paragraph carries in pagination
+  /// (batch284 made the in-page gap exact too, so scroll and
+  /// paged modes now space paragraphs identically).
   double get _scrollPageGap => _settings.fontSize * _settings.paragraphSpacing;
 
   int get _scrollTotalPages =>
@@ -4338,7 +4340,8 @@ class _ReaderScreenState extends State<ReaderScreen>
     // Layout geometry version (1.0.27): bump whenever fragment
     // measure/paint geometry changes, so persisted pages from an
     // older build can never be replayed under new geometry.
-    'layout-v14-image-gap',
+    // v15 (batch284): paragraph spacing exact, no grid snap.
+    'layout-v15-exact-gap',
     // 2026-12-24: whole tables may be measured on a 2x virtual
     // canvas and uniformly scaled; old page caches stay stale.
     'table-fit-v1',

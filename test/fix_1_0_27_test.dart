@@ -221,7 +221,7 @@ void main() {
       final source = File('lib/features/reader/reader_screen.dart')
           .readAsStringSync();
       expect(source, contains("'pagination_cache_v11'"));
-      expect(source, contains("'layout-v12'"));
+      expect(source, contains("'layout-v15-exact-gap'"));
       expect(source, isNot(contains("'pagination_cache_v1'")));
     });
   });

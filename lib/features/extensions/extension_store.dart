@@ -4144,13 +4144,23 @@ class ExtensionStore {
       };
       // 目录形态变化（新增卷行/章节增删）时，进度/书签/划线的
       // chapterIndex 按旧 locator 对齐到新下标，不错位到别的章。
-      final newIndexByLocator = <String, int>{
-        for (var i = 0; i < chapters.length; i++) chapters[i].id: i,
-      };
+      // 重复 locator（batch287）：取离旧下标最近的一集，
+      // map 后写覆盖会把进度甩到最后一集。
       int? remappedIndex(int oldIndex) {
         final old = existing.where((c) => c.idx == oldIndex).firstOrNull;
         final locator = old?.locator;
-        return locator == null ? null : newIndexByLocator[locator];
+        if (locator == null) return null;
+        int? best;
+        var bestDistance = 1 << 30;
+        for (var i = 0; i < chapters.length; i++) {
+          if (chapters[i].id != locator) continue;
+          final distance = (i - oldIndex).abs();
+          if (distance < bestDistance) {
+            bestDistance = distance;
+            best = i;
+          }
+        }
+        return best;
       }
 
       final progress = await (db.select(

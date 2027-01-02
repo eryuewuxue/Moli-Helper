@@ -5860,8 +5860,10 @@ class _ExtensionHomePageState extends State<ExtensionHomePage> {
 
   /// 分类/登录行：列表首项，随页面移动不固定。分类胶囊
   /// Expanded 已选路径一行居中、长了左右滑动不截断（点开
-  /// 分类+筛选同面板，无单独筛选按钮），登录蓝块同高 40
-  /// 在其右侧；无分类但有登录时右对齐只放登录块。
+  /// 分类+筛选同面板，无单独筛选按钮），登录蓝块同高 40、
+  /// 固定宽 66（batch288，与未登录「登录」同宽）在其右侧，
+  /// 长用户名只在块内左右滑动不撑宽；无分类但有登录时
+  /// 右对齐只放登录块。
   Widget _categoryRow() {
     final scheme = Theme.of(context).colorScheme;
     final hasCategories = _visibleLeaves.isNotEmpty;
@@ -5937,32 +5939,44 @@ class _ExtensionHomePageState extends State<ExtensionHomePage> {
                 borderRadius: MoliRadius.pillBorder,
                 onTap: _openLogin,
                 child: SizedBox(
+                  // batch288 固定宽度：与未登录「登录」同宽
+                  // （左右留白 18 + 两字 30 + 18 = 66），登录
+                  // 前后色块不跳变、不挤压分类胶囊；长用户名
+                  // 只在块内 30 宽窗口单行左右滑动看全
+                  // （batch269），不撑宽不省略不换行，横拖
+                  // 只滑名字不误触打开，点按开登录抽屉。
+                  width: 66,
                   height: 40,
                   child: Padding(
                     padding: const EdgeInsets.symmetric(horizontal: 18),
                     child: Center(
-                      child: ConstrainedBox(
-                        constraints: const BoxConstraints(maxWidth: 120),
-                        // 长用户名单行左右滑动看全（batch269）：
-                        // 不省略不换行，横拖只滑名字不误触打开。
-                        child: SingleChildScrollView(
-                          key: const ValueKey(
-                            'extension-home-login-username-scroll',
-                          ),
-                          scrollDirection: Axis.horizontal,
-                          child: Text(
-                            _loginStatus?.loggedIn == true
-                                ? (_loginStatus!.username ?? '已登录')
-                                : '登录',
-                            maxLines: 1,
-                            softWrap: false,
-                            style: TextStyle(
-                              fontSize: 15,
-                              fontWeight: FontWeight.w700,
-                              color: scheme.onPrimary,
+                      child: LayoutBuilder(
+                        builder: (context, constraints) =>
+                            SingleChildScrollView(
+                              key: const ValueKey(
+                                'extension-home-login-username-scroll',
+                              ),
+                              scrollDirection: Axis.horizontal,
+                              physics: const BouncingScrollPhysics(),
+                              child: ConstrainedBox(
+                                constraints: BoxConstraints(
+                                  minWidth: constraints.maxWidth,
+                                ),
+                                child: Text(
+                                  _loginStatus?.loggedIn == true
+                                      ? (_loginStatus!.username ?? '已登录')
+                                      : '登录',
+                                  maxLines: 1,
+                                  softWrap: false,
+                                  textAlign: TextAlign.center,
+                                  style: TextStyle(
+                                    fontSize: 15,
+                                    fontWeight: FontWeight.w700,
+                                    color: scheme.onPrimary,
+                                  ),
+                                ),
+                              ),
                             ),
-                          ),
-                        ),
                       ),
                     ),
                   ),

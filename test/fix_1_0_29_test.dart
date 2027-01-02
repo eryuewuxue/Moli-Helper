@@ -49,7 +49,7 @@ void main() {
     // Mode switch releases transition layers.
     expect(src, contains('_chapterSlideController.stop()'));
     // Border geometry cache bumped.
-    expect(src, contains('layout-v12'));
+    expect(src, contains('layout-v15-exact-gap'));
     expect(src, contains('pagination_cache_v11'));
   });
 

@@ -117,10 +117,10 @@ void main() {
   );
   final lineUnit = styles.lineUnit;
 
-  test('缓存版本同步 layout-v12', () {
+  test('缓存版本同步 layout-v15', () {
     final src = File('lib/features/reader/reader_screen.dart')
         .readAsStringSync();
-    expect(src, contains("'layout-v12'"));
+    expect(src, contains("'layout-v15-exact-gap'"));
     expect(src, contains("'pagination_cache_v11'"));
     expect(src, isNot(contains("'layout-v9'")));
   });

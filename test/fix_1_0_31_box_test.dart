@@ -37,7 +37,7 @@ void main() {
   test('缓存 v6 + 滚动拼接不闭合结构', () {
     final src = File('lib/features/reader/reader_screen.dart')
         .readAsStringSync();
-    expect(src, contains("'layout-v12'"));
+    expect(src, contains("'layout-v15-exact-gap'"));
     expect(src, contains("'pagination_cache_v11'"));
     expect(src, contains('closeBoxAtPageEdges: !splice'));
   });

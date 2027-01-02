@@ -713,13 +713,17 @@ class ReaderStyles {
     return (height / lineUnit).ceil() * lineUnit;
   }
 
-  /// Plain-flow paragraph gap snapped to the nearest whole
-  /// number of grid lines (1.0.32): a declared gap under half a
-  /// line collapses to 0, at/over half a line becomes one full
-  /// line — arbitrary paragraph spacing and a strict baseline
-  /// grid cannot both hold, and the grid wins so the last line
-  /// of every full page shares one bottom edge. Boxed (EPUB
-  /// frame) interiors are exempt; see [gapBetween].
+  /// Invented plain-flow base gaps (heading/image/divider
+  /// separation, positive source margins) snapped to the nearest
+  /// whole number of grid lines (1.0.32), so at the default
+  /// paragraph spacing 0 every full page still ends on the same
+  /// bottom edge. The reader's own paragraph spacing is NOT
+  /// snapped (batch284): it is exact fontSize × paragraphSpacing
+  /// — snapping it made every setting under ~0.95em collapse to
+  /// 0 and everything above to one whole line, and changing line
+  /// height moved the threshold, so 段距 looked broken and 行距
+  /// appeared to change it. Boxed (EPUB frame) interiors are
+  /// exempt; see [gapBetween].
   double gridGap(double gap) {
     if (gap <= 0) return 0;
     return (gap / lineUnit).round() * lineUnit;
@@ -770,8 +774,12 @@ class ReaderStyles {
 
   TextStyle get quote => _base.copyWith(
     color: _secondaryColor,
-    fontSize: math.max(14, settings.fontSize - 1),
-    height: math.max(1.65, settings.lineHeight - 0.1),
+    // batch284: no dead steps — fontSize 14/15 used to share the
+    // 14 floor, and the 1.65 height floor made line-height
+    // 1.4–1.75 identical for boxed quotes (plain quotes are
+    // grid-normalised to the body line unit in styleFor).
+    fontSize: math.max(12, settings.fontSize - 1),
+    height: math.max(1.3, settings.lineHeight - 0.1),
     letterSpacing: settings.letterSpacing + 0.1,
   );
 
@@ -1696,30 +1704,58 @@ class ReaderStyles {
         (block.marginTopEm ?? 0) < 0 || (previous.marginBottomEm ?? 0) < 0;
     final cssBefore = block.spaceBeforeEm;
     final cssAfter = previous.spaceAfterEm;
-    final double raw;
     if (hasPhysicalMargins) {
-      raw =
+      final raw =
           _collapseVerticalMargin(previous.marginBottomEm, block.marginTopEm) *
           settings.fontSize;
       // A negative or collapsed-opposite-sign margin is exact source
       // geometry. Rounding it up to the grid would erase the overlap.
       if (hasNegativeMargin) return raw;
-    } else if (cssBefore != null || cssAfter != null) {
-      raw = math.max(cssBefore ?? 0, cssAfter ?? 0) * settings.fontSize;
-    } else if (inSameBox) {
-      raw =
-          settings.fontSize *
+      // Source-declared margins keep the 1.0.32 grid snap and are
+      // never overridden or topped up by the reader's 段距
+      // (batch284 keeps this contract; see report).
+      return inSameBox ? raw : gridGap(raw);
+    }
+    if (cssBefore != null || cssAfter != null) {
+      final raw = math.max(cssBefore ?? 0, cssAfter ?? 0) * settings.fontSize;
+      return inSameBox ? raw : gridGap(raw);
+    }
+    if (inSameBox) {
+      // Frame interior is not grid territory: exact spacing.
+      // batch284: the 0.18em interior minimum is additive, not a
+      // floor — max(ps, 0.18) made 段距 0/0.1/0.2 identical
+      // inside a box. At ps=0 the gap is unchanged (0.18em).
+      return settings.fontSize *
           (block.type == BlockType.heading
               ? 0.45
-              : math.max(settings.paragraphSpacing, 0.18));
-    } else {
-      raw = math.max(_trailingGapBase(previous), _leadingGapBase(block));
+              : 0.18 + settings.paragraphSpacing);
     }
-    // Baseline grid (1.0.32): plain-flow gaps snap to whole
-    // lines so following text stays on the grid. Inside one
-    // merged EPUB box the book's own spacing is exempt — the
-    // frame interior is not grid territory.
-    return inSameBox ? raw : gridGap(raw);
+    // Plain flow (batch284): the reader's paragraph spacing is
+    // exact — fontSize × paragraphSpacing, every 0.1 step a
+    // distinct blank, independent of line height. The invented
+    // base separation (heading/image/divider/quote/list) keeps
+    // its grid-snapped value as a floor, so at ps=0 every gap is
+    // byte-identical to before, and a heading keeps its whole
+    // line above regardless of 段距 (max, never summed).
+    final baseGap = gridGap(
+      math.max(_trailingGapBase(previous), _leadingGapBase(block)),
+    );
+    return math.max(_readerParagraphGap(previous), baseGap);
+  }
+
+  /// The reader's exact paragraph spacing after [previous]
+  /// (batch284): full fontSize × paragraphSpacing after body
+  /// paragraphs, list items and quotes alike — the old
+  /// quote/list half-effect (×0.5) is gone. Headings, dividers,
+  /// images and tables carry their own invented separation and
+  /// do not take 段距 on top.
+  double _readerParagraphGap(ContentBlock previous) {
+    if (settings.paragraphSpacing <= 0 || previous.isTable) return 0;
+    return switch (previous.type) {
+      BlockType.paragraph ||
+      BlockType.quote => settings.fontSize * settings.paragraphSpacing,
+      BlockType.heading || BlockType.divider || BlockType.image => 0,
+    };
   }
 
   bool sameBoxSignature(ContentBlock a, ContentBlock b) {
@@ -1745,10 +1781,15 @@ class ReaderStyles {
         (block.marginBottomEm ?? block.spaceAfterEm ?? 0) * settings.fontSize;
     final raw = extra + _trailingGapBase(block);
     if (raw < 0) return raw;
-    // Paragraph spacing enters the grid (1.0.34): a chapter-end
-    // trailing gap snaps to whole lines like every other
-    // plain-flow gap; boxed interiors keep source geometry.
-    return boxSignature(block) != null ? raw : gridGap(raw);
+    if (boxSignature(block) != null) return raw;
+    // Chapter-end trailing gap (batch284): with no source margin
+    // the reader's exact paragraph spacing applies, floored by
+    // the grid-snapped invented base — same rule as gapBetween.
+    // A declared source margin keeps the old grid snap.
+    if (extra == 0) {
+      return math.max(_readerParagraphGap(block), gridGap(raw));
+    }
+    return gridGap(raw);
   }
 
   double _leadingGapBase(ContentBlock block) {
@@ -1773,15 +1814,15 @@ class ReaderStyles {
       case BlockType.divider:
         return settings.fontSize * 0.55;
       case BlockType.quote:
-        return settings.fontSize * (0.3 + settings.paragraphSpacing * 0.5);
+        // Invented base only (batch284): 段距 itself is exact and
+        // full-strength via _readerParagraphGap, no ×0.5 here.
+        return settings.fontSize * 0.3;
       case BlockType.image:
         return settings.fontSize * 0.7;
       case BlockType.paragraph:
         if (block.isTable) return settings.fontSize * 0.55;
-        if (block.isListItem) {
-          return settings.fontSize * (0.14 + settings.paragraphSpacing * 0.5);
-        }
-        return settings.fontSize * settings.paragraphSpacing;
+        if (block.isListItem) return settings.fontSize * 0.14;
+        return 0;
     }
   }
 
@@ -5291,8 +5332,16 @@ Iterable<({List<ReaderPage> pages, bool isFinal})?> _paginateBlocksSteps({
           if (protrusion > gap) gap = protrusion;
         }
       }
-      if (gridBlock && offset == 0 && (!flowEmpty() || used > 0)) {
-        // Baseline-grid phase snap (1.0.34, nearest batch146):
+      if (gridBlock &&
+          offset == 0 &&
+          (!flowEmpty() || used > 0) &&
+          styles.settings.paragraphSpacing == 0) {
+        // Baseline-grid phase snap (1.0.34, nearest batch146).
+        // batch284: only at paragraph spacing 0 — exact 段距 and
+        // a strict baseline grid cannot both hold, and the snap
+        // would silently re-quantise the exact gap (9.5dp back to
+        // a whole 36dp line). With 段距 > 0 gaps stay exact and
+        // full pages end wherever the last line lands.
         // after an atomic block (image/table/box/float) or the
         // exact-height chapter title reserve, plain flow resumes
         // on a grid line so the page tail keeps the shared bottom
@@ -5343,9 +5392,11 @@ Iterable<({List<ReaderPage> pages, bool isFinal})?> _paginateBlocksSteps({
       // Baseline grid (1.0.32): a snapped paragraph gap must not
       // strand the page one line short — when the gap alone
       // blocks the last grid line, compress the gap so the line
-      // lands on the shared bottom edge.
+      // lands on the shared bottom edge. batch284: never compress
+      // an exact 段距 gap; the page simply ends a line short.
       if (!wrapActive &&
           !flowEmpty() &&
+          styles.settings.paragraphSpacing == 0 &&
           gap > 0 &&
           availableNow < minimumLine &&
           safeHeight - used - topPad >= minimumLine - 0.5) {

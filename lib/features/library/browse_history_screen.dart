@@ -198,14 +198,11 @@ class _BrowseHistoryPageState extends State<BrowseHistoryPage> {
               final bookId = await store.ensurePreviewBook(ext, item, chapters);
               final rebuilt = await _repository.getBook(bookId);
               if (rebuilt == null) throw StateError('打开失败');
-              final progress = await _repository.getProgress(bookId);
-              return ReaderContainer(
-                book: rebuilt,
-                repository: _repository,
-                initialChapter: progress?.chapterIndex ?? 0,
-                initialBlock: progress?.blockIndex,
-                initialOffset: progress?.charOffset,
-              );
+              // batch287：不把进度下标当明确选集传入——视频
+              // 容器按 locator 定位继续播放集，传下标会绕过
+              // locator，目录插入片花后进错集；四容器不传
+              // 章节都按已存进度恢复（同详情继续播放入口）。
+              return ReaderContainer(book: rebuilt, repository: _repository);
             },
           ),
         ),
@@ -219,16 +216,13 @@ class _BrowseHistoryPageState extends State<BrowseHistoryPage> {
   /// 按进度进对应容器（小说/漫画/音频/视频由容器分发）；
   /// 无进度进第一章/集。
   Future<void> _openContainer(Book book) async {
-    final progress = await _repository.getProgress(book.id);
     if (!mounted) return;
     await Navigator.of(context).push<void>(
       MoliPageRoute<void>(
+        // batch287：同上，不传进度下标，容器按进度/locator 恢复。
         builder: (_) => ReaderContainer(
           book: book,
           repository: _repository,
-          initialChapter: progress?.chapterIndex ?? 0,
-          initialBlock: progress?.blockIndex,
-          initialOffset: progress?.charOffset,
           onReselectSource: () => widget.controller.rebindBookSource(book.id),
         ),
       ),

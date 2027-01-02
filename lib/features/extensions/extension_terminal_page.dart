@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart' show RenderEditable;
 import 'package:flutter/services.dart';
 
 import '../../core/app_theme.dart';
@@ -1024,6 +1025,9 @@ class _SourceChunk {
 
   final TextEditingController controller;
   late final FocusNode focusNode;
+
+  /// 定位本块 RenderEditable 做真实坐标映射（batch286）。
+  final GlobalKey fieldKey = GlobalKey();
   int lineCount;
   int visualLines = 0;
 
@@ -1068,6 +1072,7 @@ class _ExtensionSourceEditPageState extends State<ExtensionSourceEditPage> {
   int _capacity = 40;
   double _metricsWidth = 0;
   double _metricsScale = 0;
+  double _contentWidth = 0;
 
   // 跨块选区（全局字符偏移）。
   TextRange? _globalSelection;
@@ -1195,6 +1200,27 @@ class _ExtensionSourceEditPageState extends State<ExtensionSourceEditPage> {
   }
 
   void _measureChunk(_SourceChunk chunk) {
+    // batch286：用真实 TextPainter 按编辑框同字体/同宽排版
+    // 数视觉行，块高与 TextField 实际排版一致。旧贪心模拟
+    // 与真实折行（词边界/标点/CJK 实际字宽/tab）在长行上
+    // 逐行累积偏差，点按落点差很多行。度量未就绪时退回模拟。
+    if (_contentWidth > 0 && _metricsScale > 0) {
+      final painter = TextPainter(
+        text: TextSpan(
+          text: chunk.text.isEmpty ? ' ' : chunk.text,
+          style: TextStyle(
+            fontFamily: 'monospace',
+            fontSize: 12.5 * _metricsScale,
+            height: 1.45,
+          ),
+        ),
+        textDirection: TextDirection.ltr,
+        textScaler: TextScaler.noScaling,
+      )..layout(maxWidth: _contentWidth);
+      chunk.visualLines = painter.computeLineMetrics().length;
+      painter.dispose();
+      return;
+    }
     var visual = 0;
     for (final line in chunk.text.split('\n')) {
       visual += _visualLinesOfLine(line);
@@ -1273,8 +1299,10 @@ class _ExtensionSourceEditPageState extends State<ExtensionSourceEditPage> {
       textDirection: TextDirection.ltr,
     )..layout();
     _charWidth = painter.width / 20;
+    painter.dispose();
     // 内容宽 = 屏宽 - 页边距 16 - 滚轮留位 34 - 框内边距 24。
     final contentWidth = width - 16 - 34 - 24;
+    _contentWidth = contentWidth;
     _capacity = (contentWidth / _charWidth).floor().clamp(8, 400);
     for (final chunk in _chunks) {
       _measureChunk(chunk);
@@ -1448,11 +1476,51 @@ class _ExtensionSourceEditPageState extends State<ExtensionSourceEditPage> {
 
   // ---------- 跨块选区 ----------
 
+  /// 本块真实 RenderEditable（已建块才有）。
+  RenderEditable? _renderEditableOf(_SourceChunk chunk) {
+    final root = chunk.fieldKey.currentContext?.findRenderObject();
+    if (root == null) return null;
+    RenderEditable? found;
+    void visit(RenderObject node) {
+      if (found != null) return;
+      if (node is RenderEditable) {
+        found = node;
+        return;
+      }
+      node.visitChildren(visit);
+    }
+
+    visit(root);
+    return found;
+  }
+
   /// 全局指针位置 -> 全局字符偏移。
   int? _offsetAtGlobalPoint(Offset globalPoint) {
     final box = _editorKey.currentContext?.findRenderObject() as RenderBox?;
     if (box == null || !box.hasSize) return null;
     final local = box.globalToLocal(globalPoint);
+    // batch286：优先真实坐标映射。块定位按布局块高（与
+    // SizedBox 占位一致），块内用 RenderEditable 按真实
+    // 折行/字宽/tab/字体缩放换算，落点与手指一致。旧估算
+    // （容量取整+每视觉行满容量推列）长行折行后逐行漂移，
+    // 仅在块未建（占位区拖选）时兜底。
+    var chunkTop = 0.0;
+    var chunkStart = 0;
+    for (var i = 0; i < _chunks.length; i++) {
+      final height = _chunkHeight(i);
+      final isLast = i == _chunks.length - 1;
+      if (local.dy < chunkTop + height || isLast) {
+        final editable = _renderEditableOf(_chunks[i]);
+        if (editable != null && editable.hasSize) {
+          final position = editable.getPositionForPoint(globalPoint);
+          return chunkStart +
+              position.offset.clamp(0, _chunks[i].text.length).toInt();
+        }
+        break;
+      }
+      chunkTop += height;
+      chunkStart += _chunks[i].text.length + 1;
+    }
     final at = _lineAtY(local.dy);
     final visualRow = (at.yInLine / _lineHeight).floor();
     final colChars = ((local.dx - 12) / _charWidth).round().clamp(0, _capacity);
@@ -1822,43 +1890,46 @@ class _ExtensionSourceEditPageState extends State<ExtensionSourceEditPage> {
       height: _chunkHeight(index),
       child: Align(
         alignment: Alignment.topLeft,
-        child: TextField(
-          key: index == 0
-              ? const ValueKey('extension-terminal-source')
-              : ValueKey('extension-terminal-source-chunk-$index'),
-          controller: chunk.controller,
-          focusNode: chunk.focusNode,
-          maxLines: null,
-          autocorrect: false,
-          enableSuggestions: false,
-          smartDashesType: SmartDashesType.disabled,
-          smartQuotesType: SmartQuotesType.disabled,
-          keyboardType: TextInputType.multiline,
-          // batch274：选区由整页 Listener 统一处理（跨块），
-          // 关原生选区手势防两套打架。注意此开关同时关掉原生
-          // 点按放光标，点按落光标由整页 Listener 手动处理
-          // （batch280）。
-          enableInteractiveSelection: false,
-          // 光标明确可见（batch280）：主色 2px，不被主题吞；
-          // 未聚焦块不显示光标，无假光标残留。
-          showCursor: true,
-          cursorColor: scheme.primary,
-          cursorWidth: 2,
-          scrollPhysics: const NeverScrollableScrollPhysics(),
-          textAlignVertical: TextAlignVertical.top,
-          style: mono,
-          decoration: InputDecoration(
-            filled: false,
-            isDense: true,
-            contentPadding: EdgeInsets.fromLTRB(
-              12,
-              index == 0 ? 12 : 0,
-              12,
-              index == _chunks.length - 1 ? 12 : 0,
+        child: KeyedSubtree(
+          key: chunk.fieldKey,
+          child: TextField(
+            key: index == 0
+                ? const ValueKey('extension-terminal-source')
+                : ValueKey('extension-terminal-source-chunk-$index'),
+            controller: chunk.controller,
+            focusNode: chunk.focusNode,
+            maxLines: null,
+            autocorrect: false,
+            enableSuggestions: false,
+            smartDashesType: SmartDashesType.disabled,
+            smartQuotesType: SmartQuotesType.disabled,
+            keyboardType: TextInputType.multiline,
+            // batch274：选区由整页 Listener 统一处理（跨块），
+            // 关原生选区手势防两套打架。注意此开关同时关掉原生
+            // 点按放光标，点按落光标由整页 Listener 手动处理
+            // （batch280）。
+            enableInteractiveSelection: false,
+            // 光标明确可见（batch280）：主色 2px，不被主题吞；
+            // 未聚焦块不显示光标，无假光标残留。
+            showCursor: true,
+            cursorColor: scheme.primary,
+            cursorWidth: 2,
+            scrollPhysics: const NeverScrollableScrollPhysics(),
+            textAlignVertical: TextAlignVertical.top,
+            style: mono,
+            decoration: InputDecoration(
+              filled: false,
+              isDense: true,
+              contentPadding: EdgeInsets.fromLTRB(
+                12,
+                index == 0 ? 12 : 0,
+                12,
+                index == _chunks.length - 1 ? 12 : 0,
+              ),
+              border: InputBorder.none,
+              enabledBorder: InputBorder.none,
+              focusedBorder: InputBorder.none,
             ),
-            border: InputBorder.none,
-            enabledBorder: InputBorder.none,
-            focusedBorder: InputBorder.none,
           ),
         ),
       ),

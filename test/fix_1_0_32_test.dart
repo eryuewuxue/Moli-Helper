@@ -110,10 +110,10 @@ void main() {
     fontFamilies: const {},
   );
 
-  test('缓存版本同步 layout-v12', () {
+  test('缓存版本同步 layout-v15', () {
     final src = File('lib/features/reader/reader_screen.dart')
         .readAsStringSync();
-    expect(src, contains("'layout-v12'"));
+    expect(src, contains("'layout-v15-exact-gap'"));
     expect(src, contains("'pagination_cache_v11'"));
   });
 
@@ -296,11 +296,25 @@ void main() {
         final grid = ReaderChromeGeometry.gridHeightFor(700, s.settings);
         expect(pages.length, greaterThan(3));
         for (var i = 0; i < pages.length - 1; i++) {
-          expect(
-            _used(pages[i]),
-            closeTo(grid, 0.01),
-            reason: 'fs=$fs lh=$lh ps=$ps 第$i页末行底边同网格底',
-          );
+          if (ps == 0) {
+            expect(
+              _used(pages[i]),
+              closeTo(grid, 0.01),
+              reason: 'fs=$fs lh=$lh ps=$ps 第$i页末行底边同网格底',
+            );
+          } else {
+            // batch284：段距精确后满页底边随落点，只保证不溢出。
+            expect(
+              _used(pages[i]),
+              lessThanOrEqualTo(grid + 0.01),
+              reason: 'fs=$fs lh=$lh ps=$ps 第$i页不溢出',
+            );
+            expect(
+              _used(pages[i]),
+              greaterThan(grid - s.lineUnit * 2 - fs * ps),
+              reason: 'fs=$fs lh=$lh ps=$ps 第$i页满页',
+            );
+          }
         }
       }
     });

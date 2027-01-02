@@ -99,7 +99,7 @@ void main() {
     final src = File('lib/features/reader/reader_screen.dart')
         .readAsStringSync();
     expect(src, contains('overlayFlowY'));
-    expect(src, contains("'layout-v12'"));
+    expect(src, contains("'layout-v15-exact-gap'"));
     final settings = File('lib/features/library/settings_screen.dart')
         .readAsStringSync();
     expect(settings, isNot(contains('复制诊断日志')));

@@ -4,7 +4,7 @@
 // 2) 长按表格像图片：400ms 菜单（查看大图/复制表格文本），
 //    全屏 fit 后捏合/双击放大矢量文本层。
 // 3) 排版末行齐平/边距0无色块/药丸尊重源 CSS 不回归。
-// 4) 缓存 layout-v12/pagination_cache_v11 + 表格布局版本入键。
+// 4) 缓存 layout-v15/pagination_cache_v11 + 表格布局版本入键。
 import 'dart:convert';
 import 'dart:io';
 
@@ -69,10 +69,10 @@ void main() {
         if (f.tableRowEnd > f.tableRowStart || f.entireTable) f,
   ];
 
-  test('缓存版本同步 layout-v12', () {
+  test('缓存版本同步 layout-v15', () {
     final src = File('lib/features/reader/reader_screen.dart')
         .readAsStringSync();
-    expect(src, contains("'layout-v12'"));
+    expect(src, contains("'layout-v15-exact-gap'"));
     expect(src, contains("'pagination_cache_v11'"));
     expect(kTableLayoutCacheVersion, 2);
   });

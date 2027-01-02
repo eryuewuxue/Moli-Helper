@@ -219,7 +219,7 @@ void main() {
       expect(src, contains('_submitTurnIntent'));
       expect(src, isNot(contains('_turnPage(')));
       // Cache key: geometry version + fingerprint.
-      expect(src, contains('layout-v12'));
+      expect(src, contains('layout-v15-exact-gap'));
       expect(src, contains('pagination_cache_v11'));
       expect(src, contains('_blocksGeometryFingerprint'));
     });

@@ -59,7 +59,7 @@ void main() {
     expect(center.dy, closeTo(size.height / 2, 0.01));
   });
 
-  test('数量超过 999 显示 999+，字号小一档不超出', () {
+  test('数量超过 999 显示 999+，字号按位数分档（batch285）', () {
     expect(paragraphCommentBubbleLabel('56'), '56');
     expect(paragraphCommentBubbleLabel('999'), '999');
     expect(paragraphCommentBubbleLabel('1000'), '999+');
@@ -69,9 +69,15 @@ void main() {
     expect(size, const Size(19 * 1.67, 19 * 1.17));
     expect(size.width, lessThan(19 * 1.85));
     expect(size.height, lessThan(19 * 1.30));
-    final fontSize = paragraphCommentBubbleFontSize(size);
-    expect(fontSize, closeTo(size.height * 0.36, 0.01));
-    expect(fontSize, lessThan(size.height * 0.44));
+    // batch285：不再一刀切 0.36 高，位数越少字越大。
+    expect(
+      paragraphCommentBubbleFontSize(size, '1'),
+      closeTo(size.height * 0.62, 0.01),
+    );
+    expect(
+      paragraphCommentBubbleFontSize(size, '999+'),
+      closeTo(size.height * 0.46, 0.01),
+    );
   });
 
   testWidgets('正文气泡截图：大小固定不随数量变长', (tester) async {
@@ -97,7 +103,13 @@ void main() {
       textDirection: TextDirection.ltr,
       textScaler: TextScaler.noScaling,
     )..layout();
-    expect(painter.width, lessThanOrEqualTo(bubbleSize.width * 0.64));
+    // batch285：可用宽放宽到 body 实际范围 68%（painter 兜底收缩）。
+    expect(
+      painter.width,
+      lessThanOrEqualTo(
+        bubbleSize.width * paragraphCommentBubbleMaxTextWidthFactor * 1.15,
+      ),
+    );
     painter.dispose();
     // 大小固定：只随正文字号（19），数量位数不影响尺寸。
     Widget bubble(String count) => ParagraphCommentBubble(

@@ -237,6 +237,14 @@ Future<({String bookId, int chapterIndex})> switchBookSource({
     percent: chapters.length <= 1 ? 0 : chapterIndex / (chapters.length - 1),
     finished: progress?.finished ?? false,
   );
+  // 视频进度 locator 跟随换源（batch287）：不带过去的话
+  // 新书继续播放只剩下标，目录再变就漂移错集。
+  if (chapterIndex >= 0 && chapterIndex < chapters.length) {
+    await repository.setSetting(
+      'video_progress_locator:$newBookId',
+      chapters[chapterIndex].id,
+    );
+  }
   for (final bookmark in await repository.listBookmarks(oldBook.id)) {
     final index = remap(bookmark.chapterIndex);
     await repository.addBookmark(
