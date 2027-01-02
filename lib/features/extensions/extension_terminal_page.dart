@@ -1350,10 +1350,12 @@ class _ExtensionSourceEditPageState extends State<ExtensionSourceEditPage> {
         WidgetsBinding.instance.addPostFrameCallback((_) {
           if (!mounted) return;
           final chunk = _chunks[i];
-          chunk.focusNode.requestFocus();
+          // 先落选区再聚焦（batch280）：选区有效时获焦不重置，
+          // 光标在点击行立即可见闪烁，不停在无选区无光标态。
           chunk.controller.selection = TextSelection.collapsed(
             offset: remaining.clamp(0, len),
           );
+          chunk.focusNode.requestFocus();
         });
         return;
       }
@@ -1647,11 +1649,29 @@ class _ExtensionSourceEditPageState extends State<ExtensionSourceEditPage> {
         _selectionAnchor = offset;
         _selectWordAt(offset);
       }
-    } else if (!_dragScrolling && held <= const Duration(milliseconds: 450)) {
-      // 普通点按清跨块选区，光标由编辑框自己放。
+    } else if (!_dragScrolling &&
+        e is PointerUpEvent &&
+        held <= const Duration(milliseconds: 450) &&
+        (e.position - _dragStart).distance <= 24) {
+      // 普通点按（batch280）：enableInteractiveSelection:false
+      // 关掉原生选区手势的同时，点按放光标也一并失效（真机
+      // 反馈点哪行光标都不跳），故整页 Listener 按坐标算全局
+      // 偏移手动落光标+聚焦，键盘跟随目标块。只认编辑框内
+      // 点按，标题/保存等区域不抢光标。
       if (_globalSelection != null) {
         setState(() => _globalSelection = null);
         _applyGlobalSelection();
+      }
+      final box = _editorKey.currentContext?.findRenderObject() as RenderBox?;
+      if (box != null && box.hasSize) {
+        final local = box.globalToLocal(e.position);
+        if (local.dx >= 0 &&
+            local.dy >= 0 &&
+            local.dx <= box.size.width &&
+            local.dy <= box.size.height) {
+          final offset = _offsetAtGlobalPoint(e.position);
+          if (offset != null) _focusAtGlobalOffset(offset);
+        }
       }
     }
     if (_dragScrolling && _pageScroll.hasClients) {
@@ -1815,8 +1835,15 @@ class _ExtensionSourceEditPageState extends State<ExtensionSourceEditPage> {
           smartQuotesType: SmartQuotesType.disabled,
           keyboardType: TextInputType.multiline,
           // batch274：选区由整页 Listener 统一处理（跨块），
-          // 关原生选区手势防两套打架；点按放光标不受影响。
+          // 关原生选区手势防两套打架。注意此开关同时关掉原生
+          // 点按放光标，点按落光标由整页 Listener 手动处理
+          // （batch280）。
           enableInteractiveSelection: false,
+          // 光标明确可见（batch280）：主色 2px，不被主题吞；
+          // 未聚焦块不显示光标，无假光标残留。
+          showCursor: true,
+          cursorColor: scheme.primary,
+          cursorWidth: 2,
           scrollPhysics: const NeverScrollableScrollPhysics(),
           textAlignVertical: TextAlignVertical.top,
           style: mono,

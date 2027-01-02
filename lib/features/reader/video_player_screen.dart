@@ -102,6 +102,38 @@ bool videoResumeNeedsReload({
   return false;
 }
 
+/// 继续播放起始集解析（batch281）：进度只存章节下标时，
+/// 目录刷新在前面插入片花/卷/新集，下标漂移会进错集且
+/// 显示集数与实际不符。故进度另存 locator，恢复时先按
+/// locator 在当前目录里定位，找不到才退回下标；落点是
+/// 卷行时顺延到下一个可播章。明确指定集（目录选集/书签）
+/// 优先，不受进度 locator 影响。
+int videoResolveStartChapter({
+  required List<ChapterMeta> metas,
+  int? initialChapter,
+  int? progressIndex,
+  String? progressLocator,
+}) {
+  if (metas.isEmpty) return 0;
+  var start = initialChapter ?? progressIndex ?? 0;
+  if (initialChapter == null &&
+      progressLocator != null &&
+      progressLocator.isNotEmpty) {
+    final byLocator = metas.indexWhere((m) => m.locator == progressLocator);
+    if (byLocator >= 0) start = byLocator;
+  }
+  start = start.clamp(0, metas.length - 1);
+  if (metas[start].isVolume) {
+    for (var i = start + 1; i < metas.length; i++) {
+      if (!metas[i].isVolume) return i;
+    }
+    for (var i = start - 1; i >= 0; i--) {
+      if (!metas[i].isVolume) return i;
+    }
+  }
+  return start;
+}
+
 /// 嗅探到的真实地址落章节缓存的有效期：签名地址寿命未知，
 /// 扩展自带 expiresAt 时用扩展的；没有则给 6 小时，过期
 /// 自动重嗅探。旧实现嗅探结果只活在内存，退出重进每章
@@ -471,6 +503,77 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
   /// （世代已变）旧页不得把新页的沉浸改回去。
   static int _immersiveGen = 0;
   int _myGen = 0;
+
+  /// 保留会话提示（batch279）：原生保留播放器同集重进不
+  /// 重新缓冲，但 Dart 新页不知道位置/时长，重进盖海报、
+  /// 时长归零、按旧进度 seek，像重新加载。退出时记下
+  /// 书/集/位置/时长，同集重进直接种子上屏。
+  static ({
+    String bookId,
+    int chapter,
+    String? locator,
+    Duration position,
+    Duration duration,
+  })?
+  _retainedHint;
+  bool _retainedReentry = false;
+
+  /// 当前活跃视频页（batch283 clearCache 失效用）：页
+  /// dispose 后保留注册，保留会话也要能被清掉。
+  static _VideoPlayerScreenState? _activeState;
+  static bool _invalidateRegistered = false;
+
+  static void _registerInvalidate() {
+    if (_invalidateRegistered) return;
+    _invalidateRegistered = true;
+    PlaybackArbiter.registerVideoInvalidate(
+      prepare: _prepareInvalidateVideo,
+      complete: _completeInvalidateVideo,
+    );
+  }
+
+  /// clearCache 前（batch283）：保留会话正是这本书就清
+  /// 提示并释放原生保留播放器（旧地址流），页还开着
+  /// 先存进度暂停，清后 complete 按新地址重载。
+  static Future<bool> _prepareInvalidateVideo(String bookId) async {
+    var hit = false;
+    if (_retainedHint?.bookId == bookId) {
+      _retainedHint = null;
+      hit = true;
+      try {
+        await const MethodChannel('com.moli.reader/video_prewarm')
+            .invokeMethod<void>('releaseRetained');
+      } catch (_) {}
+    }
+    final active = _activeState;
+    if (active != null && active.mounted && active.widget.book.id == bookId) {
+      hit = true;
+      active._saveProgress();
+      active._retainedReentry = false;
+      active._playing = false;
+      if (active._viewId >= 0) {
+        try {
+          await _channel.invokeMethod('stop', {'viewId': active._viewId});
+        } catch (_) {}
+      }
+    }
+    return hit;
+  }
+
+  /// clearCache 后：页还开着这本书按新地址重载当前集
+  /// （位置保留），不留黑屏等用户点。
+  static Future<bool> _completeInvalidateVideo(String bookId) async {
+    final active = _activeState;
+    if (active == null || !active.mounted) return false;
+    if (active.widget.book.id != bookId) return false;
+    await active._loadChapter(
+      active._chapter,
+      position: active._position,
+      forceRefresh: true,
+    );
+    return true;
+  }
+
   List<ChapterMeta> _metas = const [];
   int _chapter = 0;
 
@@ -704,6 +807,11 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
   /// 首帧看门狗：play 下达后计时，无首帧先自动重播一次，
   /// 仍无首帧明确报错，不无限转圈。
   Timer? _firstFrameTimer;
+
+  /// 平台视图看门狗（batch281）：地址已到但 AndroidView
+  /// 迟迟不建（_viewId<0），play 永不下达、首帧看门狗
+  /// 不启动，界面一直转圈。10 秒未建明确报错给重试。
+  Timer? _viewWatchdogTimer;
   DateTime? _playIssuedAt;
   bool _firstFrameSeen = false;
 
@@ -1022,6 +1130,8 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
     WidgetsBinding.instance.addObserver(this);
     // 音视频互斥（batch241）：音频开播时暂停本视频。
     PlaybackArbiter.registerVideoPause(_pauseForAudio);
+    _activeState = this;
+    _registerInvalidate();
     _syncBars(true, force: true);
     _pageController = PageController(initialPage: widget.initialChapter ?? 0);
     _landscape = widget.initialLandscape ?? _playerSettings.defaultLandscape;
@@ -1052,7 +1162,13 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
     _posterChapter = widget.debugContent == null
         ? (widget.initialChapter ?? 0)
         : null;
-    _posterVisible = widget.debugContent == null;
+    // 同书保留会话重进不盖海报（batch279）；集号待进度
+    // 确认后在 _init 校正，不匹配再补海报。
+    _posterVisible =
+        widget.debugContent == null &&
+        !(_retainedHint?.bookId == widget.book.id &&
+            (widget.initialChapter == null ||
+                widget.initialChapter == _retainedHint!.chapter));
     _armLoadingSpinner();
     if (widget.book.format == 'extension') {
       _tocStore.tocUpdates.addListener(_onTocUpdated);
@@ -1073,6 +1189,7 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
 
   @override
   void dispose() {
+    if (identical(_activeState, this)) _activeState = null;
     PlaybackArbiter.unregisterVideoPause(_pauseForAudio);
     _statsBanker.dispose();
     _tocStore.tocUpdates.removeListener(_onTocUpdated);
@@ -1087,6 +1204,7 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
     _poller?.cancel();
     _prefetchTimer?.cancel();
     _firstFrameTimer?.cancel();
+    _viewWatchdogTimer?.cancel();
     _auxTimer?.cancel();
     _pageController.dispose();
     _progressTick.dispose();
@@ -1098,6 +1216,15 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
     _hideTimer?.cancel();
     _seekHintTimer?.cancel();
     _saveProgress();
+    if (_content?.url != null && _duration > Duration.zero) {
+      _retainedHint = (
+        bookId: widget.book.id,
+        chapter: _chapter,
+        locator: _chapter < _metas.length ? _metas[_chapter].locator : null,
+        position: _position,
+        duration: _duration,
+      );
+    }
     // 不 stop 原生播放器（batch143）：平台视图 dispose 时
     // 暂停保留，同集重进直接续播不重新缓冲；播别的集/
     // 主动停止时原生侧释放保留会话。
@@ -1230,12 +1357,46 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
       'video_danmaku_area',
     );
     _metas = await metasFuture;
-    var start = widget.initialChapter ?? 0;
     var offsetMs = widget.initialOffsetMs ?? 0;
     final progress = await progressFuture;
     if (progress != null) {
-      start = progress.chapterIndex;
       offsetMs = progress.charOffset;
+    }
+    // 起始集按 locator 定位（batch281）：目录插入片花/卷后
+    // 进度下标漂移不进错集；解析完立即写 _chapter，加载期
+    // 标题/海报集数与实际播放集一致，不先显示第1集。
+    final progressLocator = widget.initialChapter == null
+        ? await widget.repository.getSetting(
+            'video_progress_locator:${widget.book.id}',
+          )
+        : null;
+    final start = videoResolveStartChapter(
+      metas: _metas,
+      initialChapter: widget.initialChapter,
+      progressIndex: progress?.chapterIndex,
+      progressLocator: progressLocator,
+    );
+    _chapter = start;
+    // 保留会话同集重进（batch279）：位置/时长用退出时
+    // 真值，不按旧进度 seek 回去；明确偏移（书签）优先。
+    // 同集判定以 locator 为准（batch281），下标漂移不误判。
+    final hint = _retainedHint;
+    _retainedReentry =
+        hint != null &&
+        hint.bookId == widget.book.id &&
+        (hint.locator != null && start < _metas.length
+            ? hint.locator == _metas[start].locator
+            : hint.chapter == start);
+    if (_retainedReentry) {
+      if (widget.initialOffsetMs == null) {
+        offsetMs = hint!.position.inMilliseconds;
+      }
+      _position = Duration(milliseconds: offsetMs);
+      _duration = hint!.duration;
+      _posterVisible = false;
+      _posterChapter = null;
+    } else if (widget.debugContent == null && !_posterVisible) {
+      _showPoster(start);
     }
     // 海报集号按真实进度集修正（initState 只知 initialChapter）。
     if (_posterVisible) _posterChapter = start;
@@ -1315,7 +1476,9 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
     _auxTimer?.cancel();
     // 切集/首进上海报层交叉淡入（同集刷新/换画质不盖，
     // 画面原地续播不闪海报）。
-    if (debugContent == null && (firstLoad || _chapter != prevChapter)) {
+    if (debugContent == null &&
+        (firstLoad || _chapter != prevChapter) &&
+        !(_retainedReentry && firstLoad)) {
       _showPoster(_chapter);
     }
     // 非滑动入口（选集/上下集/自动下一集）同步页码；
@@ -1354,7 +1517,8 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
       _fallbackWeb = null;
       _position = position;
       if (!keepSurface) {
-        _duration = Duration.zero;
+        // 保留会话重进时长不归零（batch279）。
+        if (!(_retainedReentry && firstLoad)) _duration = Duration.zero;
         _subtitles = const [];
         _danmaku = const [];
       }
@@ -1374,19 +1538,25 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
         final locator = _metas[_chapter].locator;
         if (locator == null) throw const ExtensionException('章节无标识');
         // 取址看门狗（batch190）：扩展 getContent 调用超时
-        // 上限 10 分钟，挂死时界面一直转圈。30 秒无地址
-        // 明确报错给重试（重试 forceRefresh 不复用挂死请求）。
-        content = await ExtensionStore(widget.repository)
-            .fetchChapterVideo(
-              widget.book.id,
-              locator,
-              forceRefresh: forceRefresh,
-            )
-            .timeout(
-              const Duration(seconds: 30),
-              onTimeout: () =>
-                  throw const ExtensionException('取播放地址超时（30 秒扩展无响应），可重试或换源'),
-            );
+        // 上限 10 分钟，挂死时界面一直转圈。30 秒无地址先
+        // 自动 forceRefresh 重取一次（batch281：不复用挂死
+        // 在途请求自愈），仍超时才明确报错给重试。
+        Future<VideoContent> fetch(bool force) =>
+            ExtensionStore(widget.repository)
+                .fetchChapterVideo(widget.book.id, locator, forceRefresh: force)
+                .timeout(
+                  const Duration(seconds: 30),
+                  onTimeout: () => throw const ExtensionException(
+                    '取播放地址超时（30 秒扩展无响应），可重试或换源',
+                  ),
+                );
+        try {
+          content = await fetch(forceRefresh);
+        } on ExtensionException catch (e) {
+          if (forceRefresh || !e.message.contains('取播放地址超时')) rethrow;
+          _loadStage = '取播放地址超时，自动重试中…';
+          content = await fetch(true);
+        }
       }
       if (stale()) return;
       fetched = content;
@@ -1578,6 +1748,35 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
         }
         if (mounted) setState(() => _loading = false);
         _scheduleNeighborPrefetch();
+        // 平台视图看门狗（batch281）：地址已到但视图未建，
+        // play 永不下达会一直转圈；10 秒未建明确报错。
+        _viewWatchdogTimer?.cancel();
+        if (_viewId < 0 &&
+            _content?.url != null &&
+            _error == null &&
+            !_fallbackVisible &&
+            debugContent == null) {
+          final watchdogGen = gen;
+          _viewWatchdogTimer = Timer(const Duration(seconds: 10), () {
+            if (!mounted ||
+                watchdogGen != _loadGen ||
+                _viewId >= 0 ||
+                _error != null ||
+                _fallbackVisible ||
+                _firstFrameSeen) {
+              return;
+            }
+            setState(() {
+              _error = '播放器画面创建超时，可重试或返回重进';
+              _playing = false;
+              _buffering = false;
+              _showControls = true;
+              _posterVisible = false;
+              _posterChapter = null;
+            });
+            _spinnerTick.value++;
+          });
+        }
       }
     }
   }
@@ -2334,6 +2533,16 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
 
   void _saveProgress() {
     if (_switchedAway) return;
+    // 进度另存 locator（batch281）：目录插入片花/卷后下标
+    // 漂移，继续播放按 locator 找回同一集。
+    final locator = _chapter < _metas.length ? _metas[_chapter].locator : null;
+    if (locator != null && locator.isNotEmpty) {
+      unawaited(
+        widget.repository
+            .setSetting('video_progress_locator:${widget.book.id}', locator)
+            .catchError((_) {}),
+      );
+    }
     unawaited(
       widget.repository
           .saveProgress(
@@ -3417,6 +3626,7 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
                       viewType: 'moli/video_view',
                       onPlatformViewCreated: (id) {
                         _viewId = id;
+                        _viewWatchdogTimer?.cancel();
                         final url = _activeUrl ?? _content?.url;
                         // 与 _loadChapter 只播一次：谁先下达
                         // play 另一方跳过，防同地址二次缓冲。

@@ -111,6 +111,16 @@ class AudioPlayerController extends ChangeNotifier with WidgetsBindingObserver {
     PlaybackArbiter.registerAudioPause(() async {
       if (state == 'playing' || state == 'preparing') await pause();
     });
+    PlaybackArbiter.registerAudioInvalidate(invalidateForClearCache);
+  }
+
+  /// clearCache 失效（batch283）：正打开这本书才 stop
+  /// （先存进度、释放旧音色流、置 idle），另一本在播
+  /// 不误停。清后继续播放走完整加载按新地址取址。
+  Future<bool> invalidateForClearCache(String bookId) async {
+    if (book?.id != bookId) return false;
+    await stop();
+    return true;
   }
 
   /// 原生服务被系统杀掉：snapshot 回 idle/0 时保留 Dart 侧
@@ -131,7 +141,9 @@ class AudioPlayerController extends ChangeNotifier with WidgetsBindingObserver {
   }
 
   @visibleForTesting
-  AudioPlayerController.testing();
+  AudioPlayerController.testing() {
+    PlaybackArbiter.registerAudioInvalidate(invalidateForClearCache);
+  }
 
   static const _channel = MethodChannel('com.moli.reader/audio');
 
@@ -415,7 +427,13 @@ class AudioPlayerController extends ChangeNotifier with WidgetsBindingObserver {
       }),
     );
     metas = await metasFuture;
-    if (sameBook && initialChapter == null && isActive) {
+    // 同一软件会话退出到详情再重进同一集（batch279）：
+    // 扩展详情/浏览记录会把已存进度转成明确章节传入，
+    // 旧条件只认 initialChapter==null，于是绕过会话复用
+    // 重新 prepare、时长归零。不分是否加入宝藏：同书同集
+    // 且会话活跃就直接 attach，不重新加载。
+    final sameChapter = initialChapter == null || initialChapter == chapter;
+    if (sameBook && sameChapter && isActive) {
       // 退出重进自愈（batch150）：进程未被杀时控制器还是
       // 旧状态，卡在取址/preparing/error 不能原样返回
       // 一直转圈——服务丢失、出错、取址超限都强制重取
@@ -428,6 +446,16 @@ class AudioPlayerController extends ChangeNotifier with WidgetsBindingObserver {
         _serviceLost = false;
         await loadChapter(chapter, position: position, forceRefresh: true);
         return;
+      }
+      // 明确偏移（书签等）与当前位差大才在会话内 seek，
+      // 不 reprepare；播放中传入的旧进度偏移不把位置拉回。
+      if (initialOffsetMs != null) {
+        final target = Duration(milliseconds: initialOffsetMs);
+        final diff = target - position;
+        if (diff.abs() > const Duration(milliseconds: 1500) &&
+            (state != 'playing' || diff > Duration.zero)) {
+          await seek(target);
+        }
       }
       _startPoller();
       unawaited(_poll());

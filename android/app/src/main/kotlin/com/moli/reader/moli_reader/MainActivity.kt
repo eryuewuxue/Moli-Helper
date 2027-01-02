@@ -350,6 +350,10 @@ class MainActivity : FlutterActivity() {
                     VideoPlayerView.prewarm(this)
                     result.success(null)
                 }
+                "releaseRetained" -> {
+                    VideoPlayerView.releaseRetainedSession()
+                    result.success(null)
+                }
                 else -> result.notImplemented()
             }
         }

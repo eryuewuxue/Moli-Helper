@@ -24,6 +24,7 @@ import 'extension_models.dart';
 import 'extension_open_url.dart'
     show extensionBaseUrlOf, resolveExtensionOpenUrl;
 import 'extension_runtime.dart';
+import '../reader/playback_arbiter.dart';
 import 'paragraph_comments.dart';
 import 'system_proxy.dart';
 
@@ -4531,7 +4532,17 @@ class ExtensionStore {
     if (!resolved.startsWith('ext:$extensionId:')) {
       throw ExtensionException('clearCache 只能清本扩展的书：$resolved');
     }
+    // batch283 改法一：清缓存时让正打开这本书的播放器
+    // 实例失效。音频 stop() 先存进度再释放旧流，state
+    // idle/book/content 置空，再点继续播放走完整加载按
+    // 新音色取址；只停这本书，另一本在播不误停。视频
+    // 保留会话同理释放，页还开着清后按新地址重载。
+    // 只在 clearCache 路径触发：移除宝藏/每日清理不清
+    // 播放器（移除后仍可经浏览记录听，每日清理冷启动
+    // 后台跑无活跃会话），不误停。
+    await PlaybackArbiter.prepareInvalidateBook(resolved);
     await _clearCacheKeepProgress(resolved, keepDirectory: true);
+    await PlaybackArbiter.completeInvalidateBook(resolved);
     return {'ok': true, 'bookId': resolved};
   }
 

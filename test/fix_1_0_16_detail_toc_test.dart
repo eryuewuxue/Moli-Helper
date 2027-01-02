@@ -123,7 +123,7 @@ void main() {
     expect(toc, findsOneWidget);
     expect(read, findsOneWidget);
     expect(find.text('目录'), findsOneWidget);
-    expect(find.text('继续阅读'), findsOneWidget);
+    expect(find.text('继续寻宝'), findsOneWidget);
 
     final tocRect = tester.getRect(toc);
     final readRect = tester.getRect(read);
@@ -178,7 +178,7 @@ void main() {
   ) async {
     await seedBook();
     await pumpDetail(tester);
-    expect(find.text('开始阅读'), findsOneWidget);
+    expect(find.text('开始寻宝'), findsOneWidget);
 
     await tester.tap(find.byKey(const ValueKey('detail-toc-button')));
     await tester.pumpAndSettle();

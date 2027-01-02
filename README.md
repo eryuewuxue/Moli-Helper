@@ -48,7 +48,7 @@
 | 安装包 | 通用 APK（arm64-v8a、armeabi-v7a） |
 | 发布 | GitHub Releases 预发行版 |
 
-版本号以 pubspec 为基线（当前 0.5.1），同线打包递增 patch，固定签名可覆盖安装。
+版本号以 pubspec 为基线（当前 0.5.2），同线打包递增 patch，固定签名可覆盖安装。
 
 ## 构建
 

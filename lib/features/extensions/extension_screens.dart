@@ -7253,21 +7253,8 @@ class _ExtensionDetailPageState extends State<ExtensionDetailPage> {
     if (!mounted || action == null) return;
     switch (action) {
       case 'read':
-        // 有进度时按进度续读（入架与否同一路径），否则从头读。
-        final progress = shelfItem?.progress;
-        if (progress != null) {
-          final book = await controller.repository.getBook(shelfId);
-          if (!mounted) return;
-          if (book != null) {
-            await _openReaderAt(
-              book,
-              progress.chapterIndex,
-              block: progress.blockIndex,
-              offset: progress.charOffset,
-            );
-            break;
-          }
-        }
+        // 继续入口不传明确章节（batch279）：容器按进度恢复
+        // 并 attach 现有音视频会话，不重新加载。
         await _openReader();
       case 'refresh':
         await _load();
@@ -7350,14 +7337,20 @@ class _ExtensionDetailPageState extends State<ExtensionDetailPage> {
     final book = await repository.getBook(bookId);
     if (book == null || !mounted) return;
     if (chapterIndex == null) {
-      final progress = await repository.getProgress(bookId);
-      if (!mounted) return;
-      await _openReaderAt(
-        book,
-        progress?.chapterIndex ?? 0,
-        block: progress?.blockIndex,
-        offset: progress?.charOffset,
+      // 继续播放/阅读不传明确章节（batch279，同宝藏入口）：
+      // 容器按已存进度恢复，音视频同会话重进直接 attach
+      // 现有播放会话；旧逻辑把进度转明确章节+偏移传入，
+      // 音频绕过会话复用每次重新 prepare、时长归零。
+      final controller = context.read<LibraryController>();
+      await Navigator.of(context).push(
+        MoliPageRoute<void>(
+          builder: (_) =>
+              ReaderContainer(book: book, repository: controller.repository),
+        ),
       );
+      try {
+        await controller.reload();
+      } catch (_) {}
     } else {
       await _openReaderAt(book, chapterIndex);
     }
@@ -7485,7 +7478,7 @@ class _ExtensionDetailPageState extends State<ExtensionDetailPage> {
           ExtensionStore.effectiveBookType(ext, _item) == 'audio' ||
               ExtensionStore.effectiveBookType(ext, _item) == 'video'
           ? (_hasProgress ? '继续播放' : '开始播放')
-          : (_hasProgress ? '继续阅读' : '开始阅读'),
+          : (_hasProgress ? '继续寻宝' : '开始寻宝'),
       onRead: () => _openReader(),
       moreKey: const ValueKey('extension-detail-more'),
       onMore: _showMore,

@@ -88,7 +88,7 @@ void main() {
     ),
   );
 
-  const menuLabels = ['继续阅读', '刷新详情与目录', '复制链接', '编辑书籍', '置顶', '移除书架'];
+  const menuLabels = ['继续寻宝', '刷新详情与目录', '复制链接', '编辑书籍', '置顶', '移除书架'];
 
   Future<List<String>> openDrawerAndCollect(
     WidgetTester tester,

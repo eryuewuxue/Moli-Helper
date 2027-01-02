@@ -137,6 +137,10 @@ class VideoPlayerView(
             }
         }
 
+        /// clearCache 失效保留会话（batch283）：旧地址
+        /// 播放器释放，再进按新地址完整加载。
+        fun releaseRetainedSession() = releaseRetained()
+
         private fun releaseRetained() {
             try { retainedPlayer?.setSurface(null) } catch (_: Exception) {}
             try { retainedPlayer?.stop() } catch (_: Exception) {}

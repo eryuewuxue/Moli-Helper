@@ -101,7 +101,7 @@ Future<String?> showUnifiedBookMoreMenu(
         MoliMenuItem(
           key: const ValueKey('book-more-read'),
           icon: Icons.chrome_reader_mode_outlined,
-          label: readIsContinue ? '继续阅读' : '开始阅读',
+          label: readIsContinue ? '继续寻宝' : '开始寻宝',
           onTap: () => Navigator.pop(ctx, 'read'),
         ),
         if (isExtension)
@@ -914,7 +914,7 @@ class _BookDetailScreenState extends State<BookDetailScreen> {
       readKey: const ValueKey('detail-read-button'),
       readLabel: (book.format == 'audio' || book.format == 'video')
           ? (item.isUnread ? '开始播放' : '继续播放')
-          : (item.isUnread ? '开始阅读' : '继续阅读'),
+          : (item.isUnread ? '开始寻宝' : '继续寻宝'),
       onRead: () => _readItem(item),
       moreKey: const ValueKey('detail-more-button'),
       onMore: () => _showActions(item),
