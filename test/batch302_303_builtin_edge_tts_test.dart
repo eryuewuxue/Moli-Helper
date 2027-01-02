@@ -1,4 +1,4 @@
-// batch302：微软音色两列对齐、删软件自带微软组、
+// batch302：删软件自带微软组、
 // edge-tts 内置规则、介绍行进规则；
 // batch303：TTS 规则列表只显名字居中、无音色副标题。
 import 'dart:io';
@@ -125,7 +125,7 @@ void main() {
     expect(normalizeTtsVoiceId(''), '');
   });
 
-  testWidgets('截图：选声音微软两列对齐+介绍行，无自带微软组', (tester) async {
+  testWidgets('batch308 截图：选声音音色一个一行+介绍完整，无自带微软组', (tester) async {
     tester.view.physicalSize = const Size(412, 915);
     tester.view.devicePixelRatio = 1;
     addTearDown(tester.view.reset);
@@ -187,22 +187,27 @@ void main() {
     ]) {
       expect(find.text(text), findsOneWidget, reason: text);
     }
-    // 两个一行：晓晓/晓伊同行同高，云希在下一行左列，
-    // 左列 x 对齐、右列 x 对齐。
+    // batch308 一个一行：晓晓/晓伊/云希逐行向下、左对齐
+    // 同宽；名字与介绍不设省略，长了换行完整显示。
     Finder cell(String short) =>
         find.byKey(ValueKey('tts-voice-ttsrule:edge-tts:$short'));
     final xiaoxiao = tester.getRect(cell('zh-CN-XiaoxiaoNeural'));
     final xiaoyi = tester.getRect(cell('zh-CN-XiaoyiNeural'));
     final yunxi = tester.getRect(cell('zh-CN-YunxiNeural'));
-    final yunyang = tester.getRect(cell('zh-CN-YunyangNeural'));
-    expect(xiaoxiao.top, xiaoyi.top);
-    expect(xiaoxiao.height, xiaoyi.height);
-    expect(yunxi.top, greaterThan(xiaoxiao.bottom));
+    expect(xiaoyi.top, greaterThan(xiaoxiao.bottom));
+    expect(yunxi.top, greaterThan(xiaoyi.bottom));
+    expect(xiaoyi.left, xiaoxiao.left);
     expect(yunxi.left, xiaoxiao.left);
-    expect(yunyang.left, xiaoyi.left);
+    expect(xiaoyi.width, xiaoxiao.width);
     expect(yunxi.width, xiaoxiao.width);
+    for (final text in ['晓晓', '女声 · 温暖自然']) {
+      final widget = tester.widget<Text>(find.text(text));
+      expect(widget.maxLines, isNull, reason: text);
+      expect(widget.overflow, isNull, reason: text);
+      expect(widget.softWrap, isTrue, reason: text);
+    }
 
-    await _shot(tester, 'shot302', 'batch302-voice-sheet.png');
+    await _shot(tester, 'shot302', 'batch308-voice-sheet.png');
     await db.close();
   });
 

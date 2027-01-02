@@ -1284,14 +1284,6 @@ class _TtsRulesPageState extends State<TtsRulesPage> {
                       fontWeight: FontWeight.w800,
                     ),
                   ),
-                  const SizedBox(height: 4),
-                  Text(
-                    '配置只存本机，导出规则不带密钥',
-                    style: TextStyle(
-                      color: Theme.of(context).colorScheme.onSurfaceVariant,
-                      fontSize: 13,
-                    ),
-                  ),
                   const SizedBox(height: 16),
                   for (final field in rule.fields) ...[
                     if (field.type == 'switch')
@@ -1333,16 +1325,48 @@ class _TtsRulesPageState extends State<TtsRulesPage> {
                       ),
                     const SizedBox(height: 12),
                   ],
-                  // batch295：配置面板不渲染音色列表，
-                  // 音色选择只在朗读页。
-                  SizedBox(
-                    width: double.infinity,
-                    child: FilledButton(
-                      key: const ValueKey('tts-rule-config-save'),
-                      onPressed: () => Navigator.pop(sheetContext, true),
-                      child: const Text('保存配置'),
+                  // batch308：面板音色一个一行，名字+介绍完整
+                  // 显示、长了换行；有 fields 时字段在音色上方。
+                  for (final voice in rule.voices)
+                    Padding(
+                      key: ValueKey('tts-rule-voice-${voice.id}'),
+                      padding: const EdgeInsets.symmetric(vertical: 6),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            voice.name,
+                            softWrap: true,
+                            style: const TextStyle(
+                              fontSize: 16,
+                              fontWeight: FontWeight.w700,
+                            ),
+                          ),
+                          if (voice.description.isNotEmpty)
+                            Text(
+                              voice.description,
+                              softWrap: true,
+                              style: TextStyle(
+                                color: Theme.of(context)
+                                    .colorScheme
+                                    .onSurfaceVariant,
+                                fontSize: 13,
+                              ),
+                            ),
+                        ],
+                      ),
                     ),
-                  ),
+                  if (rule.fields.isNotEmpty) ...[
+                    const SizedBox(height: 12),
+                    SizedBox(
+                      width: double.infinity,
+                      child: FilledButton(
+                        key: const ValueKey('tts-rule-config-save'),
+                        onPressed: () => Navigator.pop(sheetContext, true),
+                        child: const Text('保存配置'),
+                      ),
+                    ),
+                  ],
                 ],
               ),
             ),

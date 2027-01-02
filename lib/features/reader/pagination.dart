@@ -2359,14 +2359,25 @@ class ReaderStyles {
         // 数量在气泡里面，字体固定，超过 999 显示 999+。
         final bubbleSize = paragraphCommentBubbleSize(emNow);
         // 行首（片段开头/换行后）不加间距，气泡贴行首；
-        // 行内间距 0.16em 夹 2–4dp（batch291）。
+        // 行内按前字与气泡尖角内边反推间距（batch307），
+        // 标点后比汉字后更贴，负间距只吃透明内边不压字。
         final atLineStart =
             runStart == safeStart ||
             (runStart > 0 && text[runStart - 1] == '\n');
-        final gap = atLineStart ? 0.0 : paragraphCommentBubbleGap(emNow);
+        final precedingIndex = consumeBubbleSpace ? runStart - 2 : runStart - 1;
+        final gap = atLineStart
+            ? 0.0
+            : paragraphCommentBubbleGap(
+                emNow,
+                precedingChar: precedingIndex >= safeStart
+                    ? text[precedingIndex]
+                    : null,
+                rule: bubbleRuleConfig.value.active,
+              );
         final slotSize = paragraphCommentBubbleSlotSize(
           emNow,
-          withGap: gap > 0,
+          withGap: !atLineStart,
+          gap: gap,
         );
         Widget bubble = SizedBox(
           width: slotSize.width,
@@ -2398,11 +2409,7 @@ class ReaderStyles {
           WidgetSpan(alignment: PlaceholderAlignment.middle, child: bubble),
         );
         plain.write('\uFFFC');
-        addSegment(
-          1,
-          consumeBubbleSpace ? runStart - 1 : runStart,
-          span.end,
-        );
+        addSegment(1, consumeBubbleSpace ? runStart - 1 : runStart, span.end);
         addPlaceholder(slotSize, PlaceholderAlignment.middle);
       } else if (ruby != null && ruby.isNotEmpty && runText.length <= 16) {
         final rubySize = (baseStyle.fontSize ?? _em) * 0.5;

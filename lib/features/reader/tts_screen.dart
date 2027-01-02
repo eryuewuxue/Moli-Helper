@@ -138,10 +138,10 @@ class _TtsScreenState extends State<TtsScreen> {
     );
   }
 
-  /// batch302：微软 Edge 音色统一两个一行、两列对齐
-  /// （此前有两行三个一行的观感问题）；每格名字+介绍行，
+  /// batch308：选声音页音色一个一行（batch302 两个一行
+  /// 名字/介绍会被省略）；每行名字+介绍完整显示、长了换行，
   /// 主选声音页带试听钮，角色/多人选音色页同布局无试听。
-  Widget _edgeVoiceGrid(
+  Widget _edgeVoiceList(
     BuildContext context,
     TtsRule rule, {
     required String selectedId,
@@ -161,8 +161,8 @@ class _TtsScreenState extends State<TtsScreen> {
           borderRadius: BorderRadius.circular(16),
           onTap: () => onPick(id),
           child: Container(
-            height: 78,
-            padding: const EdgeInsets.fromLTRB(10, 8, 4, 8),
+            constraints: const BoxConstraints(minHeight: 64),
+            padding: const EdgeInsets.fromLTRB(14, 10, 6, 10),
             decoration: BoxDecoration(
               borderRadius: BorderRadius.circular(16),
               border: Border.all(
@@ -185,8 +185,7 @@ class _TtsScreenState extends State<TtsScreen> {
                     children: [
                       Text(
                         voice.name,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
+                        softWrap: true,
                         style: TextStyle(
                           fontSize: 15,
                           fontWeight: selected
@@ -200,8 +199,7 @@ class _TtsScreenState extends State<TtsScreen> {
                         voice.description.isEmpty
                             ? '在线合成 · 逐句缓存'
                             : voice.description,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
+                        softWrap: true,
                         style: TextStyle(fontSize: 12, color: colors.secondary),
                       ),
                     ],
@@ -238,18 +236,9 @@ class _TtsScreenState extends State<TtsScreen> {
       padding: const EdgeInsets.fromLTRB(16, 6, 16, 4),
       child: Column(
         children: [
-          for (var i = 0; i < rule.voices.length; i += 2) ...[
-            Row(
-              children: [
-                Expanded(child: cell(rule.voices[i])),
-                const SizedBox(width: 10),
-                if (i + 1 < rule.voices.length)
-                  Expanded(child: cell(rule.voices[i + 1]))
-                else
-                  const Spacer(),
-              ],
-            ),
-            if (i + 2 < rule.voices.length) const SizedBox(height: 10),
+          for (var i = 0; i < rule.voices.length; i++) ...[
+            cell(rule.voices[i]),
+            if (i + 1 < rule.voices.length) const SizedBox(height: 10),
           ],
         ],
       ),
@@ -348,7 +337,7 @@ class _TtsScreenState extends State<TtsScreen> {
                           subtitle: '手机系统语音 · 离线可用',
                         ),
                         // batch302：软件自带微软组已删，微软音色
-                        // 只来自内置 Edge 规则（两列对齐）。
+                        // 只来自内置 Edge 规则（一个一行）。
                         for (final rule in _controller.ttsRules.where(
                           (r) => r.enabled,
                         )) ...[
@@ -363,7 +352,7 @@ class _TtsScreenState extends State<TtsScreen> {
                             ),
                           ),
                           if (rule.id == builtinEdgeTtsRuleId)
-                            _edgeVoiceGrid(
+                            _edgeVoiceList(
                               context,
                               rule,
                               selectedId: _controller.voiceName,
@@ -591,7 +580,7 @@ class _TtsScreenState extends State<TtsScreen> {
                         ),
                       ),
                     ),
-                    _edgeVoiceGrid(
+                    _edgeVoiceList(
                       context,
                       rule,
                       selectedId: normalizeTtsVoiceId(
@@ -685,7 +674,7 @@ class _TtsScreenState extends State<TtsScreen> {
                         ),
                       ),
                     ),
-                    _edgeVoiceGrid(
+                    _edgeVoiceList(
                       context,
                       rule,
                       selectedId:

@@ -111,7 +111,7 @@ function edgeCs64(data, digest) {
     swapAcc = (swapAcc + Math.imul(edgeRol16(q), 0xC3EFEA97 | 0) + q) | 0;
     t = edgeRol16((offsets[k + 1] + y) | 0);
     q = Math.imul(t, 0x1881CE3C);
-    swapLast = (edgeRol16(Math.imul(q, 0x35BD1EC9)) + q) | 0;
+    swapLast = (Math.imul(edgeRol16(q), 0x35BD1EC9) + q) | 0;
     swapAcc = (swapAcc + swapLast) | 0;
     state = (Math.imul(state, keyA) + x) | 0;
     [0xCF98B111, 0x87085B9F, 0x12CEB96D, 0x257E1D83].forEach(function (c) {
