@@ -334,7 +334,7 @@ JSON.stringify({
     search: typeof search, explore: typeof explore,
     getDetail: typeof getDetail, getChapters: typeof getChapters,
     getContent: typeof getContent, getEpisodes: typeof getEpisodes,
-    getPlayUrl: typeof getPlayUrl
+    getPlayUrl: typeof getPlayUrl, synthesize: typeof synthesize
   }
 })''',
         _ => throw ExtensionException('未知查询 $what'),

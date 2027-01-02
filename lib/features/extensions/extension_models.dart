@@ -361,6 +361,7 @@ class ExtensionConfig {
       'audio',
       'video',
       'aggregate',
+      'tts',
     }.contains(type)) {
       throw FormatException('扩展 config.type 不合法：$rawType');
     }

@@ -163,6 +163,10 @@ class LoadedChapterContent {
 String bookFontsSettingKey(String bookId) => 'book_fonts:$bookId';
 String bookFixedLayoutSettingKey(String bookId) => 'book_fixed_layout:$bookId';
 
+/// 多人朗读按书角色名→音色映射（batch294），删书随书清理。
+String ttsCharacterVoicesSettingKey(String bookId) =>
+    'tts_character_voices_v1:$bookId';
+
 /// Single data-access layer for everything stored on the device.
 ///
 /// Local reading only: there is intentionally no network code in
@@ -965,6 +969,7 @@ class LibraryRepository {
       final settingKeys = <String>{
         bookFontsSettingKey(id),
         bookFixedLayoutSettingKey(id),
+        ttsCharacterVoicesSettingKey(id),
         'book_broken:$id',
         statsBookSecondsKey(id),
         // 扩展书元数据与小标记键随书删除，避免孤儿大 meta 残留。

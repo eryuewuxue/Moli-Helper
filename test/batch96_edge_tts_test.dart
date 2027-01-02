@@ -44,6 +44,7 @@ class _FakeBridge extends SystemTtsBridge {
     required int index,
     required double speed,
     required String voice,
+    List<String> voices = const [],
     Uint8List? coverBytes,
   }) async {
     plays.add((chunks: chunks, voice: voice, index: index));

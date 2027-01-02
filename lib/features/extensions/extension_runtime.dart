@@ -1428,6 +1428,7 @@ class ExtensionRuntime {
       'audio' ||
       'video' ||
       'aggregate' => ['search', 'getChapters', 'getContent'],
+      'tts' => ['synthesize'],
       _ => ['search', 'getEpisodes', 'getPlayUrl'],
     };
     if (config.categories.isNotEmpty) required.add('explore');

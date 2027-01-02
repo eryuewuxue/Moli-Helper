@@ -15,6 +15,7 @@ import '../extensions/extension_store.dart' show ExtensionStore;
 import '../reader/bubble_rule.dart' show BubbleRulesPage;
 import '../reader/dictionary_rule.dart' show DictionaryRulesPage;
 import '../reader/player_settings.dart' show OtherSettingsPage;
+import '../reader/tts_rule.dart' show TtsRulesPage;
 import 'backup_actions.dart';
 import 'about_screen.dart';
 import 'cache_manage_screen.dart';
@@ -364,6 +365,18 @@ class _SettingsScreenState extends State<SettingsScreen> {
                           MoliPageRoute<void>(
                             builder: (_) =>
                                 BubbleRulesPage(repository: widget.repository),
+                          ),
+                        ),
+                      ),
+                      MoliActionRow(
+                        key: const ValueKey('settings-tts-rules'),
+                        showChevron: true,
+                        icon: Icons.record_voice_over_outlined,
+                        title: 'TTS 规则',
+                        onTap: () => Navigator.of(context).push(
+                          MoliPageRoute<void>(
+                            builder: (_) =>
+                                TtsRulesPage(repository: widget.repository),
                           ),
                         ),
                       ),

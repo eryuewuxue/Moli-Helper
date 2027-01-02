@@ -40,6 +40,7 @@ class TtsPlaybackService : Service(), TextToSpeech.OnInitListener {
         const val ACTION_SPEED = "com.moli.reader.tts.SPEED"
         const val ACTION_VOICE = "com.moli.reader.tts.VOICE"
         const val ACTION_JUMP = "com.moli.reader.tts.JUMP"
+        const val ACTION_PLAY_FILE = "com.moli.reader.tts.PLAY_FILE"
         const val EXTRA_TITLE = "title"
         const val EXTRA_BOOK = "book"
         const val EXTRA_CHUNKS = "chunks"
@@ -47,6 +48,8 @@ class TtsPlaybackService : Service(), TextToSpeech.OnInitListener {
         const val EXTRA_VOICE = "voice"
         const val EXTRA_INDEX = "index"
         const val EXTRA_COVER = "coverBytes"
+        const val EXTRA_VOICES = "voices"
+        const val EXTRA_FILE = "filePath"
         private const val CHANNEL_ID = "moli_tts_playback"
         private const val NOTIFICATION_ID = 41375
         private const val UTTERANCE = "moli-tts-"
@@ -94,6 +97,8 @@ class TtsPlaybackService : Service(), TextToSpeech.OnInitListener {
     private var bookTitle = ""
     private var speed = 1.0f
     private var voice = ""
+    private var chunkVoices: List<String> = emptyList()
+    private var fileMode = false
     private var error = ""
     private var session: MediaSession? = null
     private var artwork: Bitmap? = null
@@ -113,7 +118,8 @@ class TtsPlaybackService : Service(), TextToSpeech.OnInitListener {
     private val mainHandler = Handler(Looper.getMainLooper())
     private var focusRequest: AudioFocusRequest? = null
 
-    private val isEdgeVoice: Boolean get() = voice.startsWith("edge:")
+    private val currentVoice: String get() = chunkVoices.getOrNull(index) ?: voice
+    private val isEdgeVoice: Boolean get() = currentVoice.startsWith("edge:")
     private val edgeActive: Boolean get() = isEdgeVoice && !edgeFailed
 
     override fun onCreate() {
@@ -221,6 +227,8 @@ class TtsPlaybackService : Service(), TextToSpeech.OnInitListener {
                 speed = (intent.getDoubleExtra(EXTRA_SPEED, speed.toDouble()).toFloat()).coerceIn(0.5f, 2.5f)
                 val incomingVoice = intent.getStringExtra(EXTRA_VOICE)
                 if (incomingVoice != null) voice = incomingVoice
+                chunkVoices = intent.getStringArrayListExtra(EXTRA_VOICES) ?: emptyList()
+                fileMode = false
                 error = ""
                 notice = ""
                 edgeFailed = false
@@ -239,12 +247,32 @@ class TtsPlaybackService : Service(), TextToSpeech.OnInitListener {
                     speakCurrent(0)
                 }
             }
+            ACTION_PLAY_FILE -> {
+                ensureForeground()
+                chapters = listOf(intent.getStringExtra(EXTRA_CHUNKS) ?: "")
+                chunkVoices = emptyList()
+                fileMode = true
+                index = 0
+                title = intent.getStringExtra(EXTRA_TITLE).orEmpty()
+                bookTitle = intent.getStringExtra(EXTRA_BOOK).orEmpty()
+                CoverArtwork.decode(intent.getByteArrayExtra(EXTRA_COVER))?.let { artwork = it }
+                speed = (intent.getDoubleExtra(EXTRA_SPEED, speed.toDouble()).toFloat()).coerceIn(0.5f, 2.5f)
+                error = ""; notice = ""; edgeFailed = false; lastSpokenStart = 0
+                cancelEdgeWork(releasePlayer = true)
+                val path = intent.getStringExtra(EXTRA_FILE).orEmpty()
+                if (path.isEmpty()) {
+                    state = "error"; error = "合成音频文件为空"; updateSession(); notifyUpdate()
+                } else {
+                    state = "speaking"; requestFocus(); updateSession(); notifyUpdate()
+                    playAudioFile(path)
+                }
+            }
             ACTION_PAUSE -> pauseInternal()
             ACTION_RESUME -> resumeInternal()
             ACTION_STOP -> stopInternal()
             ACTION_SPEED -> {
                 speed = intent.getDoubleExtra(EXTRA_SPEED, speed.toDouble()).toFloat().coerceIn(0.5f, 2.5f)
-                if (edgeActive) {
+                if (edgeActive || fileMode) {
                     // 合成恒为原速，倍速走 MediaPlayer 变速不变调，
                     // 缓存音频与预取都不受倍速影响。
                     applyPlayerSpeed()
@@ -257,6 +285,8 @@ class TtsPlaybackService : Service(), TextToSpeech.OnInitListener {
             }
             ACTION_VOICE -> {
                 voice = intent.getStringExtra(EXTRA_VOICE).orEmpty()
+                chunkVoices = emptyList()
+                fileMode = false
                 edgeFailed = false
                 notice = ""
                 cancelEdgeWork(releasePlayer = true)
@@ -279,12 +309,12 @@ class TtsPlaybackService : Service(), TextToSpeech.OnInitListener {
 
     private fun applyEngineOptions() {
         val engine = tts ?: return
-        if (voice.isEmpty() || isEdgeVoice) {
+        if (currentVoice.isEmpty() || isEdgeVoice) {
             if (engine.setLanguage(Locale.SIMPLIFIED_CHINESE) < TextToSpeech.LANG_AVAILABLE) {
                 engine.setLanguage(Locale.getDefault())
             }
         } else {
-            val selected = engine.voices?.firstOrNull { it.name == voice }
+            val selected = engine.voices?.firstOrNull { it.name == currentVoice }
             if (selected != null) {
                 engine.voice = selected
                 engine.setLanguage(selected.locale)
@@ -329,6 +359,7 @@ class TtsPlaybackService : Service(), TextToSpeech.OnInitListener {
             return
         }
         releasePlayer()
+        applyEngineOptions()
         engine.setSpeechRate(speed)
         val chunk = chapters[index]
         val startAt = offset.coerceIn(0, chunk.length - 1)
@@ -375,7 +406,7 @@ class TtsPlaybackService : Service(), TextToSpeech.OnInitListener {
     private fun resumeInternal() {
         if (state == "paused") {
             val mp = player
-            if (edgeActive && mp != null && playerChunkIndex == index) {
+            if ((edgeActive || fileMode) && mp != null && playerChunkIndex == index) {
                 state = "speaking"
                 error = ""
                 requestFocus()
@@ -514,7 +545,7 @@ class TtsPlaybackService : Service(), TextToSpeech.OnInitListener {
             return
         }
         val chunkIndex = index
-        val voiceName = voice.removePrefix("edge:")
+        val voiceName = currentVoice.removePrefix("edge:")
         var settled = false
         edgeTask = EdgeTtsClient.synthesize(
             chapters[index],
@@ -608,19 +639,61 @@ class TtsPlaybackService : Service(), TextToSpeech.OnInitListener {
         }
     }
 
+    /** 在线 TTS 规则合成文件播放（batch293）：播完置 completed，
+     * Dart 控制器推进下一句并预取。 */
+    private fun playAudioFile(path: String) {
+        val gen = ++edgeGen
+        releasePlayer()
+        val mp = MediaPlayer()
+        player = mp
+        playerChunkIndex = index
+        try { mp.setWakeMode(applicationContext, PowerManager.PARTIAL_WAKE_LOCK) } catch (_: Exception) {}
+        mp.setAudioAttributes(
+            AudioAttributes.Builder()
+                .setUsage(AudioAttributes.USAGE_MEDIA)
+                .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                .build()
+        )
+        mp.setOnPreparedListener {
+            if (gen != edgeGen || state != "speaking") return@setOnPreparedListener
+            applyPlayerSpeed()
+            try { it.start() } catch (_: Exception) {
+                state = "error"; error = "合成音频播放失败"; updateSession(); notifyUpdate()
+            }
+        }
+        mp.setOnCompletionListener {
+            if (gen != edgeGen || state != "speaking") return@setOnCompletionListener
+            state = "completed"; updateSession(); notifyUpdate()
+        }
+        mp.setOnErrorListener { _, _, _ ->
+            if (gen == edgeGen && state == "speaking") {
+                state = "error"; error = "合成音频播放失败"; updateSession(); notifyUpdate()
+            }
+            true
+        }
+        try {
+            mp.setDataSource(path)
+            mp.prepareAsync()
+        } catch (_: Exception) {
+            state = "error"; error = "合成音频播放失败"; updateSession(); notifyUpdate()
+        }
+    }
+
     /** 当前段出声后预取下一段，段间不等待合成。 */
     private fun prefetchNext() {
         if (!edgeActive || prefetchTask != null) return
         val next = index + 1
         if (next !in chapters.indices || audioCache.containsKey(next)) return
-        val voiceName = voice.removePrefix("edge:")
+        val nextVoice = chunkVoices.getOrNull(next) ?: voice
+        if (!nextVoice.startsWith("edge:")) return
+        val voiceName = nextVoice.removePrefix("edge:")
         prefetchTask = EdgeTtsClient.synthesize(
             chapters[next],
             voiceName,
             onSuccess = { bytes ->
                 mainHandler.post {
                     prefetchTask = null
-                    if (edgeActive && voice.removePrefix("edge:") == voiceName) {
+                    if (edgeActive && (chunkVoices.getOrNull(next) ?: voice).removePrefix("edge:") == voiceName) {
                         audioCache[next] = bytes
                         trimAudioCache()
                     }

@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
@@ -7,6 +8,8 @@ import '../../core/content_block.dart';
 import '../../data/library_repository.dart';
 import '../extensions/paragraph_comments.dart';
 import 'cover_artwork.dart';
+import 'playback_arbiter.dart';
+import 'tts_rule.dart';
 
 @immutable
 class TtsVoiceInfo {
@@ -112,7 +115,9 @@ EdgeTtsVoice? edgeTtsVoiceById(String id) {
 /// 旧版本存下的系统音色名一律回到系统默认。
 String normalizeTtsVoiceId(String? saved) {
   if (saved == null || saved.isEmpty) return '';
-  return edgeTtsVoiceById(saved) != null ? saved : '';
+  if (edgeTtsVoiceById(saved) != null) return saved;
+  if (parseTtsRuleVoiceId(saved) != null) return saved;
+  return '';
 }
 
 @immutable
@@ -171,6 +176,7 @@ class SystemTtsBridge {
     required int index,
     required double speed,
     required String voice,
+    List<String> voices = const [],
     Uint8List? coverBytes,
   }) => _channel.invokeMethod<void>('play', {
     'title': title,
@@ -179,7 +185,24 @@ class SystemTtsBridge {
     'index': index,
     'speed': speed,
     'voice': voice,
+    'voices': voices,
     // 岛/通知封面：书籍封面字节（无封面为 null，系统默认图）。
+    'coverBytes': coverBytes,
+  });
+
+  Future<void> playFile({
+    required String filePath,
+    required String text,
+    required String title,
+    required String bookTitle,
+    required double speed,
+    Uint8List? coverBytes,
+  }) => _channel.invokeMethod<void>('playFile', {
+    'filePath': filePath,
+    'text': text,
+    'title': title,
+    'bookTitle': bookTitle,
+    'speed': speed,
     'coverBytes': coverBytes,
   });
 
@@ -303,6 +326,20 @@ class TtsReadingController extends ChangeNotifier {
   TtsChapterSource? _chapterSource;
   List<ChapterMeta> _chapters = const [];
   List<String> _chunks = const [];
+  List<String> _chunkRoles = const [];
+  List<String> _chunkSpeakers = const [];
+  List<String> _chunkVoices = const [];
+
+  /// 按书角色表（batch294）：已知角色名 + 名字→音色映射。
+  TtsCharacterVoices characterVoices = const TtsCharacterVoices();
+  List<TtsRule> ttsRules = const [];
+  bool multiSpeaker = false;
+  bool genderHeuristic = true;
+  bool ruleFallback = true;
+  Map<String, String> multiVoices = const {};
+  TtsRuleSynthesizer? _synthesizer;
+  bool _onlineMode = false;
+  bool _onlineAdvancing = false;
   int _chapterPosition = 0;
   int _chunkIndex = 0;
   int _epoch = 0;
@@ -378,6 +415,24 @@ class TtsReadingController extends ChangeNotifier {
   List<ChapterMeta> get chapters => _chapters;
   int get chapterPosition => _chapterPosition;
   List<String> get chunks => _chunks;
+  List<String> get chunkRoles => _chunkRoles;
+  List<String> get chunkSpeakers => _chunkSpeakers;
+
+  /// 测试：给定段/角色/说话人，返回解析出的每段音色。
+  @visibleForTesting
+  List<String> debugResolveVoices(
+    List<String> chunks,
+    List<String> roles,
+    List<String> speakers,
+  ) {
+    _chunks = chunks;
+    _chunkRoles = roles;
+    _chunkSpeakers = speakers;
+    _resolveChunkVoices();
+    return _chunkVoices;
+  }
+
+  List<String> get chunkVoices => _chunkVoices;
   int get chunkIndex => _chunkIndex;
   int get chunkCount => _chunks.length;
   ChapterMeta? get currentChapter =>
@@ -413,6 +468,62 @@ class TtsReadingController extends ChangeNotifier {
     _stopPolling();
     _pollingEpoch = null;
     super.dispose();
+  }
+
+  Future<void> _loadVoiceSettings(LibraryRepository repository) async {
+    voiceName = normalizeTtsVoiceId(
+      await repository.getSetting('tts_voice_v1'),
+    );
+    multiSpeaker = await repository.getSetting('tts_multi_v1') == '1';
+    genderHeuristic = await repository.getSetting('tts_multi_gender_v1') != '0';
+    ruleFallback = await repository.getSetting('tts_rule_fallback_v1') != '0';
+    try {
+      final raw = await repository.getSetting('tts_multi_voices_v1');
+      if (raw != null) {
+        multiVoices = {
+          for (final e in (jsonDecode(raw) as Map).entries)
+            '${e.key}': normalizeTtsVoiceId('${e.value}'),
+        };
+      }
+    } catch (_) {}
+    ttsRules = await loadTtsRules(repository);
+    final bookId = _book?.id;
+    characterVoices = bookId == null
+        ? const TtsCharacterVoices()
+        : await loadTtsCharacterVoices(repository, bookId);
+  }
+
+  String _voiceForRole(String role) {
+    if (!multiSpeaker) return voiceName;
+    final mapped = multiVoices[role];
+    if (mapped != null && mapped.isNotEmpty) return mapped;
+    return switch (role) {
+      'male' => 'edge:zh-CN-YunxiNeural',
+      'female' => 'edge:zh-CN-XiaoxiaoNeural',
+      _ => voiceName,
+    };
+  }
+
+  /// 名字映射优先于性别粗分：映射值 role:male 等跟随该档，
+  /// system 为系统默认，其余为具体音色 id。
+  String _voiceForChunk(int index) {
+    final role = index < _chunkRoles.length ? _chunkRoles[index] : 'narrator';
+    if (!multiSpeaker) return voiceName;
+    final speaker = index < _chunkSpeakers.length ? _chunkSpeakers[index] : '';
+    final mapped = speaker.isEmpty ? null : characterVoices.voices[speaker];
+    if (mapped != null && mapped.isNotEmpty) {
+      if (mapped == 'system') return '';
+      if (mapped.startsWith('role:')) {
+        return _voiceForRole(mapped.substring(5));
+      }
+      return normalizeTtsVoiceId(mapped);
+    }
+    return _voiceForRole(role);
+  }
+
+  void _resolveChunkVoices() {
+    _chunkVoices = [for (var i = 0; i < _chunks.length; i++) _voiceForChunk(i)];
+    _onlineMode = _chunkVoices.any((v) => parseTtsRuleVoiceId(v) != null);
   }
 
   /// [chapterIndex] is the chapter number from [ChapterMeta.index].
@@ -460,9 +571,7 @@ class TtsReadingController extends ChangeNotifier {
       final savedAuto = await repository.getSetting('tts_auto_next_v1');
       if (!_isCurrent(epoch)) return;
       if (savedAuto != null) autoNext = savedAuto == '1' || savedAuto == 'true';
-      voiceName = normalizeTtsVoiceId(
-        await repository.getSetting('tts_voice_v1'),
-      );
+      await _loadVoiceSettings(repository);
       if (!_isCurrent(epoch)) return;
       notice = '';
       final source = _chapterSource;
@@ -512,6 +621,8 @@ class TtsReadingController extends ChangeNotifier {
     try {
       var cursor = position;
       List<String> spoken = const [];
+      List<String> spokenRoles = const [];
+      List<String> spokenSpeakers = const [];
       while (cursor >= 0 && cursor < _chapters.length) {
         final meta = _chapters[cursor];
         final LoadedChapterContent loaded;
@@ -541,7 +652,20 @@ class TtsReadingController extends ChangeNotifier {
             )
             .where((value) => value.isNotEmpty)
             .join('\n');
-        spoken = splitForSpeech(text);
+        if (multiSpeaker) {
+          final segments = splitForMultiSpeech(
+            text,
+            genderHeuristic: genderHeuristic,
+            knownSpeakers: characterVoices.names,
+          );
+          spoken = [for (final seg in segments) seg.text];
+          spokenRoles = [for (final seg in segments) seg.role];
+          spokenSpeakers = [for (final seg in segments) seg.speaker];
+        } else {
+          spoken = splitForSpeech(text);
+          spokenRoles = List.filled(spoken.length, 'narrator');
+          spokenSpeakers = List.filled(spoken.length, '');
+        }
         if (spoken.isNotEmpty) {
           _chapterPosition = cursor;
           chapterTitle = meta.title;
@@ -558,6 +682,10 @@ class TtsReadingController extends ChangeNotifier {
         return;
       }
       _chunks = spoken;
+      _chunkRoles = spokenRoles;
+      _chunkSpeakers = spokenSpeakers;
+      _mergeDetectedCharacters(spokenSpeakers);
+      _resolveChunkVoices();
       _chunkIndex = 0;
       loading = false;
       if (autoPlay) {
@@ -587,8 +715,14 @@ class TtsReadingController extends ChangeNotifier {
     _serviceHasBookChunks = true;
     notifyListeners();
     try {
+      await PlaybackArbiter.pauseAudio();
+      await PlaybackArbiter.pauseVideo();
       await _bridge.prepare();
       if (!_isCurrent(epoch)) return;
+      if (_onlineMode) {
+        await _playOnlineChunk(epoch);
+        return;
+      }
       final cover = await artworkBytes(
         await loadBookCoverBytes(repository, book),
       );
@@ -600,6 +734,7 @@ class TtsReadingController extends ChangeNotifier {
         index: _chunkIndex,
         speed: speed,
         voice: voiceName,
+        voices: multiSpeaker ? _chunkVoices : const [],
         coverBytes: cover,
       );
       if (!_isCurrent(epoch)) return;
@@ -616,6 +751,124 @@ class TtsReadingController extends ChangeNotifier {
       nowPlayingNotice(exception);
       notifyListeners();
     }
+  }
+
+  /// 在线规则逐句播放（batch293）：合成当前句落缓存后原生
+  /// 播文件，播完由状态轮询推进；下一句提前合成预取。
+  Future<void> _playOnlineChunk(int epoch) async {
+    final repository = _repository;
+    final book = _book;
+    if (repository == null || book == null) return;
+    if (_chunkIndex >= _chunks.length) {
+      state = 'completed';
+      loading = false;
+      notifyListeners();
+      if (autoNext && canNextChapter && !_advancing) {
+        _advancing = true;
+        unawaited(_loadChapter(_chapterPosition + 1, autoPlay: true));
+      }
+      return;
+    }
+    state = 'preparing';
+    notifyListeners();
+    final index = _chunkIndex;
+    final voice = index < _chunkVoices.length ? _chunkVoices[index] : voiceName;
+    final role = index < _chunkRoles.length ? _chunkRoles[index] : 'narrator';
+    try {
+      final cover = await artworkBytes(
+        await loadBookCoverBytes(repository, book),
+      );
+      if (!_isCurrent(epoch)) return;
+      final parsed = parseTtsRuleVoiceId(voice);
+      if (parsed == null) {
+        await _bridge.play(
+          title: chapterTitle,
+          bookTitle: book.title,
+          chunks: [_chunks[index]],
+          index: 0,
+          speed: speed,
+          voice: voice,
+          coverBytes: cover,
+        );
+      } else {
+        final rule = ttsRules
+            .where((r) => r.id == parsed.ruleId && r.enabled)
+            .firstOrNull;
+        if (rule == null) {
+          throw StateError('TTS 规则不存在或已停用');
+        }
+        _synthesizer ??= TtsRuleSynthesizer(repository);
+        final file = await _synthesizer!.synthesize(
+          rule: rule,
+          voiceId: parsed.voiceId,
+          role: role,
+          text: _chunks[index],
+        );
+        if (!_isCurrent(epoch)) return;
+        await _bridge.playFile(
+          filePath: file.path,
+          text: _chunks[index],
+          title: chapterTitle,
+          bookTitle: book.title,
+          speed: speed,
+          coverBytes: cover,
+        );
+        _prefetchOnline(index + 1);
+      }
+      if (!_isCurrent(epoch)) return;
+      state = 'speaking';
+      loading = false;
+      notifyListeners();
+      _startPolling(epoch);
+    } catch (exception) {
+      if (!_isCurrent(epoch)) return;
+      if (ruleFallback && parseTtsRuleVoiceId(voice) != null) {
+        notice = '在线合成失败，已用系统声音读本句（${ttsErrorText(exception)}）';
+        try {
+          await _bridge.play(
+            title: chapterTitle,
+            bookTitle: book.title,
+            chunks: [_chunks[index]],
+            index: 0,
+            speed: speed,
+            voice: '',
+          );
+          if (!_isCurrent(epoch)) return;
+          state = 'speaking';
+          loading = false;
+          notifyListeners();
+          _startPolling(epoch);
+          return;
+        } catch (_) {}
+      }
+      loading = false;
+      state = 'error';
+      error = ttsErrorText(exception);
+      notifyListeners();
+    }
+  }
+
+  void _prefetchOnline(int index) {
+    if (index < 0 || index >= _chunks.length) return;
+    final voice = index < _chunkVoices.length ? _chunkVoices[index] : voiceName;
+    final parsed = parseTtsRuleVoiceId(voice);
+    if (parsed == null) return;
+    final rule = ttsRules
+        .where((r) => r.id == parsed.ruleId && r.enabled)
+        .firstOrNull;
+    final repository = _repository;
+    if (rule == null || repository == null) return;
+    _synthesizer ??= TtsRuleSynthesizer(repository);
+    unawaited(
+      _synthesizer!
+          .synthesize(
+            rule: rule,
+            voiceId: parsed.voiceId,
+            role: index < _chunkRoles.length ? _chunkRoles[index] : 'narrator',
+            text: _chunks[index],
+          )
+          .catchError((_) => throw StateError('prefetch')),
+    );
   }
 
   void nowPlayingNotice(Object error) {
@@ -669,7 +922,8 @@ class TtsReadingController extends ChangeNotifier {
         if (native == 'speaking') _miniPlayerSuppressed = false;
         state = native;
         // 试听时原生段落是试听句，不能覆盖本书进度。
-        if (previewingVoiceId == null) _chunkIndex = status.chunkIndex;
+        if (previewingVoiceId == null && !_onlineMode)
+          _chunkIndex = status.chunkIndex;
         error = '';
       } else if (native == 'preparing') {
         state = 'preparing';
@@ -678,12 +932,35 @@ class TtsReadingController extends ChangeNotifier {
         error = status.error.isEmpty ? '朗读暂时不可用' : status.error;
         _stopPolling();
       } else if (native == 'completed') {
-        _chunkIndex = status.chunkIndex;
-        state = 'completed';
-        _stopPolling();
-        if (autoNext && canNextChapter && !_advancing) {
-          _advancing = true;
-          unawaited(_loadChapter(_chapterPosition + 1, autoPlay: true));
+        if (_onlineMode && previewingVoiceId == null) {
+          if (_chunkIndex + 1 < _chunks.length) {
+            if (!_onlineAdvancing) {
+              _onlineAdvancing = true;
+              _chunkIndex += 1;
+              final nextEpoch = ++_epoch;
+              _stopPolling();
+              _pollingEpoch = null;
+              unawaited(
+                _playOnlineChunk(nextEpoch)
+                    .whenComplete(() => _onlineAdvancing = false),
+              );
+            }
+          } else {
+            state = 'completed';
+            _stopPolling();
+            if (autoNext && canNextChapter && !_advancing) {
+              _advancing = true;
+              unawaited(_loadChapter(_chapterPosition + 1, autoPlay: true));
+            }
+          }
+        } else {
+          _chunkIndex = status.chunkIndex;
+          state = 'completed';
+          _stopPolling();
+          if (autoNext && canNextChapter && !_advancing) {
+            _advancing = true;
+            unawaited(_loadChapter(_chapterPosition + 1, autoPlay: true));
+          }
         }
       }
       if (changed && _isCurrent(epoch)) notifyListeners();
@@ -720,6 +997,8 @@ class TtsReadingController extends ChangeNotifier {
     _chapters = const [];
     _chapterPosition = 0;
     _chunks = List.of(chunks);
+    _chunkRoles = List.filled(chunks.length, 'narrator');
+    _chunkSpeakers = List.filled(chunks.length, '');
     _chunkIndex = 0;
     _advancing = false;
     _selectionSpeech = true;
@@ -739,13 +1018,12 @@ class TtsReadingController extends ChangeNotifier {
       if (savedSpeed != null && savedSpeed >= 0.5 && savedSpeed <= 2.5) {
         speed = savedSpeed;
       }
-      voiceName = normalizeTtsVoiceId(
-        await repository.getSetting('tts_voice_v1'),
-      );
+      await _loadVoiceSettings(repository);
       if (!_isCurrent(epoch)) return;
     } catch (_) {
       // Saved settings are best-effort; defaults still speak.
     }
+    _resolveChunkVoices();
     await _playCurrent(epoch);
   }
 
@@ -888,6 +1166,16 @@ class TtsReadingController extends ChangeNotifier {
     final repository = _repository;
     if (repository != null)
       unawaited(repository.setSetting('tts_voice_v1', name));
+    _resolveChunkVoices();
+    if (_onlineMode || multiSpeaker) {
+      if (const {'speaking', 'preparing'}.contains(state)) {
+        _stopPolling();
+        _pollingEpoch = null;
+        _epoch++;
+        await _playCurrent(_epoch);
+      }
+      return;
+    }
     try {
       await _bridge.setVoice(name);
     } catch (exception) {
@@ -920,6 +1208,35 @@ class TtsReadingController extends ChangeNotifier {
     try {
       await _bridge.prepare();
       if (!_isCurrent(epoch)) return;
+      final parsed = parseTtsRuleVoiceId(id);
+      if (parsed != null) {
+        final repository = _repository;
+        if (repository == null) throw StateError('先打开一本书再试听');
+        if (ttsRules.isEmpty) ttsRules = await loadTtsRules(repository);
+        final rule = ttsRules
+            .where((r) => r.id == parsed.ruleId && r.enabled)
+            .firstOrNull;
+        if (rule == null) throw StateError('TTS 规则不存在或已停用');
+        _synthesizer ??= TtsRuleSynthesizer(repository);
+        final file = await _synthesizer!.synthesize(
+          rule: rule,
+          voiceId: parsed.voiceId,
+          role: 'narrator',
+          text: '你好，这是${rule.name}的朗读试听。',
+        );
+        if (!_isCurrent(epoch)) return;
+        await _bridge.playFile(
+          filePath: file.path,
+          text: '试听',
+          title: '试听',
+          bookTitle: book?.title ?? '茉莉',
+          speed: speed,
+        );
+        if (!_isCurrent(epoch)) return;
+        _startPolling(epoch);
+        await _refreshStatus(epoch);
+        return;
+      }
       await _bridge.play(
         title: '试听',
         bookTitle: book?.title ?? '茉莉',
@@ -965,12 +1282,131 @@ class TtsReadingController extends ChangeNotifier {
       unawaited(repository.setSetting('tts_auto_next_v1', value ? '1' : '0'));
   }
 
+  Future<void> setMultiSpeaker(bool value) async {
+    multiSpeaker = value;
+    notifyListeners();
+    final repository = _repository;
+    if (repository != null) {
+      unawaited(repository.setSetting('tts_multi_v1', value ? '1' : '0'));
+    }
+    if (_chunks.isNotEmpty && state != 'idle') {
+      // 按新切分重读本章当前段附近：简单从本章重切当前段。
+      _epoch++;
+      await _loadChapter(_chapterPosition, autoPlay: state == 'speaking');
+    }
+  }
+
+  Future<void> setMultiVoice(String role, String voiceId) async {
+    multiVoices = {...multiVoices, role: normalizeTtsVoiceId(voiceId)};
+    notifyListeners();
+    final repository = _repository;
+    if (repository != null) {
+      unawaited(
+        repository.setSetting('tts_multi_voices_v1', jsonEncode(multiVoices)),
+      );
+    }
+    _resolveChunkVoices();
+    if (const {'speaking', 'preparing'}.contains(state)) {
+      _stopPolling();
+      _pollingEpoch = null;
+      _epoch++;
+      await _playCurrent(_epoch);
+    }
+  }
+
+  /// 自动识别到的说话人进本书角色表并落盘（batch294）。
+  void _mergeDetectedCharacters(List<String> speakers) {
+    final names = characterVoices.names.toSet();
+    var changed = false;
+    for (final name in speakers) {
+      if (name.isNotEmpty && names.add(name)) changed = true;
+    }
+    if (!changed) return;
+    characterVoices = TtsCharacterVoices(
+      known: names.toList(),
+      voices: characterVoices.voices,
+    );
+    _persistCharacterVoices();
+  }
+
+  void _persistCharacterVoices() {
+    final repository = _repository;
+    final bookId = _book?.id;
+    if (repository == null || bookId == null) return;
+    unawaited(saveTtsCharacterVoices(repository, bookId, characterVoices));
+  }
+
+  Future<void> _replayIfSpeaking() async {
+    _resolveChunkVoices();
+    if (const {'speaking', 'preparing'}.contains(state)) {
+      _stopPolling();
+      _pollingEpoch = null;
+      _epoch++;
+      await _playCurrent(_epoch);
+    }
+  }
+
+  /// 手动添加角色名（本书）。
+  Future<void> addCharacter(String name) async {
+    final trimmed = name.trim();
+    if (trimmed.isEmpty) return;
+    if (!characterVoices.names.contains(trimmed)) {
+      characterVoices = TtsCharacterVoices(
+        known: [...characterVoices.names, trimmed],
+        voices: characterVoices.voices,
+      );
+      _persistCharacterVoices();
+      notifyListeners();
+    }
+  }
+
+  /// 删除角色（名字与映射一并删，只影响本书）。
+  Future<void> removeCharacter(String name) async {
+    characterVoices = TtsCharacterVoices(
+      known: [
+        for (final n in characterVoices.names)
+          if (n != name) n,
+      ],
+      voices: {...characterVoices.voices}..remove(name),
+    );
+    _persistCharacterVoices();
+    notifyListeners();
+    await _replayIfSpeaking();
+  }
+
+  /// 给角色定音色：value 为音色 id | role:male/female/unknown |
+  /// system；空串清除映射、跟随性别粗分。
+  Future<void> setCharacterVoice(String name, String value) async {
+    final voices = {...characterVoices.voices};
+    if (value.isEmpty) {
+      voices.remove(name);
+    } else {
+      voices[name] = value;
+    }
+    characterVoices = TtsCharacterVoices(
+      known: characterVoices.names.contains(name)
+          ? characterVoices.names
+          : [...characterVoices.names, name],
+      voices: voices,
+    );
+    _persistCharacterVoices();
+    notifyListeners();
+    await _replayIfSpeaking();
+  }
+
   Future<void> jumpToChunk(int index) async {
     if (_disposed) return;
     if (_chunks.isEmpty) return;
-    final epoch = _epoch;
     _chunkIndex = index.clamp(0, _chunks.length - 1);
     notifyListeners();
+    if (_onlineMode) {
+      _stopPolling();
+      _pollingEpoch = null;
+      _epoch++;
+      await _playOnlineChunk(_epoch);
+      return;
+    }
+    final epoch = _epoch;
     try {
       await _bridge.jump(_chunkIndex);
       if (!_isCurrent(epoch)) return;

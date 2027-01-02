@@ -42,7 +42,7 @@ void main() {
     final blocks = extensionBlocksWithParagraphComments('第一段。\n第二段。', [
       const ParagraphCommentRef(index: 0, count: 108991, url: 'https://x/p'),
     ]);
-    expect(blocks[0].text, '第一段。 💬10.9万');
+    expect(blocks[0].text, '第一段。\u2009💬10.9万');
     expect(blocks[0].spans.single.style.linkKind, paragraphCommentLinkKind);
     expect(
       blocks[0].text.substring(

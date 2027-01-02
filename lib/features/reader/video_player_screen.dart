@@ -958,13 +958,33 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
       // 分屏焦点变化）回来什么都不做，画面原样续播。旧实现
       // inactive 也标 _backgrounded、resumed 无条件重新
       // setVideoURI，下拉一下通知栏回来就全量重新加载。
-      if (!_backgrounded) return;
+      if (!_backgrounded) {
+        // 只是下拉通知栏等瞬态失焦：撤掉预挂的岛，
+        // 画面原样续播（batch292）。
+        if (_backgroundActive) {
+          _backgroundActive = false;
+          _bgGen++;
+          unawaited(
+            _audioChannel
+                .invokeMethod<void>('detachVideo')
+                .catchError((_) {}),
+          );
+        }
+        return;
+      }
       _backgrounded = false;
       _bgGen++;
       _resumeFromBackground();
     } else if (state == AppLifecycleState.inactive) {
-      // 瞬态失焦：只落盘进度，不标后台、不交接、不停轮询。
+      // 瞬态失焦：落盘进度；播放中预挂岛（batch292）。
+      // 音频前台服务在前台开播时已启动，视频旧实现等
+      // paused/hidden 才 attachVideo，此时应用已在后台，
+      // Android 12+ 后台启动前台服务受限（ColorOS 更严），
+      // 挂岛失败被吞、播放无前台服务护着被打断。
+      // inactive 时应用仍在前台，先把服务挂上；真切后台
+      // 直接沿用，只是下拉通知栏回来在 resumed 撤掉。
       _saveProgress();
+      _attachBackgroundSession();
     } else if (state == AppLifecycleState.paused ||
         state == AppLifecycleState.hidden) {
       if (!_backgrounded) {
@@ -997,7 +1017,11 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
   /// 自定义播放器兜底页不挂。
   Future<void> _attachBackgroundSession() async {
     final content = _content;
-    if (_backgroundActive || !_playing || _fallbackVisible || content == null) {
+    // 缓冲中 _playing 可能暂假，但用户意图在播，同样预挂。
+    if (_backgroundActive ||
+        (!_playing && !(_loading && !_userPaused)) ||
+        _fallbackVisible ||
+        content == null) {
       return;
     }
     final gen = _bgGen;
@@ -1009,17 +1033,23 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
     var attached = false;
     for (var attempt = 0; attempt < 2 && !attached; attempt++) {
       try {
+        // 不 await 封面处理（batch292）：inactive 窗口很短，
+        // 大图解码缩放会拖过前台窗口；大封面先不带，
+        // 后面 updateCover 补。
+        final cover = _coverBytes;
         await _audioChannel.invokeMethod<void>('attachVideo', {
           'title': _metas.isEmpty ? '' : _metas[_chapter].title,
           'bookTitle': widget.book.title,
-          'coverBytes': await artworkBytes(_coverBytes),
+          'coverBytes': cover != null && cover.length <= 700 * 1024
+              ? cover
+              : null,
           'speed': _speed,
         });
         attached = true;
       } catch (_) {
         if (attempt == 0) {
           await Future<void>.delayed(const Duration(milliseconds: 500));
-          if (gen != _bgGen || !_backgrounded) break;
+          if (gen != _bgGen) break;
         }
       }
     }
@@ -1029,13 +1059,13 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
       _backgroundActive = false;
       return;
     }
-    if (gen != _bgGen || !_backgrounded) {
+    if (gen != _bgGen) {
       _backgroundActive = false;
       await _audioChannel.invokeMethod<void>('detachVideo').catchError((_) {});
       return;
     }
     // 封面后台补：不阻塞挂岛，到了更新通知/岛封面。
-    if (_coverBytes == null) {
+    if (_coverBytes == null || _coverBytes!.length > 700 * 1024) {
       unawaited(() async {
         var cover = _coverFuture == null
             ? null
@@ -1047,7 +1077,7 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
           content.cover,
           headers: content.headers,
         ).timeout(const Duration(seconds: 3), onTimeout: () => null);
-        if (cover == null || gen != _bgGen || !_backgrounded) return;
+        if (cover == null || gen != _bgGen) return;
         _coverBytes = cover;
         await _audioChannel
             .invokeMethod<void>('updateCover', {

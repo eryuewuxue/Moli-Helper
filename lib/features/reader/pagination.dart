@@ -2191,9 +2191,21 @@ class ReaderStyles {
     for (final span in clipped) {
       if (span.end <= cursor) continue;
       final runStart = math.max(span.start, cursor);
-      addPlain(cursor, runStart);
       final runText = text.substring(runStart, span.end);
       final data = span.style;
+      // batch291：软件气泡吃掉正文里为它插入的空格（旧缓存
+      // ASCII 空格 / 新窄空格），间距改由气泡槽显式给出，
+      // 不再随字体空格宽 + 字距漂移。
+      final isSoftwareBubble =
+          data.linkKind == 'paragraphComment' &&
+          bubbleRuleConfig.value.enabled &&
+          RegExp(r'^(💬|●)?[\d.]+万?条?$|^〔[\d.]+万?条〕$|^💬$')
+              .hasMatch(runText.trim());
+      final consumeBubbleSpace =
+          isSoftwareBubble &&
+          runStart > cursor &&
+          (text[runStart - 1] == ' ' || text[runStart - 1] == '\u2009');
+      addPlain(cursor, consumeBubbleSpace ? runStart - 1 : runStart);
       final runStyle = _inlineStyle(
         baseStyle,
         data,
@@ -2323,10 +2335,7 @@ class ReaderStyles {
           );
           offset++;
         }
-      } else if (data.linkKind == 'paragraphComment' &&
-          bubbleRuleConfig.value.enabled &&
-          RegExp(r'^(💬|●)?[\d.]+万?条?$|^〔[\d.]+万?条〕$|^💬$')
-              .hasMatch(runText.trim())) {
+      } else if (isSoftwareBubble) {
         // 气泡规则开启（batch178，默认开）：强制软件气泡，
         // 压过扩展声明的 style；关闭时走扩展自己的文字样式。
         var count = runText
@@ -2349,11 +2358,34 @@ class ReaderStyles {
         // 大小固定（batch179 用户定版）：不随数量位数变长，
         // 数量在气泡里面，字体固定，超过 999 显示 999+。
         final bubbleSize = paragraphCommentBubbleSize(emNow);
-        Widget bubble = ParagraphCommentBubble(
-          count: count,
-          style: runStyle,
-          size: bubbleSize,
-          rule: bubbleRuleConfig.value.active,
+        // 行首（片段开头/换行后）不加间距，气泡贴行首；
+        // 行内间距 0.16em 夹 2–4dp（batch291）。
+        final atLineStart =
+            runStart == safeStart ||
+            (runStart > 0 && text[runStart - 1] == '\n');
+        final gap = atLineStart ? 0.0 : paragraphCommentBubbleGap(emNow);
+        final slotSize = paragraphCommentBubbleSlotSize(
+          emNow,
+          withGap: gap > 0,
+        );
+        Widget bubble = SizedBox(
+          width: slotSize.width,
+          height: slotSize.height,
+          child: Stack(
+            clipBehavior: Clip.none,
+            children: [
+              Positioned(
+                left: gap,
+                top: 0,
+                child: ParagraphCommentBubble(
+                  count: count,
+                  style: runStyle,
+                  size: bubbleSize,
+                  rule: bubbleRuleConfig.value.active,
+                ),
+              ),
+            ],
+          ),
         );
         if (isLink) {
           bubble = GestureDetector(
@@ -2366,8 +2398,12 @@ class ReaderStyles {
           WidgetSpan(alignment: PlaceholderAlignment.middle, child: bubble),
         );
         plain.write('\uFFFC');
-        addSegment(1, runStart, span.end);
-        addPlaceholder(bubbleSize, PlaceholderAlignment.middle);
+        addSegment(
+          1,
+          consumeBubbleSpace ? runStart - 1 : runStart,
+          span.end,
+        );
+        addPlaceholder(slotSize, PlaceholderAlignment.middle);
       } else if (ruby != null && ruby.isNotEmpty && runText.length <= 16) {
         final rubySize = (baseStyle.fontSize ?? _em) * 0.5;
         Widget stacked = Column(

@@ -1059,7 +1059,7 @@ List<ContentBlock> extensionBlocksWithParagraphComments(
         ...blocks
       else if (byIndex[i] case final ref?)
         ContentBlock.paragraph(
-          '${paragraphs[i]} ${paragraphCommentBubbleLabel(ref)}',
+          '${paragraphs[i]}\u2009${paragraphCommentBubbleLabel(ref)}',
           spans: [
             InlineSpanData(
               start: paragraphs[i].length + 1,
@@ -1113,7 +1113,7 @@ List<ContentBlock> applyParagraphCommentsToBlocks(
     final bubble = paragraphCommentBubbleLabel(ref);
     out.add(
       block.copyWith(
-        text: '${block.text} $bubble',
+        text: '${block.text}\u2009$bubble',
         spans: [
           ...block.spans,
           InlineSpanData(

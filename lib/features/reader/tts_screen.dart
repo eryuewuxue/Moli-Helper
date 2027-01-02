@@ -15,6 +15,7 @@ import '../../widgets/moli_sheet.dart';
 import '../library/book_detail_opener.dart';
 import 'comic_reader_screen.dart' show ReaderContainer;
 import 'tts_engine.dart';
+import 'tts_rule.dart';
 
 /// Full-screen reading-voice controls. It deliberately uses the same soft
 /// paper, ink and blue accent as the bookshelf instead of a separate player UI.
@@ -244,6 +245,26 @@ class _TtsScreenState extends State<TtsScreen> {
                             title: voice.name,
                             subtitle: voice.description,
                           ),
+                        for (final rule in _controller.ttsRules.where(
+                          (r) => r.enabled,
+                        )) ...[
+                          Padding(
+                            padding: const EdgeInsets.fromLTRB(24, 14, 24, 4),
+                            child: Text(
+                              '${rule.name}（在线规则）',
+                              style: TextStyle(
+                                color: colors.secondary,
+                                fontWeight: FontWeight.w700,
+                              ),
+                            ),
+                          ),
+                          for (final voice in rule.voices)
+                            voiceRow(
+                              id: ttsRuleVoiceId(rule.id, voice.id),
+                              title: voice.name,
+                              subtitle: '在线合成 · 逐句缓存',
+                            ),
+                        ],
                         const SizedBox(height: 12),
                       ],
                     ),
@@ -261,7 +282,328 @@ class _TtsScreenState extends State<TtsScreen> {
   }
 
   String _voiceLabel() {
-    return edgeTtsVoiceById(_controller.voiceName)?.label ?? '系统默认音色';
+    final edge = edgeTtsVoiceById(_controller.voiceName);
+    if (edge != null) return edge.label;
+    final parsed = parseTtsRuleVoiceId(_controller.voiceName);
+    if (parsed != null) {
+      for (final rule in _controller.ttsRules) {
+        if (rule.id != parsed.ruleId) continue;
+        for (final voice in rule.voices) {
+          if (voice.id == parsed.voiceId) {
+            return '${rule.name} · ${voice.name}';
+          }
+        }
+        return rule.name;
+      }
+      return '在线 TTS 规则';
+    }
+    return '系统默认音色';
+  }
+
+  Future<void> _openMultiVoices() async {
+    const roles = [
+      ('narrator', '旁白'),
+      ('male', '男声对话'),
+      ('female', '女声对话'),
+      ('unknown', '未定对话'),
+    ];
+    await showMoliSheet<void>(
+      context: context,
+      builder: (sheetContext) => ListenableBuilder(
+        listenable: _controller,
+        builder: (context, _) => SafeArea(
+          top: false,
+          child: ConstrainedBox(
+            constraints: BoxConstraints(
+              maxHeight: MediaQuery.sizeOf(context).height * 0.82,
+            ),
+            child: SingleChildScrollView(
+              padding: const EdgeInsets.fromLTRB(20, 4, 20, 20),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  const Text(
+                    '多人朗读音色',
+                    style: TextStyle(fontSize: 22, fontWeight: FontWeight.w800),
+                  ),
+                  const SizedBox(height: 12),
+                  for (final (role, label) in roles)
+                    ListTile(
+                      key: ValueKey('tts-multi-role-$role'),
+                      contentPadding: EdgeInsets.zero,
+                      title: Text(label),
+                      subtitle: Text(
+                        _multiVoiceLabel(role),
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                      trailing: const Icon(Icons.chevron_right_rounded),
+                      onTap: () => _pickMultiVoice(role, label),
+                    ),
+                  const SizedBox(height: 16),
+                  Row(
+                    children: [
+                      const Expanded(
+                        child: Text(
+                          '本书角色',
+                          style: TextStyle(
+                            fontSize: 17,
+                            fontWeight: FontWeight.w800,
+                          ),
+                        ),
+                      ),
+                      TextButton.icon(
+                        key: const ValueKey('tts-character-add'),
+                        onPressed: _addCharacter,
+                        icon: const Icon(Icons.add_rounded, size: 18),
+                        label: const Text('添加角色'),
+                      ),
+                    ],
+                  ),
+                  const Text(
+                    '识别到的说话人自动出现；给角色定音色后，名字命中优先于男女粗分。',
+                    style: TextStyle(fontSize: 12.5),
+                  ),
+                  const SizedBox(height: 4),
+                  if (_controller.characterVoices.names.isEmpty)
+                    const Padding(
+                      padding: EdgeInsets.symmetric(vertical: 12),
+                      child: Text('暂无角色，朗读后自动识别，或手动添加名字。'),
+                    ),
+                  for (final name in _controller.characterVoices.names)
+                    ListTile(
+                      key: ValueKey('tts-character-$name'),
+                      contentPadding: EdgeInsets.zero,
+                      title: Text(name),
+                      subtitle: Text(
+                        _characterVoiceLabel(name),
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                      trailing: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          IconButton(
+                            key: ValueKey('tts-character-delete-$name'),
+                            tooltip: '删除角色',
+                            icon: const Icon(Icons.delete_outline_rounded),
+                            onPressed: () => _controller.removeCharacter(name),
+                          ),
+                          const Icon(Icons.chevron_right_rounded),
+                        ],
+                      ),
+                      onTap: () => _pickCharacterVoice(name),
+                    ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  String _characterVoiceLabel(String name) {
+    final mapped = _controller.characterVoices.voices[name];
+    if (mapped == null || mapped.isEmpty) return '跟随识别（男女粗分）';
+    if (mapped == 'system') return '系统默认';
+    if (mapped.startsWith('role:')) {
+      return switch (mapped.substring(5)) {
+        'male' => '跟随男声档',
+        'female' => '跟随女声档',
+        _ => '跟随未定档',
+      };
+    }
+    final edge = edgeTtsVoiceById(mapped);
+    if (edge != null) return edge.label;
+    final parsed = parseTtsRuleVoiceId(mapped);
+    if (parsed != null) {
+      for (final rule in _controller.ttsRules) {
+        if (rule.id == parsed.ruleId) {
+          for (final v in rule.voices) {
+            if (v.id == parsed.voiceId) return '${rule.name} · ${v.name}';
+          }
+        }
+      }
+    }
+    return mapped;
+  }
+
+  Future<void> _addCharacter() async {
+    final textController = TextEditingController();
+    final name = await showDialog<String>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: const Text('添加角色'),
+        content: TextField(
+          key: const ValueKey('tts-character-name-field'),
+          controller: textController,
+          autofocus: true,
+          decoration: const InputDecoration(hintText: '角色名，如：林晚'),
+          onSubmitted: (v) => Navigator.pop(dialogContext, v),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dialogContext),
+            child: const Text('取消'),
+          ),
+          TextButton(
+            onPressed: () => Navigator.pop(dialogContext, textController.text),
+            child: const Text('添加'),
+          ),
+        ],
+      ),
+    );
+    if (name != null && name.trim().isNotEmpty) {
+      await _controller.addCharacter(name);
+    }
+  }
+
+  Future<void> _pickCharacterVoice(String name) async {
+    final chosen = await showMoliSheet<String>(
+      context: context,
+      builder: (sheetContext) => SafeArea(
+        top: false,
+        child: ConstrainedBox(
+          constraints: BoxConstraints(
+            maxHeight: MediaQuery.sizeOf(context).height * 0.7,
+          ),
+          child: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(24, 4, 24, 8),
+                  child: Text(
+                    '$name的音色',
+                    style: const TextStyle(
+                      fontSize: 22,
+                      fontWeight: FontWeight.w800,
+                    ),
+                  ),
+                ),
+                ListTile(
+                  title: const Text('跟随识别（男女粗分）'),
+                  onTap: () => Navigator.pop(sheetContext, ''),
+                ),
+                ListTile(
+                  title: const Text('跟随男声档'),
+                  onTap: () => Navigator.pop(sheetContext, 'role:male'),
+                ),
+                ListTile(
+                  title: const Text('跟随女声档'),
+                  onTap: () => Navigator.pop(sheetContext, 'role:female'),
+                ),
+                ListTile(
+                  title: const Text('跟随未定档'),
+                  onTap: () => Navigator.pop(sheetContext, 'role:unknown'),
+                ),
+                ListTile(
+                  title: const Text('系统默认'),
+                  onTap: () => Navigator.pop(sheetContext, 'system'),
+                ),
+                for (final voice in kEdgeTtsVoices)
+                  ListTile(
+                    title: Text(voice.name),
+                    subtitle: Text(voice.description),
+                    onTap: () => Navigator.pop(sheetContext, voice.id),
+                  ),
+                for (final rule in _controller.ttsRules.where((r) => r.enabled))
+                  for (final voice in rule.voices)
+                    ListTile(
+                      title: Text(voice.name),
+                      subtitle: Text('${rule.name} · 在线规则'),
+                      onTap: () => Navigator.pop(
+                        sheetContext,
+                        ttsRuleVoiceId(rule.id, voice.id),
+                      ),
+                    ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+    if (chosen != null) await _controller.setCharacterVoice(name, chosen);
+  }
+
+  String _multiVoiceLabel(String role) {
+    final mapped = _controller.multiVoices[role];
+    if (mapped != null && mapped.isNotEmpty) {
+      final edge = edgeTtsVoiceById(mapped);
+      if (edge != null) return edge.label;
+      final parsed = parseTtsRuleVoiceId(mapped);
+      if (parsed != null) {
+        for (final rule in _controller.ttsRules) {
+          if (rule.id == parsed.ruleId) {
+            for (final v in rule.voices) {
+              if (v.id == parsed.voiceId) return '${rule.name} · ${v.name}';
+            }
+          }
+        }
+      }
+      return mapped;
+    }
+    return switch (role) {
+      'male' => '微软 · 云希（默认）',
+      'female' => '微软 · 晓晓（默认）',
+      _ => '跟随当前音色',
+    };
+  }
+
+  Future<void> _pickMultiVoice(String role, String label) async {
+    final chosen = await showMoliSheet<String>(
+      context: context,
+      builder: (sheetContext) => SafeArea(
+        top: false,
+        child: ConstrainedBox(
+          constraints: BoxConstraints(
+            maxHeight: MediaQuery.sizeOf(context).height * 0.7,
+          ),
+          child: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(24, 4, 24, 8),
+                  child: Text(
+                    '$label音色',
+                    style: const TextStyle(
+                      fontSize: 22,
+                      fontWeight: FontWeight.w800,
+                    ),
+                  ),
+                ),
+                ListTile(
+                  title: const Text('系统默认'),
+                  onTap: () => Navigator.pop(sheetContext, ''),
+                ),
+                for (final voice in kEdgeTtsVoices)
+                  ListTile(
+                    title: Text(voice.name),
+                    subtitle: Text(voice.description),
+                    onTap: () => Navigator.pop(sheetContext, voice.id),
+                  ),
+                for (final rule in _controller.ttsRules.where((r) => r.enabled))
+                  for (final voice in rule.voices)
+                    ListTile(
+                      title: Text(voice.name),
+                      subtitle: Text('${rule.name} · 在线规则'),
+                      onTap: () => Navigator.pop(
+                        sheetContext,
+                        ttsRuleVoiceId(rule.id, voice.id),
+                      ),
+                    ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+    if (chosen != null) await _controller.setMultiVoice(role, chosen);
   }
 
   Future<void> _togglePlayback() async {
@@ -841,6 +1183,33 @@ class _TtsScreenState extends State<TtsScreen> {
           value: _controller.autoNext,
           onChanged: _controller.setAutoNext,
         ),
+        SwitchListTile(
+          key: const ValueKey('tts-multi-switch'),
+          dense: true,
+          contentPadding: const EdgeInsets.symmetric(horizontal: 4),
+          activeThumbColor: scheme.onPrimary,
+          activeTrackColor: colors.accent,
+          title: Text(
+            '多人朗读',
+            style: TextStyle(color: colors.ink, fontWeight: FontWeight.w700),
+          ),
+          subtitle: const Text('旁白与对话分音色'),
+          value: _controller.multiSpeaker,
+          onChanged: _controller.setMultiSpeaker,
+        ),
+        if (_controller.multiSpeaker)
+          ListTile(
+            key: const ValueKey('tts-multi-voices'),
+            dense: true,
+            contentPadding: const EdgeInsets.symmetric(horizontal: 4),
+            title: Text(
+              '角色音色',
+              style: TextStyle(color: colors.ink, fontWeight: FontWeight.w700),
+            ),
+            subtitle: const Text('旁白 / 男声 / 女声 / 未定 / 本书角色'),
+            trailing: const Icon(Icons.chevron_right_rounded),
+            onTap: _openMultiVoices,
+          ),
       ],
     );
   }

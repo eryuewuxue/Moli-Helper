@@ -520,6 +520,22 @@ Path svgPathToFlutter(SvgBubbleShape shape, Size size) {
 /// 宽高保持原比例（原 1.85em × 1.30em）。
 Size paragraphCommentBubbleSize(double em) => Size(em * 1.67, em * 1.17);
 
+/// 气泡尖角与前字的间距（batch291）：旧版靠正文里插入的
+/// ASCII 空格撑开，19 号字时空格约 4.8dp + 字距 0.25，
+/// 尖角距前字约 5.7dp、气泡主体更远，看起来脱节。
+/// 现在分页时吃掉那个空格，换成显式小间距：0.16em，
+/// 夹在 2–4dp，随字号缩放，不贴死不重叠。
+double paragraphCommentBubbleGap(double em) =>
+    (em * 0.16).clamp(2.0, 4.0).toDouble();
+
+/// 气泡在行内的占位槽：间距 + 气泡本体。分页占位与
+/// 点击区都按槽算，换行时整槽一起走，不拆开。
+Size paragraphCommentBubbleSlotSize(double em, {required bool withGap}) {
+  final bubble = paragraphCommentBubbleSize(em);
+  return Size(bubble.width + (withGap ? paragraphCommentBubbleGap(em) : 0),
+      bubble.height);
+}
+
 /// 气泡数量字号（batch285 按位数自适应）：旧版一刀切高×0.36
 /// 按最宽的 999+ 保守定，1–2 位数也跟着小（正文 19 时只有
 /// 8dp）。气泡尺寸不变，位数越少字越大：1 位高×0.62、

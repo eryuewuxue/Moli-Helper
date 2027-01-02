@@ -571,6 +571,22 @@ class MainActivity : FlutterActivity() {
                                 TtsPlaybackService.EXTRA_COVER,
                                 call.argument<ByteArray>("coverBytes")
                             )
+                            .putStringArrayListExtra(
+                                TtsPlaybackService.EXTRA_VOICES,
+                                ArrayList(call.argument<List<String>>("voices") ?: emptyList())
+                            )
+                        TtsPlaybackService.send(this, intent)
+                        result.success(true)
+                    }
+                    "playFile" -> {
+                        val intent = Intent(this, TtsPlaybackService::class.java)
+                            .setAction(TtsPlaybackService.ACTION_PLAY_FILE)
+                            .putExtra(TtsPlaybackService.EXTRA_FILE, call.argument<String>("filePath") ?: "")
+                            .putExtra(TtsPlaybackService.EXTRA_CHUNKS, call.argument<String>("text") ?: "")
+                            .putExtra(TtsPlaybackService.EXTRA_TITLE, call.argument<String>("title") ?: "")
+                            .putExtra(TtsPlaybackService.EXTRA_BOOK, call.argument<String>("bookTitle") ?: "")
+                            .putExtra(TtsPlaybackService.EXTRA_SPEED, (call.argument<Number>("speed") ?: 1.0).toDouble())
+                            .putExtra(TtsPlaybackService.EXTRA_COVER, call.argument<ByteArray>("coverBytes"))
                         TtsPlaybackService.send(this, intent)
                         result.success(true)
                     }
