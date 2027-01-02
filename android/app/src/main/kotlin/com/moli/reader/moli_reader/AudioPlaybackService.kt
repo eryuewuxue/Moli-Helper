@@ -59,6 +59,12 @@ class AudioPlaybackService : Service() {
         @Volatile private var running = false
         @Volatile private var instance: AudioPlaybackService? = null
 
+        /** play intent 已发出但服务尚未创建/未处理（batch266）：
+         * 首次点进 startForegroundService 异步建服务，期间
+         * snapshot 回 idle 会让 Dart 误判服务丢失切暂停态；
+         * 待处理期间报 preparing，playInternal 处理时清除。 */
+        @Volatile private var playPending = false
+
         /** 视频同播放器后台模式：服务只提供前台通知/MediaSession，
          * 播放仍由视频页同一个 MediaPlayer 连续进行，不另起音频
          * 播放器交接（交接必然暂停、旧位置重播、回前台再 seek）。 */
@@ -83,6 +89,10 @@ class AudioPlaybackService : Service() {
         @Volatile var pendingChapterDelta = 0
 
         fun send(context: Context, intent: Intent) {
+            when (intent.action) {
+                ACTION_PLAY -> playPending = true
+                ACTION_STOP -> playPending = false
+            }
             if (running) context.startService(intent)
             else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O)
                 context.startForegroundService(intent)
@@ -91,7 +101,8 @@ class AudioPlaybackService : Service() {
 
         fun snapshot(): Map<String, Any?> {
             val s = instance ?: return hashMapOf(
-                "state" to "idle", "positionMs" to 0, "durationMs" to 0,
+                "state" to if (playPending) "preparing" else "idle",
+                "positionMs" to 0, "durationMs" to 0,
                 "speed" to 1.0, "title" to "", "bookTitle" to "",
                 "error" to "", "pendingChapterDelta" to pendingChapterDelta,
             )
@@ -264,6 +275,7 @@ class AudioPlaybackService : Service() {
     }
 
     private fun playInternal(intent: Intent) {
+        playPending = false
         externalMode = false
         title = intent.getStringExtra(EXTRA_TITLE) ?: ""
         bookTitle = intent.getStringExtra(EXTRA_BOOK) ?: ""
@@ -507,7 +519,9 @@ class AudioPlaybackService : Service() {
             try { externalControl?.snapshot() } catch (_: Exception) { null }
         } else null
         return hashMapOf(
-        "state" to state,
+        // 服务已建但 play intent 还在队列：报 preparing
+        // 不报 idle（batch266，同 companion snapshot）。
+        "state" to if (playPending && state == "idle") "preparing" else state,
         "positionMs" to currentPosition(),
         "durationMs" to ((externalSnap?.get("durationMs") as? Number)?.toInt()
             ?: (try {

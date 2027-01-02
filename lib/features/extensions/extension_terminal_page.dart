@@ -310,10 +310,29 @@ class _ExtensionDebugPageState extends State<ExtensionDebugPage> {
   int _autoScrollGeneration = 0;
 
   /// 右侧快速定位滑动条（batch264，同编辑源码）：拖动中显示
-  /// 行号/百分比气泡；面板宽度供分类定位估算行高。
+  /// 行号/百分比气泡；面板宽高供分类定位估算与底部留白。
   bool _draggingThumb = false;
   int? _thumbPointer;
   double _panelWidth = 0;
+  double _panelHeight = 0;
+
+  /// 分类定位真实测量（batch265）：区域首行与已建行挂 GlobalKey，
+  /// 估算跳转后按标题行实际渲染位置校正贴顶；标题行未建（懒
+  /// 构建）时用已建行下标范围判断方向分段逼近。重新调试时清空，
+  /// 避免旧行 key 与新行串位。
+  final Map<String, GlobalKey> _sectionKeys = {};
+  final Map<int, GlobalKey> _lineKeys = {};
+  int _jumpGeneration = 0;
+
+  /// 面板底部留一屏空白（batch265）：正文等末尾区域后面内容
+  /// 不够一屏时也能把标题行滚到贴顶。真实底部 = 最大滚动量
+  /// 减去这屏留白，自动滚动/滑动条/到底判定都按真实底部算，
+  /// 不会滚进空白区。
+  double _effectiveMaxExtent(ScrollPosition pos) {
+    if (!pos.hasContentDimensions) return 0;
+    final effective = pos.maxScrollExtent - _panelHeight;
+    return effective > 0 ? effective : 0;
+  }
 
   /// 自动滚动同行的分类快速定位按钮（batch264）。
   static const _sections = <(String, String)>[
@@ -340,7 +359,7 @@ class _ExtensionDebugPageState extends State<ExtensionDebugPage> {
   void _onPanelScroll() {
     if (_programmaticScroll || !_panelScroll.hasClients) return;
     final pos = _panelScroll.position;
-    final atBottom = pos.pixels >= pos.maxScrollExtent - 40;
+    final atBottom = pos.pixels >= _effectiveMaxExtent(pos) - 40;
     if (atBottom != _autoScroll && mounted) {
       setState(() => _autoScroll = atBottom);
     }
@@ -356,7 +375,7 @@ class _ExtensionDebugPageState extends State<ExtensionDebugPage> {
         return;
       }
       _programmaticScroll = true;
-      var targetExtent = _panelScroll.position.maxScrollExtent;
+      var targetExtent = _effectiveMaxExtent(_panelScroll.position);
       void scrollToBottom() {
         if (!_panelScroll.hasClients) {
           _programmaticScroll = false;
@@ -364,7 +383,7 @@ class _ExtensionDebugPageState extends State<ExtensionDebugPage> {
         }
         _panelScroll
             .animateTo(
-              _panelScroll.position.maxScrollExtent,
+              _effectiveMaxExtent(_panelScroll.position),
               duration: const Duration(milliseconds: 120),
               curve: Curves.easeOut,
             )
@@ -374,8 +393,9 @@ class _ExtensionDebugPageState extends State<ExtensionDebugPage> {
               // 新底部再滚一次，保证最后一行可见。
               if (_autoScroll &&
                   _panelScroll.hasClients &&
-                  _panelScroll.position.maxScrollExtent > targetExtent + 1) {
-                targetExtent = _panelScroll.position.maxScrollExtent;
+                  _effectiveMaxExtent(_panelScroll.position) >
+                      targetExtent + 1) {
+                targetExtent = _effectiveMaxExtent(_panelScroll.position);
                 scrollToBottom();
               } else {
                 _programmaticScroll = false;
@@ -396,51 +416,147 @@ class _ExtensionDebugPageState extends State<ExtensionDebugPage> {
     return -1;
   }
 
-  /// 点分类按钮滚到该区域首行：逐行按面板宽度估算行高累加
-  /// （ListView 懒构建，远处行未建不能 ensureVisible）。
+  /// 点分类按钮定位到该区域标题行并贴顶成为第一行（batch265）：
+  /// 先按估算行高滚到附近，再用标题行 GlobalKey 的真实渲染
+  /// 位置校正（ensureVisible + 实测偏差修正），估算偏差（字体
+  /// 缩放、emoji 回退字体、长链接换行）不再决定落点。标题行
+  /// 未建时按已建行下标范围分段逼近。详情/目录/正文两段时
+  /// _sectionLineIndex 取第一段；跳过/失败行同理贴顶。
   Future<void> _jumpToSection(String label) async {
     final index = _sectionLineIndex(label);
     if (index < 0 || !_panelScroll.hasClients) return;
+    final generation = ++_jumpGeneration;
+    // 估算只作初跳落点：带上真机字体缩放，偏差由后面实测校正。
     final textWidth = (_panelWidth - 46).clamp(80.0, 2000.0);
     const style = TextStyle(
       fontFamily: 'monospace',
       fontSize: 12.5,
       height: 1.45,
     );
+    final textScaler = MediaQuery.textScalerOf(context);
     var offset = 12.0; // ListView 顶部 padding
     for (var i = 0; i < index; i++) {
       final painter = TextPainter(
         text: TextSpan(text: _lines[i].isEmpty ? ' ' : _lines[i], style: style),
         textDirection: TextDirection.ltr,
+        textScaler: textScaler,
       )..layout(maxWidth: textWidth);
       offset += painter.height;
       painter.dispose();
     }
-    final pos = _panelScroll.position;
-    final target = offset.clamp(pos.minScrollExtent, pos.maxScrollExtent);
     setState(() => _autoScroll = false);
     _programmaticScroll = true;
-    await _panelScroll.animateTo(
-      target,
-      duration: const Duration(milliseconds: 220),
-      curve: Curves.easeOut,
-    );
-    _programmaticScroll = false;
-    if (mounted && _panelScroll.hasClients) {
-      final p = _panelScroll.position;
-      setState(() => _autoScroll = p.pixels >= p.maxScrollExtent - 40);
+    try {
+      final pos = _panelScroll.position;
+      await _panelScroll.animateTo(
+        offset.clamp(pos.minScrollExtent, pos.maxScrollExtent),
+        duration: const Duration(milliseconds: 220),
+        curve: Curves.easeOut,
+      );
+      var usedEnsureVisible = false;
+      for (var iter = 0; iter < 40; iter++) {
+        if (!mounted || generation != _jumpGeneration) return;
+        await WidgetsBinding.instance.endOfFrame;
+        if (!mounted || generation != _jumpGeneration) return;
+        if (!_panelScroll.hasClients) return;
+        final position = _panelScroll.position;
+        final headerContext = _sectionKeys[label]?.currentContext;
+        if (headerContext != null && headerContext.mounted) {
+          if (!usedEnsureVisible) {
+            usedEnsureVisible = true;
+            await Scrollable.ensureVisible(
+              headerContext,
+              alignment: 0,
+              duration: const Duration(milliseconds: 140),
+              curve: Curves.easeOut,
+            );
+            if (!mounted || generation != _jumpGeneration) return;
+            await WidgetsBinding.instance.endOfFrame;
+            if (!mounted || generation != _jumpGeneration) return;
+          }
+          // 实测标题行顶与视口顶的偏差，直接修正到贴顶；
+          // ensureVisible 可能留顶部 padding 的空隙，这里补齐，
+          // 也不露出上一区域的行、不半行截断。
+          final delta = _headerTopDelta(label);
+          if (delta == null || delta.abs() <= 0.5) break;
+          final p = _panelScroll.position;
+          final target = (p.pixels + delta).clamp(
+            p.minScrollExtent,
+            p.maxScrollExtent,
+          );
+          if ((target - p.pixels).abs() <= 0.5) break;
+          _panelScroll.jumpTo(target);
+          continue;
+        }
+        // 标题行还没建出来：看已建行下标范围，朝目标方向
+        // 分段逼近（每段近一屏），建出来后走上面的实测校正。
+        int? minBuilt;
+        int? maxBuilt;
+        for (final entry in _lineKeys.entries) {
+          if (entry.value.currentContext == null) continue;
+          if (minBuilt == null || entry.key < minBuilt) minBuilt = entry.key;
+          if (maxBuilt == null || entry.key > maxBuilt) maxBuilt = entry.key;
+        }
+        if (minBuilt == null || maxBuilt == null) break;
+        final step = position.viewportDimension * 0.9;
+        if (index > maxBuilt) {
+          _panelScroll.jumpTo(
+            (position.pixels + step).clamp(
+              position.minScrollExtent,
+              position.maxScrollExtent,
+            ),
+          );
+        } else if (index < minBuilt) {
+          _panelScroll.jumpTo(
+            (position.pixels - step).clamp(
+              position.minScrollExtent,
+              position.maxScrollExtent,
+            ),
+          );
+        } else {
+          break;
+        }
+      }
+    } finally {
+      if (generation == _jumpGeneration) {
+        _programmaticScroll = false;
+        if (mounted && _panelScroll.hasClients) {
+          final p = _panelScroll.position;
+          setState(() => _autoScroll = p.pixels >= _effectiveMaxExtent(p) - 40);
+        }
+      }
     }
+  }
+
+  /// 标题行顶边与面板视口顶边的实测偏差（正=标题在视口顶
+  /// 下方、需向下滚；负=标题被滚出顶部）。取不到返回 null。
+  double? _headerTopDelta(String label) {
+    final headerContext = _sectionKeys[label]?.currentContext;
+    if (headerContext == null || !_panelScroll.hasClients) return null;
+    final headerBox = headerContext.findRenderObject() as RenderBox?;
+    final viewportContext = _panelScroll.position.context.storageContext;
+    final viewportBox = viewportContext.findRenderObject() as RenderBox?;
+    if (headerBox == null ||
+        viewportBox == null ||
+        !headerBox.hasSize ||
+        !viewportBox.hasSize) {
+      return null;
+    }
+    final headerTop = headerBox.localToGlobal(Offset.zero).dy;
+    final viewportTop = viewportBox.localToGlobal(Offset.zero).dy;
+    return headerTop - viewportTop;
   }
 
   /// 滑动条拖到轨道比例处，面板同步跳转（同编辑源码）。
   void _jumpToFraction(double fraction) {
     if (!_panelScroll.hasClients) return;
     final pos = _panelScroll.position;
-    if (!pos.hasContentDimensions || pos.maxScrollExtent <= 0) return;
+    final effective = _effectiveMaxExtent(pos);
+    if (!pos.hasContentDimensions || effective <= 0) return;
     _panelScroll.jumpTo(
-      (fraction.clamp(0.0, 1.0) * pos.maxScrollExtent).clamp(
+      (fraction.clamp(0.0, 1.0) * effective).clamp(
         pos.minScrollExtent,
-        pos.maxScrollExtent,
+        effective,
       ),
     );
   }
@@ -455,6 +571,9 @@ class _ExtensionDebugPageState extends State<ExtensionDebugPage> {
     setState(() {
       _running = true;
       _lines.clear(); // 重新调试先清面板
+      _sectionKeys.clear();
+      _lineKeys.clear();
+      _jumpGeneration++;
       _autoScroll = true;
     });
     try {
@@ -528,10 +647,11 @@ class _ExtensionDebugPageState extends State<ExtensionDebugPage> {
         builder: (context, _) {
           if (!_panelScroll.hasClients) return const SizedBox.shrink();
           final pos = _panelScroll.position;
-          if (!pos.hasContentDimensions || pos.maxScrollExtent <= 0) {
+          final effectiveMax = _effectiveMaxExtent(pos);
+          if (!pos.hasContentDimensions || effectiveMax <= 0) {
             return const SizedBox.shrink();
           }
-          final fraction = (pos.pixels / pos.maxScrollExtent).clamp(0.0, 1.0);
+          final fraction = (pos.pixels / effectiveMax).clamp(0.0, 1.0);
           final lines = _lines.length;
           final line = lines <= 1 ? 1 : (fraction * (lines - 1)).round() + 1;
           return LayoutBuilder(
@@ -539,7 +659,7 @@ class _ExtensionDebugPageState extends State<ExtensionDebugPage> {
               final trackH = constraints.maxHeight;
               final viewportRatio =
                   pos.viewportDimension /
-                  (pos.viewportDimension + pos.maxScrollExtent);
+                  (pos.viewportDimension + effectiveMax);
               final thumbH = (trackH * viewportRatio).clamp(40.0, 96.0);
               final thumbTop = fraction * (trackH - thumbH);
               void handleAt(double localDy) {
@@ -752,7 +872,7 @@ class _ExtensionDebugPageState extends State<ExtensionDebugPage> {
                       _programmaticScroll = true;
                       _panelScroll
                           .animateTo(
-                            _panelScroll.position.maxScrollExtent,
+                            _effectiveMaxExtent(_panelScroll.position),
                             duration: const Duration(milliseconds: 200),
                             curve: Curves.easeOut,
                           )
@@ -808,6 +928,14 @@ class _ExtensionDebugPageState extends State<ExtensionDebugPage> {
                     : LayoutBuilder(
                         builder: (context, constraints) {
                           _panelWidth = constraints.maxWidth;
+                          _panelHeight = constraints.maxHeight;
+                          // 区域首行下标 -> 分类名（batch265 定位
+                          // 测量标记只挂首行，两段取第一段）。
+                          final sectionAt = <int, String>{
+                            for (final (_, label) in _sections)
+                              if (_sectionLineIndex(label) >= 0)
+                                _sectionLineIndex(label): label,
+                          };
                           return Stack(
                             children: [
                               ListView.builder(
@@ -816,24 +944,44 @@ class _ExtensionDebugPageState extends State<ExtensionDebugPage> {
                                 ),
                                 controller: _panelScroll,
                                 physics: const AlwaysScrollableScrollPhysics(),
-                                padding: const EdgeInsets.fromLTRB(
+                                // 底部留一屏空白（batch265）：末尾
+                                // 区域标题行也能滚到贴顶；真实底部
+                                // 按 _effectiveMaxExtent 算，不滚
+                                // 进空白。
+                                padding: EdgeInsets.fromLTRB(
                                   12,
                                   12,
                                   34,
-                                  12,
+                                  12 + constraints.maxHeight,
                                 ),
                                 itemCount: _lines.length,
-                                itemBuilder: (context, i) => GestureDetector(
-                                  onLongPress: () async {
-                                    await Clipboard.setData(
-                                      ClipboardData(text: _lines[i]),
-                                    );
-                                    if (context.mounted) {
-                                      showMoliSnackBar(context, '已复制该行');
-                                    }
-                                  },
-                                  child: Text(_lines[i], style: mono),
-                                ),
+                                itemBuilder: (context, i) {
+                                  final sectionLabel = sectionAt[i];
+                                  final lineKey = sectionLabel != null
+                                      ? _sectionKeys.putIfAbsent(
+                                          sectionLabel,
+                                          GlobalKey.new,
+                                        )
+                                      : _lineKeys.putIfAbsent(i, GlobalKey.new);
+                                  if (sectionLabel != null) {
+                                    _lineKeys[i] = lineKey;
+                                  }
+                                  return GestureDetector(
+                                    onLongPress: () async {
+                                      await Clipboard.setData(
+                                        ClipboardData(text: _lines[i]),
+                                      );
+                                      if (context.mounted) {
+                                        showMoliSnackBar(context, '已复制该行');
+                                      }
+                                    },
+                                    child: Text(
+                                      _lines[i],
+                                      key: lineKey,
+                                      style: mono,
+                                    ),
+                                  );
+                                },
                               ),
                               _buildDebugFastScrollThumb(context),
                             ],

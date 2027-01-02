@@ -562,12 +562,19 @@ async function getContent(chapter, item) { return "正文。"; }
       find.descendant(of: panelList, matching: find.byType(Scrollable)),
     );
     expect(scrollable.position.maxScrollExtent, greaterThan(200));
-    // 自动滚动默认开，跑完停在底部；滑动条已出现。
+    // 自动滚动默认开，跑完停在真实底部（batch265 底部留一屏
+    // 空白供末尾区域贴顶，真实底部 = 最大滚动量 - 面板高）；
+    // 滑动条已出现。
+    final panelHeight = tester
+        .getRect(find.byKey(const ValueKey('extension-terminal-panel')))
+        .height;
+    final effectiveMax = scrollable.position.maxScrollExtent - panelHeight;
     expect(
       scrollable.position.pixels,
-      closeTo(scrollable.position.maxScrollExtent, 2),
+      closeTo(effectiveMax, 2),
       reason:
           'pixels=${scrollable.position.pixels} '
+          'effectiveMax=$effectiveMax '
           'max=${scrollable.position.maxScrollExtent}',
     );
     expect(find.textContaining('8/8 步通过'), findsOneWidget);
@@ -616,10 +623,7 @@ async function getContent(chapter, item) { return "正文。"; }
     );
     await gesture.moveTo(Offset(bar.center.dx, bar.bottom - 20));
     await tester.pump();
-    expect(
-      scrollable.position.pixels,
-      greaterThan(scrollable.position.maxScrollExtent * 0.85),
-    );
+    expect(scrollable.position.pixels, greaterThan(effectiveMax * 0.85));
     expect(
       find.byKey(const ValueKey('extension-debug-scroll-bubble')),
       findsOneWidget,

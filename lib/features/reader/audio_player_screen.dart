@@ -660,6 +660,24 @@ class AudioPlayerController extends ChangeNotifier with WidgetsBindingObserver {
       final prevError = error;
       final prevMiniHidden = miniPlayerHidden;
       final snapPosMs = (snap['positionMs'] as num?)?.toInt() ?? 0;
+      // 原生报出非 idle 状态即服务存活：清掉旧的丢失标记，
+      // 否则首次进入误判后标记残留整场，点按钮误走重载
+      // （batch266）。
+      if (newState != 'idle') _serviceLost = false;
+      // 首次进入 play 已下达但前台服务尚未创建/未处理
+      // intent 时 snapshot 回 idle+0（batch266）：这不是
+      // 服务丢失，保持 preparing 转圈等原生起来，误切
+      // paused 会在已出声时闪暂停态播放三角。服务已运行
+      // 的后续进入直接报 preparing/playing，故偶发且
+      // 像首次点进才有。宽限外仍 idle 才按丢失处理。
+      if (newState == 'idle' &&
+          snapPosMs == 0 &&
+          state == 'preparing' &&
+          _preparingSince != null &&
+          DateTime.now().difference(_preparingSince!) <
+              const Duration(seconds: 3)) {
+        return;
+      }
       // 服务被杀/重置回 idle+0：不冲掉已播位置、不落盘 0，
       // 标记丢失，恢复播放按记录位置重载本章。
       if (newState == 'idle' &&
