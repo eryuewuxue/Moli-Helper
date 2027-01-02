@@ -847,6 +847,12 @@ class ExtensionRuntime {
         }
         ExtensionEcosystem.requirePermission(extension.config, 'network');
         return _http(payload);
+      case 'ws.request':
+        if (!allowNetwork) {
+          throw const ExtensionException('导入校验阶段禁止网络请求');
+        }
+        ExtensionEcosystem.requirePermission(extension.config, 'network');
+        return _wsRequest(payload);
       case 'http.setCookie':
         ExtensionEcosystem.requirePermission(extension.config, 'cookie');
         final uri = Uri.tryParse('${payload['url']}');
@@ -970,6 +976,41 @@ class ExtensionRuntime {
   /// JS fetch 的主侧代理：只做网络与 Cookie jar，响应体字节经
   /// TransferableTypedData 零拷贝给 worker 解码（charset/base64
   /// 不压主线程）。返回形态由 worker 还原为既有契约。
+  /// moli.wsRequest（batch301）：一次性 WebSocket，系统代理
+  /// 路由与 fetch 一致；回帧整包返回 JS。
+  Future<Map<String, dynamic>> _wsRequest(
+    Map<String, dynamic> payload,
+  ) async {
+    final url = Uri.parse('${payload['url']}');
+    if (url.scheme != 'ws' && url.scheme != 'wss') {
+      throw ExtensionException('wsRequest 只支持 ws/wss 地址：$url');
+    }
+    ExtensionRateLimiter.check(id, extension.config.rateLimit);
+    await SystemProxy.ensureFresh();
+    final route = SystemProxy.routeFor(url);
+    final proxy = proxyFromDirective(route.directive);
+    final headers = <String, String>{};
+    ((payload['headers'] as Map?) ?? const {}).forEach((k, v) {
+      headers['$k'] = '$v';
+    });
+    final timeoutMs = ((payload['timeoutMs'] as num?)?.toInt() ?? 60000)
+        .clamp(1000, 300000);
+    final frames = await ExtensionHttp.wsRequest(
+      ExtensionWsRequest(
+        url: url,
+        headers: headers,
+        messages: [
+          for (final m in (payload['messages'] as List? ?? const [])) '$m',
+        ],
+        stopIncludes: payload['stopIncludes']?.toString(),
+        timeoutMs: timeoutMs,
+        proxyHost: proxy?.host,
+        proxyPort: proxy?.port,
+      ),
+    );
+    return {'frames': [for (final f in frames) f.toJson()]};
+  }
+
   Future<Map<String, dynamic>> _http(Map<String, dynamic> payload) async {
     final r = await _performHttp(payload);
     final response = r.response;

@@ -75,13 +75,26 @@ class TtsRuleField {
 }
 
 class TtsRuleVoice {
-  const TtsRuleVoice({required this.id, required this.name, this.role = ''});
+  const TtsRuleVoice({
+    required this.id,
+    required this.name,
+    this.role = '',
+    this.description = '',
+  });
   final String id;
   final String name;
 
   /// narrator | male | female | unknown | ''（通用）
   final String role;
-  Map<String, Object?> toJson() => {'id': id, 'name': name, 'role': role};
+
+  /// 选声音页名字下方的介绍行（batch302，如「女声 · 温暖自然」）。
+  final String description;
+  Map<String, Object?> toJson() => {
+    'id': id,
+    'name': name,
+    'role': role,
+    'description': description,
+  };
   static TtsRuleVoice? fromJson(Object? raw) {
     if (raw is String) return TtsRuleVoice(id: raw, name: raw);
     if (raw is! Map) return null;
@@ -91,6 +104,7 @@ class TtsRuleVoice {
       id: id,
       name: '${raw['name'] ?? raw['label'] ?? id}',
       role: '${raw['role'] ?? ''}',
+      description: '${raw['description'] ?? raw['subtitle'] ?? ''}',
     );
   }
 }
@@ -104,6 +118,7 @@ class TtsRule {
     this.voices = const [],
     this.enabled = true,
     this.values = const {},
+    this.builtin = false,
   });
   final String id;
   final String name;
@@ -114,6 +129,11 @@ class TtsRule {
 
   /// 用户配置值（含密钥，只存本地）。
   final Map<String, String> values;
+
+  /// 软件内置规则（batch302 微软 Edge）：开箱即有，
+  /// 列表可见可启停；删除后记墓碑不自动复活，
+  /// 导入菜单「恢复内置微软 Edge」可恢复。
+  final bool builtin;
 
   String valueOf(TtsRuleField f) => values[f.id] ?? f.defaultValue;
 
@@ -130,6 +150,7 @@ class TtsRule {
     voices: voices,
     enabled: enabled ?? this.enabled,
     values: values ?? this.values,
+    builtin: builtin,
   );
 
   Map<String, Object?> toJson() => {
@@ -140,6 +161,7 @@ class TtsRule {
     'voices': [for (final v in voices) v.toJson()],
     'enabled': enabled,
     'values': values,
+    'builtin': builtin,
   };
 
   static TtsRule? fromJson(Object? raw) {
@@ -163,22 +185,196 @@ class TtsRule {
         for (final e in ((raw['values'] as Map?) ?? const {}).entries)
           '${e.key}': '${e.value}',
       },
+      builtin: raw['builtin'] == true,
     );
   }
 }
 
 const ttsRulesSettingKey = 'tts_rules_v1';
 
+/// batch302：微软 Edge 改为内置 TTS 规则，删除软件自带
+/// 「微软神经语音」组。脚本随包在 assets/tts/edge-tts.js，
+/// 与 your_files/extensions/edge-tts.js 同一份（测试断言一致）。
+const builtinEdgeTtsRuleId = 'edge-tts';
+const builtinEdgeTtsAsset = 'assets/tts/edge-tts.js';
+const _builtinEdgeDeletedKey = 'tts_builtin_edge_deleted_v1';
+
+const builtinEdgeTtsVoices = <TtsRuleVoice>[
+  TtsRuleVoice(
+    id: 'zh-CN-XiaoxiaoNeural',
+    name: '晓晓',
+    role: 'female',
+    description: '女声 · 温暖自然',
+  ),
+  TtsRuleVoice(
+    id: 'zh-CN-XiaoyiNeural',
+    name: '晓伊',
+    role: 'female',
+    description: '女声 · 活泼明快',
+  ),
+  TtsRuleVoice(
+    id: 'zh-CN-YunxiNeural',
+    name: '云希',
+    role: 'male',
+    description: '男声 · 阳光清爽',
+  ),
+  TtsRuleVoice(
+    id: 'zh-CN-YunyangNeural',
+    name: '云扬',
+    role: 'narrator',
+    description: '男声 · 专业播报',
+  ),
+  TtsRuleVoice(
+    id: 'zh-CN-YunjianNeural',
+    name: '云健',
+    role: 'male',
+    description: '男声 · 浑厚有力',
+  ),
+  TtsRuleVoice(
+    id: 'zh-CN-YunxiaNeural',
+    name: '云夏',
+    role: 'male',
+    description: '男声 · 少年感',
+  ),
+  TtsRuleVoice(
+    id: 'zh-CN-liaoning-XiaobeiNeural',
+    name: '晓北（东北）',
+    role: 'female',
+    description: '女声 · 东北口音',
+  ),
+  TtsRuleVoice(
+    id: 'zh-CN-shaanxi-XiaoniNeural',
+    name: '晓妮（陕西）',
+    role: 'female',
+    description: '女声 · 陕西口音',
+  ),
+  TtsRuleVoice(
+    id: 'zh-TW-HsiaoChenNeural',
+    name: '晓臻（台湾）',
+    role: 'female',
+    description: '女声 · 台湾口音',
+  ),
+  TtsRuleVoice(
+    id: 'zh-TW-HsiaoYuNeural',
+    name: '晓雨（台湾）',
+    role: 'female',
+    description: '女声 · 台湾口音',
+  ),
+  TtsRuleVoice(
+    id: 'zh-TW-YunJheNeural',
+    name: '云哲（台湾）',
+    role: 'male',
+    description: '男声 · 台湾口音',
+  ),
+  TtsRuleVoice(
+    id: 'zh-HK-HiuGaaiNeural',
+    name: '晓佳（粤语）',
+    role: 'female',
+    description: '女声 · 粤语',
+  ),
+  TtsRuleVoice(
+    id: 'zh-HK-HiuMaanNeural',
+    name: '晓曼（粤语）',
+    role: 'female',
+    description: '女声 · 粤语',
+  ),
+  TtsRuleVoice(
+    id: 'zh-HK-WanLungNeural',
+    name: '云龙（粤语）',
+    role: 'male',
+    description: '男声 · 粤语',
+  ),
+];
+
+String builtinEdgeVoiceId(String shortName) =>
+    ttsRuleVoiceId(builtinEdgeTtsRuleId, shortName);
+
+Future<TtsRule> _builtinEdgeTtsRule({
+  bool enabled = true,
+  Map<String, String> values = const {},
+}) async {
+  final script = await rootBundle.loadString(builtinEdgeTtsAsset);
+  return TtsRule(
+    id: builtinEdgeTtsRuleId,
+    name: '微软 Edge',
+    script: script.trim(),
+    voices: builtinEdgeTtsVoices,
+    enabled: enabled,
+    values: values,
+    builtin: true,
+  );
+}
+
+/// 读规则并保证内置 Edge 在册：
+/// - 首次/无此规则且未删除过：种子写入并落盘，开箱即有；
+/// - 已有同 id（batch301 手动导入的）：升级为内置版脚本与
+///   音色介绍，保留启停与配置，只留一份；
+/// - 用户删除过（墓碑）：不自动复活，导入菜单可恢复。
 Future<List<TtsRule>> loadTtsRules(LibraryRepository repository) async {
   final raw = await repository.getSetting(ttsRulesSettingKey);
-  if (raw == null) return const [];
-  try {
-    final decoded = jsonDecode(raw);
-    if (decoded is List) {
-      return [for (final item in decoded) ?TtsRule.fromJson(item)];
+  var rules = <TtsRule>[];
+  if (raw != null) {
+    try {
+      final decoded = jsonDecode(raw);
+      if (decoded is List) {
+        rules = [for (final item in decoded) ?TtsRule.fromJson(item)];
+      }
+    } catch (_) {}
+  }
+  final index = rules.indexWhere((r) => r.id == builtinEdgeTtsRuleId);
+  if (index >= 0) {
+    final old = rules[index];
+    final merged = await _builtinEdgeTtsRule(
+      enabled: old.enabled,
+      values: old.values,
+    );
+    final changed =
+        !old.builtin ||
+        old.name != merged.name ||
+        old.script != merged.script ||
+        jsonEncode([for (final v in old.voices) v.toJson()]) !=
+            jsonEncode([for (final v in merged.voices) v.toJson()]);
+    if (changed) {
+      rules = [...rules];
+      rules[index] = merged;
+      await saveTtsRules(repository, rules);
     }
-  } catch (_) {}
-  return const [];
+    return rules;
+  }
+  if (await repository.getSetting(_builtinEdgeDeletedKey) == '1') {
+    return rules;
+  }
+  rules = [await _builtinEdgeTtsRule(), ...rules];
+  await saveTtsRules(repository, rules);
+  return rules;
+}
+
+/// 删除规则；删内置 Edge 时记墓碑，load 不再自动种子。
+Future<List<TtsRule>> deleteTtsRule(
+  LibraryRepository repository,
+  List<TtsRule> rules,
+  TtsRule rule,
+) async {
+  if (rule.id == builtinEdgeTtsRuleId) {
+    await repository.setSetting(_builtinEdgeDeletedKey, '1');
+  }
+  final next = rules.where((r) => r.id != rule.id).toList();
+  await saveTtsRules(repository, next);
+  return next;
+}
+
+/// 恢复内置 Edge：清墓碑并确保在册且启用。
+Future<List<TtsRule>> restoreBuiltinEdgeTtsRule(
+  LibraryRepository repository,
+) async {
+  await repository.setSetting(_builtinEdgeDeletedKey, '0');
+  final rules = await loadTtsRules(repository);
+  final next = [
+    for (final r in rules)
+      if (r.id == builtinEdgeTtsRuleId) r.copyWith(enabled: true) else r,
+  ];
+  await saveTtsRules(repository, next);
+  return next;
 }
 
 Future<void> saveTtsRules(LibraryRepository repository, List<TtsRule> rules) =>
@@ -441,13 +637,119 @@ class TtsSpeechSegment {
   final String speaker;
 }
 
-/// 按书角色表：已知角色名（自动识别 + 手动添加）与
-/// 名字→音色映射。映射值：音色 id | role:male/female/unknown
+/// batch297 短句合并播放组：原句仍是高亮/跳句粒度，
+/// 合并组只决定一次合成/下发的文本。相邻同音色、同角色
+/// 档、同说话人且至少一句较短时合并，合并后不超过
+/// [maxChars]；[breakAt] 强制在指定原句前断开，保证跳到
+/// 组中间的原句时从该句开始播。
+class TtsPlaybackUnit {
+  const TtsPlaybackUnit({
+    required this.start,
+    required this.endExclusive,
+    required this.text,
+    required this.voice,
+    required this.role,
+    required this.speaker,
+  });
+
+  final int start;
+  final int endExclusive;
+  final String text;
+  final String voice;
+  final String role;
+  final String speaker;
+
+  bool contains(int chunkIndex) =>
+      chunkIndex >= start && chunkIndex < endExclusive;
+
+  /// 合并文本内字符偏移映射回原句下标（高亮跟随）。
+  int chunkAtTextOffset(List<String> chunks, int offset) {
+    var cursor = 0;
+    for (var i = start; i < endExclusive; i++) {
+      final length = chunks[i].length;
+      if (offset < cursor + length) return i;
+      cursor += length;
+    }
+    return endExclusive - 1;
+  }
+}
+
+List<TtsPlaybackUnit> buildTtsPlaybackUnits({
+  required List<String> chunks,
+  required List<String> roles,
+  required List<String> speakers,
+  required List<String> voices,
+  int? breakAt,
+  Set<int> breakBefore = const {},
+  int shortChars = 18,
+  int maxChars = 72,
+}) {
+  String at(List<String> values, int i, String fallback) =>
+      i < values.length ? values[i] : fallback;
+  final units = <TtsPlaybackUnit>[];
+  var i = 0;
+  while (i < chunks.length) {
+    var end = i + 1;
+    var text = chunks[i];
+    while (end < chunks.length &&
+        end != breakAt &&
+        !breakBefore.contains(end)) {
+      final sameVoice = at(voices, end, '') == at(voices, i, '');
+      final sameRole = at(roles, end, 'narrator') == at(roles, i, 'narrator');
+      final sameSpeaker = at(speakers, end, '') == at(speakers, i, '');
+      final hasShort =
+          text.length <= shortChars || chunks[end].length <= shortChars;
+      if (!sameVoice ||
+          !sameRole ||
+          !sameSpeaker ||
+          !hasShort ||
+          text.length + chunks[end].length > maxChars) {
+        break;
+      }
+      text += chunks[end];
+      end++;
+    }
+    units.add(
+      TtsPlaybackUnit(
+        start: i,
+        endExclusive: end,
+        text: text,
+        voice: at(voices, i, ''),
+        role: at(roles, i, 'narrator'),
+        speaker: at(speakers, i, ''),
+      ),
+    );
+    i = end;
+  }
+  return units;
+}
+
+/// 按书角色表：只收用户手动添加的角色名与名字→音色映射
+/// （batch296：自动识别的说话人不再进列表，面板留白由
+/// 用户自己添加；识别仍用于名字命中已添加角色）。
+/// 映射值：音色 id | role:male/female/unknown
 /// （跟随该档）| system（系统默认）；无映射跟随性别粗分。
 class TtsCharacterVoices {
-  const TtsCharacterVoices({this.known = const [], this.voices = const {}});
+  const TtsCharacterVoices({
+    this.known = const [],
+    this.voices = const {},
+    this.autoVoices = const {},
+    this.autoOptOut = const [],
+  });
+
+  /// 用户手动添加的角色名（旧数据 known 里的自动识别名
+  /// 在 [fromJson] 迁移时丢弃，只保留已定音色的名字）。
   final List<String> known;
+
+  /// 用户亲自给角色定的音色；优先于 [autoVoices]。
   final Map<String, String> voices;
+
+  /// batch297：手动角色未定音色时，软件按识别性别从可用
+  /// 音色池自动分配的不同声音。按书持久化，用户改选后以
+  /// [voices] 为准；用户选「跟随识别」会清掉并记入
+  /// [autoOptOut]，不再自动分配。
+  final Map<String, String> autoVoices;
+  final List<String> autoOptOut;
 
   List<String> get names {
     final seen = <String>{};
@@ -457,20 +759,44 @@ class TtsCharacterVoices {
     ];
   }
 
-  Map<String, Object?> toJson() => {'known': names, 'voices': voices};
+  Map<String, Object?> toJson() => {
+    'known': names,
+    'manual': known,
+    'voices': voices,
+    'autoVoices': autoVoices,
+    'autoOptOut': autoOptOut,
+  };
 
   static TtsCharacterVoices fromJson(Object? raw) {
     if (raw is! Map) return const TtsCharacterVoices();
+    final voices = {
+      for (final e in (raw['voices'] as Map? ?? const {}).entries)
+        if ('${e.key}'.trim().isNotEmpty && '${e.value}'.isNotEmpty)
+          '${e.key}'.trim(): '${e.value}',
+    };
+    // batch296 迁移：带 manual 字段的是新数据，known 即手动名；
+    // 旧数据 known 混着自动识别名，只保留已定音色的名字，
+    // 其余自动实例清掉，面板留白让用户自己添加。
+    final manualRaw = raw['manual'];
+    final known = manualRaw is List
+        ? [
+            for (final n in manualRaw)
+              if ('$n'.trim().isNotEmpty) '$n'.trim(),
+          ]
+        : voices.keys.toList();
+    Map<String, String> stringMap(Object? value) => {
+      for (final e in (value as Map? ?? const {}).entries)
+        if ('${e.key}'.trim().isNotEmpty && '${e.value}'.isNotEmpty)
+          '${e.key}'.trim(): '${e.value}',
+    };
     return TtsCharacterVoices(
-      known: [
-        for (final n in (raw['known'] as List? ?? const []))
+      known: known,
+      voices: voices,
+      autoVoices: stringMap(raw['autoVoices']),
+      autoOptOut: [
+        for (final n in (raw['autoOptOut'] as List? ?? const []))
           if ('$n'.trim().isNotEmpty) '$n'.trim(),
       ],
-      voices: {
-        for (final e in (raw['voices'] as Map? ?? const {}).entries)
-          if ('${e.key}'.trim().isNotEmpty && '${e.value}'.isNotEmpty)
-            '${e.key}'.trim(): '${e.value}',
-      },
     );
   }
 }
@@ -540,7 +866,54 @@ List<TtsSpeechSegment> splitForMultiSpeech(
     }
     _addSplit(segments, line.substring(cursor), 'narrator', limit);
   }
-  return segments;
+  return _applyDialogueAlternation(segments);
+}
+
+/// batch297 无标记对话轮换：
+/// - 已识别说话人且性别明确时记住该角色性别，后文同一
+///   角色无代词也沿用；不同已知角色紧接着说话时按对方
+///   性别档轮换。
+/// - 无标记对白紧跟上一句男女明确的对白时，猜为对方
+///   （男女互换），并以猜测结果继续轮换。
+/// - 短旁白（归属/动作，<16 字）不打断轮换；长旁白
+///   （>=16 字）视为场景推进，重置轮换锚点。重置后第一
+///   句无标记对白仍归 unknown，不硬猜。
+/// - 开头无锚点、性别启发式关闭时不猜，保持 unknown。
+List<TtsSpeechSegment> _applyDialogueAlternation(
+  List<TtsSpeechSegment> segments,
+) {
+  final speakerRoles = <String, String>{};
+  String? lastDialogueRole;
+  var lastSpeaker = '';
+  final out = <TtsSpeechSegment>[];
+  String opposite(String role) => role == 'male' ? 'female' : 'male';
+  for (final seg in segments) {
+    if (seg.role == 'narrator') {
+      if (seg.text.trim().length >= 16) {
+        lastDialogueRole = null;
+        lastSpeaker = '';
+      }
+      out.add(seg);
+      continue;
+    }
+    var role = seg.role;
+    final speaker = seg.speaker.trim();
+    if (role == 'male' || role == 'female') {
+      if (speaker.isNotEmpty) speakerRoles[speaker] = role;
+    } else if (speaker.isNotEmpty && speakerRoles.containsKey(speaker)) {
+      role = speakerRoles[speaker]!;
+    } else if (lastDialogueRole != null &&
+        (speaker.isEmpty || speaker != lastSpeaker)) {
+      role = opposite(lastDialogueRole);
+      if (speaker.isNotEmpty) speakerRoles[speaker] = role;
+    }
+    if (role == 'male' || role == 'female') {
+      lastDialogueRole = role;
+      lastSpeaker = speaker;
+    }
+    out.add(TtsSpeechSegment(seg.text, role, speaker: seg.speaker));
+  }
+  return out;
 }
 
 /// 说话人名字识别：对话前「林晚笑道：」/对话后「”林晚笑着说」。
@@ -739,6 +1112,9 @@ class _TtsRulesPageState extends State<TtsRulesPage> {
   }
 
   Future<void> _addRule(TtsRule rule) async {
+    if (rule.id == builtinEdgeTtsRuleId) {
+      await widget.repository.setSetting(_builtinEdgeDeletedKey, '0');
+    }
     final existing = _rules.indexWhere((r) => r.id == rule.id);
     if (existing >= 0) {
       // 同 id 更新脚本，保留用户配置与启停。
@@ -752,6 +1128,7 @@ class _TtsRulesPageState extends State<TtsRulesPage> {
         voices: rule.voices,
         enabled: old.enabled,
         values: old.values,
+        builtin: old.builtin,
       );
       await _save(next);
     } else {
@@ -779,6 +1156,12 @@ class _TtsRulesPageState extends State<TtsRulesPage> {
             onTap: () => Navigator.pop(sheetContext, 'new'),
           ),
           MoliMenuItem(
+            key: const ValueKey('tts-rule-restore-builtin'),
+            icon: Icons.restore_rounded,
+            label: '恢复内置微软 Edge',
+            onTap: () => Navigator.pop(sheetContext, 'restoreBuiltin'),
+          ),
+          MoliMenuItem(
             key: const ValueKey('tts-rule-local-import'),
             icon: Icons.folder_open_rounded,
             label: '本地导入',
@@ -790,6 +1173,12 @@ class _TtsRulesPageState extends State<TtsRulesPage> {
     if (!mounted || action == null) return;
     try {
       switch (action) {
+        case 'restoreBuiltin':
+          final rules = await restoreBuiltinEdgeTtsRule(widget.repository);
+          if (mounted) {
+            setState(() => _rules = rules);
+            showMoliSnackBar(context, '已恢复内置微软 Edge');
+          }
         case 'network':
           final url = await _inputDialog(
             title: '网络导入 TTS 规则',
@@ -944,21 +1333,8 @@ class _TtsRulesPageState extends State<TtsRulesPage> {
                       ),
                     const SizedBox(height: 12),
                   ],
-                  if (rule.voices.isNotEmpty) ...[
-                    const Text(
-                      '音色',
-                      style: TextStyle(fontWeight: FontWeight.w700),
-                    ),
-                    const SizedBox(height: 6),
-                    Wrap(
-                      spacing: 8,
-                      runSpacing: 8,
-                      children: [
-                        for (final v in rule.voices) Chip(label: Text(v.name)),
-                      ],
-                    ),
-                    const SizedBox(height: 16),
-                  ],
+                  // batch295：配置面板不渲染音色列表，
+                  // 音色选择只在朗读页。
                   SizedBox(
                     width: double.infinity,
                     child: FilledButton(
@@ -993,7 +1369,11 @@ class _TtsRulesPageState extends State<TtsRulesPage> {
       context: context,
       builder: (ctx) => AlertDialog(
         title: const Text('删除 TTS 规则'),
-        content: Text('删除「${rule.name}」和它的本地配置？'),
+        content: Text(
+          rule.builtin
+              ? '删除「${rule.name}」和它的本地配置？删除后可在右上角导入菜单恢复内置微软 Edge。'
+              : '删除「${rule.name}」和它的本地配置？',
+        ),
         actions: [
           TextButton(
             onPressed: () => Navigator.pop(ctx, false),
@@ -1007,7 +1387,8 @@ class _TtsRulesPageState extends State<TtsRulesPage> {
       ),
     );
     if (confirmed == true) {
-      await _save(_rules.where((r) => r.id != rule.id).toList());
+      final next = await deleteTtsRule(widget.repository, _rules, rule);
+      if (mounted) setState(() => _rules = next);
     }
   }
 
@@ -1061,7 +1442,7 @@ class _TtsRulesPageState extends State<TtsRulesPage> {
       body: _loading
           ? const Center(child: MoliSpinner())
           : _rules.isEmpty
-          ? const Center(child: Text('还没有 TTS 规则，点右上角 ⋮ 导入'))
+          ? const Center(child: Text('还没有 TTS 规则，点右上角 ⋮ 导入或恢复内置微软 Edge'))
           : ListView.separated(
               padding: EdgeInsets.fromLTRB(
                 18,
@@ -1078,7 +1459,8 @@ class _TtsRulesPageState extends State<TtsRulesPage> {
                   onLongPress: () => _exportRule(rule),
                   child: Container(
                     key: ValueKey('tts-rule-${rule.id}'),
-                    padding: const EdgeInsets.fromLTRB(16, 12, 8, 12),
+                    constraints: const BoxConstraints(minHeight: 56),
+                    padding: const EdgeInsets.fromLTRB(16, 8, 8, 8),
                     decoration: BoxDecoration(
                       color: scheme.surfaceContainerHighest.withValues(
                         alpha: 0.55,
@@ -1086,28 +1468,23 @@ class _TtsRulesPageState extends State<TtsRulesPage> {
                       borderRadius: BorderRadius.circular(18),
                     ),
                     child: Row(
+                      // batch303：每行只显示规则名字，
+                      // 无音色名副标题，名字高低居中。
+                      crossAxisAlignment: CrossAxisAlignment.center,
                       children: [
                         Expanded(
-                          child: Column(
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            children: [
-                              Text(
-                                rule.name,
-                                style: MoliType.sans(
-                                  fontSize: 15,
-                                  fontWeight: FontWeight.w700,
-                                  color: scheme.onSurface,
-                                ),
+                          child: Align(
+                            alignment: Alignment.centerLeft,
+                            child: Text(
+                              rule.name,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: MoliType.sans(
+                                fontSize: 15,
+                                fontWeight: FontWeight.w700,
+                                color: scheme.onSurface,
                               ),
-                              const SizedBox(height: 3),
-                              Text(
-                                rule.voices.map((v) => v.name).join(' · '),
-                                style: MoliType.sans(
-                                  fontSize: 12,
-                                  color: scheme.onSurfaceVariant,
-                                ),
-                              ),
-                            ],
+                            ),
                           ),
                         ),
                         Switch(

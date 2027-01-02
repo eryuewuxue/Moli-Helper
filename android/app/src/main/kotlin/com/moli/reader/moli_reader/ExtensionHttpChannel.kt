@@ -20,6 +20,10 @@ import okhttp3.ConnectionPool
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.Response
+import okhttp3.WebSocket
+import okhttp3.WebSocketListener
+import okio.ByteString
 
 /**
  * 扩展 HTTP 原生通道（OkHttp）。
@@ -84,6 +88,11 @@ object ExtensionHttpChannel {
                         }
                     }
                 }
+                // 一次性 WebSocket（batch301，moli.wsRequest）：
+                // 连接后依次发 messages 文本帧，收集回帧直到
+                // 文本帧含 stopIncludes、服务端关闭、失败或超时，
+                // 整包返回。Edge TTS 等 WSS 接口用。
+                "wsRequest" -> wsRequest(call, result)
                 else -> result.notImplemented()
             }
         }
@@ -283,6 +292,139 @@ object ExtensionHttpChannel {
             )
         }
     }
+    /**
+     * 一次性 WebSocket 请求：入参 url/headers/messages(文本帧列表)/
+     * stopIncludes?(文本帧含此串即收尾)/timeoutMs/proxy*。
+     * 返回 {frames:[{type:"text",data}|{type:"binary",dataBase64}],
+     * engine:"okhttp"}；失败 result.error 原文透传。
+     */
+    private fun wsRequest(call: MethodCall, result: MethodChannel.Result) {
+        val url = call.argument<String>("url")?.takeIf { it.isNotBlank() }
+        if (url == null) {
+            result.error("bad_args", "WebSocket 请求缺少 url", null)
+            return
+        }
+        val timeoutMs = (call.argument<Number>("timeoutMs")?.toLong()
+            ?: 60_000L).coerceIn(1_000L, 300_000L)
+        val messages = (call.argument<List<*>>("messages") ?: emptyList<Any>())
+            .map { it?.toString() ?: "" }
+        val stopIncludes = call.argument<String>("stopIncludes")
+            ?.takeIf { it.isNotEmpty() }
+        val proxyHost = call.argument<String>("proxyHost")
+        val proxyPort = call.argument<Number>("proxyPort")?.toInt() ?: 0
+        val proxyType = call.argument<String>("proxyType")
+
+        val builder = Request.Builder().url(url)
+        val headers = call.argument<Map<*, *>>("headers") ?: emptyMap<Any, Any>()
+        for ((rawName, rawValue) in headers) {
+            val name = rawName?.toString()?.trim().orEmpty()
+            val value = rawValue?.toString() ?: continue
+            if (name.isEmpty() || name.equals("host", true)) continue
+            try {
+                builder.header(name, value)
+            } catch (error: IllegalArgumentException) {
+                result.error(
+                    "bad_header",
+                    "请求头不合法 $name：${error.message}",
+                    null
+                )
+                return
+            }
+        }
+
+        val client = clientFor(proxyHost, proxyPort, proxyType, timeoutMs, true)
+            .newBuilder()
+            .pingInterval(20, TimeUnit.SECONDS)
+            .build()
+        val frames = ArrayList<Map<String, Any?>>()
+        var totalBytes = 0L
+        val maxBytes = 32L * 1024 * 1024
+        val done = java.util.concurrent.atomic.AtomicBoolean(false)
+        fun finishOk(socket: WebSocket?) {
+            if (!done.compareAndSet(false, true)) return
+            try {
+                socket?.close(1000, null)
+            } catch (_: Throwable) {
+            }
+            val snapshot = synchronized(frames) { ArrayList(frames) }
+            mainHandler.post {
+                result.success(
+                    mapOf("frames" to snapshot, "engine" to "okhttp")
+                )
+            }
+        }
+        fun finishError(socket: WebSocket?, code: String, message: String) {
+            if (!done.compareAndSet(false, true)) return
+            try {
+                socket?.cancel()
+            } catch (_: Throwable) {
+            }
+            mainHandler.post { result.error(code, message, null) }
+        }
+        lateinit var socket: WebSocket
+        socket = client.newWebSocket(builder.build(), object : WebSocketListener() {
+            override fun onOpen(webSocket: WebSocket, response: Response) {
+                for (message in messages) webSocket.send(message)
+            }
+
+            override fun onMessage(webSocket: WebSocket, text: String) {
+                synchronized(frames) {
+                    frames.add(mapOf("type" to "text", "data" to text))
+                }
+                if (stopIncludes != null && text.contains(stopIncludes)) {
+                    finishOk(webSocket)
+                }
+            }
+
+            override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
+                totalBytes += bytes.size
+                if (totalBytes > maxBytes) {
+                    finishError(webSocket, "too_large", "WebSocket 回帧过大（上限 $maxBytes 字节）")
+                    return
+                }
+                synchronized(frames) {
+                    frames.add(
+                        mapOf(
+                            "type" to "binary",
+                            "dataBase64" to Base64.encodeToString(
+                                bytes.toByteArray(), Base64.NO_WRAP
+                            )
+                        )
+                    )
+                }
+            }
+
+            override fun onFailure(
+                webSocket: WebSocket,
+                t: Throwable,
+                response: Response?
+            ) {
+                val code = response?.code
+                finishError(
+                    webSocket,
+                    "network",
+                    if (code != null) {
+                        "WebSocket 连接失败（HTTP $code）"
+                    } else {
+                        "WebSocket 连接失败：${t.message ?: t.javaClass.simpleName}"
+                    }
+                )
+            }
+
+            override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                finishOk(webSocket)
+            }
+        })
+        // 总超时兜底：stopIncludes 不来、服务端不关时不永久挂。
+        io.execute {
+            try {
+                Thread.sleep(timeoutMs)
+            } catch (_: InterruptedException) {
+            }
+            finishError(socket, "timeout", "WebSocket 请求超时（${timeoutMs}ms）")
+        }
+    }
+
     /** deflate（zlib 包装/裸流）与 gzip 解压，解不开原样返回。 */
     private fun decodeContentEncoding(bytes: ByteArray, encoding: String?): ByteArray {
         if (bytes.isEmpty() || encoding.isNullOrEmpty()) return bytes

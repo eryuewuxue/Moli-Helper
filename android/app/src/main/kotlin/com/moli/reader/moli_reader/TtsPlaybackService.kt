@@ -23,7 +23,6 @@ import android.os.Looper
 import android.os.PowerManager
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
-import java.io.File
 import java.util.Locale
 
 /**
@@ -82,6 +81,7 @@ class TtsPlaybackService : Service(), TextToSpeech.OnInitListener {
                 "voice" to "",
                 "error" to "",
                 "notice" to "",
+                "spokenOffset" to 0,
                 "voices" to emptyList<Map<String, Any?>>(),
             )
             return service.snapshotInternal()
@@ -103,24 +103,17 @@ class TtsPlaybackService : Service(), TextToSpeech.OnInitListener {
     private var session: MediaSession? = null
     private var artwork: Bitmap? = null
 
-    // 微软 Edge 神经语音（voice 以 "edge:" 开头）：合成 mp3 后用
-    // MediaPlayer 播放；失败置 edgeFailed 并回退系统 TTS，notice
-    // 把原因带回 Dart 明确提示，不静默切换。
+    // batch302：软件自带微软 Edge 合成已删，微软音色走内置
+    // TTS 规则逐句合成文件；原生只播系统 TTS 与合成文件。
     private var notice = ""
     private var engineFailed = false
-    private var edgeFailed = false
     private var player: MediaPlayer? = null
     private var playerChunkIndex = -1
-    private var edgeTask: EdgeTtsClient.Task? = null
-    private var prefetchTask: EdgeTtsClient.Task? = null
-    private var edgeGen = 0
-    private val audioCache = HashMap<Int, ByteArray>()
+    private var playerGen = 0
     private val mainHandler = Handler(Looper.getMainLooper())
     private var focusRequest: AudioFocusRequest? = null
 
     private val currentVoice: String get() = chunkVoices.getOrNull(index) ?: voice
-    private val isEdgeVoice: Boolean get() = currentVoice.startsWith("edge:")
-    private val edgeActive: Boolean get() = isEdgeVoice && !edgeFailed
 
     override fun onCreate() {
         super.onCreate()
@@ -146,8 +139,8 @@ class TtsPlaybackService : Service(), TextToSpeech.OnInitListener {
     override fun onInit(status: Int) {
         if (status != TextToSpeech.SUCCESS) {
             engineFailed = true
-            // 微软语音不依赖系统引擎；只有回退时才需要它。
-            if (!edgeActive) {
+            // 合成文件播放不依赖系统引擎；只有系统朗读需要它。
+            if (!fileMode) {
                 state = "error"
                 error = "系统语音引擎不可用"
             }
@@ -171,7 +164,6 @@ class TtsPlaybackService : Service(), TextToSpeech.OnInitListener {
             }
 
             override fun onDone(utteranceId: String?) {
-                if (edgeActive) return
                 if (state != "speaking") return
                 if (utteranceId != activeUtterance) return
                 if (index + 1 < chapters.size) {
@@ -190,7 +182,8 @@ class TtsPlaybackService : Service(), TextToSpeech.OnInitListener {
             }
 
             override fun onError(utteranceId: String?, errorCode: Int) {
-                if (edgeActive) return
+                // batch296：旧 utterance 的迟到错误不许改新播状态。
+                if (utteranceId != activeUtterance) return
                 state = "error"
                 error = when (errorCode) {
                     -6, -7 -> "在线音色需要网络连接"
@@ -207,7 +200,7 @@ class TtsPlaybackService : Service(), TextToSpeech.OnInitListener {
             }
         })
         applyEngineOptions()
-        // 只有等系统引擎的 preparing 状态才在这里开读；微软语音
+        // 只有等系统引擎的 preparing 状态才在这里开读；合成文件
         // 可能已经在播，不能被迟到的 onInit 重启。
         if (state == "preparing" && chapters.isNotEmpty()) speakCurrent()
     }
@@ -231,10 +224,11 @@ class TtsPlaybackService : Service(), TextToSpeech.OnInitListener {
                 fileMode = false
                 error = ""
                 notice = ""
-                edgeFailed = false
                 lastSpokenStart = 0
-                cancelEdgeWork(releasePlayer = true)
-                audioCache.clear()
+                // batch296 单通道：新播先停旧的系统 TTS 与
+                // MediaPlayer，文件句不与系统句重叠。
+                stopSystemTts()
+                cancelFileWork(releasePlayer = true)
                 if (chapters.isEmpty()) {
                     state = "error"
                     error = "当前章节没有可朗读的文字"
@@ -242,8 +236,8 @@ class TtsPlaybackService : Service(), TextToSpeech.OnInitListener {
                     notifyUpdate()
                 } else {
                     if (ready) applyEngineOptions()
-                    // 微软语音不等系统引擎初始化；系统语音未就绪时
-                    // speakCurrent 自行置 preparing 等 onInit。
+                    // 系统语音未就绪时 speakCurrent 自行置
+                    // preparing 等 onInit。
                     speakCurrent(0)
                 }
             }
@@ -257,8 +251,9 @@ class TtsPlaybackService : Service(), TextToSpeech.OnInitListener {
                 bookTitle = intent.getStringExtra(EXTRA_BOOK).orEmpty()
                 CoverArtwork.decode(intent.getByteArrayExtra(EXTRA_COVER))?.let { artwork = it }
                 speed = (intent.getDoubleExtra(EXTRA_SPEED, speed.toDouble()).toFloat()).coerceIn(0.5f, 2.5f)
-                error = ""; notice = ""; edgeFailed = false; lastSpokenStart = 0
-                cancelEdgeWork(releasePlayer = true)
+                error = ""; notice = ""; lastSpokenStart = 0
+                stopSystemTts()
+                cancelFileWork(releasePlayer = true)
                 val path = intent.getStringExtra(EXTRA_FILE).orEmpty()
                 if (path.isEmpty()) {
                     state = "error"; error = "合成音频文件为空"; updateSession(); notifyUpdate()
@@ -272,7 +267,7 @@ class TtsPlaybackService : Service(), TextToSpeech.OnInitListener {
             ACTION_STOP -> stopInternal()
             ACTION_SPEED -> {
                 speed = intent.getDoubleExtra(EXTRA_SPEED, speed.toDouble()).toFloat().coerceIn(0.5f, 2.5f)
-                if (edgeActive || fileMode) {
+                if (fileMode) {
                     // 合成恒为原速，倍速走 MediaPlayer 变速不变调，
                     // 缓存音频与预取都不受倍速影响。
                     applyPlayerSpeed()
@@ -287,10 +282,9 @@ class TtsPlaybackService : Service(), TextToSpeech.OnInitListener {
                 voice = intent.getStringExtra(EXTRA_VOICE).orEmpty()
                 chunkVoices = emptyList()
                 fileMode = false
-                edgeFailed = false
                 notice = ""
-                cancelEdgeWork(releasePlayer = true)
-                audioCache.clear()
+                stopSystemTts()
+                cancelFileWork(releasePlayer = true)
                 if (ready) applyEngineOptions()
                 notifyUpdate()
                 // 换声音从本段开头重读；暂停中则等恢复时按新声音读。
@@ -309,7 +303,7 @@ class TtsPlaybackService : Service(), TextToSpeech.OnInitListener {
 
     private fun applyEngineOptions() {
         val engine = tts ?: return
-        if (currentVoice.isEmpty() || isEdgeVoice) {
+        if (currentVoice.isEmpty() || currentVoice.startsWith("ttsrule:")) {
             if (engine.setLanguage(Locale.SIMPLIFIED_CHINESE) < TextToSpeech.LANG_AVAILABLE) {
                 engine.setLanguage(Locale.getDefault())
             }
@@ -342,10 +336,8 @@ class TtsPlaybackService : Service(), TextToSpeech.OnInitListener {
             notifyUpdate()
             return
         }
-        if (edgeActive) {
-            edgeSpeakCurrent()
-            return
-        }
+        // 系统出声前作废文件播放并释放 MediaPlayer（单通道）。
+        cancelFileWork(releasePlayer = true)
         val engine = tts
         if (engine == null || !ready) {
             if (engineFailed) {
@@ -386,13 +378,9 @@ class TtsPlaybackService : Service(), TextToSpeech.OnInitListener {
 
     private fun pauseInternal() {
         if (state != "speaking") return
-        // 合成中的段落直接取消，恢复时重新合成；已出声的
-        // MediaPlayer 真暂停，恢复从原位置继续。
-        edgeGen++
-        edgeTask?.cancel()
-        edgeTask = null
-        prefetchTask?.cancel()
-        prefetchTask = null
+        // 已出声的 MediaPlayer 真暂停，恢复从原位置继续；
+        // playerGen 作废旧文件回调。
+        playerGen++
         try {
             if (player?.isPlaying == true) player?.pause()
         } catch (_: Exception) {
@@ -406,7 +394,8 @@ class TtsPlaybackService : Service(), TextToSpeech.OnInitListener {
     private fun resumeInternal() {
         if (state == "paused") {
             val mp = player
-            if ((edgeActive || fileMode) && mp != null && playerChunkIndex == index) {
+            if (fileMode && mp != null && playerChunkIndex == index) {
+                stopSystemTts()
                 state = "speaking"
                 error = ""
                 requestFocus()
@@ -418,7 +407,6 @@ class TtsPlaybackService : Service(), TextToSpeech.OnInitListener {
                 }
                 updateSession()
                 notifyUpdate()
-                prefetchNext()
             } else {
                 speakCurrent(lastSpokenStart)
             }
@@ -434,9 +422,9 @@ class TtsPlaybackService : Service(), TextToSpeech.OnInitListener {
         if (chapters.isEmpty()) return
         index = target.coerceIn(0, chapters.size - 1)
         lastSpokenStart = 0
-        cancelEdgeWork(releasePlayer = true)
+        stopSystemTts()
+        cancelFileWork(releasePlayer = true)
         if (state == "speaking") {
-            tts?.stop()
             state = "speaking"
             speakCurrent(0)
         } else {
@@ -447,9 +435,7 @@ class TtsPlaybackService : Service(), TextToSpeech.OnInitListener {
 
     private fun stopInternal() {
         tts?.stop()
-        cancelEdgeWork(releasePlayer = true)
-        audioCache.clear()
-        edgeFailed = false
+        cancelFileWork(releasePlayer = true)
         notice = ""
         state = "idle"
         error = ""
@@ -463,7 +449,7 @@ class TtsPlaybackService : Service(), TextToSpeech.OnInitListener {
     override fun onDestroy() {
         instance = null
         running = false
-        cancelEdgeWork(releasePlayer = true)
+        cancelFileWork(releasePlayer = true)
         tts?.stop()
         tts?.shutdown()
         tts = null
@@ -475,14 +461,19 @@ class TtsPlaybackService : Service(), TextToSpeech.OnInitListener {
     }
 
 
-    // ---- 微软 Edge 神经语音播放 ----
+    // ---- 合成文件播放（TTS 规则） ----
 
-    private fun cancelEdgeWork(releasePlayer: Boolean) {
-        edgeGen++
-        edgeTask?.cancel()
-        edgeTask = null
-        prefetchTask?.cancel()
-        prefetchTask = null
+    /** batch296 单通道：停系统 TTS 并作废其 utterance 回调。 */
+    private fun stopSystemTts() {
+        activeUtterance = null
+        try {
+            tts?.stop()
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun cancelFileWork(releasePlayer: Boolean) {
+        playerGen++
         if (releasePlayer) releasePlayer()
     }
 
@@ -531,118 +522,11 @@ class TtsPlaybackService : Service(), TextToSpeech.OnInitListener {
         }
     }
 
-    private fun edgeSpeakCurrent() {
-        val gen = ++edgeGen
-        activeUtterance = null
-        state = "speaking"
-        error = ""
-        requestFocus()
-        updateSession()
-        notifyUpdate()
-        val cached = audioCache[index]
-        if (cached != null) {
-            playEdgeBytes(cached, gen)
-            return
-        }
-        val chunkIndex = index
-        val voiceName = currentVoice.removePrefix("edge:")
-        var settled = false
-        edgeTask = EdgeTtsClient.synthesize(
-            chapters[index],
-            voiceName,
-            onSuccess = { bytes ->
-                mainHandler.post {
-                    if (settled) return@post
-                    settled = true
-                    if (gen != edgeGen || state != "speaking") return@post
-                    audioCache[chunkIndex] = bytes
-                    trimAudioCache()
-                    playEdgeBytes(bytes, gen)
-                }
-            },
-            onError = { reason ->
-                mainHandler.post {
-                    if (settled) return@post
-                    settled = true
-                    if (gen != edgeGen || state != "speaking") return@post
-                    edgeFallback(reason)
-                }
-            },
-        )
-        // 合成迟迟不回（弱网挂死）也回退，不让朗读无声卡住。
-        mainHandler.postDelayed({
-            if (!settled && gen == edgeGen && state == "speaking") {
-                settled = true
-                edgeTask?.cancel()
-                edgeTask = null
-                edgeFallback("合成超时")
-            }
-        }, 25_000)
-    }
-
-    private fun playEdgeBytes(bytes: ByteArray, gen: Int) {
-        releasePlayer()
-        val file = File(cacheDir, "edge_tts_current.mp3")
-        try {
-            file.writeBytes(bytes)
-        } catch (e: Exception) {
-            edgeFallback("音频缓存写入失败")
-            return
-        }
-        val mp = MediaPlayer()
-        player = mp
-        playerChunkIndex = index
-        try {
-            mp.setWakeMode(applicationContext, PowerManager.PARTIAL_WAKE_LOCK)
-        } catch (_: Exception) {
-        }
-        mp.setAudioAttributes(
-            AudioAttributes.Builder()
-                .setUsage(AudioAttributes.USAGE_MEDIA)
-                .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
-                .build()
-        )
-        mp.setOnPreparedListener {
-            if (gen != edgeGen || state != "speaking") return@setOnPreparedListener
-            applyPlayerSpeed()
-            try {
-                it.start()
-            } catch (_: Exception) {
-                edgeFallback("微软语音音频播放失败")
-                return@setOnPreparedListener
-            }
-            prefetchNext()
-        }
-        mp.setOnCompletionListener {
-            if (gen != edgeGen || state != "speaking") return@setOnCompletionListener
-            if (index + 1 < chapters.size) {
-                index += 1
-                lastSpokenStart = 0
-                speakCurrent(0)
-            } else {
-                state = "completed"
-                updateSession()
-                notifyUpdate()
-            }
-        }
-        mp.setOnErrorListener { _, _, _ ->
-            if (gen == edgeGen && state == "speaking") {
-                edgeFallback("微软语音音频播放失败")
-            }
-            true
-        }
-        try {
-            mp.setDataSource(file.absolutePath)
-            mp.prepareAsync()
-        } catch (_: Exception) {
-            edgeFallback("微软语音音频播放失败")
-        }
-    }
-
     /** 在线 TTS 规则合成文件播放（batch293）：播完置 completed，
      * Dart 控制器推进下一句并预取。 */
     private fun playAudioFile(path: String) {
-        val gen = ++edgeGen
+        val gen = ++playerGen
+        stopSystemTts()
         releasePlayer()
         val mp = MediaPlayer()
         player = mp
@@ -655,18 +539,18 @@ class TtsPlaybackService : Service(), TextToSpeech.OnInitListener {
                 .build()
         )
         mp.setOnPreparedListener {
-            if (gen != edgeGen || state != "speaking") return@setOnPreparedListener
+            if (gen != playerGen || state != "speaking" || player !== mp) return@setOnPreparedListener
             applyPlayerSpeed()
             try { it.start() } catch (_: Exception) {
                 state = "error"; error = "合成音频播放失败"; updateSession(); notifyUpdate()
             }
         }
         mp.setOnCompletionListener {
-            if (gen != edgeGen || state != "speaking") return@setOnCompletionListener
+            if (gen != playerGen || state != "speaking" || player !== mp) return@setOnCompletionListener
             state = "completed"; updateSession(); notifyUpdate()
         }
         mp.setOnErrorListener { _, _, _ ->
-            if (gen == edgeGen && state == "speaking") {
+            if (gen == playerGen && state == "speaking" && player === mp) {
                 state = "error"; error = "合成音频播放失败"; updateSession(); notifyUpdate()
             }
             true
@@ -677,48 +561,6 @@ class TtsPlaybackService : Service(), TextToSpeech.OnInitListener {
         } catch (_: Exception) {
             state = "error"; error = "合成音频播放失败"; updateSession(); notifyUpdate()
         }
-    }
-
-    /** 当前段出声后预取下一段，段间不等待合成。 */
-    private fun prefetchNext() {
-        if (!edgeActive || prefetchTask != null) return
-        val next = index + 1
-        if (next !in chapters.indices || audioCache.containsKey(next)) return
-        val nextVoice = chunkVoices.getOrNull(next) ?: voice
-        if (!nextVoice.startsWith("edge:")) return
-        val voiceName = nextVoice.removePrefix("edge:")
-        prefetchTask = EdgeTtsClient.synthesize(
-            chapters[next],
-            voiceName,
-            onSuccess = { bytes ->
-                mainHandler.post {
-                    prefetchTask = null
-                    if (edgeActive && (chunkVoices.getOrNull(next) ?: voice).removePrefix("edge:") == voiceName) {
-                        audioCache[next] = bytes
-                        trimAudioCache()
-                    }
-                }
-            },
-            onError = {
-                // 预取失败不打扰当前播放；读到该段时再合成并回退。
-                mainHandler.post { prefetchTask = null }
-            },
-        )
-    }
-
-    private fun trimAudioCache() {
-        val keep = setOf(index - 1, index, index + 1)
-        audioCache.keys.retainAll(keep)
-    }
-
-    /** 微软语音失败：明确提示并回退系统默认声音继续朗读。 */
-    private fun edgeFallback(reason: String) {
-        edgeFailed = true
-        notice = "微软语音不可用，已切换系统默认声音（$reason）"
-        cancelEdgeWork(releasePlayer = true)
-        if (ready) applyEngineOptions()
-        speakCurrent(0)
-        notifyUpdate()
     }
 
     private fun snapshotInternal(): Map<String, Any?> {
@@ -750,8 +592,30 @@ class TtsPlaybackService : Service(), TextToSpeech.OnInitListener {
             "voice" to voice,
             "error" to error,
             "notice" to notice,
+            "spokenOffset" to spokenOffsetInternal(),
             "voices" to engineVoices,
         )
+    }
+
+    /** batch297：当前合并组内已读字符偏移，供 Dart 高亮
+     * 映射回原句。系统 TTS 用 range 回调；文件播放
+     * 按 MediaPlayer 进度比例换算（估算，句界附近可差一点）。 */
+    private fun spokenOffsetInternal(): Int {
+        val length = chapters.getOrNull(index)?.length ?: return 0
+        if (length == 0) return 0
+        val mp = player
+        if (fileMode && mp != null && playerChunkIndex == index) {
+            return try {
+                val duration = mp.duration
+                if (duration > 0) {
+                    (length.toLong() * mp.currentPosition / duration)
+                        .toInt().coerceIn(0, length)
+                } else 0
+            } catch (_: Exception) {
+                0
+            }
+        }
+        return lastSpokenStart.coerceIn(0, length)
     }
 
     private fun updateSession() {

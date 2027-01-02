@@ -1787,6 +1787,14 @@ var moli = {
     hexEncode: function (s) { return __hostSync('crypto.hexEncode', String(s)); },
     hexDecode: function (s) { return __hostSync('crypto.hexDecode', String(s)); }
   },
+  // 一次性 WebSocket（batch301）：连接后依次发 messages 文本帧，
+  // 收集回帧直到文本帧含 stopIncludes、服务端关闭或超时。
+  // await moli.wsRequest({url, headers, messages, stopIncludes, timeoutMs})
+  // -> {frames: [{type:"text",data} | {type:"binary",dataBase64}]}
+  wsRequest: function (o) {
+    if (__moliNoNetwork) throw new Error('导入校验阶段禁止网络请求');
+    return __moliHost('ws.request', o || {});
+  },
   // 清本扩展某本书的软件缓存（切音色/换源后清旧音频地址，
   // 进度保留）：await moli.clearCache(bookId 或 itemId)
   clearCache: function (bookId) {

@@ -54,13 +54,13 @@ void main() {
     controller.multiSpeaker = true;
     controller.voiceName = '';
     controller.multiVoices = const {
-      'male': 'edge:zh-CN-YunxiNeural',
-      'female': 'edge:zh-CN-XiaoxiaoNeural',
+      'male': 'ttsrule:edge-tts:zh-CN-YunxiNeural',
+      'female': 'ttsrule:edge-tts:zh-CN-XiaoxiaoNeural',
     };
     controller.characterVoices = const TtsCharacterVoices(
       known: ['林晚', '沈舟', '阿婆'],
       voices: {
-        '林晚': 'edge:zh-CN-XiaoyiNeural',
+        '林晚': 'ttsrule:edge-tts:zh-CN-XiaoyiNeural',
         '沈舟': 'role:female',
         '阿婆': 'system',
       },
@@ -72,10 +72,10 @@ void main() {
     );
     expect(voices, [
       '',
-      'edge:zh-CN-XiaoyiNeural',
-      'edge:zh-CN-XiaoxiaoNeural',
+      'ttsrule:edge-tts:zh-CN-XiaoyiNeural',
+      'ttsrule:edge-tts:zh-CN-XiaoxiaoNeural',
       '',
-      'edge:zh-CN-YunxiNeural',
+      'ttsrule:edge-tts:zh-CN-YunxiNeural',
     ]);
   });
 
@@ -87,7 +87,7 @@ void main() {
       'book-a',
       const TtsCharacterVoices(
         known: ['林晚'],
-        voices: {'林晚': 'edge:zh-CN-XiaoyiNeural'},
+        voices: {'林晚': 'ttsrule:edge-tts:zh-CN-XiaoyiNeural'},
       ),
     );
     await saveTtsCharacterVoices(
@@ -115,7 +115,10 @@ void main() {
       _book.id,
       const TtsCharacterVoices(
         known: ['林晚', '沈舟', '阿婆'],
-        voices: {'林晚': 'edge:zh-CN-XiaoyiNeural', '沈舟': 'role:male'},
+        voices: {
+          '林晚': 'ttsrule:edge-tts:zh-CN-XiaoyiNeural',
+          '沈舟': 'role:male',
+        },
       ),
     );
     final controller = TtsReadingController.instance;

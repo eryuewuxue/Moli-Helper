@@ -194,6 +194,69 @@ typedef ExtensionHttpTransport = Future<ExtensionHttpResponse> Function(
   ExtensionHttpRequest request,
 );
 
+/// 一次性 WebSocket 请求（batch301，moli.wsRequest）：连接后
+/// 依次发 [messages] 文本帧，收集回帧直到文本帧含
+/// [stopIncludes]、服务端关闭或超时，整包返回。
+class ExtensionWsRequest {
+  const ExtensionWsRequest({
+    required this.url,
+    this.headers = const {},
+    this.messages = const [],
+    this.stopIncludes,
+    this.timeoutMs = 60000,
+    this.proxyHost,
+    this.proxyPort,
+    this.proxyType,
+  });
+
+  final Uri url;
+  final Map<String, String> headers;
+  final List<String> messages;
+  final String? stopIncludes;
+  final int timeoutMs;
+  final String? proxyHost;
+  final int? proxyPort;
+  final String? proxyType;
+
+  Map<String, dynamic> toChannelArgs() => {
+    'url': url.toString(),
+    'headers': headers,
+    'messages': messages,
+    if (stopIncludes != null && stopIncludes!.isNotEmpty)
+      'stopIncludes': stopIncludes,
+    'timeoutMs': timeoutMs,
+    if (proxyHost != null && proxyHost!.isNotEmpty) 'proxyHost': proxyHost,
+    if (proxyPort != null && proxyPort! > 0) 'proxyPort': proxyPort,
+    if (proxyType != null) 'proxyType': proxyType,
+  };
+}
+
+/// WebSocket 回帧：text 带 [data]，binary 带 [dataBase64]。
+class ExtensionWsFrame {
+  const ExtensionWsFrame({required this.type, this.data, this.dataBase64});
+
+  final String type;
+  final String? data;
+  final String? dataBase64;
+
+  Map<String, dynamic> toJson() => {
+    'type': type,
+    if (data != null) 'data': data,
+    if (dataBase64 != null) 'dataBase64': dataBase64,
+  };
+
+  static ExtensionWsFrame fromChannel(Map<dynamic, dynamic> raw) =>
+      ExtensionWsFrame(
+        type: '${raw['type'] ?? 'text'}',
+        data: raw['data']?.toString(),
+        dataBase64: raw['dataBase64']?.toString(),
+      );
+}
+
+typedef ExtensionWsTransport = Future<List<ExtensionWsFrame>> Function(
+  ExtensionWsRequest request,
+);
+
 class ExtensionHttp {
   ExtensionHttp._();
 
@@ -204,9 +267,13 @@ class ExtensionHttp {
   /// 测试注入：非空时所有请求走注入的传输（通道协议单测用）。
   static ExtensionHttpTransport? debugTransport;
 
+  /// 测试注入：WebSocket 通道协议单测用。
+  static ExtensionWsTransport? debugWsTransport;
+
   static void resetForTest() {
     debugTransport = null;
     debugWarmup = null;
+    debugWsTransport = null;
   }
 
   /// 测试注入：预热调用记录（batch98）。
@@ -313,6 +380,92 @@ class ExtensionHttp {
         redirected: response.redirects.isNotEmpty,
         engine: 'dart',
       );
+    } finally {
+      client.close(force: true);
+    }
+  }
+
+  /// 一次性 WebSocket：优先原生 OkHttp（系统代理/TLS 指纹与
+  /// HTTP 通道一致），通道不可用回退 Dart WebSocket；原生侧
+  /// 网络错误不回退，避免重复连接掩盖真实失败。
+  static Future<List<ExtensionWsFrame>> wsRequest(
+    ExtensionWsRequest request,
+  ) async {
+    final injected = debugWsTransport;
+    if (injected != null) return injected(request);
+    if (Platform.isAndroid) {
+      try {
+        final raw = await _channel
+            .invokeMapMethod<dynamic, dynamic>(
+              'wsRequest',
+              request.toChannelArgs(),
+            )
+            .timeout(Duration(milliseconds: request.timeoutMs + 30000));
+        if (raw == null) {
+          throw const ExtensionHttpException('原生 WebSocket 通道返回为空');
+        }
+        final frames = raw['frames'];
+        return [
+          if (frames is List)
+            for (final frame in frames)
+              if (frame is Map) ExtensionWsFrame.fromChannel(frame),
+        ];
+      } on MissingPluginException {
+        // 通道未注册（旧包/测试环境）：落到 Dart 回退。
+      } on PlatformException catch (e) {
+        throw ExtensionHttpException(
+          e.message ?? 'WebSocket 请求失败（${e.code}）',
+          code: e.code,
+        );
+      } on TimeoutException {
+        throw ExtensionHttpException(
+          'WebSocket 请求超时（${request.timeoutMs}ms）',
+          code: 'timeout',
+        );
+      }
+    }
+    return _wsRequestViaDart(request);
+  }
+
+  static Future<List<ExtensionWsFrame>> _wsRequestViaDart(
+    ExtensionWsRequest request,
+  ) async {
+    final client = HttpClient()..findProxy = SystemProxy.findProxy;
+    final frames = <ExtensionWsFrame>[];
+    var totalBytes = 0;
+    const maxBytes = 32 * 1024 * 1024;
+    try {
+      final ws = await WebSocket.connect(
+        request.url.toString(),
+        headers: request.headers,
+        customClient: client,
+      ).timeout(Duration(milliseconds: request.timeoutMs));
+      for (final message in request.messages) {
+        ws.add(message);
+      }
+      await for (final msg in ws.timeout(
+        Duration(milliseconds: request.timeoutMs),
+      )) {
+        if (msg is String) {
+          frames.add(ExtensionWsFrame(type: 'text', data: msg));
+          final stop = request.stopIncludes;
+          if (stop != null && stop.isNotEmpty && msg.contains(stop)) break;
+        } else if (msg is List<int>) {
+          totalBytes += msg.length;
+          if (totalBytes > maxBytes) {
+            throw const ExtensionHttpException('WebSocket 回帧过大（上限 32MB）');
+          }
+          frames.add(
+            ExtensionWsFrame(type: 'binary', dataBase64: base64Encode(msg)),
+          );
+        }
+      }
+      await ws.close();
+      return frames;
+    } on ExtensionHttpException {
+      rethrow;
+    } catch (e) {
+      throw ExtensionHttpException('WebSocket 连接失败：$e');
     } finally {
       client.close(force: true);
     }

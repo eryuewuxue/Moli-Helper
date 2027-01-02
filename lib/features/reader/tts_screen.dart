@@ -138,6 +138,124 @@ class _TtsScreenState extends State<TtsScreen> {
     );
   }
 
+  /// batch302：微软 Edge 音色统一两个一行、两列对齐
+  /// （此前有两行三个一行的观感问题）；每格名字+介绍行，
+  /// 主选声音页带试听钮，角色/多人选音色页同布局无试听。
+  Widget _edgeVoiceGrid(
+    BuildContext context,
+    TtsRule rule, {
+    required String selectedId,
+    required void Function(String id) onPick,
+    bool withPreview = false,
+  }) {
+    final colors = MoliSemanticColors.of(context);
+    Widget cell(TtsRuleVoice voice) {
+      final id = ttsRuleVoiceId(rule.id, voice.id);
+      final selected = selectedId == id;
+      final previewing = _controller.previewingVoiceId == id;
+      return Material(
+        color: selected ? colors.accentSoft : colors.card,
+        borderRadius: BorderRadius.circular(16),
+        child: InkWell(
+          key: ValueKey('tts-voice-$id'),
+          borderRadius: BorderRadius.circular(16),
+          onTap: () => onPick(id),
+          child: Container(
+            height: 78,
+            padding: const EdgeInsets.fromLTRB(10, 8, 4, 8),
+            decoration: BoxDecoration(
+              borderRadius: BorderRadius.circular(16),
+              border: Border.all(
+                color: selected ? colors.accent : colors.hairline,
+                width: selected ? 1.6 : 1,
+              ),
+            ),
+            child: Row(
+              children: [
+                Icon(
+                  Icons.graphic_eq_rounded,
+                  size: 18,
+                  color: selected ? colors.accent : colors.secondary,
+                ),
+                const SizedBox(width: 6),
+                Expanded(
+                  child: Column(
+                    mainAxisAlignment: MainAxisAlignment.center,
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        voice.name,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          fontSize: 15,
+                          fontWeight: selected
+                              ? FontWeight.w800
+                              : FontWeight.w600,
+                          color: colors.ink,
+                        ),
+                      ),
+                      const SizedBox(height: 2),
+                      Text(
+                        voice.description.isEmpty
+                            ? '在线合成 · 逐句缓存'
+                            : voice.description,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(fontSize: 12, color: colors.secondary),
+                      ),
+                    ],
+                  ),
+                ),
+                if (withPreview)
+                  IconButton(
+                    key: ValueKey('tts-voice-preview-$id'),
+                    tooltip: previewing ? '停止试听' : '试听',
+                    visualDensity: VisualDensity.compact,
+                    constraints: const BoxConstraints(
+                      minWidth: 32,
+                      minHeight: 32,
+                    ),
+                    padding: EdgeInsets.zero,
+                    icon: Icon(
+                      previewing
+                          ? Icons.stop_circle_rounded
+                          : Icons.play_circle_outline_rounded,
+                      color: colors.accent,
+                    ),
+                    onPressed: () => previewing
+                        ? _controller.cancelPreview()
+                        : _controller.previewVoice(id),
+                  ),
+              ],
+            ),
+          ),
+        ),
+      );
+    }
+
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(16, 6, 16, 4),
+      child: Column(
+        children: [
+          for (var i = 0; i < rule.voices.length; i += 2) ...[
+            Row(
+              children: [
+                Expanded(child: cell(rule.voices[i])),
+                const SizedBox(width: 10),
+                if (i + 1 < rule.voices.length)
+                  Expanded(child: cell(rule.voices[i + 1]))
+                else
+                  const Spacer(),
+              ],
+            ),
+            if (i + 2 < rule.voices.length) const SizedBox(height: 10),
+          ],
+        ],
+      ),
+    );
+  }
+
   Future<void> _openVoices() async {
     final chosen = await showMoliSheet<String>(
       context: context,
@@ -229,22 +347,8 @@ class _TtsScreenState extends State<TtsScreen> {
                           title: '系统默认',
                           subtitle: '手机系统语音 · 离线可用',
                         ),
-                        Padding(
-                          padding: const EdgeInsets.fromLTRB(24, 14, 24, 4),
-                          child: Text(
-                            '微软神经语音（在线）',
-                            style: TextStyle(
-                              color: colors.secondary,
-                              fontWeight: FontWeight.w700,
-                            ),
-                          ),
-                        ),
-                        for (final voice in kEdgeTtsVoices)
-                          voiceRow(
-                            id: voice.id,
-                            title: voice.name,
-                            subtitle: voice.description,
-                          ),
+                        // batch302：软件自带微软组已删，微软音色
+                        // 只来自内置 Edge 规则（两列对齐）。
                         for (final rule in _controller.ttsRules.where(
                           (r) => r.enabled,
                         )) ...[
@@ -258,12 +362,24 @@ class _TtsScreenState extends State<TtsScreen> {
                               ),
                             ),
                           ),
-                          for (final voice in rule.voices)
-                            voiceRow(
-                              id: ttsRuleVoiceId(rule.id, voice.id),
-                              title: voice.name,
-                              subtitle: '在线合成 · 逐句缓存',
-                            ),
+                          if (rule.id == builtinEdgeTtsRuleId)
+                            _edgeVoiceGrid(
+                              context,
+                              rule,
+                              selectedId: _controller.voiceName,
+                              withPreview: true,
+                              onPick: (id) =>
+                                  Navigator.of(sheetContext).pop(id),
+                            )
+                          else
+                            for (final voice in rule.voices)
+                              voiceRow(
+                                id: ttsRuleVoiceId(rule.id, voice.id),
+                                title: voice.name,
+                                subtitle: voice.description.isEmpty
+                                    ? '在线合成 · 逐句缓存'
+                                    : voice.description,
+                              ),
                         ],
                         const SizedBox(height: 12),
                       ],
@@ -282,8 +398,6 @@ class _TtsScreenState extends State<TtsScreen> {
   }
 
   String _voiceLabel() {
-    final edge = edgeTtsVoiceById(_controller.voiceName);
-    if (edge != null) return edge.label;
     final parsed = parseTtsRuleVoiceId(_controller.voiceName);
     if (parsed != null) {
       for (final rule in _controller.ttsRules) {
@@ -361,26 +475,16 @@ class _TtsScreenState extends State<TtsScreen> {
                       ),
                     ],
                   ),
-                  const Text(
-                    '识别到的说话人自动出现；给角色定音色后，名字命中优先于男女粗分。',
-                    style: TextStyle(fontSize: 12.5),
-                  ),
-                  const SizedBox(height: 4),
-                  if (_controller.characterVoices.names.isEmpty)
-                    const Padding(
-                      padding: EdgeInsets.symmetric(vertical: 12),
-                      child: Text('暂无角色，朗读后自动识别，或手动添加名字。'),
-                    ),
+                  // batch296：无说明文字、无自动角色实例，
+                  // 留白由用户自己添加角色。
                   for (final name in _controller.characterVoices.names)
                     ListTile(
                       key: ValueKey('tts-character-$name'),
                       contentPadding: EdgeInsets.zero,
+                      // batch298：角色行无副标题，名字行内高低居中。
+                      minTileHeight: 56,
+                      titleAlignment: ListTileTitleAlignment.center,
                       title: Text(name),
-                      subtitle: Text(
-                        _characterVoiceLabel(name),
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                      ),
                       trailing: Row(
                         mainAxisSize: MainAxisSize.min,
                         children: [
@@ -402,32 +506,6 @@ class _TtsScreenState extends State<TtsScreen> {
         ),
       ),
     );
-  }
-
-  String _characterVoiceLabel(String name) {
-    final mapped = _controller.characterVoices.voices[name];
-    if (mapped == null || mapped.isEmpty) return '跟随识别（男女粗分）';
-    if (mapped == 'system') return '系统默认';
-    if (mapped.startsWith('role:')) {
-      return switch (mapped.substring(5)) {
-        'male' => '跟随男声档',
-        'female' => '跟随女声档',
-        _ => '跟随未定档',
-      };
-    }
-    final edge = edgeTtsVoiceById(mapped);
-    if (edge != null) return edge.label;
-    final parsed = parseTtsRuleVoiceId(mapped);
-    if (parsed != null) {
-      for (final rule in _controller.ttsRules) {
-        if (rule.id == parsed.ruleId) {
-          for (final v in rule.voices) {
-            if (v.id == parsed.voiceId) return '${rule.name} · ${v.name}';
-          }
-        }
-      }
-    }
-    return mapped;
   }
 
   Future<void> _addCharacter() async {
@@ -484,8 +562,9 @@ class _TtsScreenState extends State<TtsScreen> {
                     ),
                   ),
                 ),
+                // batch299：系统默认排最上面，未选音色即系统默认。
                 ListTile(
-                  title: const Text('跟随识别（男女粗分）'),
+                  title: const Text('系统默认'),
                   onTap: () => Navigator.pop(sheetContext, ''),
                 ),
                 ListTile(
@@ -500,26 +579,40 @@ class _TtsScreenState extends State<TtsScreen> {
                   title: const Text('跟随未定档'),
                   onTap: () => Navigator.pop(sheetContext, 'role:unknown'),
                 ),
-                ListTile(
-                  title: const Text('系统默认'),
-                  onTap: () => Navigator.pop(sheetContext, 'system'),
-                ),
-                for (final voice in kEdgeTtsVoices)
-                  ListTile(
-                    title: Text(voice.name),
-                    subtitle: Text(voice.description),
-                    onTap: () => Navigator.pop(sheetContext, voice.id),
-                  ),
                 for (final rule in _controller.ttsRules.where((r) => r.enabled))
-                  for (final voice in rule.voices)
-                    ListTile(
-                      title: Text(voice.name),
-                      subtitle: Text('${rule.name} · 在线规则'),
-                      onTap: () => Navigator.pop(
-                        sheetContext,
-                        ttsRuleVoiceId(rule.id, voice.id),
+                  if (rule.id == builtinEdgeTtsRuleId) ...[
+                    Padding(
+                      padding: const EdgeInsets.fromLTRB(24, 14, 24, 4),
+                      child: Text(
+                        '${rule.name}（在线规则）',
+                        style: TextStyle(
+                          color: MoliSemanticColors.of(context).secondary,
+                          fontWeight: FontWeight.w700,
+                        ),
                       ),
                     ),
+                    _edgeVoiceGrid(
+                      context,
+                      rule,
+                      selectedId: normalizeTtsVoiceId(
+                        _controller.characterVoices.voices[name],
+                      ),
+                      onPick: (id) => Navigator.pop(sheetContext, id),
+                    ),
+                  ] else
+                    for (final voice in rule.voices)
+                      ListTile(
+                        title: Text(voice.name),
+                        subtitle: Text(
+                          voice.description.isEmpty
+                              ? '${rule.name} · 在线规则'
+                              : '${rule.name} · ${voice.description}',
+                        ),
+                        onTap: () => Navigator.pop(
+                          sheetContext,
+                          ttsRuleVoiceId(rule.id, voice.id),
+                        ),
+                      ),
               ],
             ),
           ),
@@ -530,10 +623,8 @@ class _TtsScreenState extends State<TtsScreen> {
   }
 
   String _multiVoiceLabel(String role) {
-    final mapped = _controller.multiVoices[role];
-    if (mapped != null && mapped.isNotEmpty) {
-      final edge = edgeTtsVoiceById(mapped);
-      if (edge != null) return edge.label;
+    final mapped = normalizeTtsVoiceId(_controller.multiVoices[role]);
+    if (mapped.isNotEmpty) {
       final parsed = parseTtsRuleVoiceId(mapped);
       if (parsed != null) {
         for (final rule in _controller.ttsRules) {
@@ -546,9 +637,10 @@ class _TtsScreenState extends State<TtsScreen> {
       }
       return mapped;
     }
+    if (!_controller.builtinEdgeEnabled) return '跟随当前音色';
     return switch (role) {
-      'male' => '微软 · 云希（默认）',
-      'female' => '微软 · 晓晓（默认）',
+      'male' => '微软 Edge · 云希（默认）',
+      'female' => '微软 Edge · 晓晓（默认）',
       _ => '跟随当前音色',
     };
   }
@@ -581,22 +673,42 @@ class _TtsScreenState extends State<TtsScreen> {
                   title: const Text('系统默认'),
                   onTap: () => Navigator.pop(sheetContext, ''),
                 ),
-                for (final voice in kEdgeTtsVoices)
-                  ListTile(
-                    title: Text(voice.name),
-                    subtitle: Text(voice.description),
-                    onTap: () => Navigator.pop(sheetContext, voice.id),
-                  ),
                 for (final rule in _controller.ttsRules.where((r) => r.enabled))
-                  for (final voice in rule.voices)
-                    ListTile(
-                      title: Text(voice.name),
-                      subtitle: Text('${rule.name} · 在线规则'),
-                      onTap: () => Navigator.pop(
-                        sheetContext,
-                        ttsRuleVoiceId(rule.id, voice.id),
+                  if (rule.id == builtinEdgeTtsRuleId) ...[
+                    Padding(
+                      padding: const EdgeInsets.fromLTRB(24, 14, 24, 4),
+                      child: Text(
+                        '${rule.name}（在线规则）',
+                        style: TextStyle(
+                          color: MoliSemanticColors.of(context).secondary,
+                          fontWeight: FontWeight.w700,
+                        ),
                       ),
                     ),
+                    _edgeVoiceGrid(
+                      context,
+                      rule,
+                      selectedId:
+                          normalizeTtsVoiceId(_controller.multiVoices[role])
+                              .isEmpty
+                          ? _controller.defaultMultiVoiceId(role)
+                          : normalizeTtsVoiceId(_controller.multiVoices[role]),
+                      onPick: (id) => Navigator.pop(sheetContext, id),
+                    ),
+                  ] else
+                    for (final voice in rule.voices)
+                      ListTile(
+                        title: Text(voice.name),
+                        subtitle: Text(
+                          voice.description.isEmpty
+                              ? '${rule.name} · 在线规则'
+                              : '${rule.name} · ${voice.description}',
+                        ),
+                        onTap: () => Navigator.pop(
+                          sheetContext,
+                          ttsRuleVoiceId(rule.id, voice.id),
+                        ),
+                      ),
               ],
             ),
           ),

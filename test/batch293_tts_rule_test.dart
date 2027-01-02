@@ -44,7 +44,7 @@ void main() {
       'narrator',
       'narrator',
       'female',
-      'unknown',
+      'male',
       'narrator',
     ]);
     expect(segments[1].text, '你来了。');
@@ -63,15 +63,9 @@ void main() {
     final rule = await parseTtsRuleImport(script);
     expect(rule.id, 'fish-audio-tts');
     expect(rule.name, 'Fish Audio');
-    expect(rule.fields.map((f) => f.id), [
-      'apiKey',
-      'model',
-      'narratorVoice',
-      'maleVoice',
-      'femaleVoice',
-    ]);
+    expect(rule.fields.map((f) => f.id), ['apiKey', 'model']);
     expect(rule.fields.first.secret, isTrue);
-    expect(rule.voices.map((v) => v.id), ['narrator', 'male', 'female']);
+    expect(rule.voices.map((v) => v.name), ['旁白', '男声', '女声', '御姐']);
     expect(script.contains('api.fish.audio/v1/tts'), isTrue);
     expect(script.contains('Bearer '), isTrue);
   });
@@ -130,8 +124,11 @@ void main() {
     );
     await saveTtsRules(repo, [rule]);
     final loaded = await loadTtsRules(repo);
-    expect(loaded.single.values['apiKey'], 'sk-local-only');
-    expect(loaded.single.script.contains('sk-local-only'), isFalse);
+    // batch302：内置 Edge 种子在册，自定义规则随后。
+    expect(loaded.first.id, builtinEdgeTtsRuleId);
+    final custom = loaded.singleWhere((r) => r.id == 'r1');
+    expect(custom.values['apiKey'], 'sk-local-only');
+    expect(custom.script.contains('sk-local-only'), isFalse);
     expect(normalizeTtsVoiceId('ttsrule:r1:narrator'), 'ttsrule:r1:narrator');
     await db.close();
   });
@@ -181,12 +178,17 @@ void main() {
         ),
       ),
     );
+    await tester.runAsync(
+      () => Future<void>.delayed(const Duration(milliseconds: 200)),
+    );
     await tester.pump(const Duration(milliseconds: 300));
+    expect(find.text('微软 Edge'), findsOneWidget);
     expect(find.text('Fish Audio'), findsOneWidget);
     await shot('batch293-tts-rules');
 
     final controller = TtsReadingController.instance;
-    controller.ttsRules = await loadTtsRules(repo);
+    controller.ttsRules =
+        await tester.runAsync(() => loadTtsRules(repo)) ?? const [];
     controller.multiSpeaker = true;
     await tester.pumpWidget(
       RepaintBoundary(
@@ -215,10 +217,7 @@ void main() {
     await tester.tap(find.text('系统默认音色'));
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 350));
-    await tester.drag(
-      find.text('微软神经语音（在线）'),
-      const Offset(0, -500),
-    );
+    await tester.drag(find.text('微软 Edge（在线规则）'), const Offset(0, -900));
     await tester.pump(const Duration(milliseconds: 300));
     expect(find.text('Fish Audio（在线规则）'), findsOneWidget);
     await shot('batch293-tts-voices');

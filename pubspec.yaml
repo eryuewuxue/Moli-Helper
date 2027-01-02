@@ -1,7 +1,7 @@
 name: moli_reader
 description: "茉莉助手 · 以扩展为核心的内容软件"
 publish_to: 'none'
-version: 0.5.5+233
+version: 0.5.6+234
 
 environment:
   sdk: ^3.14.4
@@ -40,6 +40,7 @@ flutter:
   assets:
     - assets/samples/茉莉与旧书页.txt
     - assets/brand/moli_mark.png
+    - assets/tts/edge-tts.js
   fonts:
     # Only the serif reading face is bundled; UI/reading sans use the
     # platform system font stack (see MoliType.sansFamily).
