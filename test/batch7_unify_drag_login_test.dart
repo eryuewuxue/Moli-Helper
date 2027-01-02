@@ -203,7 +203,7 @@ void main() {
     }
     expect(find.byKey(const ValueKey('detail-author')), findsOneWidget);
     expect(find.text('玄幻'), findsOneWidget);
-    expect(find.textContaining('最新：第30章 夜话'), findsOneWidget);
+    expect(find.textContaining('最新：'), findsNothing);
     expect(find.text('来源：大书城'), findsOneWidget);
     expect(find.textContaining('旧书页里夹着一朵干茉莉'), findsOneWidget);
     await _shoot(tester, 'batch7-detail-extension.png');
@@ -214,7 +214,7 @@ void main() {
     await tester.pump(const Duration(milliseconds: 600));
     expect(find.byKey(const ValueKey('detail-author')), findsOneWidget);
     expect(find.text('玄幻'), findsOneWidget);
-    expect(find.textContaining('最新：第30章 夜话'), findsOneWidget);
+    expect(find.textContaining('最新：'), findsNothing);
     expect(find.text('来源：大书城'), findsOneWidget);
     expect(find.textContaining('旧书页里夹着一朵干茉莉'), findsOneWidget);
     await _shoot(tester, 'batch7-detail-shelf.png');

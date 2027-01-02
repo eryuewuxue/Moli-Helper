@@ -21,6 +21,8 @@ import 'extension_export.dart' show ExportTarget, decodeExtensionBundle;
 import 'extension_html_content.dart';
 import 'extension_http.dart';
 import 'extension_models.dart';
+import 'extension_open_url.dart'
+    show extensionBaseUrlOf, resolveExtensionOpenUrl;
 import 'extension_runtime.dart';
 import 'paragraph_comments.dart';
 import 'system_proxy.dart';
@@ -2951,23 +2953,312 @@ class ExtensionStore {
 
   // ---- 终端调试（全链） ----
 
-  /// 终端页全链调试：搜索 → 发现 → 详情 → 目录 → 正文，逐行回调
-  /// 过程（每步耗时、返回条数、首条样本、运行时日志增量、失败
-  /// 原文与堆栈摘要）。搜索/发现互相独立，一边失败另一边照跑；
-  /// 详情/目录/正文依赖首个条目，无条目时明确跳过并说明。
-  /// 返回通过步数（满分 5；无分类时发现记跳过不计分母外——
-  /// 返回 (passed, total)，total 为实际执行步数）。
+  /// 调试/检验共用链接口径（batch264，风险清零后）：只认已知
+  /// 链接字段与键名含 url/link/href/api/path/uri 的链接类字段
+  /// （含嵌套，祖先键是链接类时子值同档；封面/图片类键子树
+  /// 排除）。简介等非链接字段里嵌的网址不当书链接，键名不像
+  /// 链接的靠请求链接兜底。迭代式全量扫描 extra，不设深度/
+  /// 节点上限（循环引用用 identity 集断开）。相对地址按扩展
+  /// homepage/baseUrl/url 补全。其次 id 本身是 http 链接；都
+  /// 取不到时如实显示实际标识/id 并标注，不编造网址。发现不
+  /// 显示链接（失败展开 raw 时网址遮蔽，见 [_maskDiscoverLinks]）。
+  static String _linkText(
+    String id,
+    Map<String, dynamic> extra, {
+    String? baseUrl,
+  }) {
+    const knownKeys = {
+      'url',
+      'link',
+      'href',
+      'detailurl',
+      'bookurl',
+      'chapterurl',
+      'contenturl',
+      'apiurl',
+      'sourceurl',
+    };
+    const imageTokens = {
+      'cover',
+      'image',
+      'img',
+      'avatar',
+      'poster',
+      'thumb',
+      'thumbnail',
+      'icon',
+      'pic',
+      'photo',
+      'banner',
+      'logo',
+    };
+    const linkTokens = {
+      'url',
+      'urls',
+      'link',
+      'links',
+      'href',
+      'api',
+      'apis',
+      'path',
+      'paths',
+      'uri',
+      'uris',
+    };
+
+    List<String> keyTokens(String key) {
+      final spaced = key.replaceAllMapped(
+        RegExp(r'(?<=[a-z0-9])(?=[A-Z])'),
+        (_) => ' ',
+      );
+      return [
+        for (final t in spaced.toLowerCase().split(RegExp(r'[^a-z0-9]+')))
+          if (t.isNotEmpty) t,
+      ];
+    }
+
+    bool isImageValue(String text) {
+      // 只看首个空白前的片段判后缀，避免长文本全量处理。
+      var end = text.length;
+      for (var i = 0; i < text.length; i++) {
+        final c = text.codeUnitAt(i);
+        if (c == 0x20 || c == 0x09 || c == 0x0a || c == 0x0d) {
+          end = i;
+          break;
+        }
+      }
+      final path = text.substring(0, end).split(RegExp(r'[?#]')).first;
+      return RegExp(
+        r'\.(jpg|jpeg|png|gif|webp|avif|bmp|svg|ico)$',
+        caseSensitive: false,
+      ).hasMatch(path);
+    }
+
+    int? tierOfKey(String key) {
+      final normalized = key.toLowerCase().replaceAll(RegExp(r'[^a-z0-9]'), '');
+      if (knownKeys.contains(normalized)) return 0;
+      if (keyTokens(key).any(linkTokens.contains)) return 1;
+      return null;
+    }
+
+    // 候选按优先级分两档收集（档内保持扫描顺序）。
+    final tiers = <List<String>>[[], []];
+    String? identifier;
+    final seenContainers = Set<Object>.identity();
+    // 栈帧：(值, 本键档位或祖先档位)。子条目逆序入栈保序。
+    final stack = <(Object?, int?)>[(extra, null)];
+    while (stack.isNotEmpty) {
+      final (value, inheritedTier) = stack.removeLast();
+      if (value is Map) {
+        if (!seenContainers.add(value)) continue;
+        final entries = value.entries.toList();
+        for (var i = entries.length - 1; i >= 0; i--) {
+          final key = '${entries[i].key}';
+          if (keyTokens(key).any(imageTokens.contains)) continue;
+          final own = tierOfKey(key);
+          final tier = own == null
+              ? inheritedTier
+              : (inheritedTier == null || own < inheritedTier
+                    ? own
+                    : inheritedTier);
+          stack.add((entries[i].value, tier));
+        }
+        continue;
+      }
+      if (value is List) {
+        if (!seenContainers.add(value)) continue;
+        for (var i = value.length - 1; i >= 0; i--) {
+          stack.add((value[i], inheritedTier));
+        }
+        continue;
+      }
+      if (value == null || inheritedTier == null) continue;
+      final text = '$value'.trim();
+      if (text.isEmpty || isImageValue(text)) continue;
+      if (inheritedTier == 0) identifier ??= text;
+      tiers[inheritedTier].add(text);
+    }
+
+    String? extractHttp(String text) {
+      // indexOf 线性查找，不对长文本跑正则；字段本身是链接时
+      // 首个空白前即完整链接，不会被截断漏掉。
+      var start = -1;
+      final httpAt = text.indexOf('http://');
+      final httpsAt = text.indexOf('https://');
+      if (httpAt >= 0 && httpsAt >= 0) {
+        start = httpAt < httpsAt ? httpAt : httpsAt;
+      } else {
+        start = httpAt >= 0 ? httpAt : httpsAt;
+      }
+      if (start < 0) return null;
+      var end = text.length;
+      const delimiters = ' \t\n\r"<>\\)]}，。；、';
+      for (var i = start; i < text.length; i++) {
+        if (delimiters.contains(text[i])) {
+          end = i;
+          break;
+        }
+      }
+      var url = text.substring(start, end);
+      while (url.endsWith('.') || url.endsWith(',') || url.endsWith(';')) {
+        url = url.substring(0, url.length - 1);
+      }
+      if (url.isEmpty || isImageValue(url)) return null;
+      return resolveExtensionOpenUrl(url, baseUrl: baseUrl) != null
+          ? url
+          : null;
+    }
+
+    String? resolveCandidate(String text) {
+      final embedded = extractHttp(text);
+      if (embedded != null) return embedded;
+      // 相对地址：无空白、像路径，按 homepage/baseUrl/url 补全。
+      if (text.length > 4096 || RegExp(r'\s').hasMatch(text)) return null;
+      final looksRelative =
+          text.startsWith('/') ||
+          text.startsWith('./') ||
+          text.startsWith('../') ||
+          text.contains('/') ||
+          RegExp(r'\.[a-zA-Z]{2,5}([?#]|$)').hasMatch(text);
+      if (!looksRelative) return null;
+      final resolved = resolveExtensionOpenUrl(text, baseUrl: baseUrl);
+      if (resolved == null || isImageValue(resolved.toString())) return null;
+      return resolved.toString();
+    }
+
+    for (final tier in tiers) {
+      for (final candidate in tier) {
+        final resolved = resolveCandidate(candidate);
+        if (resolved != null) return resolved;
+      }
+    }
+    final trimmedId = id.trim();
+    if (trimmedId.startsWith('http://') || trimmedId.startsWith('https://')) {
+      return trimmedId;
+    }
+    if (identifier != null) return '标识：$identifier（非 http 链接）';
+    return 'id：$id（无 http 链接）';
+  }
+
+  static bool _isHttpLinkText(String text) =>
+      text.startsWith('http://') || text.startsWith('https://');
+
+  static String _itemLinkText(ExtensionItem item, {String? baseUrl}) =>
+      _linkText(item.id, item.extra, baseUrl: baseUrl);
+
+  static String _chapterLinkText(ExtensionChapter chapter, {String? baseUrl}) =>
+      _linkText(chapter.id, chapter.extra, baseUrl: baseUrl);
+
+  /// 发现不显示链接严格化（batch264，风险清零后）：发现步失败
+  /// 展开的原始返回/原始响应/日志里一切网址形态统一遮蔽——
+  /// http/https（含 JSON 转义与 URL 编码）、协议相对 //host、
+  /// www.、任意域名/路径（不挑顶级域名，.museum/.internal/
+  /// 自造后缀都遮）、IP:端口/路径。版本号（1.2.3）、小数、
+  /// 无路径文件名（file.txt）不误遮：无协议域名须带路径或
+  /// 端口才遮，末段须为至少两字母。
+  static String _maskDiscoverLinks(String line) {
+    const mask = '【发现链接已隐藏】';
+    const tail = r'[^\s"<>\]\)\}，。；、]*';
+    var masked = line.replaceAll(
+      RegExp(r'https?:\\{0,2}/\\{0,2}/' + tail),
+      mask,
+    );
+    masked = masked.replaceAll(
+      RegExp(r'https?%3A%2F%2F' + tail, caseSensitive: false),
+      mask,
+    );
+    // 协议相对 //host/path 与 www.host[/path]。
+    masked = masked.replaceAll(
+      RegExp(
+        r'(?<![\w:])//[a-zA-Z0-9\-._~%]+(?::\d+)?(?:\\{0,2}/' + tail + r')?',
+      ),
+      mask,
+    );
+    masked = masked.replaceAll(
+      RegExp(r'\bwww\.[a-zA-Z0-9\-._~%]+(?::\d+)?(?:\\{0,2}/' + tail + r')?'),
+      mask,
+    );
+    // IP:端口[/路径] 与 IP/路径。
+    masked = masked.replaceAll(
+      RegExp(
+        r'\b(?:\d{1,3}\.){3}\d{1,3}(?::\d+(?:\\{0,2}/' +
+            tail +
+            r')?|\\{0,2}/' +
+            tail +
+            r')',
+      ),
+      mask,
+    );
+    // 任意域名/路径或域名:端口[/路径]（含 JSON 转义斜杠与
+    // URL 编码斜杠形态），末段至少两字母，不挑顶级域名。
+    masked = masked.replaceAll(
+      RegExp(
+        r'\b(?:[a-zA-Z0-9\-_]+\.)+[a-zA-Z]{2,}(?::\d+(?:(?:\\{0,2}/|%2F)' +
+            tail +
+            r')?|(?:\\{0,2}/|%2F)' +
+            tail +
+            r')',
+        caseSensitive: false,
+      ),
+      mask,
+    );
+    return masked;
+  }
+
+  /// 调试/检验共用候选口径（batch264）：详情/目录/正文只测
+  /// 前两本，搜索优先、发现补位，同 id+书名去重。
+  static List<ExtensionItem> _firstTwoCandidates(
+    List<ExtensionItem>? searched,
+    List<ExtensionItem>? explored,
+  ) {
+    final candidates = <ExtensionItem>[];
+    final seen = <String>{};
+    for (final item in [...?searched, ...?explored]) {
+      if (!seen.add('${item.id}\n${item.title}')) continue;
+      candidates.add(item);
+      if (candidates.length >= 2) break;
+    }
+    return candidates;
+  }
+
+  /// 调试/检验共用空结果口径（batch264）：音视频地址全空判空
+  /// （url/dataBase64/webview 任一有值不算空，同批量校验旧口径）。
+  static bool _audioContentEmpty(AudioContent a) =>
+      (a.url ?? '').isEmpty &&
+      (a.dataBase64 ?? '').isEmpty &&
+      (a.webviewUrl ?? '').isEmpty &&
+      (a.webviewHtml ?? '').isEmpty;
+
+  static bool _videoContentEmpty(VideoContent v) =>
+      (v.url ?? '').isEmpty &&
+      (v.dataBase64 ?? '').isEmpty &&
+      (v.webviewUrl ?? '').isEmpty &&
+      (v.webviewHtml ?? '').isEmpty &&
+      (v.fallbackHtml ?? '').isEmpty;
+
+  /// 终端页全链调试（batch264 简化）：搜索 → 发现先列第一页
+  /// 结果数与前 20 本（名字/作者/分类，搜索带链接、发现不带），
+  /// 详情/目录/正文只测前两本（搜索优先、发现补位，同 id+书名
+  /// 去重）并显示链接行。成功步只显示简化结果行，原始返回/
+  /// HTTP 原始响应/全量日志默认折叠不刷屏；失败步（抛错或空
+  /// 结果）展开原始返回与原始响应定位。空结果算失败（搜索/
+  /// 发现 0 本、目录无非卷章节、漫画 0 页、音视频地址空、
+  /// 小说正文空），与批量校验同口径；发现未声明 categories
+  /// 跳过不算失败。返回 (passed, total)，total 为实际执行步数
+  /// （搜索+发现+每本详情/目录/正文，满分 8）。
   Future<({int passed, int total})> debugExtension(
     InstalledExtension ext,
     String keyword, {
     required void Function(String line) onLine,
   }) async {
     final runtime = runtimeFor(ext);
+    final baseUrl = extensionBaseUrlOf(ext.config);
     var passed = 0;
     var total = 0;
     final overall = Stopwatch()..start();
-    // 逐阶段原始响应（batch257）：调试期捕获每步 HTTP 原始
-    // 响应与函数原始返回，失败步同样打印定位解析问题。
+    // 逐阶段原始响应（batch257 捕获、batch264 折叠）：调试期
+    // 捕获每步 HTTP 原始响应与函数原始返回，成功步不打印、
+    // 失败步展开定位解析问题。
     runtime.beginRawCapture();
     onLine(
       '开始调试《${ext.config.name}》${ext.config.version.isEmpty ? '未标版本' : 'v${ext.config.version}'}'
@@ -3003,60 +3294,193 @@ class ExtensionStore {
     Future<T?> step<T>(
       String label,
       Future<T> Function() run,
-      String Function(T value) describe,
-    ) async {
+      String Function(T value) describe, {
+      String? Function(T value)? emptyReason,
+      // 发现步严格不显示链接：本步所有输出（结果/原始返回/
+      // 原始响应/日志/错误）网址统一遮蔽。
+      bool hideLinks = false,
+      // 条目链接取不到 http 时补本步实际请求链接（去重最多
+      // 3 条，标注「请求链接」与条目链接区分）；发现步不补。
+      bool Function(T value)? requestLinksWhen,
+      bool requestLinksOnError = false,
+    }) async {
       total++;
       final logBefore = runtime.logs.length;
       final rawBefore = runtime.rawResponses.length;
       final sw = Stopwatch()..start();
-      onLine('▶ $label …');
+      void emit(String line) =>
+          onLine(hideLinks ? _maskDiscoverLinks(line) : line);
+      emit('▶ $label …');
+
+      void printRequestLinks() {
+        if (hideLinks) return;
+        final urls = <String>[];
+        final raws = runtime.rawResponses;
+        for (var i = rawBefore; i < raws.length; i++) {
+          if (!urls.contains(raws[i].url)) urls.add(raws[i].url);
+        }
+        if (urls.isEmpty) {
+          emit('  请求链接：无（本步未捕获 HTTP 请求）');
+          return;
+        }
+        for (final url in urls.take(3)) {
+          emit('  请求链接：$url');
+        }
+        if (urls.length > 3) {
+          emit('  请求链接：…其余 ${urls.length - 3} 条未列出');
+        }
+      }
+
+      // 失败步展开：原始响应（状态/头/正文摘录，Cookie 脱敏）
+      // + 本步运行时日志全量。成功步折叠不刷屏，只留关键日志
+      // （失败/异常/丢弃/警告类），常规函数返回行不打印。
+      void printRawAndLogs({required bool failed}) {
+        if (failed) {
+          final raws = runtime.rawResponses;
+          for (var i = rawBefore; i < raws.length; i++) {
+            final raw = raws[i];
+            emit(
+              '  原始响应 ${raw.method} ${raw.url} → ${raw.status}'
+              '（${raw.bodyBytes} 字节${raw.truncated ? '，正文摘录已截断' : ''}）',
+            );
+            raw.headers.forEach((name, value) {
+              emit('    $name: $value');
+            });
+            for (final line in raw.bodyExcerpt.split('\n')) {
+              emit('    $line');
+            }
+          }
+        }
+        final logs = runtime.logs;
+        for (var i = logBefore; i < logs.length; i++) {
+          final message = logs[i].message;
+          final keyLog =
+              message.contains('失败') ||
+              message.contains('异常') ||
+              message.contains('丢弃') ||
+              message.contains('警告') ||
+              message.contains('错误') ||
+              message.contains('无法') ||
+              message.contains('熔断') ||
+              message.contains('未捕获');
+          if (failed || keyLog) emit('  日志：$message');
+        }
+      }
+
       try {
         final value = await run();
         sw.stop();
+        final described = describe(value).split('\n');
+        final empty = emptyReason?.call(value);
+        if (empty != null) {
+          // 空结果算失败（batch264，与批量校验同口径）：不计
+          // passed，展开原始返回/响应；value 仍返回供后续链
+          // （一边空另一边有条目时照跑）。
+          emit('✗ $label 失败（${sw.elapsedMilliseconds}ms）：空结果：$empty');
+          for (final extra in described.skip(1)) {
+            emit(extra);
+          }
+          if (requestLinksWhen?.call(value) ?? false) printRequestLinks();
+          emit('  原始返回：${rawValueExcerpt(value)}');
+          printRawAndLogs(failed: true);
+          return value;
+        }
         passed++;
-        onLine('✓ $label 通过（${sw.elapsedMilliseconds}ms）：${describe(value)}');
-        onLine('  原始返回：${rawValueExcerpt(value)}');
+        emit('✓ $label 通过（${sw.elapsedMilliseconds}ms）：${described.first}');
+        for (final extra in described.skip(1)) {
+          emit(extra);
+        }
+        if (requestLinksWhen?.call(value) ?? false) printRequestLinks();
+        printRawAndLogs(failed: false);
         return value;
       } catch (e, stack) {
         sw.stop();
-        onLine('✗ $label 失败（${sw.elapsedMilliseconds}ms）：$e');
+        emit('✗ $label 失败（${sw.elapsedMilliseconds}ms）：$e');
         final frames = stack
             .toString()
             .split('\n')
             .where((l) => l.trim().isNotEmpty)
             .take(5);
         for (final frame in frames) {
-          onLine('    $frame');
+          emit('    $frame');
         }
+        if (requestLinksOnError) printRequestLinks();
+        printRawAndLogs(failed: true);
         return null;
-      } finally {
-        // 本步 HTTP 原始响应（状态/头/正文摘录，Cookie 脱敏）。
-        final raws = runtime.rawResponses;
-        for (var i = rawBefore; i < raws.length; i++) {
-          final raw = raws[i];
-          onLine(
-            '  原始响应 ${raw.method} ${raw.url} → ${raw.status}'
-            '（${raw.bodyBytes} 字节${raw.truncated ? '，正文摘录已截断' : ''}）',
-          );
-          raw.headers.forEach((name, value) {
-            onLine('    $name: $value');
-          });
-          for (final line in raw.bodyExcerpt.split('\n')) {
-            onLine('    $line');
-          }
-        }
-        // 本步新增的运行时日志（HTTP 状态、UA、丢弃条目等）全量透出。
-        final logs = runtime.logs;
-        for (var i = logBefore; i < logs.length; i++) {
-          onLine('  日志：${logs[i].message}');
-        }
       }
     }
 
-    String sampleItems(List<ExtensionItem> items) {
-      if (items.isEmpty) return '返回 0 条';
-      final titles = items.take(3).map((i) => '《${i.title}》').join('、');
-      return '返回 ${items.length} 条，首批 $titles';
+    // batch264：搜索/发现只列第一页前 20 本的名字/作者/分类，
+    // 超出部分只报余数，不把整页结果刷满面板。
+    String describeItems(
+      List<ExtensionItem> items, {
+      String? fallbackCategory,
+      bool withLinks = false,
+    }) {
+      if (items.isEmpty) return '第一页 0 本';
+      String categoryOf(ExtensionItem item) {
+        final kind = item.kind?.trim() ?? '';
+        if (kind.isNotEmpty) return kind;
+        if (item.tags.isNotEmpty) return item.tags.join('、');
+        final fallback = fallbackCategory?.trim() ?? '';
+        if (fallback.isNotEmpty) return fallback;
+        final source = item.sourceName?.trim() ?? '';
+        return source.isEmpty ? '未分类' : source;
+      }
+
+      final lines = <String>[
+        '第一页 ${items.length} 本'
+            '${items.length > 20 ? '，列出前 20 本' : ''}',
+      ];
+      final shown = items.take(20).toList();
+      for (var i = 0; i < shown.length; i++) {
+        final item = shown[i];
+        final author = item.author?.trim() ?? '';
+        lines.add(
+          '  ${i + 1}. 《${item.title}》'
+          ' 作者：${author.isEmpty ? '未知' : author}'
+          ' 分类：${categoryOf(item)}',
+        );
+        // 搜索每本带链接行；发现不带链接（用户定版）。
+        if (withLinks)
+          lines.add('     链接：${_itemLinkText(item, baseUrl: baseUrl)}');
+      }
+      if (items.length > shown.length) {
+        lines.add('  …其余 ${items.length - shown.length} 本未列出');
+      }
+      return lines.join('\n');
+    }
+
+    // 目录描述 + 链接行：该书链接与首个非卷章节链接。
+    String describeChapters(
+      List<ExtensionChapter> chapters,
+      ExtensionItem item,
+    ) {
+      final real = chapters.where((c) => !c.isVolume).toList();
+      final lines = <String>[
+        chapters.isEmpty
+            ? '返回 0 章'
+            : '返回 ${chapters.length} 章，首章「${chapters.first.title}」，'
+                  '末章「${chapters.last.title}」',
+        '  链接：${_itemLinkText(item, baseUrl: baseUrl)}',
+        if (real.isNotEmpty)
+          '  首章链接：${_chapterLinkText(real.first, baseUrl: baseUrl)}',
+      ];
+      return lines.join('\n');
+    }
+
+    // 条目/章节链接取不到 http 时该步补请求链接（batch264）。
+    bool itemNeedsRequest(ExtensionItem item) =>
+        !_isHttpLinkText(_itemLinkText(item, baseUrl: baseUrl));
+    bool chapterNeedsRequest(ExtensionChapter chapter) =>
+        !_isHttpLinkText(_chapterLinkText(chapter, baseUrl: baseUrl));
+    bool chaptersNeedRequest(
+      List<ExtensionChapter> chapters,
+      ExtensionItem item,
+    ) {
+      if (itemNeedsRequest(item)) return true;
+      final real = chapters.where((c) => !c.isVolume).firstOrNull;
+      return real != null && chapterNeedsRequest(real);
     }
 
     // 调试前缀（batch255）：链接=详情、++链接=目录、--链接=正文、
@@ -3074,19 +3498,31 @@ class ExtensionStore {
         await step(
           '详情 getDetail(${target.title})',
           () => getDetail(ext, target),
-          (d) => '《${d.title}》作者 ${d.author ?? '未知'}',
+          (d) =>
+              '《${d.title}》作者 ${d.author ?? '未知'}\n'
+              '  链接：${_itemLinkText(d, baseUrl: baseUrl)}',
+          requestLinksWhen: itemNeedsRequest,
+          requestLinksOnError: itemNeedsRequest(target),
         );
       } else if (debugInput.mode == ExtensionDebugMode.chapters) {
         await step(
           '目录 getChapters(${target.title})',
           () => getChapters(ext, target),
-          (cs) => '返回 ${cs.length} 章',
+          (cs) => describeChapters(cs, target),
+          emptyReason: (cs) =>
+              cs.where((c) => !c.isVolume).isEmpty ? '目录 0 章（无非卷章节）' : null,
+          requestLinksWhen: (cs) => chaptersNeedRequest(cs, target),
+          requestLinksOnError: itemNeedsRequest(target),
         );
       } else {
         final chapters = await step(
           '目录 getChapters(${target.title})',
           () => getChapters(ext, target),
-          (cs) => '返回 ${cs.length} 章',
+          (cs) => describeChapters(cs, target),
+          emptyReason: (cs) =>
+              cs.where((c) => !c.isVolume).isEmpty ? '目录 0 章（无非卷章节）' : null,
+          requestLinksWhen: (cs) => chaptersNeedRequest(cs, target),
+          requestLinksOnError: itemNeedsRequest(target),
         );
         final first = chapters?.where((c) => !c.isVolume).firstOrNull;
         if (first == null) {
@@ -3095,7 +3531,12 @@ class ExtensionStore {
           await step(
             '正文 getContent(「${first.title}」)',
             () => getContent(ext, first, target),
-            (text) => '正文 ${text.length} 字',
+            (text) =>
+                '正文 ${text.length} 字\n'
+                '  章节链接：${_chapterLinkText(first, baseUrl: baseUrl)}',
+            emptyReason: (text) => text.trim().isEmpty ? '小说正文为空' : null,
+            requestLinksWhen: (_) => chapterNeedsRequest(first),
+            requestLinksOnError: chapterNeedsRequest(first),
           );
         }
       }
@@ -3108,7 +3549,12 @@ class ExtensionStore {
     final searched = await step(
       '搜索 search("$keyword", 1)',
       () => search(ext, keyword, 1),
-      sampleItems,
+      (items) => describeItems(items, withLinks: true),
+      emptyReason: (items) => items.isEmpty ? '搜索 0 本' : null,
+      // 任一本链接取不到 http 就补本步请求链接；搜索抛错时
+      // 无条目可判，也补请求链接定位实际接口。
+      requestLinksWhen: (items) => items.any(itemNeedsRequest),
+      requestLinksOnError: true,
     );
 
     List<ExtensionItem>? explored;
@@ -3121,66 +3567,103 @@ class ExtensionStore {
       explored = await step(
         '发现 explore("${leaf.id}", {}, 1)（${leaf.title}）',
         () => explore(ext, leaf.id, const {}, 1),
-        sampleItems,
+        // 发现只列名字/作者/分类，不带链接（用户定版）。
+        (items) => describeItems(items, fallbackCategory: leaf.title),
+        emptyReason: (items) => items.isEmpty ? '发现 0 本' : null,
+        // 发现严格不显示链接：失败展开 raw/日志网址遮蔽。
+        hideLinks: true,
       );
     }
 
-    final item = (searched?.isNotEmpty ?? false)
-        ? searched!.first
-        : (explored?.isNotEmpty ?? false)
-        ? explored!.first
-        : null;
-    if (item == null) {
+    // batch264：详情/目录/正文只测前两本（与检验共用口径）。
+    final candidates = _firstTwoCandidates(searched, explored);
+    if (candidates.isEmpty) {
       onLine('－ 详情/目录/正文跳过：搜索与发现都没有返回条目，无从继续');
     } else {
-      final detail = await step(
-        '详情 getDetail(《${item.title}》)',
-        () => getDetail(ext, item),
-        (d) =>
-            '《${d.title}》作者 ${d.author ?? '未知'}'
-            '${d.latest == null ? '' : '，最新 ${d.latest}'}'
-            '${d.intro == null || d.intro!.isEmpty ? '，无简介' : '，简介 ${d.intro!.length} 字'}',
+      onLine(
+        '详情/目录/正文只测前 ${candidates.length} 本：'
+        '${candidates.map((i) => '《${i.title}》').join('、')}',
       );
-      final chapters = await step(
-        '目录 getChapters(《${(detail ?? item).title}》)',
-        () => getChapters(ext, detail ?? item),
-        (cs) => cs.isEmpty
-            ? '返回 0 章'
-            : '返回 ${cs.length} 章，首章「${cs.first.title}」，'
-                  '末章「${cs.last.title}」',
-      );
-      final firstChapter = chapters?.where((c) => !c.isVolume).firstOrNull;
-      if (firstChapter == null) {
-        onLine('－ 正文 getContent 跳过：目录为空或只有卷标题');
-      } else {
-        final debugType = effectiveBookType(ext, detail ?? item);
+      for (var index = 0; index < candidates.length; index++) {
+        final item = candidates[index];
+        final nth = '（第${index + 1}本）';
+        final detail = await step(
+          '详情 getDetail(《${item.title}》)$nth',
+          () => getDetail(ext, item),
+          (d) =>
+              '《${d.title}》作者 ${d.author ?? '未知'}'
+              '${d.latest == null ? '' : '，最新 ${d.latest}'}'
+              '${d.intro == null || d.intro!.isEmpty ? '，无简介' : '，简介 ${d.intro!.length} 字'}'
+              '\n  链接：${_itemLinkText(d, baseUrl: baseUrl)}',
+          requestLinksWhen: itemNeedsRequest,
+          requestLinksOnError: itemNeedsRequest(item),
+        );
+        final target = detail ?? item;
+        final chapters = await step(
+          '目录 getChapters(《${target.title}》)$nth',
+          () => getChapters(ext, target),
+          (cs) => describeChapters(cs, target),
+          emptyReason: (cs) =>
+              cs.where((c) => !c.isVolume).isEmpty ? '目录 0 章（无非卷章节）' : null,
+          requestLinksWhen: (cs) => chaptersNeedRequest(cs, target),
+          requestLinksOnError: itemNeedsRequest(target),
+        );
+        final firstChapter = chapters?.where((c) => !c.isVolume).firstOrNull;
+        if (firstChapter == null) {
+          onLine('－ 正文 getContent 跳过$nth：目录为空或只有卷标题');
+          continue;
+        }
+        final debugType = effectiveBookType(ext, target);
+        final contentLabel = '正文 getContent(「${firstChapter.title}」)$nth';
         if (debugType == 'audio') {
           await step(
-            '正文 getContent(「${firstChapter.title}」)',
-            () => getAudioContent(ext, firstChapter, detail ?? item),
-            (a) => '音频 ${a.format ?? '未知格式'} ${a.url ?? '解密字节'}',
+            contentLabel,
+            () => getAudioContent(ext, firstChapter, target),
+            (a) =>
+                '音频 ${a.format ?? '未知格式'}\n'
+                '  章节链接：${_chapterLinkText(firstChapter, baseUrl: baseUrl)}\n'
+                '  播放链接：${a.url ?? a.webviewUrl ?? (a.dataBase64 == null ? '无' : '解密字节（dataBase64）')}',
+            emptyReason: (a) => _audioContentEmpty(a) ? '音频地址为空' : null,
+            requestLinksWhen: (_) => chapterNeedsRequest(firstChapter),
+            requestLinksOnError: chapterNeedsRequest(firstChapter),
           );
         } else if (debugType == 'video') {
           await step(
-            '正文 getContent(「${firstChapter.title}」)',
-            () => getVideoContent(ext, firstChapter, detail ?? item),
-            (v) => '视频 ${v.format ?? '未知格式'} ${v.url ?? v.webviewUrl ?? ''}',
+            contentLabel,
+            () => getVideoContent(ext, firstChapter, target),
+            (v) =>
+                '视频 ${v.format ?? '未知格式'}\n'
+                '  章节链接：${_chapterLinkText(firstChapter, baseUrl: baseUrl)}\n'
+                '  播放链接：${v.url ?? v.webviewUrl ?? (v.dataBase64 == null ? '无' : '解密字节（dataBase64）')}',
+            emptyReason: (v) => _videoContentEmpty(v) ? '视频地址为空' : null,
+            requestLinksWhen: (_) => chapterNeedsRequest(firstChapter),
+            requestLinksOnError: chapterNeedsRequest(firstChapter),
           );
         } else if (debugType == 'comic') {
           await step(
-            '正文 getContent(「${firstChapter.title}」)',
-            () => getComicImages(ext, firstChapter, detail ?? item),
-            (images) => '漫画 ${images.length} 页，首图 ${images.first.url}',
+            contentLabel,
+            () => getComicImages(ext, firstChapter, target),
+            (images) =>
+                '${images.isEmpty ? '漫画 0 页' : '漫画 ${images.length} 页'}'
+                '\n  章节链接：${_chapterLinkText(firstChapter, baseUrl: baseUrl)}'
+                '${images.isEmpty ? '' : '\n  首图链接：${images.first.url}'}',
+            emptyReason: (images) => images.isEmpty ? '漫画 0 页' : null,
+            requestLinksWhen: (_) => chapterNeedsRequest(firstChapter),
+            requestLinksOnError: chapterNeedsRequest(firstChapter),
           );
         } else {
           await step(
-            '正文 getContent(「${firstChapter.title}」)',
-            () => getContent(ext, firstChapter, detail ?? item),
+            contentLabel,
+            () => getContent(ext, firstChapter, target),
             (text) {
               final preview = text.replaceAll(RegExp(r'\s+'), ' ').trim();
               return '正文 ${text.length} 字：'
-                  '${preview.length > 80 ? '${preview.substring(0, 80)}…' : preview}';
+                  '${preview.length > 80 ? '${preview.substring(0, 80)}…' : preview}'
+                  '\n  章节链接：${_chapterLinkText(firstChapter, baseUrl: baseUrl)}';
             },
+            emptyReason: (text) => text.trim().isEmpty ? '小说正文为空' : null,
+            requestLinksWhen: (_) => chapterNeedsRequest(firstChapter),
+            requestLinksOnError: chapterNeedsRequest(firstChapter),
           );
         }
       }
@@ -3245,16 +3728,22 @@ class ExtensionStore {
     await repository.setSetting(validationSettingKey, jsonEncode(map));
   }
 
-  /// 全链校验一个扩展：搜索→发现→详情→目录→正文（按容器
-  /// 类型取正文/图片/播放地址）。与终端调试不同，这里空结果
-  /// 也算失效（搜索/发现无条目、目录为空、正文为空），任一步
-  /// 失败即红并写明原因；搜索与发现互相独立，一边失败另一边
-  /// 照跑，后续链用先拿到的条目继续。整体 [timeout] 未跑完
-  /// 判失效超时（底层调用继续跑完但结果不再采用）。
+  /// 全链校验一个扩展（普通扩展与扩展+同一套，batch264 与
+  /// 终端调试对齐）：搜索/发现第一页、详情/目录/正文测前两本
+  /// （搜索优先、发现补位、去重同调试），空结果算失效（搜索/
+  /// 发现 0 本、目录无非卷章节、漫画 0 页、音视频地址空、
+  /// 小说正文空），发现未声明 categories 跳过不算失败。任一
+  /// 步失败即红，message 写明失败步与对应链接（搜索/详情/
+  /// 目录/正文，取不到 http 显示实际 id 标注；发现不带链接）。
+  /// 搜索与发现互相独立，一边失败另一边照跑。
+  /// 整体 [timeout] 未跑完判失效超时（底层调用继续跑完但结果
+  /// 不再采用）；缺省 90→150 秒：测前两本步数 5→8（+60%），
+  /// 超时同比例放宽避免批量校验大面积超时误报，代价是失效
+  /// 扩展占并发槽更久（批量 3 并发）。
   Future<ExtensionValidationResult> validateExtension(
     InstalledExtension ext, {
     String keyword = '我的',
-    Duration timeout = const Duration(seconds: 90),
+    Duration timeout = const Duration(seconds: 150),
   }) {
     final fingerprint = scriptFingerprint(ext.script);
     final completer = Completer<ExtensionValidationResult>();
@@ -3299,11 +3788,14 @@ class ExtensionStore {
     String keyword,
     String fingerprint,
   ) async {
+    final baseUrl = extensionBaseUrlOf(ext.config);
     final failures = <String>[];
     final notes = <String>[];
     ExtensionValidationResult done() => ExtensionValidationResult(
       ok: failures.isEmpty,
-      message: failures.isEmpty ? notes.join(' · ') : failures.join('；'),
+      message: failures.isEmpty
+          ? notes.toSet().join(' · ')
+          : failures.join('；'),
       checkedAt: DateTime.now().millisecondsSinceEpoch,
       scriptFingerprint: fingerprint,
       failureLabel: failures.isEmpty
@@ -3315,12 +3807,12 @@ class ExtensionStore {
     try {
       searched = await search(ext, keyword, 1);
       if (searched.isEmpty) {
-        failures.add('搜索无结果');
+        failures.add('搜索无结果（关键词「$keyword」，无返回链接）');
       } else {
         notes.add('搜索 ${searched.length} 条');
       }
     } catch (e) {
-      failures.add('搜索失败：$e');
+      failures.add('搜索失败：$e（关键词「$keyword」，无返回链接）');
     }
 
     List<ExtensionItem>? explored;
@@ -3331,87 +3823,87 @@ class ExtensionStore {
       try {
         explored = await explore(ext, leaf.id, const {}, 1);
         if (explored.isEmpty) {
+          // 发现失败不带链接（用户定版）。
           failures.add('发现无结果');
         } else {
           notes.add('发现 ${explored.length} 条');
         }
       } catch (e) {
-        failures.add('发现失败：$e');
+        failures.add('发现失败：${_maskDiscoverLinks('$e')}');
       }
     }
 
-    final item = (searched?.isNotEmpty ?? false)
-        ? searched!.first
-        : (explored?.isNotEmpty ?? false)
-        ? explored!.first
-        : null;
-    if (item == null) {
+    final candidates = _firstTwoCandidates(searched, explored);
+    if (candidates.isEmpty) {
       failures.add('无条目可验详情/目录/正文');
       return done();
     }
 
-    var detail = item;
-    try {
-      detail = await getDetail(ext, item);
-    } catch (e) {
-      failures.add('详情失败：$e');
-    }
-
-    List<ExtensionChapter> chapters = const [];
-    try {
-      chapters = await getChapters(ext, detail);
-      final real = chapters.where((c) => !c.isVolume).length;
-      if (real == 0) {
-        failures.add('目录为空');
-      } else {
-        notes.add('目录 $real 章');
+    for (var index = 0; index < candidates.length; index++) {
+      final item = candidates[index];
+      final nth = '第${index + 1}本《${item.title}》';
+      var detail = item;
+      try {
+        detail = await getDetail(ext, item);
+      } catch (e) {
+        failures.add(
+          '详情失败（$nth）：$e 链接：${_itemLinkText(item, baseUrl: baseUrl)}',
+        );
       }
-    } catch (e) {
-      failures.add('目录失败：$e');
-    }
 
-    final firstChapter = chapters.where((c) => !c.isVolume).firstOrNull;
-    if (firstChapter != null) {
+      List<ExtensionChapter> chapters = const [];
+      try {
+        chapters = await getChapters(ext, detail);
+        final real = chapters.where((c) => !c.isVolume).length;
+        if (real == 0) {
+          failures.add(
+            '目录为空（$nth） 链接：${_itemLinkText(detail, baseUrl: baseUrl)}',
+          );
+        } else {
+          notes.add('目录 $real 章');
+        }
+      } catch (e) {
+        failures.add(
+          '目录失败（$nth）：$e 链接：${_itemLinkText(detail, baseUrl: baseUrl)}',
+        );
+      }
+
+      final firstChapter = chapters.where((c) => !c.isVolume).firstOrNull;
+      if (firstChapter == null) continue;
+      final chapterLink = _chapterLinkText(firstChapter, baseUrl: baseUrl);
       final type = effectiveBookType(ext, detail);
       try {
         if (type == 'audio') {
           final audio = await getAudioContent(ext, firstChapter, detail);
-          if ((audio.url ?? '').isEmpty &&
-              (audio.dataBase64 ?? '').isEmpty &&
-              (audio.webviewUrl ?? '').isEmpty &&
-              (audio.webviewHtml ?? '').isEmpty) {
-            failures.add('音频地址为空');
+          if (_audioContentEmpty(audio)) {
+            failures.add('音频地址为空（$nth） 章节链接：$chapterLink');
           } else {
             notes.add('音频地址正常');
           }
         } else if (type == 'video') {
           final video = await getVideoContent(ext, firstChapter, detail);
-          if ((video.url ?? '').isEmpty &&
-              (video.dataBase64 ?? '').isEmpty &&
-              (video.webviewUrl ?? '').isEmpty &&
-              (video.webviewHtml ?? '').isEmpty &&
-              (video.fallbackHtml ?? '').isEmpty) {
-            failures.add('视频地址为空');
+          if (_videoContentEmpty(video)) {
+            failures.add('视频地址为空（$nth） 章节链接：$chapterLink');
           } else {
             notes.add('视频地址正常');
           }
         } else if (type == 'comic') {
           final images = await getComicImages(ext, firstChapter, detail);
           if (images.isEmpty) {
-            failures.add('漫画图片为空');
+            failures.add('漫画图片为空（$nth） 章节链接：$chapterLink');
           } else {
             notes.add('漫画 ${images.length} 页');
           }
         } else {
           final text = await getContent(ext, firstChapter, detail);
           if (text.trim().isEmpty) {
-            failures.add('正文为空');
+            failures.add('正文为空（$nth） 章节链接：$chapterLink');
           } else {
             notes.add('正文 ${text.length} 字');
           }
         }
       } catch (e) {
-        failures.add('正文失败：$e');
+        failures.add('正文失败（$nth）：$e 章节链接：$chapterLink');
       }
     }
     return done();

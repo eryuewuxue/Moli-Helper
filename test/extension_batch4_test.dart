@@ -155,17 +155,17 @@ void main() {
         () => Future<void>.delayed(const Duration(milliseconds: 50)),
       );
       await tester.pump(const Duration(milliseconds: 100));
-      if (find.textContaining('5/5 步通过').evaluate().isNotEmpty) break;
+      if (find.textContaining('8/8 步通过').evaluate().isNotEmpty) break;
     }
     await tester.scrollUntilVisible(
-      find.textContaining('5/5 步通过'),
+      find.textContaining('8/8 步通过'),
       200,
       scrollable: find.descendant(
         of: find.byKey(const ValueKey('extension-terminal-panel-text')),
         matching: find.byType(Scrollable),
       ),
     );
-    expect(find.textContaining('5/5 步通过'), findsOneWidget);
+    expect(find.textContaining('8/8 步通过'), findsOneWidget);
     final panelList = find.byKey(
       const ValueKey('extension-terminal-panel-text'),
     );

@@ -1191,6 +1191,103 @@ class ExtensionButton {
 
 bool _isScalar(Object? v) => v is String || v is num;
 
+/// extra 值毒值容错（batch264 风险清零）：只保留可 JSON 序列化
+/// 的 null/bool/String/有限 num/Map/List，Map 键转字符串；其它
+/// 对象转字符串（转失败为 null），NaN/Infinity 转字符串，循环
+/// 引用断为 null。迭代式遍历，深嵌套/大对象不爆栈。
+Object? _sanitizeExtraValue(Object? root) {
+  Object? scalar(Object? v) {
+    if (v == null || v is bool || v is String) return v;
+    if (v is num) return v.isFinite ? v : '$v';
+    try {
+      return '$v';
+    } catch (_) {
+      return null;
+    }
+  }
+
+  if (root is! Map && root is! List) return scalar(root);
+  final rootOut = root is Map ? <String, dynamic>{} : <dynamic>[];
+  // 帧：[源容器, 输出容器, 待处理条目(MapEntry 或下标), 下标]
+  final stack = <List<Object?>>[
+    [root, rootOut, null, 0],
+  ];
+  while (stack.isNotEmpty) {
+    final frame = stack.last;
+    final source = frame[0];
+    final out = frame[1];
+    var entries = frame[2] as List?;
+    if (entries == null) {
+      entries = source is Map
+          ? source.entries.toList()
+          : [for (var i = 0; i < (source as List).length; i++) i];
+      frame[2] = entries;
+    }
+    final index = frame[3] as int;
+    if (index >= entries.length) {
+      stack.removeLast();
+      continue;
+    }
+    frame[3] = index + 1;
+    final Object? child;
+    final String? key;
+    if (source is Map) {
+      final entry = entries[index] as MapEntry;
+      key = '${entry.key}';
+      child = entry.value;
+    } else {
+      key = null;
+      child = (source as List)[entries[index] as int];
+    }
+    void attach(Object? value) {
+      if (out is Map<String, dynamic>) {
+        out[key!] = value;
+      } else {
+        (out as List).add(value);
+      }
+    }
+
+    if (child is Map || child is List) {
+      // 循环引用：子容器是任一祖先源容器时断为 null。
+      if (stack.any((f) => identical(f[0], child))) {
+        attach(null);
+        continue;
+      }
+      final childOut = child is Map ? <String, dynamic>{} : <dynamic>[];
+      attach(childOut);
+      stack.add([child, childOut, null, 0]);
+    } else {
+      attach(scalar(child));
+    }
+  }
+  return rootOut;
+}
+
+/// 条目/章节顶层未知字段保留进 extra（batch264 风险清零）：
+/// 扩展把链接等自有数据放在顶层自定义字段（不在 extra）时
+/// 不再被模型解析丢弃。已知字段（软件已消费的契约字段与别名）
+/// 不重复塞；extra 内同名优先于顶层同名（extra 是显式通道）。
+/// 值经 [_sanitizeExtraValue] 容错，toJson/落库往返不丢不重复。
+Map<String, dynamic> _extraWithUnknownTopLevel(
+  Map<String, dynamic> json,
+  Set<String> knownKeys,
+) {
+  final extra = <String, dynamic>{};
+  final rawExtra = json['extra'];
+  if (rawExtra is Map) {
+    for (final entry in rawExtra.entries) {
+      extra['${entry.key}'] = _sanitizeExtraValue(entry.value);
+    }
+  }
+  for (final entry in json.entries) {
+    if (knownKeys.contains(entry.key) || extra.containsKey(entry.key)) {
+      continue;
+    }
+    extra[entry.key] = _sanitizeExtraValue(entry.value);
+  }
+  return extra;
+}
+
 /// 扩展数值字段容错：数字字符串/空串/带单位文本都归一，
 /// 不让 String 强转 num 抛错整页失败（爱丽丝 wordCount:''）。
 num? extensionNumOrNull(Object? v) {
@@ -1483,9 +1580,57 @@ class ExtensionItem {
                       ? (json['extra'] as Map)['sourceName']
                       : null))
               ?.toString(),
-      extra: json['extra'] is Map
-          ? (json['extra'] as Map).cast<String, dynamic>()
-          : const {},
+      // 顶层未知字段保留进 extra（extra 同名优先），已知契约
+      // 字段与别名不重复塞。
+      extra: _extraWithUnknownTopLevel(json, const {
+        'id',
+        'title',
+        'author',
+        'cover',
+        'coverUrl',
+        'cover_url',
+        'image',
+        'imageUrl',
+        'poster',
+        'pic',
+        'thumbnail',
+        'thumb',
+        'img',
+        'imgUrl',
+        'coverDecrypt',
+        'imageDecrypt',
+        'decrypt',
+        'intro',
+        'kind',
+        'tags',
+        'tag',
+        'categories',
+        'category',
+        'latest',
+        'latestChapter',
+        'lastChapter',
+        'latestChapterName',
+        'lastChapterName',
+        'latestChapterTitle',
+        'lastChapterTitle',
+        'latest_chapter_title',
+        'last_chapter_title',
+        'latest_chapter',
+        'last_chapter',
+        'newChapter',
+        'updateChapter',
+        'wordCount',
+        'score',
+        'type',
+        'sourceId',
+        'sourceName',
+        'sections',
+        'cards',
+        'detailCards',
+        'htmlBlocks',
+        'htmlBlock',
+        'extra',
+      }),
       sections: [
         for (final s
             in (json['sections'] is List ? json['sections'] as List : const []))
@@ -2313,9 +2458,26 @@ class ExtensionChapter {
       subtitle: _scalarText(json['subtitle'] ?? extraMap['subtitle']),
       duration: extensionNumOrNull(json['duration'] ?? extraMap['duration'])
           ?.toDouble(),
-      extra: json['extra'] is Map
-          ? (json['extra'] as Map).cast<String, dynamic>()
-          : const {},
+      // 顶层未知字段保留进 extra（extra 同名优先）。
+      extra: _extraWithUnknownTopLevel(json, const {
+        'id',
+        'title',
+        'isVolume',
+        'isVip',
+        'volumeName',
+        'volume',
+        'volumeCover',
+        'volumeCoverUrl',
+        'cover',
+        'image',
+        'kind',
+        'type',
+        'updateTime',
+        'wordCount',
+        'subtitle',
+        'duration',
+        'extra',
+      }),
     );
   }
 

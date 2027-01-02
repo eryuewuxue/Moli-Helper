@@ -275,8 +275,11 @@ class _ExtensionTerminalPageState extends State<ExtensionTerminalPage> {
   }
 }
 
-/// 调试二级页：跑搜索→发现→详情→目录→正文全链，面板逐行显示、
-/// 可上下滚动、可复制，重新调试先清面板；默认调试词「我的」可改。
+/// 调试二级页：跑搜索→发现→详情→目录→正文全链（batch264：
+/// 搜索/发现列前 20 本，详情/目录/正文只测前两本），面板逐行
+/// 显示、右侧快速定位滑动条（同编辑源码）、自动滚动同行分类
+/// 按钮快速定位各区域、可复制，重新调试先清面板；默认调试词
+/// 「我的」可改。
 class ExtensionDebugPage extends StatefulWidget {
   const ExtensionDebugPage({
     super.key,
@@ -300,6 +303,26 @@ class _ExtensionDebugPageState extends State<ExtensionDebugPage> {
   /// 自动滚到底：默认开；用户手动上滑查看时自动关，滑回底部自动开。
   bool _autoScroll = true;
   bool _programmaticScroll = false;
+
+  /// 自动滚底动画代次：突发追加多行时旧动画被新动画打断，
+  /// 旧动画完成回调不得清掉程序滚动标记（否则监听误判手动
+  /// 上滑关掉自动滚动，面板停在半路不到底）。
+  int _autoScrollGeneration = 0;
+
+  /// 右侧快速定位滑动条（batch264，同编辑源码）：拖动中显示
+  /// 行号/百分比气泡；面板宽度供分类定位估算行高。
+  bool _draggingThumb = false;
+  int? _thumbPointer;
+  double _panelWidth = 0;
+
+  /// 自动滚动同行的分类快速定位按钮（batch264）。
+  static const _sections = <(String, String)>[
+    ('search', '搜索'),
+    ('explore', '发现'),
+    ('detail', '详情'),
+    ('chapters', '目录'),
+    ('content', '正文'),
+  ];
 
   @override
   void initState() {
@@ -327,8 +350,11 @@ class _ExtensionDebugPageState extends State<ExtensionDebugPage> {
     if (!mounted) return;
     setState(() => _lines.add(line));
     if (!_autoScroll) return;
+    final generation = ++_autoScrollGeneration;
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (!_panelScroll.hasClients) return;
+      if (!_panelScroll.hasClients || generation != _autoScrollGeneration) {
+        return;
+      }
       _programmaticScroll = true;
       var targetExtent = _panelScroll.position.maxScrollExtent;
       void scrollToBottom() {
@@ -343,6 +369,7 @@ class _ExtensionDebugPageState extends State<ExtensionDebugPage> {
               curve: Curves.easeOut,
             )
             .whenComplete(() {
+              if (generation != _autoScrollGeneration) return;
               // 突发追加多行时动画目标是旧底部，完成后若还没到
               // 新底部再滚一次，保证最后一行可见。
               if (_autoScroll &&
@@ -358,6 +385,64 @@ class _ExtensionDebugPageState extends State<ExtensionDebugPage> {
 
       scrollToBottom();
     });
+  }
+
+  /// 分类区域首行下标：▶ 开始行优先，跳过行（－）次之。
+  int _sectionLineIndex(String label) {
+    for (final prefix in ['▶', '－', '✓', '✗']) {
+      final index = _lines.indexWhere((l) => l.startsWith('$prefix $label'));
+      if (index >= 0) return index;
+    }
+    return -1;
+  }
+
+  /// 点分类按钮滚到该区域首行：逐行按面板宽度估算行高累加
+  /// （ListView 懒构建，远处行未建不能 ensureVisible）。
+  Future<void> _jumpToSection(String label) async {
+    final index = _sectionLineIndex(label);
+    if (index < 0 || !_panelScroll.hasClients) return;
+    final textWidth = (_panelWidth - 46).clamp(80.0, 2000.0);
+    const style = TextStyle(
+      fontFamily: 'monospace',
+      fontSize: 12.5,
+      height: 1.45,
+    );
+    var offset = 12.0; // ListView 顶部 padding
+    for (var i = 0; i < index; i++) {
+      final painter = TextPainter(
+        text: TextSpan(text: _lines[i].isEmpty ? ' ' : _lines[i], style: style),
+        textDirection: TextDirection.ltr,
+      )..layout(maxWidth: textWidth);
+      offset += painter.height;
+      painter.dispose();
+    }
+    final pos = _panelScroll.position;
+    final target = offset.clamp(pos.minScrollExtent, pos.maxScrollExtent);
+    setState(() => _autoScroll = false);
+    _programmaticScroll = true;
+    await _panelScroll.animateTo(
+      target,
+      duration: const Duration(milliseconds: 220),
+      curve: Curves.easeOut,
+    );
+    _programmaticScroll = false;
+    if (mounted && _panelScroll.hasClients) {
+      final p = _panelScroll.position;
+      setState(() => _autoScroll = p.pixels >= p.maxScrollExtent - 40);
+    }
+  }
+
+  /// 滑动条拖到轨道比例处，面板同步跳转（同编辑源码）。
+  void _jumpToFraction(double fraction) {
+    if (!_panelScroll.hasClients) return;
+    final pos = _panelScroll.position;
+    if (!pos.hasContentDimensions || pos.maxScrollExtent <= 0) return;
+    _panelScroll.jumpTo(
+      (fraction.clamp(0.0, 1.0) * pos.maxScrollExtent).clamp(
+        pos.minScrollExtent,
+        pos.maxScrollExtent,
+      ),
+    );
   }
 
   Future<void> _runDebug() async {
@@ -406,6 +491,180 @@ class _ExtensionDebugPageState extends State<ExtensionDebugPage> {
     }
     await Clipboard.setData(ClipboardData(text: _lines.join('\n')));
     if (mounted) showMoliSnackBar(context, '调试记录已复制');
+  }
+
+  /// 分类快速定位按钮：区域已出现才可点。
+  Widget _sectionButton(BuildContext context, String id, String label) {
+    final scheme = Theme.of(context).colorScheme;
+    final enabled = _sectionLineIndex(label) >= 0;
+    return OutlinedButton(
+      key: ValueKey('extension-terminal-jump-$id'),
+      onPressed: enabled ? () => _jumpToSection(label) : null,
+      style: OutlinedButton.styleFrom(
+        minimumSize: const Size(0, 30),
+        padding: const EdgeInsets.symmetric(horizontal: 8),
+        tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+        visualDensity: VisualDensity.compact,
+        foregroundColor: scheme.primary,
+        side: BorderSide(color: scheme.outlineVariant.withValues(alpha: 0.8)),
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(999)),
+        textStyle: MoliType.sans(fontSize: 12.5, fontWeight: FontWeight.w600),
+      ),
+      child: Text(label),
+    );
+  }
+
+  /// 输出框右侧快速定位滑动条（batch264）：轨道+手柄+拖动气泡，
+  /// 与编辑源码同款；内容不超一屏不显示。
+  Widget _buildDebugFastScrollThumb(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    return Positioned(
+      top: 8,
+      bottom: 8,
+      right: 2,
+      width: 150,
+      child: ListenableBuilder(
+        listenable: _panelScroll,
+        builder: (context, _) {
+          if (!_panelScroll.hasClients) return const SizedBox.shrink();
+          final pos = _panelScroll.position;
+          if (!pos.hasContentDimensions || pos.maxScrollExtent <= 0) {
+            return const SizedBox.shrink();
+          }
+          final fraction = (pos.pixels / pos.maxScrollExtent).clamp(0.0, 1.0);
+          final lines = _lines.length;
+          final line = lines <= 1 ? 1 : (fraction * (lines - 1)).round() + 1;
+          return LayoutBuilder(
+            builder: (context, constraints) {
+              final trackH = constraints.maxHeight;
+              final viewportRatio =
+                  pos.viewportDimension /
+                  (pos.viewportDimension + pos.maxScrollExtent);
+              final thumbH = (trackH * viewportRatio).clamp(40.0, 96.0);
+              final thumbTop = fraction * (trackH - thumbH);
+              void handleAt(double localDy) {
+                _jumpToFraction((localDy - thumbH / 2) / (trackH - thumbH));
+              }
+
+              return Stack(
+                clipBehavior: Clip.none,
+                children: [
+                  if (_draggingThumb)
+                    Positioned(
+                      top: (thumbTop + thumbH / 2 - 16).clamp(0.0, trackH - 32),
+                      right: 54,
+                      child: Container(
+                        key: const ValueKey('extension-debug-scroll-bubble'),
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 10,
+                          vertical: 6,
+                        ),
+                        decoration: BoxDecoration(
+                          color: scheme.primary,
+                          borderRadius: BorderRadius.circular(999),
+                          boxShadow: [
+                            BoxShadow(
+                              color: scheme.shadow.withValues(alpha: 0.18),
+                              blurRadius: 10,
+                              offset: const Offset(0, 3),
+                            ),
+                          ],
+                        ),
+                        child: Text(
+                          '第 $line / $lines 行 · ${(fraction * 100).round()}%',
+                          style: MoliType.sans(
+                            fontSize: 12,
+                            fontWeight: FontWeight.w700,
+                            color: scheme.onPrimary,
+                          ),
+                        ),
+                      ),
+                    ),
+                  Positioned(
+                    top: 0,
+                    bottom: 0,
+                    right: 0,
+                    width: 48,
+                    child: Listener(
+                      key: const ValueKey('extension-debug-fast-scroll'),
+                      behavior: HitTestBehavior.opaque,
+                      onPointerDown: (e) {
+                        _thumbPointer = e.pointer;
+                        setState(() => _draggingThumb = true);
+                        handleAt(e.localPosition.dy);
+                      },
+                      onPointerMove: (e) {
+                        if (e.pointer == _thumbPointer) {
+                          handleAt(e.localPosition.dy);
+                        }
+                      },
+                      onPointerUp: (e) {
+                        if (e.pointer == _thumbPointer) {
+                          _thumbPointer = null;
+                          setState(() => _draggingThumb = false);
+                        }
+                      },
+                      onPointerCancel: (e) {
+                        if (e.pointer == _thumbPointer) {
+                          _thumbPointer = null;
+                          setState(() => _draggingThumb = false);
+                        }
+                      },
+                      child: Stack(
+                        children: [
+                          Positioned(
+                            top: 0,
+                            bottom: 0,
+                            right: 13,
+                            width: 4,
+                            child: DecoratedBox(
+                              decoration: BoxDecoration(
+                                color: scheme.outlineVariant.withValues(
+                                  alpha: 0.45,
+                                ),
+                                borderRadius: BorderRadius.circular(999),
+                              ),
+                            ),
+                          ),
+                          Positioned(
+                            top: thumbTop,
+                            right: _draggingThumb ? 6 : 9,
+                            width: _draggingThumb ? 18 : 12,
+                            height: thumbH,
+                            child: DecoratedBox(
+                              decoration: BoxDecoration(
+                                color: scheme.primary.withValues(
+                                  alpha: _draggingThumb ? 1 : 0.75,
+                                ),
+                                borderRadius: BorderRadius.circular(999),
+                                boxShadow: [
+                                  BoxShadow(
+                                    color: scheme.shadow.withValues(
+                                      alpha: 0.16,
+                                    ),
+                                    blurRadius: 6,
+                                    offset: const Offset(0, 2),
+                                  ),
+                                ],
+                              ),
+                              child: Icon(
+                                Icons.unfold_more_rounded,
+                                size: 14,
+                                color: scheme.onPrimary,
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ],
+              );
+            },
+          );
+        },
+      ),
+    );
   }
 
   @override
@@ -501,15 +760,23 @@ class _ExtensionDebugPageState extends State<ExtensionDebugPage> {
                     }
                   },
                 ),
-                const Spacer(),
-                if (_lines.isNotEmpty)
-                  Text(
-                    '${_lines.length} 行',
-                    style: MoliType.sans(
-                      fontSize: 12.5,
-                      color: scheme.onSurfaceVariant,
+                // batch264：自动滚动开关右边同行放各分类快速定位
+                // 按钮，点按滚到该区域首行；区域还没跑到时置灰。
+                Expanded(
+                  child: SingleChildScrollView(
+                    scrollDirection: Axis.horizontal,
+                    child: Row(
+                      children: [
+                        for (final (id, label) in _sections) ...[
+                          _sectionButton(context, id, label),
+                          const SizedBox(width: 6),
+                        ],
+                        // 行数不占同行宽度（滑动条气泡里有总行数），
+                        // 保证五个分类按钮一屏完整显示不被挤出。
+                      ],
                     ),
                   ),
+                ),
               ],
             ),
             const SizedBox(height: 6),
@@ -536,27 +803,42 @@ class _ExtensionDebugPageState extends State<ExtensionDebugPage> {
                       )
                     // 逐行 ListView：长日志可上下滚动（旧 SelectableText
                     // 整块会抢走拖动手势导致面板滑不动）；复制走右上按钮，
-                    // 长按单行也可复制该行。
-                    : Scrollbar(
-                        controller: _panelScroll,
-                        child: ListView.builder(
-                          key: const ValueKey('extension-terminal-panel-text'),
-                          controller: _panelScroll,
-                          physics: const AlwaysScrollableScrollPhysics(),
-                          padding: const EdgeInsets.all(12),
-                          itemCount: _lines.length,
-                          itemBuilder: (context, i) => GestureDetector(
-                            onLongPress: () async {
-                              await Clipboard.setData(
-                                ClipboardData(text: _lines[i]),
-                              );
-                              if (context.mounted) {
-                                showMoliSnackBar(context, '已复制该行');
-                              }
-                            },
-                            child: Text(_lines[i], style: mono),
-                          ),
-                        ),
+                    // 长按单行也可复制该行。右侧快速定位滑动条同编辑
+                    // 源码（batch264），文字右侧留位不被滑动条压住。
+                    : LayoutBuilder(
+                        builder: (context, constraints) {
+                          _panelWidth = constraints.maxWidth;
+                          return Stack(
+                            children: [
+                              ListView.builder(
+                                key: const ValueKey(
+                                  'extension-terminal-panel-text',
+                                ),
+                                controller: _panelScroll,
+                                physics: const AlwaysScrollableScrollPhysics(),
+                                padding: const EdgeInsets.fromLTRB(
+                                  12,
+                                  12,
+                                  34,
+                                  12,
+                                ),
+                                itemCount: _lines.length,
+                                itemBuilder: (context, i) => GestureDetector(
+                                  onLongPress: () async {
+                                    await Clipboard.setData(
+                                      ClipboardData(text: _lines[i]),
+                                    );
+                                    if (context.mounted) {
+                                      showMoliSnackBar(context, '已复制该行');
+                                    }
+                                  },
+                                  child: Text(_lines[i], style: mono),
+                                ),
+                              ),
+                              _buildDebugFastScrollThumb(context),
+                            ],
+                          );
+                        },
                       ),
               ),
             ),

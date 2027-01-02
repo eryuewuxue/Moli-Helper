@@ -152,7 +152,7 @@ function probe() {
     runtime.dispose();
   });
 
-  test('调试逐阶段原始响应与原始返回，Cookie 脱敏', () async {
+  test('调试失败步展开原始响应与原始返回，Cookie 脱敏', () async {
     SystemProxy.debugSetInfo(const SystemProxyInfo());
     ExtensionHttp.debugTransport = (request) async {
       return ExtensionHttpResponse(
@@ -196,7 +196,8 @@ async function probe() {
     expect(runtime.rawResponses.length, 1);
     runtime.dispose();
 
-    // store 全链调试逐阶段打印原始响应与原始返回。
+    // store 全链调试：搜索 fetch 后返回空（空结果判失败），
+    // 失败步展开原始响应与原始返回；成功步折叠不刷屏。
     final db = AppDatabase(NativeDatabase.memory());
     final store = ExtensionStore(LibraryRepository(db));
     final ext = await store.importScript('''
@@ -205,7 +206,8 @@ var config = {id:"com.test.b257dbg",name:"调试扩展",version:"1.0.0",type:"bo
 async function search(k,p){
   var r = await fetch("https://example.com/list");
   var doc = new DOMParser().parseFromString(await r.text(), "text/html");
-  return [{id:"1", title: doc.body.textContent.trim()}];
+  if (!doc.body.textContent.trim()) return [];
+  return [];
 }
 async function explore(c,f,p){ return [{id:"1", title:"热门书"}]; }
 async function getDetail(item){ return item; }
@@ -214,7 +216,8 @@ async function getContent(chapter,item){ return "正文。"; }
 ''');
     final lines = <String>[];
     final result = await store.debugExtension(ext, '我的', onLine: lines.add);
-    expect(result.passed, 5);
+    expect(result.passed, 4); // 搜索空失败，发现+详情+目录+正文通过
+    expect(result.total, 5);
     final text = lines.join('\n');
     expect(text, contains('原始响应 GET https://example.com/list → 200'));
     expect(text, contains('原始正文标记'));
@@ -235,7 +238,7 @@ async function getContent(chapter,item){ return "正文。"; }
       'TextDecoder("gbk")',
       'DOMParser',
       'querySelectorAll',
-      '逐阶段原始响应',
+      '原始返回/HTTP 原始响应默认折叠',
     ]) {
       expect(a, contains(needle), reason: needle);
     }

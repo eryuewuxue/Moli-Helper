@@ -155,8 +155,10 @@ void main() {
     final ext = await store.importScript(_script('com.demo.a', '甲扩展'));
     final lines = <String>[];
     final result = await store.debugExtension(ext, '我的', onLine: lines.add);
-    expect(result.passed, 5);
-    expect(result.total, 5);
+    // batch264：搜索/发现各一本不同书，详情/目录/正文测前两本，
+    // 共 搜索+发现+2×3 = 8 步。
+    expect(result.passed, 8);
+    expect(result.total, 8);
     final text = lines.join('\n');
     expect(text, contains('开始调试《甲扩展》'));
     expect(text, contains('关键词「我的」'));
@@ -168,7 +170,7 @@ void main() {
     expect(text, contains('返回 2 章'));
     expect(text, contains('✓ 正文'));
     expect(text, contains('正文内容一'));
-    expect(text, contains('5/5 步通过'));
+    expect(text, contains('8/8 步通过'));
   });
 
   test('debugExtension 搜索失败不拖垮发现与后续链，错误原文透出', () async {
@@ -348,9 +350,14 @@ void main() {
         () => Future<void>.delayed(const Duration(milliseconds: 50)),
       );
       await tester.pump(const Duration(milliseconds: 100));
-      if (find.textContaining('5/5 步通过').evaluate().isNotEmpty) break;
+      if (find.textContaining('8/8 步通过').evaluate().isNotEmpty) break;
     }
-    expect(find.textContaining('5/5 步通过'), findsOneWidget);
+    expect(find.textContaining('8/8 步通过'), findsOneWidget);
+    // batch264 面板变长且懒构建：点分类按钮定位回搜索区再断言。
+    await tester.tap(
+      find.byKey(const ValueKey('extension-terminal-jump-search')),
+    );
+    await tester.pumpAndSettle();
     expect(find.textContaining('✓ 搜索'), findsOneWidget);
     await _shoot(tester, 'term', 'batch3-terminal.png');
     // 返回入口页，进源码编辑页改源码保存生效；改坏保存报错不落库。

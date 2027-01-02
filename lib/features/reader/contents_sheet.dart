@@ -302,6 +302,25 @@ class _ContentsSheetState extends State<ContentsSheet> {
   }
 }
 
+/// 目录跟手滚动（batch263，用户定版）：手指拖到哪停到哪，
+/// 松手不甩动、不惯性滑行。只改目录列表，书签/划线/笔记
+/// 与其它页面滚动不变；「回到当前章」程序动画不受影响。
+class TocFollowFingerScrollPhysics extends ClampingScrollPhysics {
+  const TocFollowFingerScrollPhysics({super.parent});
+
+  @override
+  TocFollowFingerScrollPhysics applyTo(ScrollPhysics? ancestor) {
+    return TocFollowFingerScrollPhysics(parent: buildParent(ancestor));
+  }
+
+  /// 松手不产生惯性模拟：位置停在手指离开处。
+  @override
+  Simulation? createBallisticSimulation(
+    ScrollMetrics position,
+    double velocity,
+  ) => null;
+}
+
 /// The 目录 page of [ContentsSheet] and the book detail page's 目录
 /// drawer: heading (共 N 章 · 共 M 卷), 刷新 + 正序/倒序 toggle, volume rows
 /// badged 卷, current-chapter highlight, fast drag bar and 回到当前章.
@@ -511,7 +530,7 @@ class _TocChaptersViewState extends State<TocChaptersView> {
                     scrollCacheExtent: const ScrollCacheExtent.pixels(1500),
                     physics: _scrubbing
                         ? const NeverScrollableScrollPhysics()
-                        : null,
+                        : const TocFollowFingerScrollPhysics(),
                     padding: const EdgeInsets.fromLTRB(14, 12, 54, 24),
                     itemCount: widget.metas.length,
                     itemBuilder: (context, row) {
@@ -731,22 +750,13 @@ class _SheetDragBarState extends State<_SheetDragBar> {
   bool _active = false;
   double _thumbHeight = 44;
 
-  /// Smooth capped scrub (1.0.6 ②): the pointer sets a target offset;
-  /// a frame loop moves the list towards it with a per-frame cap, so
-  /// a fast drag glides instead of teleporting (the old absolute
-  /// jumpTo made the whole sheet feel like it was flipping pages and
-  /// items overlapped while cold-building). The cap is exposed for
-  /// the regression test's per-frame sampling.
-  static double maxStepFor(double viewportDimension) =>
-      math.max(420.0, viewportDimension * 2.5);
-
-  double? _targetOffset;
-  bool _scrubLoopRunning = false;
-
   void _setScrubbing(bool scrubbing) {
     widget.onScrubbingChanged?.call(scrubbing);
   }
 
+  /// 跟手拖动（batch263，用户定版，取代 1.0.6 的限速滑行）：
+  /// 手指在轨道上的位置即目录位置，按下/移动当帧到位，
+  /// 松手立即停，不再自己滑向目标。
   void _seek(double localY, double height) {
     final controller = widget.controller;
     if (!controller.hasClients) return;
@@ -759,45 +769,7 @@ class _SheetDragBarState extends State<_SheetDragBar> {
       0.0,
       1.0,
     );
-    _targetOffset = (max * fraction).clamp(0.0, max);
-    _runScrubLoop();
-  }
-
-  void _runScrubLoop() {
-    if (_scrubLoopRunning) return;
-    _scrubLoopRunning = true;
-    _setScrubbing(true);
-    WidgetsBinding.instance.addPostFrameCallback((_) => _scrubStep());
-  }
-
-  void _scrubStep() {
-    if (!mounted) {
-      _scrubLoopRunning = false;
-      return;
-    }
-    final controller = widget.controller;
-    final target = _targetOffset;
-    if (!controller.hasClients || target == null) {
-      _scrubLoopRunning = false;
-      if (!_active) _setScrubbing(false);
-      return;
-    }
-    final position = controller.position;
-    final current = position.pixels;
-    final diff = target - current;
-    if (diff.abs() <= 0.5) {
-      controller.jumpTo(target.clamp(0.0, position.maxScrollExtent));
-      _scrubLoopRunning = false;
-      _targetOffset = null;
-      if (!_active) _setScrubbing(false);
-      return;
-    }
-    final cap = maxStepFor(position.viewportDimension);
-    // Exponential approach with a hard per-frame cap: fast at first,
-    // gentle on arrival, never a teleport.
-    final step = (diff * 0.38).clamp(-cap, cap);
-    controller.jumpTo((current + step).clamp(0.0, position.maxScrollExtent));
-    WidgetsBinding.instance.addPostFrameCallback((_) => _scrubStep());
+    controller.jumpTo((max * fraction).clamp(0.0, max));
   }
 
   @override
@@ -844,6 +816,7 @@ class _SheetDragBarState extends State<_SheetDragBar> {
                 onPointerDown: (event) {
                   if (!enabled) return;
                   setState(() => _active = true);
+                  _setScrubbing(true);
                   _seek(event.localPosition.dy, height);
                 },
                 onPointerMove: (event) {
@@ -852,11 +825,11 @@ class _SheetDragBarState extends State<_SheetDragBar> {
                 },
                 onPointerUp: (_) {
                   if (_active) setState(() => _active = false);
-                  if (!_scrubLoopRunning) _setScrubbing(false);
+                  _setScrubbing(false);
                 },
                 onPointerCancel: (_) {
                   if (_active) setState(() => _active = false);
-                  if (!_scrubLoopRunning) _setScrubbing(false);
+                  _setScrubbing(false);
                 },
                 child: Stack(
                   children: [

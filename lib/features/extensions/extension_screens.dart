@@ -7601,15 +7601,10 @@ class _ExtensionDetailPageState extends State<ExtensionDetailPage> {
         if (_item.kind != null && _item.kind!.isNotEmpty) _item.kind!,
         ..._item.tags,
       }.toList(),
-      // 蓝色标签只留最新章节（完整章节信息）· 共 N 章，
-      // 字数/评分不进蓝色标签（batch148）；扩展没给最新
-      // 章时用已加载目录的最后一章补，目录还没拉完时
-      // 章数标「已加载」不冒充总数。
+      // 蓝色标签只留共 N 章，最新章节/字数/评分不进蓝色
+      // 标签（batch262）；目录还没拉完时章数标「已加载」
+      // 不冒充总数。
       metaItems: [
-        if (_item.latest != null)
-          '最新：${_item.latest}'
-        else if (_chapters.any((c) => !c.isVolume))
-          '最新：${_chapters.lastWhere((c) => !c.isVolume).title}',
         if (_chapters.isNotEmpty)
           _loadingChapters
               ? '已加载 ${_chapters.where((c) => !c.isVolume).length} 章'

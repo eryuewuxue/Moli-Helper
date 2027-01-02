@@ -1,6 +1,5 @@
-// Batch148: 详情页蓝色标签只留最新章节（完整章节信息）与
-// 共 N 章——扩展给了字数/评分也不进蓝色标签；扩展没给
-// 最新章时用已加载目录的最后一章补。
+// Batch148/262: 详情页蓝色标签只留共 N 章——最新章节/
+// 字数/评分都不进蓝色标签。
 import 'dart:io';
 import 'dart:ui' as ui;
 
@@ -97,7 +96,7 @@ void main() {
     }
   }
 
-  testWidgets('batch148 蓝色标签只最新章节与共章数', (tester) async {
+  testWidgets('batch148 蓝色标签只共章数', (tester) async {
     tester.view.physicalSize = const Size(412, 915);
     tester.view.devicePixelRatio = 1;
     addTearDown(tester.view.reset);
@@ -112,8 +111,8 @@ void main() {
       wrap(ExtensionDetailPage(extension: ext, item: fullItem)),
     );
     await settleDetail(tester);
-    // 蓝色标签只剩最新 + 共章数，字数/评分不出现。
-    expect(find.text('最新：完本感言。'), findsOneWidget);
+    // 蓝色标签只剩共章数，最新章节/字数/评分不出现。
+    expect(find.textContaining('最新：'), findsNothing);
     expect(find.text('共 3 章'), findsOneWidget);
     expect(find.textContaining('万字'), findsNothing);
     expect(find.textContaining('9.6分'), findsNothing);
@@ -121,7 +120,7 @@ void main() {
     expect(find.text('都市高武'), findsOneWidget);
     await _shoot(tester, 'batch148-detail-blue-meta.png');
 
-    // 扩展没给 latest：用目录最后一章（完整标题含 emoji）补。
+    // 扩展没给 latest：同样只显示共章数。
     const noLatestItem = ExtensionItem(
       id: 'nolatest',
       title: '没给最新章节的书',
@@ -137,7 +136,7 @@ void main() {
       ),
     );
     await settleDetail(tester);
-    expect(find.text('最新：第3章 收官 🎉'), findsOneWidget);
+    expect(find.textContaining('最新：'), findsNothing);
     expect(find.text('共 3 章'), findsOneWidget);
     expect(find.textContaining('万字'), findsNothing);
     expect(find.textContaining('8.8分'), findsNothing);

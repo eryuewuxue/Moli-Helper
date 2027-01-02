@@ -832,14 +832,13 @@ class _BookDetailScreenState extends State<BookDetailScreen> {
     if (isExtension) {
       // 与 ExtensionDetailPage 完全一致的拼法：作者（书架行
       // 优先，用户编辑过的不被元数据盖回）；蓝色标签只留
-      // 最新章（完整章节信息）· 共 N 章，字数/评分不进
-      // 蓝色标签（batch148）。元数据未加载/缺失时用书架行
-      // 字段同形态兜底。
+      // 共 N 章，最新章节/字数/评分不进蓝色标签
+      // （batch262）。元数据未加载/缺失时用书架行字段同
+      // 形态兜底。
       final author = book.author.isNotEmpty ? book.author : extItem?.author;
       final chapterCount = _extChapterCount ?? stats?.chapterCount;
       authorLine = (author != null && author.isNotEmpty) ? author : null;
       metaItems = [
-        if (extItem?.latest != null) '最新：${extItem!.latest}',
         if (chapterCount != null && chapterCount > 0) '共 $chapterCount 章',
       ];
       // 来源：已安装扩展名优先；扩展已卸载/取不到时用入架时
@@ -914,7 +913,7 @@ class _BookDetailScreenState extends State<BookDetailScreen> {
       onMore: () => _showActions(item),
       children: [
         if (isExtension) ...[
-          // 扩展书正文顺序与扩展详情对齐：intro（骨架居中区）→
+          // 扩展书正文顺序与扩展详情对齐：intro（骨架区）→
           // detail.actions 按钮 → sections。
           if (_extButtons.isNotEmpty) ...[
             const SizedBox(height: 20),
@@ -1015,13 +1014,14 @@ class MoliBookDetailScaffold extends StatelessWidget {
   /// 分类/标签胶囊（作者下居中一行/换行；空则不显示不占位）。
   final List<String> tags;
 
-  /// 字数/评分/最新章节/章数等信息胶囊（居中换行）。
+  /// 章数等信息胶囊（居中换行）。
   final List<String> metaItems;
 
   /// 灰色来源行（如「来源：某扩展」「来源：本地书架」），居中。
   final String? sourceLine;
 
-  /// 简介（居中排版；本地书为阅读提示语）。空则不显示。
+  /// 简介（靠左排版、首段首行缩进两字；本地书为阅读
+  /// 提示语）。空则不显示。
   final String? intro;
 
   /// 头部以下的正文分区（简介/按钮/分区等）。
@@ -1204,8 +1204,8 @@ class MoliBookDetailScaffold extends StatelessWidget {
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
             // 头部居中排版：大封面居中（悬浮阴影）→ 书名 →
-            // 作者 → 信息胶囊（分类/字数/评分/最新章节/章数）→
-            // 来源 → 简介，全部居中；长书名/长简介自然换行居中。
+            // 作者 → 信息胶囊（分类/章数）→ 来源居中；简介
+            // 靠左、首段首行缩进两字（batch262）。
             Column(
               crossAxisAlignment: CrossAxisAlignment.center,
               children: [
@@ -1323,15 +1323,20 @@ class MoliBookDetailScaffold extends StatelessWidget {
                     style: TextStyle(fontSize: 13, color: scheme.outline),
                   ),
                 ],
-                if (intro != null && intro!.isNotEmpty) ...[
+                if (intro != null && intro!.trim().isNotEmpty) ...[
                   const SizedBox(height: 18),
-                  Padding(
-                    padding: const EdgeInsets.symmetric(horizontal: 8),
-                    child: Text(
-                      intro!,
-                      key: const ValueKey('detail-intro'),
-                      textAlign: TextAlign.center,
-                      style: const TextStyle(fontSize: 14.5, height: 1.7),
+                  // 简介靠左占满行宽，首段首行缩进两字
+                  // （两个全角空格）；后续段落保持扩展原文。
+                  SizedBox(
+                    width: double.infinity,
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(horizontal: 8),
+                      child: Text(
+                        '　　${intro!.trimLeft()}',
+                        key: const ValueKey('detail-intro'),
+                        textAlign: TextAlign.left,
+                        style: const TextStyle(fontSize: 14.5, height: 1.7),
+                      ),
                     ),
                   ),
                 ],

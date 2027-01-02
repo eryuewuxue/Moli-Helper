@@ -267,7 +267,7 @@ void main() {
   });
 
   group('TOC scrub (②)', () {
-    testWidgets('1107 chapters: capped smooth scrub, fixed heading, '
+    testWidgets('1107 chapters: follow-finger scrub, fixed heading, '
         'no horizontal sheet slide', (tester) async {
       await insertBook(tester, 'toc', [
         for (var i = 1; i <= 1107; i++)
@@ -290,10 +290,6 @@ void main() {
         find.byKey(const ValueKey('toc-list')),
       );
       final controller = list.controller!;
-      final viewport = tester
-          .getSize(find.byKey(const ValueKey('toc-list')))
-          .height;
-      final cap = math.max(420.0, viewport * 2.5);
       final sheetPage = tester
           .widget<PageView>(find.byType(PageView).last)
           .controller!
@@ -304,32 +300,26 @@ void main() {
         Offset(bar.center.dx, bar.top + 30),
       );
       await gesture.moveTo(Offset(bar.center.dx, bar.bottom - 20));
-      var last = controller.offset;
-      var frames = 0;
-      // Per-frame sampling: monotonic, capped, heading pinned.
-      while (frames < 120) {
-        await tester.pump(const Duration(milliseconds: 16));
-        frames++;
-        final offset = controller.offset;
-        expect(
-          offset,
-          greaterThanOrEqualTo(last - 0.5),
-          reason: 'frame $frames offset went backwards',
-        );
-        expect(
-          offset - last,
-          lessThanOrEqualTo(cap + 1),
-          reason: 'frame $frames teleported ${offset - last}px',
-        );
-        expect(
-          tester.getTopLeft(find.byKey(const ValueKey('toc-heading'))),
-          headingBefore,
-          reason: 'frame $frames heading moved',
-        );
-        last = offset;
-        if (offset >= controller.position.maxScrollExtent - 1) break;
-      }
+      // batch263 跟手：手指到位当下目录已到位，不限速滑行；
+      // 标题仍固定，松手后位置不再自己滑。
+      expect(
+        controller.offset,
+        greaterThan(controller.position.maxScrollExtent * 0.9),
+        reason: 'follow-finger scrub reaches the finger immediately',
+      );
+      expect(
+        tester.getTopLeft(find.byKey(const ValueKey('toc-heading'))),
+        headingBefore,
+        reason: 'heading moved while scrubbing',
+      );
+      final atRelease = controller.offset;
       await gesture.up();
+      await tester.pump(const Duration(milliseconds: 500));
+      expect(
+        controller.offset,
+        closeTo(atRelease, 0.5),
+        reason: 'no inertia after release',
+      );
       await settle(tester, 600);
       expect(
         controller.offset,
