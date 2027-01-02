@@ -919,8 +919,18 @@ class ExtensionLoginSheetState extends State<ExtensionLoginSheet> {
                 child: Row(
                   children: [
                     Expanded(
-                      child: Text(
-                        '已登录${_status!.username != null ? '：${_status!.username}' : ''}',
+                      // 长用户名单行左右滑动（batch269）：不换行
+                      // 不省略，登出按钮位置不变。
+                      child: SingleChildScrollView(
+                        key: const ValueKey(
+                          'extension-login-username-scroll',
+                        ),
+                        scrollDirection: Axis.horizontal,
+                        child: Text(
+                          '已登录${_status!.username != null ? '：${_status!.username}' : ''}',
+                          maxLines: 1,
+                          softWrap: false,
+                        ),
                       ),
                     ),
                     TextButton(

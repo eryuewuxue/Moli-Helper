@@ -1,6 +1,6 @@
 // batch256：导入同 id 无更新（脚本逐字相同）自动不勾选，
 // 有更新（脚本有任何差异）勾选并显示「更新」；新扩展勾选，
-// 已锁定同 id 有差异不勾选。判定不看版本号。
+// 判定不看版本号。（batch271 已删锁定分支。）
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:moli_reader/core/app_theme.dart';
@@ -16,16 +16,8 @@ ExtensionConfig _config(String id, String name, {bool idGenerated = false}) =>
       idGenerated: idGenerated,
     );
 
-InstalledExtension _installed(
-  String id,
-  String name,
-  String script, {
-  bool locked = false,
-}) => InstalledExtension(
-  config: _config(id, name),
-  script: script,
-  locked: locked,
-);
+InstalledExtension _installed(String id, String name, String script) =>
+    InstalledExtension(config: _config(id, name), script: script);
 
 void main() {
   test('extensionImportStatuses 逐字对比判定', () {
@@ -33,7 +25,7 @@ void main() {
       _installed('same', '同版扩展', 'var config={};\n// v1'),
       _installed('diff', '有更新扩展', 'var config={};\n// v1'),
       _installed('space', '空白差异扩展', 'var config={};'),
-      _installed('locked', '锁定扩展', 'var config={};', locked: true),
+      _installed('locked', '旧锁定扩展', 'var config={};'),
       _installed('taken', '别人扩展', 'var config={};'),
     ];
     final statuses = extensionImportStatuses(
@@ -42,7 +34,7 @@ void main() {
         _config('same', '同版扩展'),
         _config('diff', '有更新扩展'),
         _config('space', '空白差异扩展'),
-        _config('locked', '锁定扩展'),
+        _config('locked', '旧锁定扩展'),
         // 自动生成 id 与已装不同名撞车：导入加后缀另装，按新扩展。
         _config('taken', '新来扩展', idGenerated: true),
       ],
@@ -61,7 +53,7 @@ void main() {
       ExtensionImportStatus.unchanged,
       ExtensionImportStatus.updated,
       ExtensionImportStatus.updated,
-      ExtensionImportStatus.locked,
+      ExtensionImportStatus.updated,
       ExtensionImportStatus.newExtension,
     ]);
     // 缺省 scripts/installed（旧调用）全部按新扩展、默认全选不变。
@@ -92,7 +84,7 @@ void main() {
         _config('brand-new', '新扩展'),
         _config('same', '同版扩展'),
         _config('diff', '有更新扩展'),
-        _config('locked', '锁定扩展'),
+        _config('locked', '旧锁定扩展'),
       ],
       scripts: const [
         'var config={};',
@@ -103,13 +95,13 @@ void main() {
       installed: [
         _installed('same', '同版扩展', 'var config={};\n// v1'),
         _installed('diff', '有更新扩展', 'var config={};\n// v1'),
-        _installed('locked', '锁定扩展', 'var config={};', locked: true),
+        _installed('locked', '旧锁定扩展', 'var config={};'),
       ],
     );
     await tester.pumpAndSettle();
-    expect(find.text('更新'), findsOneWidget);
+    expect(find.text('更新'), findsNWidgets(2));
     expect(find.text('无更新'), findsOneWidget);
-    expect(find.text('已锁定'), findsOneWidget);
+    expect(find.text('已锁定'), findsNothing);
     bool checked(int i) => tester
         .widget<CheckboxListTile>(
           find.byKey(ValueKey('extension-import-select-$i')),
@@ -118,7 +110,7 @@ void main() {
     expect(checked(0), isTrue, reason: '新扩展默认勾选');
     expect(checked(1), isFalse, reason: '同 id 无更新默认不勾选');
     expect(checked(2), isTrue, reason: '同 id 有更新默认勾选');
-    expect(checked(3), isFalse, reason: '已锁定默认不勾选');
+    expect(checked(3), isTrue, reason: '旧 locked 标记忽略，有差异按更新勾选');
     await expectLater(
       find.byType(AlertDialog),
       matchesGoldenFile(
@@ -127,7 +119,7 @@ void main() {
     );
     await tester.tap(find.text('确认导入'));
     await tester.pumpAndSettle();
-    expect(await result, [0, 2]);
+    expect(await result, [0, 2, 3]);
   });
 
   testWidgets('单个无更新确认按钮不可点、手动勾选可重导', (tester) async {

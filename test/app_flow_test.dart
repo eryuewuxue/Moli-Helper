@@ -236,7 +236,7 @@ void main() {
       await settle(tester);
       await tester.pump(const Duration(milliseconds: 350));
       expect(find.byType(LibraryScreen), findsOneWidget);
-      expect(find.text('继续阅读  ·  CONTINUE'), findsOneWidget);
+      expect(find.text('· 继续寻宝 ·'), findsOneWidget);
       expect(find.byType(ReaderScreen), findsNothing);
       expect(tester.takeException(), isNull);
     },

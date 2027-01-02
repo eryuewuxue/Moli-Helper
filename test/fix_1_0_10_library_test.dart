@@ -261,7 +261,7 @@ void main() {
         lastOpenedAt: 2000,
       );
       await pumpApp(tester);
-      expect(find.text('继续阅读  ·  CONTINUE'), findsOneWidget);
+      expect(find.text('· 继续寻宝 ·'), findsOneWidget);
 
       await tester.tap(find.byKey(const ValueKey('moli-bottom-bar-item-设置')));
       await tester.pump();
@@ -293,7 +293,7 @@ void main() {
       await tester.tap(find.text('书架'));
       await tester.pumpAndSettle(const Duration(milliseconds: 80));
       expect(find.text('我的宝藏'), findsOneWidget);
-      expect(find.text('继续阅读  ·  CONTINUE'), findsOneWidget);
+      expect(find.text('· 继续寻宝 ·'), findsOneWidget);
       expect(tester.takeException(), isNull);
     }, skip: true);
   });

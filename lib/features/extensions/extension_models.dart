@@ -313,9 +313,6 @@ class ExtensionConfig {
     return text.isEmpty ? null : text;
   }
 
-  /// config.locked：导入即锁定，同 id 覆盖不生效（用户可在管理页解锁）。
-  bool get lockedDeclared => raw['locked'] == true || raw['isLocked'] == true;
-
   /// 限流声明（batch255）：config.rateLimit/concurrentRate "20/60000"。
   Object? get rateLimit => raw['rateLimit'] ?? raw['concurrentRate'];
 
@@ -2544,31 +2541,24 @@ class InstalledExtension {
     required this.script,
     this.enabled = true,
     this.installedAt = 0,
-    this.locked = false,
   });
   final ExtensionConfig config;
   final String script;
   final bool enabled;
   final int installedAt;
 
-  /// 锁定（batch255）：同 id 覆盖导入/更新不生效，防手滑冲掉调好的扩展。
-  final bool locked;
-
-  InstalledExtension copyWith({bool? enabled, bool? locked}) =>
-      InstalledExtension(
-        config: config,
-        script: script,
-        enabled: enabled ?? this.enabled,
-        installedAt: installedAt,
-        locked: locked ?? this.locked,
-      );
+  InstalledExtension copyWith({bool? enabled}) => InstalledExtension(
+    config: config,
+    script: script,
+    enabled: enabled ?? this.enabled,
+    installedAt: installedAt,
+  );
 
   Map<String, dynamic> toJson() => {
     'config': config.toJson(),
     'script': script,
     'enabled': enabled,
     'installedAt': installedAt,
-    if (locked) 'locked': true,
   };
 
   static InstalledExtension fromJson(Map<String, dynamic> json) =>
@@ -2579,7 +2569,7 @@ class InstalledExtension {
         script: '${json['script'] ?? ''}',
         enabled: json['enabled'] != false,
         installedAt: (json['installedAt'] as num?)?.toInt() ?? 0,
-        locked: json['locked'] == true,
+        // 旧数据 locked 标记忽略（batch271 锁定功能已删）。
       );
 }
 

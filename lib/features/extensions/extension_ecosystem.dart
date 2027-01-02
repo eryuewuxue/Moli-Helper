@@ -1,10 +1,8 @@
-import 'dart:convert';
-
 import '../../core/app_theme.dart';
 import 'extension_models.dart';
 
 /// 扩展生态地基（batch255）：契约版本、权限、限流、失败归因、
-/// 调试前缀、仓库索引、自检与导出剥离登录态的纯逻辑层。
+/// 调试前缀与导出剥离登录态的纯逻辑层。
 /// 界面与落盘在 store/screens 接线，这里保持可单测。
 abstract final class ExtensionEcosystem {
   /// 当前软件支持的扩展契约版本。未声明 contractVersion 的
@@ -43,7 +41,7 @@ abstract final class ExtensionEcosystem {
   }
 
   /// 权限门控：声明了 permissions 才按声明执行（旧扩展未声明
-  /// 按历史行为放行，避免升级即全坏；自检会提示补声明）。
+  /// 按历史行为放行，避免升级即全坏）。
   /// 别名归一：net/http→network，cookie/cookies→cookie，
   /// clipboard/copy→clipboard，storage/localStorage→storage。
   static bool permissionAllowed(ExtensionConfig config, String permission) {
@@ -178,128 +176,6 @@ class ExtensionDebugInput {
   }
 }
 
-/// 仓库索引一条（repository.json）：数组或 {extensions:[...]}。
-class ExtensionRepositoryEntry {
-  const ExtensionRepositoryEntry({
-    required this.id,
-    required this.name,
-    required this.downloadUrl,
-    this.version = '',
-    this.author,
-    this.type,
-    this.contractVersion,
-    this.fileSize,
-    this.updatedAt,
-    this.status,
-  });
-  final String id;
-  final String name;
-  final String downloadUrl;
-  final String version;
-  final String? author;
-  final String? type;
-  final int? contractVersion;
-  final int? fileSize;
-  final String? updatedAt;
-
-  /// 稳定 / 测试 / 实验（索引自报，软件原样显示）。
-  final String? status;
-
-  static List<ExtensionRepositoryEntry> parseIndex(String text) {
-    final decoded = jsonDecode(text.replaceFirst('\uFEFF', ''));
-    final list = decoded is List
-        ? decoded
-        : decoded is Map
-        ? (decoded['extensions'] ?? decoded['items'] ?? const [])
-        : const [];
-    if (list is! List) {
-      throw const FormatException('仓库索引应是数组或 {extensions:[...]}');
-    }
-    final out = <ExtensionRepositoryEntry>[];
-    final seen = <String>{};
-    for (final e in list) {
-      if (e is! Map) continue;
-      final id = '${e['id'] ?? ''}'.trim();
-      final url = '${e['downloadUrl'] ?? e['url'] ?? ''}'.trim();
-      if (id.isEmpty || url.isEmpty || !seen.add(id)) continue;
-      out.add(
-        ExtensionRepositoryEntry(
-          id: id,
-          name: '${e['name'] ?? id}'.trim(),
-          downloadUrl: url,
-          version: '${e['version'] ?? ''}'.trim(),
-          author: e['author']?.toString(),
-          type: e['type']?.toString(),
-          contractVersion: (e['contractVersion'] as num?)?.toInt(),
-          fileSize: (e['fileSize'] as num?)?.toInt(),
-          updatedAt: e['updatedAt']?.toString(),
-          status: e['status']?.toString(),
-        ),
-      );
-    }
-    return out;
-  }
-
-  /// 相对已装版本是否有更新（未装也算可安装）。
-  bool hasUpdateOver(InstalledExtension? installed) {
-    if (installed == null) return true;
-    if (version.isEmpty) return false;
-    return ExtensionEcosystem.compareVersions(
-          version,
-          installed.config.version,
-        ) >
-        0;
-  }
-}
-
-/// 发布前自检结果：errors 拦截导入，warnings 只提示。
-class ExtensionSelfCheck {
-  const ExtensionSelfCheck(this.errors, this.warnings);
-  final List<String> errors;
-  final List<String> warnings;
-  bool get ok => errors.isEmpty;
-  String get summary => [
-    if (errors.isNotEmpty) '错误：${errors.join('；')}',
-    if (warnings.isNotEmpty) '提醒：${warnings.join('；')}',
-    if (errors.isEmpty && warnings.isEmpty) '自检通过',
-  ].join('\n');
-}
-
-ExtensionSelfCheck selfCheckExtensionScript(
-  String script, {
-  ExtensionConfig? config,
-}) {
-  final errors = <String>[];
-  final warnings = <String>[];
-  if (script.trim().isEmpty) errors.add('脚本为空');
-  if (script.length > 2 * 1024 * 1024) errors.add('脚本超过 2MB 上限');
-  if (script.contains('\uFFFD')) warnings.add('含替换字符，疑似编码损坏');
-  if (RegExp(r'\beval\s*\(').hasMatch(script) ||
-      RegExp(r'new\s+Function\s*\(').hasMatch(script)) {
-    warnings.add('含 eval/Function 动态执行，来源需可信');
-  }
-  if (RegExp(
-    r'''(cookie|token|password|authorization|user[-_]?key)\s*[:=]\s*['"][^'"]{8,}['"]''',
-    caseSensitive: false,
-  ).hasMatch(script)) {
-    warnings.add('疑似写死 Cookie/Token/密码，导出时会自动剥离');
-  }
-  if (config != null) {
-    final issue = ExtensionEcosystem.contractIssue(config);
-    if (issue != null) errors.add(issue);
-    if (config.permissions.isEmpty) {
-      warnings.add('未声明 config.permissions（network/storage/cookie/clipboard）');
-    }
-    final updateUrl = config.updateUrl;
-    if (updateUrl != null &&
-        !(updateUrl.startsWith('http://') ||
-            updateUrl.startsWith('https://'))) {
-      errors.add('config.updateUrl 不是 http/https 链接');
-    }
-  }
-  return ExtensionSelfCheck(errors, warnings);
-}
-
 /// 导出剥离登录态：脚本里写死的 Cookie/Token/密码/Authorization
 /// 字面量与 __cookies 对象值替换为空，公共导出不带账号凭据。
 /// 只动敏感键的字符串值，正常逻辑与空占位不受影响。
@@ -342,9 +218,7 @@ class ExtensionUpdatePreview {
       'id：${old.id}${newConfig.id == old.id ? '' : ' → ${newConfig.id}'}',
       '类型：${old.type}${newConfig.type == old.type ? '' : ' → ${newConfig.type}'}',
       '脚本：${installed.script.length} → ${newScript.length} 字符',
-      if (installed.locked) '该扩展已锁定，更新不会生效（先解锁）',
       '影响：覆盖脚本、清章节缓存；登录/Cookie/存储/宝藏/进度保留',
-      '失败自动回滚到当前版本',
     ];
     return lines.join('\n');
   }

@@ -9,8 +9,9 @@ import 'package:moli_reader/features/extensions/extension_export.dart';
 import 'package:moli_reader/features/extensions/extension_models.dart';
 import 'package:moli_reader/features/extensions/extension_store.dart';
 
-/// batch255：生态地基——契约版本、更新预览回滚、锁定、权限门控、
-/// 超时限流、失败归因、调试前缀、仓库订阅、自检、导出剥离登录态。
+/// batch255：生态地基——契约版本、更新预览、权限门控、
+/// 超时限流、失败归因、调试前缀、导出剥离登录态。
+/// （batch271 已删仓库订阅/发布自检/锁定/回滚。）
 void main() {
   ExtensionConfig config(Map<String, dynamic> extra) =>
       ExtensionConfig.fromJson({
@@ -82,28 +83,10 @@ void main() {
     expect(discover.title, '书名');
   });
 
-  test('仓库索引解析与更新判断', () {
-    final entries = ExtensionRepositoryEntry.parseIndex(
-      '[{"id":"a","name":"甲","version":"2.0.0","downloadUrl":"https://a.com/a.js","status":"稳定"},'
-      '{"id":"a","name":"重复","downloadUrl":"https://a.com/b.js"}]',
-    );
-    expect(entries.length, 1);
-    expect(entries.single.status, '稳定');
-    final installed = InstalledExtension(
-      config: config({'version': '1.0.0'}),
-      script: '',
-    );
-    expect(entries.single.hasUpdateOver(installed), isTrue);
-    expect(entries.single.hasUpdateOver(null), isTrue);
-  });
-
-  test('自检与导出剥离登录态', () {
+  test('导出剥离登录态', () {
     const script =
         'var config={id:"x",name:"x",type:"book",token:"secret-token-123",'
         'cookie:"session=abc123456"}; eval("1");';
-    final check = selfCheckExtensionScript(script, config: config({}));
-    expect(check.warnings.join(), contains('eval'));
-    expect(check.warnings.join(), contains('写死'));
     final stripped = stripLoginStateFromScript(script);
     expect(stripped, isNot(contains('secret-token-123')));
     expect(stripped, isNot(contains('session=abc123456')));
@@ -113,7 +96,7 @@ void main() {
     expect(payload.script, isNot(contains('secret-token-123')));
   });
 
-  test('更新预览摘要含影响与回滚说明', () {
+  test('更新预览摘要含影响说明', () {
     final preview = ExtensionUpdatePreview(
       installed: InstalledExtension(
         config: config({'version': '1.0.0'}),
@@ -124,10 +107,10 @@ void main() {
       sameScript: false,
     );
     expect(preview.summary, contains('1.0.0 → 2.0.0'));
-    expect(preview.summary, contains('失败自动回滚'));
+    expect(preview.summary, contains('覆盖脚本'));
   });
 
-  test('锁定后同 id 覆盖不生效、解锁后可覆盖、回滚恢复', () async {
+  test('同 id 覆盖导入与更新预览应用', () async {
     final db = AppDatabase(NativeDatabase.memory());
     addTearDown(db.close);
     final store = ExtensionStore(LibraryRepository(db));
@@ -140,12 +123,6 @@ void main() {
         'async function getChapters(){return [];}'
         'async function getContent(){return "";}';
     await store.importScript(script('1.0.0'));
-    await store.setLockedMany({'com.test.eco'}, true);
-    await expectLater(
-      store.importScript(script('2.0.0')),
-      throwsA(isA<FormatException>()),
-    );
-    await store.setLockedMany({'com.test.eco'}, false);
     final installed = (await store.list()).single;
     final preview = ExtensionUpdatePreview(
       installed: installed,
@@ -155,14 +132,13 @@ void main() {
     );
     await store.applyUpdatePreview(preview);
     expect((await store.list()).single.config.version, '2.0.0');
-    expect(await store.rollbackExtension('com.test.eco'), isTrue);
-    expect((await store.list()).single.config.version, '1.0.0');
   });
 
   test('规则两处一致且含生态地基', () {
     final rules = File('docs/茉莉规则.md').readAsStringSync();
     expect(rules, contains('contractVersion'));
-    expect(rules, contains('repository.json'));
+    expect(rules, isNot(contains('repository.json')));
+    expect(rules, isNot(contains('locked')));
     expect(rules, contains('更新预览'));
     final copy = File(
       '${Platform.environment['HOME']}/workspace/your_files/茉莉规则.md',

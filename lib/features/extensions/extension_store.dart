@@ -27,6 +27,26 @@ import 'extension_runtime.dart';
 import 'paragraph_comments.dart';
 import 'system_proxy.dart';
 
+/// 书籍正文数据（getContentData 返回，batch268 预热会话缓存共用）。
+typedef ExtensionContentData = ({
+  String text,
+  List<ParagraphCommentRef> paragraphComments,
+  List<CommentBox> commentBoxes,
+  List<ExtensionHtmlBlock> htmlBlocks,
+  String? volumeCover,
+  String? html,
+  String? css,
+});
+
+/// 详情预热取消令牌（batch268）：详情页 dispose/换书时取消。
+/// 宿主 fetch 已发出无法真中止（Abort 只在 JS 侧），取消后
+/// 丢弃结果不写会话缓存、不再续发后续请求。
+class ExtensionPrewarmToken {
+  bool _cancelled = false;
+  bool get isCancelled => _cancelled;
+  void cancel() => _cancelled = true;
+}
+
 /// 扩展存储与服务：扩展列表/脚本/storage/Cookie 持久化在 app_settings，
 /// 运行时按扩展缓存；加入书架的扩展书 format='extension'，
 /// 章节行 locator 存 chapterId，正文打开时现取并缓存进 chapters。
@@ -279,12 +299,25 @@ class ExtensionStore {
       <String, ({Future<AudioContent> future, DateTime startedAt})>{};
   static final _bookTypeMemCache = <String, String>{};
 
+  /// 四容器详情预热会话缓存（batch268）：小说正文数据、
+  /// 漫画图片列表与首图字节只进内存，不落章节缓存，
+  /// 存储规则不变；点进容器直接命中不重取。
+  static final _bookContentMemCache = <String, ExtensionContentData>{};
+  static final _comicMemCache = <String, List<ComicImage>>{};
+  static final _comicImageBytesMemCache = <String, Uint8List>{};
+  static final _prewarmInFlight =
+      <String, ({Future<bool> future, ExtensionPrewarmToken? token})>{};
+
   static void debugClearVideoMemCache() {
     _videoMemCache.clear();
     _videoInFlight.clear();
     _audioMemCache.clear();
     _audioInFlight.clear();
     _bookTypeMemCache.clear();
+    _bookContentMemCache.clear();
+    _comicMemCache.clear();
+    _comicImageBytesMemCache.clear();
+    _prewarmInFlight.clear();
   }
 
   /// 测试注入：塞一个已挂死（startedAt 在过去）的 in-flight
@@ -436,46 +469,205 @@ class ExtensionStore {
         text.contains('#preview');
   }
 
-  /// 详情页预热首章（batch258）：目录到手后后台取
-  /// 进度章（无进度首个可播章）视频地址进会话缓存并
-  /// 预热连接，点开始阅读直接命中，不等进播放页才
-  /// 冷启扩展解析大 JS + 取址。聚合未定型顺带探测
-  /// 定型（同 resolveBookType 口径）；非视频不取。
-  /// 不建预览记录、不落章节缓存：只进会话内存，
-  /// 存储规则不变。失败静默，播放页正常重试。
+  /// 详情页预热首章兼容入口（batch258 视频，batch268 泛化）。
   Future<bool> prewarmDetailVideo(
     InstalledExtension ext,
     ExtensionItem item,
     List<ExtensionChapter> chapters,
-  ) async {
-    final type = effectiveBookType(ext, item);
-    if (type != 'video' && type != 'aggregate') return false;
-    final playable = chapters.where((c) => !c.isVolume).toList();
-    if (playable.isEmpty) return false;
+  ) => prewarmDetailChapter(ext, item, chapters);
+
+  /// 四容器详情预热（batch268）：详情停留期后台 ensureLoaded
+  /// 解析扩展，并按类型取进度章（无进度首个非卷章）内容进
+  /// 会话内存——小说正文数据、漫画图片列表+首图字节、音频/
+  /// 视频地址并 warmup 连接。聚合未定型顺带按内容定型（同
+  /// resolveBookType 口径，片花/预告章不写定型 batch260）。
+  /// 失败静默、不阻塞详情、不建预览记录、不落章节缓存，
+  /// 存储规则不变。去重在途预热；[token] 取消后丢弃结果
+  /// 不写缓存、不续发后续请求（已发出的宿主 fetch 无法真
+  /// 中止，见 ExtensionPrewarmToken）。
+  Future<bool> prewarmDetailChapter(
+    InstalledExtension ext,
+    ExtensionItem item,
+    List<ExtensionChapter> chapters, {
+    ExtensionPrewarmToken? token,
+  }) {
     final bookId = shelfBookId(ext.config.id, item.id);
-    rememberBookType(bookId, type);
-    var chapter = playable.first;
+    final flying = _prewarmInFlight[bookId];
+    if (flying != null && !(flying.token?.isCancelled ?? false)) {
+      return flying.future;
+    }
+    late final Future<bool> future;
+    future = _prewarmDetailChapterInner(ext, item, chapters, token)
+        .whenComplete(() {
+          if (identical(_prewarmInFlight[bookId]?.future, future)) {
+            _prewarmInFlight.remove(bookId);
+          }
+        });
+    _prewarmInFlight[bookId] = (future: future, token: token);
+    return future;
+  }
+
+  Future<bool> _prewarmDetailChapterInner(
+    InstalledExtension ext,
+    ExtensionItem item,
+    List<ExtensionChapter> chapters,
+    ExtensionPrewarmToken? token,
+  ) async {
+    bool cancelled() => token?.isCancelled ?? false;
     try {
-      final progress = await repository.getProgress(bookId);
-      final idx = progress?.chapterIndex ?? -1;
-      if (idx >= 0 && idx < chapters.length && !chapters[idx].isVolume) {
-        chapter = chapters[idx];
-      }
-    } catch (_) {}
-    // 宝藏详情传的是 getChapterMetas 拼的章节（无 extra）：
-    // 依赖 chapter.extra 的扩展预热会静默失败（batch260）。
-    // extra 为空时从 ext_book 元数据恢复完整章节，与真正
-    // 播放 _resolveChapter 同口径；恢复失败保留原章节。
-    if (chapter.extra.isEmpty) {
+      final playable = chapters.where((c) => !c.isVolume).toList();
+      if (playable.isEmpty || cancelled()) return false;
+      // 后台解析扩展 JS（大脚本首次解析不压点进容器首帧）。
+      await runtimeFor(ext).ensureLoaded();
+      if (cancelled()) return false;
+      final type = effectiveBookType(ext, item);
+      final bookId = shelfBookId(ext.config.id, item.id);
+      rememberBookType(bookId, type);
+      var chapter = playable.first;
       try {
-        final resolved = await _resolveChapter(bookId, chapter.id);
-        if (resolved.chapter.extra.isNotEmpty) {
-          chapter = resolved.chapter;
+        final progress = await repository.getProgress(bookId);
+        final idx = progress?.chapterIndex ?? -1;
+        if (idx >= 0 && idx < chapters.length && !chapters[idx].isVolume) {
+          chapter = chapters[idx];
         }
       } catch (_) {}
+      if (cancelled()) return false;
+      // 宝藏详情章节无 extra 时恢复完整章节（batch260）。
+      if (chapter.extra.isEmpty) {
+        try {
+          final resolved = await _resolveChapter(bookId, chapter.id);
+          if (resolved.chapter.extra.isNotEmpty) {
+            chapter = resolved.chapter;
+          }
+        } catch (_) {}
+      }
+      if (cancelled()) return false;
+      final key = '$bookId|${chapter.id}';
+      switch (type) {
+        case 'book':
+          if (_bookContentMemCache.containsKey(key)) return true;
+          final data = await getContentData(ext, chapter, item);
+          if (cancelled()) return false;
+          _cacheBookContent(key, data);
+          return true;
+        case 'comic':
+          return await _prewarmComic(ext, item, chapter, key, cancelled);
+        case 'audio':
+          final mem = _audioMemCache[key];
+          if (mem != null && !mem.cacheExpired) return true;
+          final audio = await getAudioContent(ext, chapter, item);
+          if (cancelled()) return false;
+          _cacheAudio(key, audio);
+          final url = audio.url;
+          if (url != null && url.startsWith('http')) {
+            unawaited(ExtensionHttp.warmup(url, audio.headers));
+          }
+          return true;
+        case 'video':
+          return await _prewarmVideo(ext, item, chapter, key, cancelled);
+        case 'aggregate':
+          final value = await runtimeFor(ext)
+              .call('getContent', [chapter.toJson(), jsItemJson(item), null]);
+          if (cancelled()) return false;
+          final detected = classifyExtensionContent(value);
+          if (detected == null) return false;
+          if (!isPreviewChapterForTyping(chapter)) {
+            await repository.setSetting(typeKey(bookId), detected);
+            rememberBookType(bookId, detected);
+          }
+          if (cancelled()) return false;
+          return await _cachePrewarmedValue(
+            ext,
+            item,
+            chapter,
+            key,
+            detected,
+            value,
+            cancelled,
+          );
+        default:
+          return false;
+      }
+    } catch (_) {
+      return false;
     }
+  }
+
+  void _cacheBookContent(String key, ExtensionContentData data) {
+    _bookContentMemCache[key] = data;
+    while (_bookContentMemCache.length > 16) {
+      _bookContentMemCache.remove(_bookContentMemCache.keys.first);
+    }
+  }
+
+  void _cacheAudio(String key, AudioContent audio) {
+    _audioMemCache[key] = audio;
+    while (_audioMemCache.length > 64) {
+      _audioMemCache.remove(_audioMemCache.keys.first);
+    }
+  }
+
+  void _cacheVideo(String key, VideoContent video) {
+    _videoMemCache[key] = video;
+    while (_videoMemCache.length > 64) {
+      _videoMemCache.remove(_videoMemCache.keys.first);
+    }
+  }
+
+  void _cacheComicImages(String key, List<ComicImage> images) {
+    _comicMemCache[key] = images;
+    while (_comicMemCache.length > 16) {
+      _comicMemCache.remove(_comicMemCache.keys.first);
+    }
+  }
+
+  void _cacheComicImageBytes(String url, Uint8List bytes) {
+    if (bytes.isEmpty) return;
+    _comicImageBytesMemCache[url] = bytes;
+    // 首图字节会话缓存封顶：条数与总量双限，不挤占图片缓存。
+    var total = _comicImageBytesMemCache.values.fold<int>(
+      0,
+      (sum, b) => sum + b.length,
+    );
+    while (_comicImageBytesMemCache.length > 8 || total > 32 * 1024 * 1024) {
+      final first = _comicImageBytesMemCache.keys.first;
+      total -= _comicImageBytesMemCache[first]!.length;
+      _comicImageBytesMemCache.remove(first);
+    }
+  }
+
+  Future<bool> _prewarmComic(
+    InstalledExtension ext,
+    ExtensionItem item,
+    ExtensionChapter chapter,
+    String key,
+    bool Function() cancelled,
+  ) async {
+    var images = _comicMemCache[key];
+    if (images == null) {
+      images = await getComicImages(ext, chapter, item);
+      if (cancelled()) return false;
+      _cacheComicImages(key, images);
+    }
+    if (images.isEmpty) return false;
+    final first = images.first;
+    if (!_comicImageBytesMemCache.containsKey(first.url)) {
+      // 首图字节只进会话内存（不走 fetchComicImageByBook 落盘）。
+      final bytes = await fetchComicImageBytes(ext, first);
+      if (cancelled()) return false;
+      _cacheComicImageBytes(first.url, bytes);
+    }
+    return true;
+  }
+
+  Future<bool> _prewarmVideo(
+    InstalledExtension ext,
+    ExtensionItem item,
+    ExtensionChapter chapter,
+    String key,
+    bool Function() cancelled,
+  ) async {
     unawaited(prewarmNativeVideoView());
-    final key = '$bookId|${chapter.id}';
     final mem = _videoMemCache[key];
     if (mem != null && !mem.cacheExpired) return true;
     final flying = _videoInFlight[key];
@@ -483,48 +675,20 @@ class ExtensionStore {
         DateTime.now().difference(flying.startedAt) <= inFlightStaleAfter) {
       try {
         await flying.future;
-        return true;
+        return !cancelled();
       } catch (_) {
         return false;
       }
     }
-    final future = () async {
-      if (type == 'video') return getVideoContent(ext, chapter, item);
-      final value = await runtimeFor(ext)
-          .call('getContent', [chapter.toJson(), jsItemJson(item), null]);
-      final detected = classifyExtensionContent(value);
-      if (detected == null) {
-        throw ExtensionException('聚合条目正文判不出容器类型');
-      }
-      // 仅正片章写定型（batch260）：片花/预告章只取址缓存，
-      // 不把聚合条目定偏，后续打开仍走 resolveBookType。
-      if (!isPreviewChapterForTyping(chapter)) {
-        await repository.setSetting(typeKey(bookId), detected);
-        rememberBookType(bookId, detected);
-      }
-      if (detected != 'video') {
-        throw ExtensionException('聚合条目不是视频：$detected');
-      }
-      final baseText =
-          ext.config.homepage ??
-          (ext.config.raw['baseUrl'] ?? ext.config.raw['url'])?.toString();
-      final video = parseVideoContent(
-        value,
-        base: baseText == null ? null : Uri.tryParse(baseText),
-      );
-      if (video == null) throw ExtensionException('视频地址解析失败');
-      return video;
-    }();
+    final future = getVideoContent(ext, chapter, item);
     _videoInFlight[key] = (future: future, startedAt: DateTime.now());
     try {
       final video = await future;
       if (identical(_videoInFlight[key]?.future, future)) {
         _videoInFlight.remove(key);
-        _videoMemCache[key] = video;
-        while (_videoMemCache.length > 64) {
-          _videoMemCache.remove(_videoMemCache.keys.first);
-        }
       }
+      if (cancelled()) return false;
+      _cacheVideo(key, video);
       final url = video.url;
       if (url != null && url.startsWith('http')) {
         unawaited(ExtensionHttp.warmup(url, video.headers));
@@ -535,6 +699,58 @@ class ExtensionStore {
         _videoInFlight.remove(key);
       }
       return false;
+    }
+  }
+
+  /// 聚合预热已取到的原始返回按定型类型解析进会话缓存，
+  /// 不再二次调 getContent。
+  Future<bool> _cachePrewarmedValue(
+    InstalledExtension ext,
+    ExtensionItem item,
+    ExtensionChapter chapter,
+    String key,
+    String detected,
+    Object? value,
+    bool Function() cancelled,
+  ) async {
+    final baseText = _baseUrlOf(ext);
+    final base = baseText == null ? null : Uri.tryParse(baseText);
+    switch (detected) {
+      case 'book':
+        _cacheBookContent(key, _parseContentData(ext, value));
+        return true;
+      case 'comic':
+        final images = parseComicImages(value, base: base);
+        if (images == null || images.isEmpty) return false;
+        _cacheComicImages(key, images);
+        final first = images.first;
+        if (!_comicImageBytesMemCache.containsKey(first.url)) {
+          final bytes = await fetchComicImageBytes(ext, first);
+          if (cancelled()) return false;
+          _cacheComicImageBytes(first.url, bytes);
+        }
+        return true;
+      case 'audio':
+        final audio = parseAudioContent(value, base: base);
+        if (audio == null) return false;
+        _cacheAudio(key, audio);
+        final url = audio.url;
+        if (url != null && url.startsWith('http')) {
+          unawaited(ExtensionHttp.warmup(url, audio.headers));
+        }
+        return true;
+      case 'video':
+        unawaited(prewarmNativeVideoView());
+        final video = parseVideoContent(value, base: base);
+        if (video == null) return false;
+        _cacheVideo(key, video);
+        final url = video.url;
+        if (url != null && url.startsWith('http')) {
+          unawaited(ExtensionHttp.warmup(url, video.headers));
+        }
+        return true;
+      default:
+        return false;
     }
   }
 
@@ -882,13 +1098,6 @@ class ExtensionStore {
     }
     final contractIssue = ExtensionEcosystem.contractIssue(config);
     if (contractIssue != null) throw FormatException(contractIssue);
-    final selfCheck = selfCheckExtensionScript(script, config: config);
-    if (!selfCheck.ok) {
-      throw FormatException('扩展自检未通过：${selfCheck.errors.join('；')}');
-    }
-    for (final warning in selfCheck.warnings) {
-      _log(config.id, '导入自检提醒：$warning');
-    }
     final items = await list();
     // 自动生成 id 与已装的另一扩展撞车（同 id 不同名）时加后缀，
     // 不覆盖对方；同名同 id 视为同一扩展更新。
@@ -903,15 +1112,11 @@ class ExtensionStore {
     }
     final oldIndex = items.indexWhere((e) => e.config.id == config.id);
     final old = oldIndex < 0 ? null : items[oldIndex];
-    if (old != null && old.locked && old.script != script) {
-      throw FormatException('扩展「${old.config.name}」已锁定，同 id 覆盖导入不生效；先在扩展管理解锁');
-    }
     final installed = InstalledExtension(
       config: config,
       script: script,
       enabled: old?.enabled ?? true,
       installedAt: old?.installedAt ?? DateTime.now().millisecondsSinceEpoch,
-      locked: old?.locked ?? config.lockedDeclared,
     );
     // 新导入扩展排最前（刚导入的文件在前面）；覆盖更新保位。
     final next = oldIndex < 0
@@ -1033,128 +1238,9 @@ class ExtensionStore {
     );
   }
 
-  static String _rollbackKey(String id) => 'extension_rollback_v1:$id';
-
-  /// 应用更新预览：先存回滚快照，导入失败自动恢复旧脚本。
-  Future<void> applyUpdatePreview(ExtensionUpdatePreview preview) async {
-    final ext = preview.installed;
-    if (ext.locked && preview.hasChange) {
-      throw FormatException('扩展「${ext.config.name}」已锁定，先解锁再更新');
-    }
-    await repository.setSetting(
-      _rollbackKey(ext.config.id),
-      jsonEncode({
-        'at': DateTime.now().millisecondsSinceEpoch,
-        'extension': ext.toJson(),
-      }),
-    );
-    try {
-      await importScript(preview.newScript);
-    } catch (e) {
-      await rollbackExtension(ext.config.id);
-      rethrow;
-    }
-  }
-
-  /// 回滚到上次更新前的脚本（batch255）；无快照返回 false。
-  Future<bool> rollbackExtension(String id) async {
-    final raw = await repository.getSetting(_rollbackKey(id));
-    if (raw == null || raw.isEmpty) return false;
-    try {
-      final decoded = (jsonDecode(raw) as Map).cast<String, dynamic>();
-      final snapshot = InstalledExtension.fromJson(
-        (decoded['extension'] as Map).cast<String, dynamic>(),
-      );
-      final items = await list();
-      final index = items.indexWhere((e) => e.config.id == id);
-      final next = index < 0
-          ? [snapshot, ...items]
-          : [
-              for (var i = 0; i < items.length; i++)
-                i == index ? snapshot : items[i],
-            ];
-      await _saveList(next);
-      _disposeStaleRuntime(id, snapshot.script);
-      return true;
-    } catch (e) {
-      _log(id, '回滚失败：$e');
-      return false;
-    }
-  }
-
-  /// 锁定/解锁（batch255）：锁定后同 id 覆盖导入与更新不生效。
-  Future<void> setLockedMany(Set<String> ids, bool locked) async {
-    if (ids.isEmpty) return;
-    final items = await list();
-    await _saveList([
-      for (final e in items)
-        ids.contains(e.config.id) ? e.copyWith(locked: locked) : e,
-    ]);
-  }
-
-  // ---- 仓库订阅（batch255） ----
-
-  static const _repositoryUrlsKey = 'extension_repository_urls_v1';
-
-  Future<List<String>> repositoryUrls() async {
-    final raw = await repository.getSetting(_repositoryUrlsKey);
-    if (raw == null || raw.isEmpty) return const [];
-    try {
-      return [for (final e in jsonDecode(raw) as List) '$e'];
-    } catch (_) {
-      return const [];
-    }
-  }
-
-  Future<void> addRepositoryUrl(String url) async {
-    final trimmed = url.trim();
-    final uri = Uri.tryParse(trimmed);
-    if (uri == null || (uri.scheme != 'http' && uri.scheme != 'https')) {
-      throw FormatException('仓库地址不是 http/https 链接：$url');
-    }
-    final urls = await repositoryUrls();
-    if (!urls.contains(trimmed)) {
-      await repository.setSetting(
-        _repositoryUrlsKey,
-        jsonEncode([...urls, trimmed]),
-      );
-    }
-  }
-
-  Future<void> removeRepositoryUrl(String url) async {
-    final urls = await repositoryUrls();
-    await repository.setSetting(
-      _repositoryUrlsKey,
-      jsonEncode([
-        for (final u in urls)
-          if (u != url) u,
-      ]),
-    );
-  }
-
-  /// 拉一个仓库索引并标注已装/可更新状态。
-  Future<
-    List<
-      ({
-        ExtensionRepositoryEntry entry,
-        InstalledExtension? installed,
-        bool hasUpdate,
-      })
-    >
-  >
-  checkRepository(String url) async {
-    final text = await fetchExtensionScript(url);
-    final entries = ExtensionRepositoryEntry.parseIndex(text);
-    final installed = {for (final e in await list()) e.config.id: e};
-    return [
-      for (final entry in entries)
-        (
-          entry: entry,
-          installed: installed[entry.id],
-          hasUpdate: entry.hasUpdateOver(installed[entry.id]),
-        ),
-    ];
-  }
+  /// 应用更新预览（batch271：回滚功能已删，直接覆盖导入）。
+  Future<void> applyUpdatePreview(ExtensionUpdatePreview preview) =>
+      importScript(preview.newScript);
 
   /// 多行链接拆分：每行一个链接，空行忽略。
   static List<String> parseImportLinks(String text) => [
@@ -1870,11 +1956,19 @@ class ExtensionStore {
         uiHandler: _uiDispatch,
         onLog: onLog,
       );
+      runtime.clearCacheHandler = (bookId) => clearCacheForExtension(
+        extensionId: extension.config.id,
+        bookId: bookId,
+      );
       runtimes[extension.config.id] = runtime;
     } else {
       // 共享复用：刷新扩展声明；带 UI handler / 日志回调的
       // store 重绑，避免先创建的无 handler store 堵死动作。
       runtime.extension = extension;
+      runtime.clearCacheHandler = (bookId) => clearCacheForExtension(
+        extensionId: extension.config.id,
+        bookId: bookId,
+      );
       if (uiHandler != null) runtime.uiHandler = _uiDispatch;
       if (onLog != null) runtime.onLog = onLog;
     }
@@ -2519,12 +2613,7 @@ class ExtensionStore {
     return withVolumeRows(all);
   }
 
-  Future<String> getContent(
-    InstalledExtension ext,
-    ExtensionChapter chapter,
-    ExtensionItem item,
-  ) async {
-    final data = await getContentData(ext, chapter, item);
+  String _textOfContentData(InstalledExtension ext, ExtensionContentData data) {
     if (data.text.trim().isNotEmpty) return data.text;
     // 只给 html 的扩展：纯文本从解析 blocks 派生（TTS/搜索用）。
     final html = data.html;
@@ -2534,6 +2623,15 @@ class ExtensionStore {
       );
     }
     return data.text;
+  }
+
+  Future<String> getContent(
+    InstalledExtension ext,
+    ExtensionChapter chapter,
+    ExtensionItem item,
+  ) async {
+    final data = await getContentData(ext, chapter, item);
+    return _textOfContentData(ext, data);
   }
 
   String? _baseUrlOf(InstalledExtension ext) =>
@@ -2579,18 +2677,7 @@ class ExtensionStore {
   /// 卷行/卷首章可另带 volumeCover（卷首图 URL，batch108）。
   /// EPUB 式 XHTML 正文另带 {html, css?}（batch111）：软件按
   /// EPUB 解析器还原标题背景/装饰图/段落样式，text 走纯文本。
-  Future<
-    ({
-      String text,
-      List<ParagraphCommentRef> paragraphComments,
-      List<CommentBox> commentBoxes,
-      List<ExtensionHtmlBlock> htmlBlocks,
-      String? volumeCover,
-      String? html,
-      String? css,
-    })
-  >
-  getContentData(
+  Future<ExtensionContentData> getContentData(
     InstalledExtension ext,
     ExtensionChapter chapter,
     ExtensionItem item,
@@ -2601,6 +2688,14 @@ class ExtensionStore {
       jsItemJson(item),
       null,
     ]);
+    return _parseContentData(ext, value);
+  }
+
+  /// getContent 原始返回解析（batch268 聚合预热复用，不二次取）。
+  ExtensionContentData _parseContentData(
+    InstalledExtension ext,
+    Object? value,
+  ) {
     if (value is String) {
       return (
         text: value,
@@ -4411,27 +4506,63 @@ class ExtensionStore {
     await _clearCacheKeepProgress(bookId);
   }
 
+  /// batch275：扩展清自己某本书的缓存（切音色/换源后清旧
+  /// 音频地址等会话内存+章节缓存，进度/书签/划线保留）。
+  /// [bookId] 可传完整 ext:<扩展id>:<itemId> 或裸 itemId；
+  /// 未带时用 [contextBookId]（详情/容器上下文），都没有
+  /// 明确报错。只能清本扩展的书，防跨扩展清别人缓存。
+  Future<Map<String, dynamic>> clearCacheForExtension({
+    required String extensionId,
+    String? bookId,
+    String? itemId,
+    String? contextBookId,
+  }) async {
+    var resolved = (bookId ?? '').trim();
+    if (resolved.isNotEmpty && !resolved.startsWith('ext:')) {
+      resolved = shelfBookId(extensionId, resolved);
+    }
+    if (resolved.isEmpty && (itemId ?? '').trim().isNotEmpty) {
+      resolved = shelfBookId(extensionId, itemId!.trim());
+    }
+    if (resolved.isEmpty) resolved = (contextBookId ?? '').trim();
+    if (resolved.isEmpty) {
+      throw const ExtensionException('clearCache 缺 bookId/itemId 且当前页面无书籍上下文');
+    }
+    if (!resolved.startsWith('ext:$extensionId:')) {
+      throw ExtensionException('clearCache 只能清本扩展的书：$resolved');
+    }
+    await _clearCacheKeepProgress(resolved, keepDirectory: true);
+    return {'ok': true, 'bookId': resolved};
+  }
+
   /// 只清缓存留进度：正文缓存、章节图片资产（封面资产留给
   /// 浏览列表显示）、漫画落盘图、编辑原文快照、音视频地址
   /// 内存缓存。进度、书签、划线、笔记等数据保留，目录缓存不留。
-  Future<void> _clearCacheKeepProgress(String bookId) async {
+  Future<void> _clearCacheKeepProgress(
+    String bookId, {
+    bool keepDirectory = false,
+  }) async {
     // 目录缓存也不留（batch208 确认口径）：章节行与 meta
     // 内目录、toc 键清掉，重进凭浏览记录条目重新拉目录；
     // 进度行独立保留，目录回来按下标对齐。
+    // batch275 clearCache（切音色）保留目录：只清内容/地址
+    // 缓存，否则清完取址报「章节不在目录中」。
     await repository.clearExtensionChapterCache([bookId]);
-    await (repository.db.delete(
-      repository.db.chapters,
-    )..where((t) => t.bookId.equals(bookId))).go();
-    await repository.deleteSetting(tocKey(bookId));
-    try {
-      final raw = await repository.getSetting(bookMetaKey(bookId));
-      if (raw != null) {
-        final meta = (jsonDecode(raw) as Map).cast<String, dynamic>();
-        meta.remove('chapters');
-        await repository.setSetting(bookMetaKey(bookId), jsonEncode(meta));
-        _metaCache[bookId] = meta;
-      }
-    } catch (_) {}
+    if (!keepDirectory) {
+      await (repository.db.delete(
+        repository.db.chapters,
+      )..where((t) => t.bookId.equals(bookId))).go();
+      await repository.deleteSetting(tocKey(bookId));
+      try {
+        final raw = await repository.getSetting(bookMetaKey(bookId));
+        if (raw != null) {
+          final meta = (jsonDecode(raw) as Map).cast<String, dynamic>();
+          meta.remove('chapters');
+          await repository.setSetting(bookMetaKey(bookId), jsonEncode(meta));
+          _metaCache[bookId] = meta;
+        }
+      } catch (_) {}
+    }
     final book = await repository.getBook(bookId);
     final db = repository.db;
     if (book?.coverAssetId == null) {
@@ -4459,6 +4590,8 @@ class ExtensionStore {
     }
     _audioMemCache.removeWhere((k, _) => k.startsWith('$bookId|'));
     _videoMemCache.removeWhere((k, _) => k.startsWith('$bookId|'));
+    _bookContentMemCache.removeWhere((k, _) => k.startsWith('$bookId|'));
+    _comicMemCache.removeWhere((k, _) => k.startsWith('$bookId|'));
     unawaited(clearComicImageCache(bookId));
   }
 
@@ -4579,6 +4712,8 @@ class ExtensionStore {
     _bookTypeMemCache.remove(bookId);
     _audioMemCache.removeWhere((k, _) => k.startsWith('$bookId|'));
     _videoMemCache.removeWhere((k, _) => k.startsWith('$bookId|'));
+    _bookContentMemCache.removeWhere((k, _) => k.startsWith('$bookId|'));
+    _comicMemCache.removeWhere((k, _) => k.startsWith('$bookId|'));
     // deleteBook 清书籍/章节（含正文缓存）/资产（封面）/进度/
     // 书签/划线/单书设置/统计秒数/分页缓存。
     await repository.deleteBook(bookId);
@@ -4658,7 +4793,11 @@ class ExtensionStore {
     final ctx = await _resolveChapter(bookId, chapterId);
     // 卷行无正文，不调扩展 getContent（卷 id 不是章节 id）。
     if (ctx.chapter.isVolume) return '';
-    final text = await getContent(ctx.ext, ctx.chapter, ctx.item);
+    // 详情预热会话命中（batch268）：不重取正文。
+    final prewarmed = _bookContentMemCache['$bookId|$chapterId'];
+    final text = prewarmed != null
+        ? _textOfContentData(ctx.ext, prewarmed)
+        : await getContent(ctx.ext, ctx.chapter, ctx.item);
     await runtimeFor(ctx.ext).emit('chapter.open', {
       'item': ctx.item.toJson(),
       'chapter': ctx.chapter.toJson(),
@@ -4687,7 +4826,9 @@ class ExtensionStore {
         ctx.chapters,
       );
     }
-    final data = await getContentData(ctx.ext, ctx.chapter, ctx.item);
+    final data =
+        _bookContentMemCache['$bookId|$chapterId'] ??
+        await getContentData(ctx.ext, ctx.chapter, ctx.item);
     // 卷首章带回卷首图：回填上一卷行缓存，翻回卷扉页全屏显示；
     // 本章正文不重复显示（扩展应已剥离，旧 alt 卷首图块分页跳过）。
     final cover = data.volumeCover ?? ctx.chapter.volumeCover;
@@ -5223,7 +5364,9 @@ class ExtensionStore {
     String chapterId,
   ) async {
     final ctx = await _resolveChapter(bookId, chapterId);
-    final images = await getComicImages(ctx.ext, ctx.chapter, ctx.item);
+    final images =
+        _comicMemCache['$bookId|$chapterId'] ??
+        await getComicImages(ctx.ext, ctx.chapter, ctx.item);
     await runtimeFor(ctx.ext).emit('chapter.open', {
       'item': ctx.item.toJson(),
       'chapter': ctx.chapter.toJson(),
@@ -5719,6 +5862,11 @@ class ExtensionStore {
     int chapter = 0,
     int page = 0,
   }) async {
+    // 详情预热首图字节会话命中（batch268）：不读盘不重拉。
+    final sessionBytes = _comicImageBytesMemCache[image.url];
+    if (sessionBytes != null && sessionBytes.isNotEmpty) {
+      return sessionBytes;
+    }
     File? cacheFile;
     try {
       cacheFile = await _comicCacheFile(
@@ -5758,6 +5906,7 @@ class ExtensionStore {
       throw const ExtensionException('找不到这本漫画的扩展，请确认扩展仍已安装');
     }
     final bytes = await fetchComicImageBytes(ext, image);
+    _cacheComicImageBytes(image.url, bytes);
     if (cacheFile != null && bytes.isNotEmpty) {
       // 落盘写完再返回（保证重开/删扩展后命中），总量清理
       // 后台限频：旧逻辑等扫全目录算总量才返回堵出图。

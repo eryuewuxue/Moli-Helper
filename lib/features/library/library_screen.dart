@@ -1233,10 +1233,10 @@ class _ContinueCardState extends State<_ContinueCard> {
     return Semantics(
       button: true,
       label:
-          '继续阅读《${item.book.title}》，${item.book.author}，'
+          '继续寻宝《${item.book.title}》，${item.book.author}，'
           '${widget.chapterTitle == null ? '' : '${widget.chapterTitle}，'}'
           '已读 ${(item.fraction * 100).round()}%',
-      hint: '点按继续阅读，长按查看书籍详情',
+      hint: '点按继续寻宝，长按查看书籍详情',
       onTap: widget.onTap,
       onLongPress: widget.onLongPress,
       child: ExcludeSemantics(
@@ -1349,7 +1349,7 @@ class _ContinueCardState extends State<_ContinueCard> {
                                         const SizedBox(width: 8),
                                         Flexible(
                                           child: Text(
-                                            '继续阅读  ·  CONTINUE',
+                                            '· 继续寻宝 ·',
                                             maxLines: 1,
                                             overflow: TextOverflow.clip,
                                             style: MoliType.overline.copyWith(
@@ -1413,7 +1413,7 @@ class _ContinueCardState extends State<_ContinueCard> {
                                           size: 18,
                                           color: actionInk,
                                         ),
-                                        label: const Text('继续阅读'),
+                                        label: const Text('继续寻宝'),
                                       ),
                                     ),
                                   ],

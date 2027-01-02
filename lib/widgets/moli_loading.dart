@@ -121,9 +121,14 @@ class MoliPendingLoaderPage extends StatefulWidget {
     super.key,
     required this.title,
     required this.load,
+    this.darkBackground = false,
   });
   final String title;
   final Future<Widget> Function() load;
+
+  /// batch276：目标是黑底容器（漫画/视频）时占位页同黑底，
+  /// 不先浅色占位再跳黑（闪屏）。
+  final bool darkBackground;
   @override
   State<MoliPendingLoaderPage> createState() => _MoliPendingLoaderPageState();
 }
@@ -157,17 +162,21 @@ class _MoliPendingLoaderPageState extends State<MoliPendingLoaderPage> {
   Widget build(BuildContext context) {
     final child = _child;
     if (child != null) return child;
+    final placeholder = MoliLoadingPlaceholder(
+      key: const ValueKey('moli-pending-page'),
+      title: widget.title,
+      message: '正在加载…',
+      error: _error?.toString(),
+      onRetry: () {
+        setState(() => _error = null);
+        _run();
+      },
+    );
     return Scaffold(
-      body: MoliLoadingPlaceholder(
-        key: const ValueKey('moli-pending-page'),
-        title: widget.title,
-        message: '正在加载…',
-        error: _error?.toString(),
-        onRetry: () {
-          setState(() => _error = null);
-          _run();
-        },
-      ),
+      backgroundColor: widget.darkBackground ? Colors.black : null,
+      body: widget.darkBackground
+          ? Theme(data: MoliTheme.dark(), child: placeholder)
+          : placeholder,
     );
   }
 }

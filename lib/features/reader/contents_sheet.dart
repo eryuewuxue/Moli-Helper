@@ -302,25 +302,6 @@ class _ContentsSheetState extends State<ContentsSheet> {
   }
 }
 
-/// 目录跟手滚动（batch263，用户定版）：手指拖到哪停到哪，
-/// 松手不甩动、不惯性滑行。只改目录列表，书签/划线/笔记
-/// 与其它页面滚动不变；「回到当前章」程序动画不受影响。
-class TocFollowFingerScrollPhysics extends ClampingScrollPhysics {
-  const TocFollowFingerScrollPhysics({super.parent});
-
-  @override
-  TocFollowFingerScrollPhysics applyTo(ScrollPhysics? ancestor) {
-    return TocFollowFingerScrollPhysics(parent: buildParent(ancestor));
-  }
-
-  /// 松手不产生惯性模拟：位置停在手指离开处。
-  @override
-  Simulation? createBallisticSimulation(
-    ScrollMetrics position,
-    double velocity,
-  ) => null;
-}
-
 /// The 目录 page of [ContentsSheet] and the book detail page's 目录
 /// drawer: heading (共 N 章 · 共 M 卷), 刷新 + 正序/倒序 toggle, volume rows
 /// badged 卷, current-chapter highlight, fast drag bar and 回到当前章.
@@ -528,9 +509,14 @@ class _TocChaptersViewState extends State<TocChaptersView> {
                     // Generous cache so scrub frames build from cache
                     // instead of laying out cold items (1.0.6 ②).
                     scrollCacheExtent: const ScrollCacheExtent.pixels(1500),
+                    // batch267：目录页面本身恢复软件统一滚动
+                    // 物理（MoliScrollBehavior，安卓 Clamping），
+                    // 手指拖动跟手、松手惯性滑行；batch263 的
+                    // 跟手只针对右侧滑动条（jumpTo 当帧到位、
+                    // 松手即停），拖动条时列表锁滚动防抢手势。
                     physics: _scrubbing
                         ? const NeverScrollableScrollPhysics()
-                        : const TocFollowFingerScrollPhysics(),
+                        : null,
                     padding: const EdgeInsets.fromLTRB(14, 12, 54, 24),
                     itemCount: widget.metas.length,
                     itemBuilder: (context, row) {

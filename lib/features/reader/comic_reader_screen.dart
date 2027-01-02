@@ -341,17 +341,24 @@ class _ReaderContainerState extends State<ReaderContainer> {
   Widget build(BuildContext context) {
     final reader = _reader;
     if (reader != null) return reader;
+    // batch276：本地漫画/视频是黑底容器，占位同黑底，
+    // 不先浅色再跳黑。
+    final dark = widget.book.format == 'comic' || widget.book.format == 'video';
+    final placeholder = MoliLoadingPlaceholder(
+      key: const ValueKey('reader-container-loading'),
+      title: widget.book.title,
+      message: '正在打开…',
+      error: _error?.toString(),
+      onRetry: () {
+        setState(() => _error = null);
+        _resolve();
+      },
+    );
     return Scaffold(
-      body: MoliLoadingPlaceholder(
-        key: const ValueKey('reader-container-loading'),
-        title: widget.book.title,
-        message: '正在打开…',
-        error: _error?.toString(),
-        onRetry: () {
-          setState(() => _error = null);
-          _resolve();
-        },
-      ),
+      backgroundColor: dark ? Colors.black : null,
+      body: dark
+          ? Theme(data: MoliTheme.dark(), child: placeholder)
+          : placeholder,
     );
   }
 }

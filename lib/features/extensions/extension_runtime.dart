@@ -133,6 +133,10 @@ class ExtensionRuntime {
   /// 的无 handler store 把 UI 动作永久堵死。
   ExtensionUiHandler? uiHandler;
 
+  /// batch275：moli.clearCache 宿主回调（store 注入，
+  /// 清本扩展某本书缓存留进度）。
+  Future<Map<String, dynamic>> Function(String? bookId)? clearCacheHandler;
+
   /// 导入提取阶段为 false：只读 config 与函数表，禁网络。
   final bool allowNetwork;
   void Function(ExtensionLogEntry)? onLog;
@@ -897,6 +901,13 @@ class ExtensionRuntime {
         }
         await _persistStorage();
         return true;
+      case 'cache.clearBook':
+        final handler = clearCacheHandler;
+        if (handler == null) {
+          throw const ExtensionException('当前环境不支持 moli.clearCache');
+        }
+        final raw = '${payload['bookId'] ?? payload['itemId'] ?? ''}'.trim();
+        return handler(raw.isEmpty ? null : raw);
       case 'storage.remove':
         ExtensionEcosystem.requirePermission(extension.config, 'storage');
         final store = await _storage();

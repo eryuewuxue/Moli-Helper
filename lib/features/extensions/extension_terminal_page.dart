@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -1014,10 +1016,26 @@ class ExtensionSourceEditPage extends StatefulWidget {
       _ExtensionSourceEditPageState();
 }
 
+/// batch274 分块编辑器的一块：约 150 行一个独立 TextField，
+/// 只排版当前块；未建块用按折行算出的等高占位。
+class _SourceChunk {
+  _SourceChunk(String text, this.lineCount)
+    : controller = TextEditingController(text: text);
+
+  final TextEditingController controller;
+  late final FocusNode focusNode;
+  int lineCount;
+  int visualLines = 0;
+
+  String get text => controller.text;
+}
+
 class _ExtensionSourceEditPageState extends State<ExtensionSourceEditPage> {
+  static const int _chunkLines = 150;
+
   late InstalledExtension _extension;
-  late final TextEditingController _sourceController;
   final _pageScroll = ScrollController();
+  final _editorKey = GlobalKey();
   bool _saving = false;
   String? _saveError;
   bool _sourceDirty = false;
@@ -1037,35 +1055,525 @@ class _ExtensionSourceEditPageState extends State<ExtensionSourceEditPage> {
     if (!_entranceGate.settled) _entranceGate.request(_rebuild);
   }
 
+  // ---- 分块数据 ----
+  final List<_SourceChunk> _chunks = [];
+  int _totalLines = 1;
+  int _visibleFirst = 0;
+  int _visibleLast = 2;
+  int? _focusedChunk;
+
+  // 排版度量（宽度/字体缩放变化时重算）。
+  double _charWidth = 7.5;
+  double _lineHeight = 18.125;
+  int _capacity = 40;
+  double _metricsWidth = 0;
+  double _metricsScale = 0;
+
+  // 跨块选区（全局字符偏移）。
+  TextRange? _globalSelection;
+  int? _selectionAnchor;
+  Timer? _edgeScrollTimer;
+  Offset _lastSelectionPointer = Offset.zero;
+
   /// 快速定位滚轮拖动中：显示行号/百分比气泡。
   bool _draggingThumb = false;
   int? _thumbPointer;
+  int _thumbTargetLine = 1;
 
-  // 整页滚动手动接管：安卓编辑框的横向拖选手势带 eagerVictory，
-  // 手指斜滑时横向漂移先过阈值就抢走手势，ListView 纵向滚动被拒，
-  // 之后怎么滑页面都不动（真机反馈）。故 ListView 禁用自身拖拽，
-  // 由 Listener 判定纵向拖动后手动滚动；点按放光标、长按选词、
-  // 横向拖选、选区手柄拖动不受影响。
+  // 整页滚动手动接管（同 batch272 前口径）：ListView 禁用自身
+  // 拖拽，由 Listener 判定纵向拖动后手动滚动；长按进入选区
+  // 模式（batch274 跨块选区），点按放光标。
   int? _dragPointer;
   Offset _dragStart = Offset.zero;
   Offset _dragLast = Offset.zero;
-  final Stopwatch _dragClock = Stopwatch();
+  Duration _dragDownStamp = Duration.zero;
   bool _dragMoved = false;
   bool _dragSelectionMode = false;
   bool _dragScrolling = false;
   VelocityTracker? _dragVelocity;
 
+  // ---------- 基础工具 ----------
+
+  String _globalText() => _chunks.map((c) => c.text).join('\n');
+
+  int get _globalLength =>
+      _chunks.fold(0, (sum, c) => sum + c.text.length) + _chunks.length - 1;
+
+  /// 第 [index] 块在全局文本中的起始偏移/起始行（0 基）。
+  ({int offset, int line}) _chunkStart(int index) {
+    var offset = 0;
+    var line = 0;
+    for (var i = 0; i < index; i++) {
+      offset += _chunks[i].text.length + 1;
+      line += _chunks[i].lineCount;
+    }
+    return (offset: offset, line: line);
+  }
+
+  _SourceChunk _makeChunk(String text, int lineCount) {
+    final chunk = _SourceChunk(text, lineCount);
+    chunk.focusNode = FocusNode();
+    chunk.focusNode.addListener(() {
+      if (chunk.focusNode.hasFocus) {
+        _focusedChunk = _chunks.indexOf(chunk);
+      }
+    });
+    chunk.controller.addListener(() => _onChunkChanged(chunk));
+    return chunk;
+  }
+
+  void _disposeChunk(_SourceChunk chunk) {
+    chunk.controller.dispose();
+    chunk.focusNode.dispose();
+  }
+
+  List<_SourceChunk> _splitIntoChunks(String text) {
+    final lines = text.split('\n');
+    final result = <_SourceChunk>[];
+    for (var i = 0; i < lines.length; i += _chunkLines) {
+      final end = (i + _chunkLines).clamp(0, lines.length);
+      result.add(_makeChunk(lines.sublist(i, end).join('\n'), end - i));
+    }
+    if (result.isEmpty) result.add(_makeChunk('', 1));
+    return result;
+  }
+
+  void _recountTotals() {
+    _totalLines = _chunks.fold(0, (sum, c) => sum + c.lineCount);
+  }
+
+  // ---------- 折行与块高 ----------
+
+  int _runeWidth(int rune) {
+    if (rune == 0x09) return 4; // tab
+    if (rune < 0x1100) return 1;
+    // 宽字符（CJK/全角等）近似 2 格。
+    if ((rune >= 0x1100 && rune <= 0x115F) ||
+        (rune >= 0x2E80 && rune <= 0xA4CF) ||
+        (rune >= 0xAC00 && rune <= 0xD7A3) ||
+        (rune >= 0xF900 && rune <= 0xFAFF) ||
+        (rune >= 0xFE30 && rune <= 0xFE6F) ||
+        (rune >= 0xFF00 && rune <= 0xFF60) ||
+        (rune >= 0x20000 && rune <= 0x3FFFD)) {
+      return 2;
+    }
+    return 1;
+  }
+
+  static const _breakAfter = ' \t/.,;:()[]{}<>=+-*&|!?\'"`\\';
+
+  /// 一逻辑行的视觉行数：按可断点贪心模拟 Flutter 折行。
+  int _visualLinesOfLine(String line) {
+    if (line.isEmpty) return 1;
+    final capacity = _capacity;
+    var visual = 1;
+    var col = 0;
+    var segmentWidth = 0;
+    void flushSegment() {
+      if (segmentWidth == 0) return;
+      if (col > 0 && col + segmentWidth > capacity) {
+        visual++;
+        col = 0;
+      }
+      // 超长段硬断。
+      while (segmentWidth > capacity) {
+        visual++;
+        segmentWidth -= capacity;
+      }
+      col += segmentWidth;
+      segmentWidth = 0;
+    }
+
+    for (final rune in line.runes) {
+      segmentWidth += _runeWidth(rune);
+      if (_breakAfter.contains(String.fromCharCode(rune))) {
+        flushSegment();
+      }
+    }
+    flushSegment();
+    return visual;
+  }
+
+  void _measureChunk(_SourceChunk chunk) {
+    var visual = 0;
+    for (final line in chunk.text.split('\n')) {
+      visual += _visualLinesOfLine(line);
+    }
+    chunk.visualLines = visual;
+  }
+
+  double _chunkHeight(int index) {
+    final chunk = _chunks[index];
+    var height = chunk.visualLines * _lineHeight;
+    if (index == 0) height += 12;
+    if (index == _chunks.length - 1) {
+      height += 12;
+      final totalVisual = _chunks.fold(0, (s, c) => s + c.visualLines);
+      if (totalVisual < 12) height += (12 - totalVisual) * _lineHeight;
+    }
+    return height;
+  }
+
+  /// 编辑区内 y 像素 -> 逻辑行（1 基）与行内视觉行偏移。
+  ({int line, double yInLine}) _lineAtY(double y) {
+    var remaining = y - 12; // 首块上内边距
+    if (remaining < 0) remaining = 0;
+    var line = 1;
+    for (var i = 0; i < _chunks.length; i++) {
+      final chunkVisualHeight = _chunks[i].visualLines * _lineHeight;
+      if (remaining < chunkVisualHeight || i == _chunks.length - 1) {
+        for (final text in _chunks[i].text.split('\n')) {
+          final visual = _visualLinesOfLine(text);
+          final h = visual * _lineHeight;
+          if (remaining < h) return (line: line, yInLine: remaining);
+          remaining -= h;
+          line++;
+        }
+        return (line: _totalLines, yInLine: 0);
+      }
+      remaining -= chunkVisualHeight;
+      line += _chunks[i].lineCount;
+    }
+    return (line: _totalLines, yInLine: 0);
+  }
+
+  /// 逻辑行（1 基）顶部的编辑区内 y 像素。
+  double _yOfLine(int targetLine) {
+    var y = 12.0;
+    var line = 1;
+    for (var i = 0; i < _chunks.length; i++) {
+      if (targetLine >= line + _chunks[i].lineCount &&
+          i != _chunks.length - 1) {
+        y += _chunks[i].visualLines * _lineHeight;
+        line += _chunks[i].lineCount;
+        continue;
+      }
+      for (final text in _chunks[i].text.split('\n')) {
+        if (line >= targetLine) return y;
+        y += _visualLinesOfLine(text) * _lineHeight;
+        line++;
+      }
+      return y;
+    }
+    return y;
+  }
+
+  void _ensureMetrics(BuildContext context) {
+    final width = MediaQuery.sizeOf(context).width;
+    final scale = MediaQuery.textScalerOf(context).scale(12.5) / 12.5;
+    if (width == _metricsWidth && scale == _metricsScale) return;
+    _metricsWidth = width;
+    _metricsScale = scale;
+    _lineHeight = 12.5 * scale * 1.45;
+    final painter = TextPainter(
+      text: TextSpan(
+        text: 'M' * 20,
+        style: TextStyle(fontFamily: 'monospace', fontSize: 12.5 * scale),
+      ),
+      textDirection: TextDirection.ltr,
+    )..layout();
+    _charWidth = painter.width / 20;
+    // 内容宽 = 屏宽 - 页边距 16 - 滚轮留位 34 - 框内边距 24。
+    final contentWidth = width - 16 - 34 - 24;
+    _capacity = (contentWidth / _charWidth).floor().clamp(8, 400);
+    for (final chunk in _chunks) {
+      _measureChunk(chunk);
+    }
+  }
+
+  // ---------- 编辑与重分块 ----------
+
+  void _onChunkChanged(_SourceChunk chunk) {
+    if (!_chunks.contains(chunk)) return;
+    final lines = '\n'.allMatches(chunk.text).length + 1;
+    final lineChanged = lines != chunk.lineCount;
+    chunk.lineCount = lines;
+    if (lineChanged) {
+      _recountTotals();
+      _measureChunk(chunk);
+    }
+    // 脏判定：长度不同必脏；同长才拼全文对比（只在同长时）。
+    final dirty =
+        _globalLength != _extension.script.length ||
+        _globalText() != _extension.script;
+    if ((dirty != _sourceDirty || lineChanged) && mounted) {
+      setState(() => _sourceDirty = dirty);
+    }
+    // 块长得过大时拆分，避免单块排版变重。
+    if (lines > _chunkLines * 3 ~/ 2 && mounted) {
+      final index = _chunks.indexOf(chunk);
+      final cursor = chunk.controller.selection.baseOffset;
+      final start = _chunkStart(index).offset;
+      _replaceChunks(index, index, chunk.text, start + cursor);
+    }
+  }
+
+  /// 用 [newText] 替换 [first]..[last] 块并重分块，光标落到
+  /// 全局偏移 [cursorOffset]，焦点跟随。
+  void _replaceChunks(int first, int last, String newText, int cursorOffset) {
+    final old = _chunks.sublist(first, last + 1);
+    final fresh = _splitIntoChunks(newText);
+    for (final chunk in fresh) {
+      _measureChunk(chunk);
+    }
+    setState(() {
+      _chunks.replaceRange(first, last + 1, fresh);
+      _recountTotals();
+      _globalSelection = null;
+      _selectionAnchor = null;
+      _sourceDirty =
+          _globalLength != _extension.script.length ||
+          _globalText() != _extension.script;
+    });
+    for (final chunk in old) {
+      _disposeChunk(chunk);
+    }
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      _focusAtGlobalOffset(cursorOffset);
+      _updateVisible();
+    });
+  }
+
+  void _focusAtGlobalOffset(int offset) {
+    var remaining = offset;
+    for (var i = 0; i < _chunks.length; i++) {
+      final len = _chunks[i].text.length;
+      if (remaining <= len || i == _chunks.length - 1) {
+        _focusedChunk = i;
+        if (i < _visibleFirst || i > _visibleLast) {
+          setState(() {
+            _visibleFirst = (i - 1).clamp(0, _chunks.length - 1);
+            _visibleLast = (i + 1).clamp(0, _chunks.length - 1);
+          });
+        }
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (!mounted) return;
+          final chunk = _chunks[i];
+          chunk.focusNode.requestFocus();
+          chunk.controller.selection = TextSelection.collapsed(
+            offset: remaining.clamp(0, len),
+          );
+        });
+        return;
+      }
+      remaining -= len + 1;
+    }
+  }
+
+  bool _hardwareKey(KeyEvent event) {
+    if (event is! KeyDownEvent && event is! KeyRepeatEvent) return false;
+    final index = _chunks.indexWhere((c) => c.focusNode.hasFocus);
+    if (index < 0) return false;
+    final chunk = _chunks[index];
+    final selection = chunk.controller.selection;
+    // 跨块选区删除。
+    final global = _globalSelection;
+    if (global != null &&
+        !global.isCollapsed &&
+        (event.logicalKey == LogicalKeyboardKey.backspace ||
+            event.logicalKey == LogicalKeyboardKey.delete)) {
+      _deleteGlobalRange(global);
+      return true;
+    }
+    if (!selection.isValid || !selection.isCollapsed) {
+      return false;
+    }
+    // 块首退格：删掉与上一块之间的换行（合并两行）。
+    if (event.logicalKey == LogicalKeyboardKey.backspace &&
+        selection.baseOffset == 0 &&
+        index > 0) {
+      final prev = _chunks[index - 1];
+      final combined = '${prev.text}\n${chunk.text}';
+      final cursor = _chunkStart(index - 1).offset + prev.text.length;
+      _replaceChunks(
+        index - 1,
+        index,
+        combined.replaceRange(prev.text.length, prev.text.length + 1, ''),
+        cursor,
+      );
+      return true;
+    }
+    // 块尾 Delete：删掉与下一块之间的换行。
+    if (event.logicalKey == LogicalKeyboardKey.delete &&
+        selection.baseOffset == chunk.text.length &&
+        index < _chunks.length - 1) {
+      final next = _chunks[index + 1];
+      final combined = '${chunk.text}\n${next.text}';
+      final cursor = _chunkStart(index).offset + chunk.text.length;
+      _replaceChunks(
+        index,
+        index + 1,
+        combined.replaceRange(chunk.text.length, chunk.text.length + 1, ''),
+        cursor,
+      );
+      return true;
+    }
+    return false;
+  }
+
+  void _deleteGlobalRange(TextRange range) {
+    final text = _globalText();
+    final start = range.start.clamp(0, text.length);
+    final end = range.end.clamp(0, text.length);
+    // 只重分块受影响的块区间。
+    var first = 0;
+    var last = _chunks.length - 1;
+    var acc = 0;
+    for (var i = 0; i < _chunks.length; i++) {
+      final chunkEnd = acc + _chunks[i].text.length;
+      if (start > chunkEnd) first = i + 1;
+      if (end <= chunkEnd) {
+        last = i;
+        break;
+      }
+      acc = chunkEnd + 1;
+    }
+    final regionStart = _chunkStart(first).offset;
+    final regionText = _chunks
+        .sublist(first, last + 1)
+        .map((c) => c.text)
+        .join('\n');
+    final localStart = start - regionStart;
+    final localEnd = end - regionStart;
+    _replaceChunks(
+      first,
+      last,
+      regionText.replaceRange(localStart, localEnd, ''),
+      start,
+    );
+  }
+
+  // ---------- 跨块选区 ----------
+
+  /// 全局指针位置 -> 全局字符偏移。
+  int? _offsetAtGlobalPoint(Offset globalPoint) {
+    final box = _editorKey.currentContext?.findRenderObject() as RenderBox?;
+    if (box == null || !box.hasSize) return null;
+    final local = box.globalToLocal(globalPoint);
+    final at = _lineAtY(local.dy);
+    final visualRow = (at.yInLine / _lineHeight).floor();
+    final colChars = ((local.dx - 12) / _charWidth).round().clamp(0, _capacity);
+    // 定位到逻辑行起始偏移。
+    var line = 1;
+    var offset = 0;
+    for (var i = 0; i < _chunks.length; i++) {
+      final chunkLines = _chunks[i].text.split('\n');
+      for (final text in chunkLines) {
+        if (line == at.line) {
+          final col = (visualRow * _capacity + colChars).clamp(0, text.length);
+          return offset + col;
+        }
+        offset += text.length + 1;
+        line++;
+      }
+    }
+    return _globalLength;
+  }
+
+  void _applyGlobalSelection() {
+    final range = _globalSelection;
+    for (var i = 0; i < _chunks.length; i++) {
+      if (i < _visibleFirst || i > _visibleLast) continue;
+      final chunk = _chunks[i];
+      final start = _chunkStart(i).offset;
+      final end = start + chunk.text.length;
+      if (range == null || range.end <= start || range.start >= end) {
+        final sel = chunk.controller.selection;
+        if (sel.isValid && !sel.isCollapsed) {
+          chunk.controller.selection = TextSelection.collapsed(
+            offset: sel.baseOffset.clamp(0, chunk.text.length),
+          );
+        }
+      } else {
+        chunk.controller.selection = TextSelection(
+          baseOffset: (range.start - start).clamp(0, chunk.text.length),
+          extentOffset: (range.end - start).clamp(0, chunk.text.length),
+        );
+      }
+    }
+  }
+
+  void _extendSelectionTo(Offset globalPoint) {
+    final anchor = _selectionAnchor;
+    final offset = _offsetAtGlobalPoint(globalPoint);
+    if (anchor == null || offset == null) return;
+    final range = TextRange(
+      start: anchor < offset ? anchor : offset,
+      end: anchor < offset ? offset : anchor,
+    );
+    if (range != _globalSelection) {
+      setState(() => _globalSelection = range);
+      _applyGlobalSelection();
+    }
+  }
+
+  void _selectWordAt(int offset) {
+    final text = _globalText();
+    if (text.isEmpty) return;
+    final at = offset.clamp(0, text.length - 1);
+    bool isWord(int i) =>
+        i >= 0 && i < text.length && RegExp(r'[A-Za-z0-9_$]').hasMatch(text[i]);
+    if (!isWord(at)) {
+      setState(() => _globalSelection = TextRange(start: at, end: at + 1));
+    } else {
+      var start = at;
+      var end = at;
+      while (isWord(start - 1)) {
+        start--;
+      }
+      while (isWord(end + 1)) {
+        end++;
+      }
+      setState(() => _globalSelection = TextRange(start: start, end: end + 1));
+    }
+    _applyGlobalSelection();
+  }
+
+  Future<void> _copySelection() async {
+    final range = _globalSelection;
+    if (range == null || range.isCollapsed) return;
+    final text = _globalText();
+    await Clipboard.setData(
+      ClipboardData(
+        text: text.substring(
+          range.start.clamp(0, text.length),
+          range.end.clamp(0, text.length),
+        ),
+      ),
+    );
+    if (mounted) showMoliSnackBar(context, '已复制所选源码');
+  }
+
+  void _startEdgeScroll() {
+    _edgeScrollTimer?.cancel();
+    _edgeScrollTimer = Timer.periodic(const Duration(milliseconds: 50), (_) {
+      if (!_dragSelectionMode || !mounted) {
+        _edgeScrollTimer?.cancel();
+        return;
+      }
+      final height = MediaQuery.sizeOf(context).height;
+      final dy = _lastSelectionPointer.dy;
+      if (dy > height - 90) {
+        _scrollPageBy(-14);
+        _extendSelectionTo(_lastSelectionPointer);
+      } else if (dy < 110) {
+        _scrollPageBy(14);
+        _extendSelectionTo(_lastSelectionPointer);
+      }
+    });
+  }
+
+  // ---------- 指针（整页滚动 + 选区） ----------
+
   void _onEditPointerDown(PointerDownEvent e) {
     if (_dragPointer != null) return;
-    // 右侧快速定位轨道区不接管，交给滚轮自身手势。
     final width = MediaQuery.sizeOf(context).width;
     if (e.position.dx > width - 52) return;
     _dragPointer = e.pointer;
     _dragStart = e.position;
     _dragLast = e.position;
-    _dragClock
-      ..reset()
-      ..start();
+    _dragDownStamp = e.timeStamp;
     _dragMoved = false;
     _dragSelectionMode = false;
     _dragScrolling = false;
@@ -1086,24 +1594,32 @@ class _ExtensionSourceEditPageState extends State<ExtensionSourceEditPage> {
     if (e.pointer != _dragPointer) return;
     _dragVelocity?.addPosition(e.timeStamp, e.position);
     final total = e.position - _dragStart;
+    // 长按后拖动 = 跨块选区。
+    if (!_dragSelectionMode &&
+        !_dragScrolling &&
+        e.timeStamp - _dragDownStamp > const Duration(milliseconds: 450)) {
+      _dragSelectionMode = true;
+      _selectionAnchor = _offsetAtGlobalPoint(_dragStart);
+      _lastSelectionPointer = e.position;
+      _startEdgeScroll();
+    }
+    if (_dragSelectionMode) {
+      _lastSelectionPointer = e.position;
+      _extendSelectionTo(e.position);
+      _dragLast = e.position;
+      return;
+    }
     if (!_dragMoved && total.distance > 8) {
       _dragMoved = true;
-      // 按下停顿够久才开始拖 = 长按选词拖动，不接管滚动。
-      if (_dragClock.elapsed > const Duration(milliseconds: 450)) {
-        _dragSelectionMode = true;
-      }
     }
     if (!_dragScrolling &&
-        !_dragSelectionMode &&
         total.dy.abs() > 20 &&
         total.dy.abs() > total.dx.abs()) {
       _dragScrolling = true;
-      // 接管瞬间收起选区，避免拖选手势随滚动把选区拉长。
-      final sel = _sourceController.selection;
-      if (sel.isValid && !sel.isCollapsed) {
-        _sourceController.selection = TextSelection.collapsed(
-          offset: sel.baseOffset,
-        );
+      // 接管瞬间收起选区，避免拖动把选区拉长。
+      if (_globalSelection != null) {
+        setState(() => _globalSelection = null);
+        _applyGlobalSelection();
       }
       _scrollPageBy(total.dy);
     } else if (_dragScrolling) {
@@ -1114,11 +1630,34 @@ class _ExtensionSourceEditPageState extends State<ExtensionSourceEditPage> {
 
   void _onEditPointerUp(PointerEvent e) {
     if (e.pointer != _dragPointer) return;
+    _edgeScrollTimer?.cancel();
+    final held = e.timeStamp - _dragDownStamp;
+    if (_dragSelectionMode) {
+      // 长按没拖出选区 = 选词。
+      if (_globalSelection == null || _globalSelection!.isCollapsed) {
+        final anchor = _selectionAnchor;
+        if (anchor != null) _selectWordAt(anchor);
+      }
+    } else if (!_dragScrolling &&
+        held > const Duration(milliseconds: 450) &&
+        (e.position - _dragStart).distance <= 24) {
+      // 长按原地松手选词。
+      final offset = _offsetAtGlobalPoint(_dragStart);
+      if (offset != null) {
+        _selectionAnchor = offset;
+        _selectWordAt(offset);
+      }
+    } else if (!_dragScrolling && held <= const Duration(milliseconds: 450)) {
+      // 普通点按清跨块选区，光标由编辑框自己放。
+      if (_globalSelection != null) {
+        setState(() => _globalSelection = null);
+        _applyGlobalSelection();
+      }
+    }
     if (_dragScrolling && _pageScroll.hasClients) {
       _dragVelocity?.addPosition(e.timeStamp, e.position);
       final vy = _dragVelocity?.getVelocity().pixelsPerSecond.dy ?? 0;
       if (vy.abs() > 50) {
-        // 松手惯性滑行（goBallistic 非公开接口，用动画近似）。
         final pos = _pageScroll.position;
         final target = (pos.pixels - vy * 0.28).clamp(
           pos.minScrollExtent,
@@ -1133,6 +1672,7 @@ class _ExtensionSourceEditPageState extends State<ExtensionSourceEditPage> {
     }
     _dragPointer = null;
     _dragScrolling = false;
+    _dragSelectionMode = false;
     _dragVelocity = null;
   }
 
@@ -1140,44 +1680,91 @@ class _ExtensionSourceEditPageState extends State<ExtensionSourceEditPage> {
     if (e is PointerScrollEvent) _scrollPageBy(-e.scrollDelta.dy);
   }
 
-  int get _lineCount => '\n'.allMatches(_sourceController.text).length + 1;
+  // ---------- 可见块 ----------
+
+  void _updateVisible() {
+    if (!mounted || _chunks.isEmpty) return;
+    final box = _editorKey.currentContext?.findRenderObject() as RenderBox?;
+    if (box == null || !box.hasSize) return;
+    final editorTop = box.localToGlobal(Offset.zero).dy;
+    final viewportH = MediaQuery.sizeOf(context).height;
+    final relTop = -editorTop;
+    final relBottom = relTop + viewportH;
+    var y = 0.0;
+    var first = _chunks.length - 1;
+    var last = 0;
+    for (var i = 0; i < _chunks.length; i++) {
+      final h = _chunkHeight(i);
+      if (y + h >= relTop && y <= relBottom) {
+        if (i < first) first = i;
+        if (i > last) last = i;
+      }
+      y += h;
+    }
+    first = (first - 1).clamp(0, _chunks.length - 1);
+    last = (last + 1).clamp(0, _chunks.length - 1);
+    final focused = _focusedChunk;
+    if (focused != null && focused < _chunks.length) {
+      if (focused < first) first = focused;
+      if (focused > last) last = focused;
+    }
+    if (first != _visibleFirst || last != _visibleLast) {
+      setState(() {
+        _visibleFirst = first;
+        _visibleLast = last;
+      });
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        _applyGlobalSelection();
+      });
+    }
+  }
 
   @override
   void initState() {
     super.initState();
     _extension = widget.extension;
-    _sourceController = TextEditingController(text: _extension.script);
-    _sourceController.addListener(() {
-      final dirty = _sourceController.text != _extension.script;
-      if (dirty != _sourceDirty && mounted) {
-        setState(() => _sourceDirty = dirty);
-      }
-    });
-    // 编辑框建好后滚动位置才挂上，刷新一次让快速定位滚轮
-    // 按可滚动范围显隐（batch243：同走门控，不抢转场帧）。
+    _chunks.addAll(_splitIntoChunks(_extension.script));
+    _recountTotals();
+    _pageScroll.addListener(_updateVisible);
+    HardwareKeyboard.instance.addHandler(_hardwareKey);
     WidgetsBinding.instance.addPostFrameCallback((_) {
       _entranceGate.request(_rebuild);
+      _updateVisible();
     });
   }
 
   @override
   void dispose() {
-    _sourceController.dispose();
+    _edgeScrollTimer?.cancel();
+    HardwareKeyboard.instance.removeHandler(_hardwareKey);
+    for (final chunk in _chunks) {
+      _disposeChunk(chunk);
+    }
     _pageScroll.dispose();
     super.dispose();
   }
 
-  /// 滚轮拖到轨道比例 [fraction] 处，整页同步跳转。
+  /// 滚轮拖到轨道比例处：按行精准定位，气泡行号即落点行。
   void _jumpToFraction(double fraction) {
     if (!_pageScroll.hasClients) return;
     final pos = _pageScroll.position;
     if (!pos.hasContentDimensions || pos.maxScrollExtent <= 0) return;
-    _pageScroll.jumpTo(
-      (fraction.clamp(0.0, 1.0) * pos.maxScrollExtent).clamp(
-        pos.minScrollExtent,
-        pos.maxScrollExtent,
-      ),
+    final targetLine =
+        (fraction.clamp(0.0, 1.0) * (_totalLines - 1)).round() + 1;
+    _thumbTargetLine = targetLine;
+    final box = _editorKey.currentContext?.findRenderObject() as RenderBox?;
+    if (box == null || !box.hasSize) {
+      _pageScroll.jumpTo(fraction.clamp(0.0, 1.0) * pos.maxScrollExtent);
+      return;
+    }
+    final editorTop = box.localToGlobal(Offset.zero).dy;
+    final editorContentTop = pos.pixels - (-editorTop);
+    final target = (editorContentTop + _yOfLine(targetLine)).clamp(
+      pos.minScrollExtent,
+      pos.maxScrollExtent,
     );
+    _pageScroll.jumpTo(target);
+    _updateVisible();
   }
 
   Future<void> _saveSource() async {
@@ -1189,7 +1776,7 @@ class _ExtensionSourceEditPageState extends State<ExtensionSourceEditPage> {
     try {
       final updated = await widget.store.updateScript(
         _extension.config.id,
-        _sourceController.text,
+        _globalText(),
       );
       if (!mounted) return;
       setState(() {
@@ -1198,22 +1785,71 @@ class _ExtensionSourceEditPageState extends State<ExtensionSourceEditPage> {
       });
       showMoliSnackBar(context, '源码已保存，立即生效');
     } catch (e) {
-      // 校验失败不落库，错误原文显示在编辑器上方。
       if (mounted) setState(() => _saveError = '$e');
     } finally {
       if (mounted) setState(() => _saving = false);
     }
   }
 
+  Widget _buildChunkField(
+    BuildContext context,
+    int index,
+    TextStyle mono,
+    ColorScheme scheme,
+  ) {
+    final chunk = _chunks[index];
+    return SizedBox(
+      height: _chunkHeight(index),
+      child: Align(
+        alignment: Alignment.topLeft,
+        child: TextField(
+          key: index == 0
+              ? const ValueKey('extension-terminal-source')
+              : ValueKey('extension-terminal-source-chunk-$index'),
+          controller: chunk.controller,
+          focusNode: chunk.focusNode,
+          maxLines: null,
+          autocorrect: false,
+          enableSuggestions: false,
+          smartDashesType: SmartDashesType.disabled,
+          smartQuotesType: SmartQuotesType.disabled,
+          keyboardType: TextInputType.multiline,
+          // batch274：选区由整页 Listener 统一处理（跨块），
+          // 关原生选区手势防两套打架；点按放光标不受影响。
+          enableInteractiveSelection: false,
+          scrollPhysics: const NeverScrollableScrollPhysics(),
+          textAlignVertical: TextAlignVertical.top,
+          style: mono,
+          decoration: InputDecoration(
+            filled: false,
+            isDense: true,
+            contentPadding: EdgeInsets.fromLTRB(
+              12,
+              index == 0 ? 12 : 0,
+              12,
+              index == _chunks.length - 1 ? 12 : 0,
+            ),
+            border: InputBorder.none,
+            enabledBorder: InputBorder.none,
+            focusedBorder: InputBorder.none,
+          ),
+        ),
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
+    _ensureMetrics(context);
     final mono = TextStyle(
       fontFamily: 'monospace',
       fontSize: 12.5,
       height: 1.45,
       color: scheme.onSurface,
     );
+    final hasSelection =
+        _globalSelection != null && !_globalSelection!.isCollapsed;
     return MoliFloatingScaffold(
       title: '编辑源码',
       trailing: [
@@ -1227,8 +1863,6 @@ class _ExtensionSourceEditPageState extends State<ExtensionSourceEditPage> {
           onPressed: _saving ? null : _saveSource,
         ),
       ],
-      // 边框随行数撑高：整页滚动，输入框不固定高度、不内部滚动；
-      // 右侧快速定位滚轮拖拽按比例跳转长源码。
       body: Stack(
         children: [
           Listener(
@@ -1238,99 +1872,104 @@ class _ExtensionSourceEditPageState extends State<ExtensionSourceEditPage> {
             onPointerUp: _onEditPointerUp,
             onPointerCancel: _onEditPointerUp,
             onPointerSignal: _onEditPointerSignal,
-            child: ListView(
+            child: SingleChildScrollView(
               controller: _pageScroll,
-              // 纵向拖动由上方 Listener 手动接管（见 _dragPointer 注释），
-              // ListView 自身拖拽关闭防双倍滚动；程序跳转/滚轮不受影响。
               physics: const NeverScrollableScrollPhysics(),
               padding: EdgeInsets.fromLTRB(
                 16,
                 MoliFloatingScaffold.topPadding(context),
-                // 右侧给快速定位滚轮留位，文字不被滚轮压住。
                 34,
                 MoliFloatingScaffold.bottomPadding(context),
               ),
-              children: [
-                Row(
-                  children: [
-                    Text(
-                      _extension.config.version.isEmpty
-                          ? _extension.config.name
-                          : '${_extension.config.name} · '
-                                'v${_extension.config.version}',
-                      style: MoliType.serif(
-                        fontSize: 16,
-                        fontWeight: FontWeight.w700,
-                        color: scheme.onSurface,
-                      ),
-                    ),
-                    if (_sourceDirty) ...[
-                      const SizedBox(width: 8),
-                      Text(
-                        '未保存',
-                        style: MoliType.sans(
-                          fontSize: 12,
-                          color: scheme.primary,
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Row(
+                    children: [
+                      Expanded(
+                        child: Text(
+                          _extension.config.version.isEmpty
+                              ? _extension.config.name
+                              : '${_extension.config.name} · '
+                                    'v${_extension.config.version}',
+                          style: MoliType.serif(
+                            fontSize: 16,
+                            fontWeight: FontWeight.w700,
+                            color: scheme.onSurface,
+                          ),
                         ),
                       ),
+                      if (_sourceDirty)
+                        Text(
+                          '未保存',
+                          style: MoliType.sans(
+                            fontSize: 12,
+                            color: scheme.primary,
+                          ),
+                        ),
                     ],
-                  ],
-                ),
-                if (_saveError != null) ...[
-                  const SizedBox(height: 8),
-                  Text(
-                    _saveError!,
-                    key: const ValueKey('extension-terminal-save-error'),
-                    style: MoliType.sans(fontSize: 13, color: scheme.error),
                   ),
-                ],
-                const SizedBox(height: 8),
-                if (!_entranceGate.settled)
-                  const Padding(
-                    padding: EdgeInsets.symmetric(vertical: 48),
-                    child: Center(child: MoliSpinner()),
-                  )
-                else
-                  TextField(
-                    key: const ValueKey('extension-terminal-source'),
-                    controller: _sourceController,
-                    maxLines: null,
-                    minLines: 12,
-                    // 边框随行数撑高、内部无可滚范围，明确关内部拖拽。
-                    scrollPhysics: const NeverScrollableScrollPhysics(),
-                    textAlignVertical: TextAlignVertical.top,
-                    style: mono,
-                    decoration: InputDecoration(
-                      filled: true,
-                      fillColor: scheme.surfaceContainerLow.withValues(
-                        alpha: 0.9,
-                      ),
-                      contentPadding: const EdgeInsets.all(12),
-                      border: OutlineInputBorder(
+                  if (_saveError != null) ...[
+                    const SizedBox(height: 8),
+                    Text(
+                      _saveError!,
+                      key: const ValueKey('extension-terminal-save-error'),
+                      style: MoliType.sans(fontSize: 13, color: scheme.error),
+                    ),
+                  ],
+                  const SizedBox(height: 8),
+                  if (!_entranceGate.settled)
+                    const Padding(
+                      padding: EdgeInsets.symmetric(vertical: 48),
+                      child: Center(child: MoliSpinner()),
+                    )
+                  else
+                    Container(
+                      key: _editorKey,
+                      decoration: BoxDecoration(
+                        color: scheme.surfaceContainerLow.withValues(
+                          alpha: 0.9,
+                        ),
                         borderRadius: BorderRadius.circular(14),
-                        borderSide: BorderSide(
+                        border: Border.all(
                           color: scheme.outlineVariant.withValues(alpha: 0.6),
                         ),
                       ),
-                      enabledBorder: OutlineInputBorder(
+                      child: ClipRRect(
                         borderRadius: BorderRadius.circular(14),
-                        borderSide: BorderSide(
-                          color: scheme.outlineVariant.withValues(alpha: 0.6),
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.stretch,
+                          children: [
+                            for (var i = 0; i < _chunks.length; i++)
+                              if (i >= _visibleFirst && i <= _visibleLast)
+                                _buildChunkField(context, i, mono, scheme)
+                              else
+                                SizedBox(height: _chunkHeight(i)),
+                          ],
                         ),
                       ),
                     ),
-                  ),
-              ],
+                ],
+              ),
             ),
           ),
+          if (hasSelection)
+            Positioned(
+              right: 64,
+              bottom: MoliFloatingScaffold.bottomPadding(context) + 16,
+              child: FilledButton(
+                key: const ValueKey('extension-source-copy-selection'),
+                onPressed: _copySelection,
+                child: const Text('复制所选'),
+              ),
+            ),
           _buildFastScrollThumb(context),
         ],
       ),
     );
   }
 
-  /// 右侧快速定位滚轮：轨道+拖拽手柄，与整页滚动联动；
-  /// 拖动时手柄左侧气泡显示约第几行与百分比。内容不超一屏不显示。
+  /// 右侧快速定位滚轮：拖动按行精准定位，气泡显示准确行号。
   Widget _buildFastScrollThumb(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
     return Positioned(
@@ -1347,19 +1986,19 @@ class _ExtensionSourceEditPageState extends State<ExtensionSourceEditPage> {
             return const SizedBox.shrink();
           }
           final fraction = (pos.pixels / pos.maxScrollExtent).clamp(0.0, 1.0);
-          final lines = _lineCount;
-          final line = (fraction * (lines - 1)).round() + 1;
+          final line = _thumbTargetLine.clamp(1, _totalLines);
+          final lineFraction = _totalLines <= 1
+              ? 0.0
+              : (line - 1) / (_totalLines - 1);
           return LayoutBuilder(
             builder: (context, constraints) {
               final trackH = constraints.maxHeight;
-              // 手柄高度按可见比例，夹在 40~96 之间好抓。
               final viewportRatio =
                   pos.viewportDimension /
                   (pos.viewportDimension + pos.maxScrollExtent);
               final thumbH = (trackH * viewportRatio).clamp(40.0, 96.0);
               final thumbTop = fraction * (trackH - thumbH);
               void handleAt(double localDy) {
-                // 点/拖轨道任意处：手柄中心对齐手指位置。
                 _jumpToFraction((localDy - thumbH / 2) / (trackH - thumbH));
               }
 
@@ -1388,7 +2027,8 @@ class _ExtensionSourceEditPageState extends State<ExtensionSourceEditPage> {
                           ],
                         ),
                         child: Text(
-                          '第 $line / $lines 行 · ${(fraction * 100).round()}%',
+                          '第 $line / $_totalLines 行 · '
+                          '${(lineFraction * 100).round()}%',
                           style: MoliType.sans(
                             fontSize: 12,
                             fontWeight: FontWeight.w700,
@@ -1401,14 +2041,10 @@ class _ExtensionSourceEditPageState extends State<ExtensionSourceEditPage> {
                     top: 0,
                     bottom: 0,
                     right: 0,
-                    // 命中区 48dp：真机手指比手柄宽，32dp 太窄难抓。
                     width: 48,
                     child: Listener(
                       key: const ValueKey('extension-source-fast-scroll'),
                       behavior: HitTestBehavior.opaque,
-                      // 原始指针事件绕过手势竞技场：编辑框横向拖选
-                      // 带 eagerVictory，真机上会抢走滚轮的纵向拖拽
-                      // 识别器，表现为滚轮拖不动（合成测试测不出）。
                       onPointerDown: (e) {
                         _thumbPointer = e.pointer;
                         setState(() => _draggingThumb = true);
@@ -1433,7 +2069,6 @@ class _ExtensionSourceEditPageState extends State<ExtensionSourceEditPage> {
                       },
                       child: Stack(
                         children: [
-                          // 轨道
                           Positioned(
                             top: 0,
                             bottom: 0,
@@ -1448,7 +2083,6 @@ class _ExtensionSourceEditPageState extends State<ExtensionSourceEditPage> {
                               ),
                             ),
                           ),
-                          // 手柄
                           Positioned(
                             top: thumbTop,
                             right: _draggingThumb ? 6 : 9,
@@ -1469,11 +2103,6 @@ class _ExtensionSourceEditPageState extends State<ExtensionSourceEditPage> {
                                     offset: const Offset(0, 2),
                                   ),
                                 ],
-                              ),
-                              child: Icon(
-                                Icons.unfold_more_rounded,
-                                size: 14,
-                                color: scheme.onPrimary,
                               ),
                             ),
                           ),

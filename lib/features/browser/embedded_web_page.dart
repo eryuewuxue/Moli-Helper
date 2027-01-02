@@ -181,6 +181,14 @@ class EmbeddedWebPageState extends State<EmbeddedWebPage> {
     });
   }
 
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    // batch276：WebView 默认白底，深色模式/网页未绘制前
+    // 整块白闪；底色对齐页面 surface（同内置浏览器）。
+    _controller?.setBackgroundColor(Theme.of(context).colorScheme.surface);
+  }
+
   String _htmlForLoad(String html) {
     var out =
         widget.onPlusBridgeRequest == null && widget.onBridgeRequest == null

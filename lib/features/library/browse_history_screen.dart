@@ -190,6 +190,8 @@ class _BrowseHistoryPageState extends State<BrowseHistoryPage> {
         MoliPageRoute<void>(
           builder: (_) => MoliPendingLoaderPage(
             title: entry.title,
+            darkBackground:
+                ext.config.type == 'comic' || ext.config.type == 'video',
             load: () async {
               final chapters = await store.getChaptersLazy(ext, item);
               if (chapters.isEmpty) throw StateError('目录还没加载出来');

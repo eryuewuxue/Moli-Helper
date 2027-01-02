@@ -220,6 +220,7 @@ class _BookDetailScreenState extends State<BookDetailScreen> {
   /// 目录后台刷新广播监听（batch140）：刷新落库后原位重载
   /// 章数/最新章/简介，不退出重进。
   ExtensionStore? _tocStore;
+  final _prewarmToken = ExtensionPrewarmToken();
 
   void _onTocUpdated() {
     final update = _tocStore?.tocUpdates.value;
@@ -258,6 +259,7 @@ class _BookDetailScreenState extends State<BookDetailScreen> {
 
   @override
   void dispose() {
+    _prewarmToken.cancel();
     _tocStore?.tocUpdates.removeListener(_onTocUpdated);
     super.dispose();
   }
@@ -352,8 +354,8 @@ class _BookDetailScreenState extends State<BookDetailScreen> {
         store.tocUpdates.addListener(_onTocUpdated);
       }
       unawaited(store.refreshBookTocInBackground(widget.bookId));
-      // 详情预热首章（batch258）：视频/聚合后台取进度章
-      // 地址+原生视图预创建，点开始阅读直接命中。
+      // 详情四容器预热（batch268）：后台解析扩展并取进度章
+      // 内容进会话内存，点开始阅读直接命中；退出取消。
       final prewarmStore = store;
       final prewarmExt = installed;
       final prewarmItem = extItem;
@@ -363,14 +365,19 @@ class _BookDetailScreenState extends State<BookDetailScreen> {
             widget.bookId,
           );
           if (metas.isEmpty) return;
-          await prewarmStore.prewarmDetailVideo(prewarmExt, prewarmItem, [
-            for (final m in metas)
-              ExtensionChapter(
-                id: m.locator ?? '${m.index}',
-                title: m.title,
-                isVolume: m.isVolume,
-              ),
-          ]);
+          await prewarmStore.prewarmDetailChapter(
+            prewarmExt,
+            prewarmItem,
+            [
+              for (final m in metas)
+                ExtensionChapter(
+                  id: m.locator ?? '${m.index}',
+                  title: m.title,
+                  isVolume: m.isVolume,
+                ),
+            ],
+            token: _prewarmToken,
+          );
         } catch (_) {}
       }());
     }

@@ -169,6 +169,18 @@ class _ExtensionHtmlAreaState extends State<ExtensionHtmlArea> {
             for (final e in (request['urls'] as List? ?? const [])) '$e',
           ];
           return {'ok': true, 'images': await _resolveImages(urls)};
+        case 'clearCache':
+          return await widget.store.clearCacheForExtension(
+            extensionId: widget.extension.config.id,
+            bookId: request['bookId']?.toString(),
+            itemId: request['itemId']?.toString(),
+            contextBookId: widget.item == null
+                ? null
+                : ExtensionStore.shelfBookId(
+                    widget.extension.config.id,
+                    widget.item!.id,
+                  ),
+          );
         case 'toast' || 'message':
           final msg = '${request['message'] ?? request['text'] ?? ''}';
           if (mounted && msg.trim().isNotEmpty) {
@@ -315,6 +327,14 @@ class _ExtensionHtmlAreaState extends State<ExtensionHtmlArea> {
         );
       case 'copyText' || 'copy':
         unawaited(_onRequest({'action': 'copyText', 'text': q['text'] ?? ''}));
+      case 'clearCache':
+        unawaited(
+          _onRequest({
+            'action': 'clearCache',
+            if (q['bookId'] != null) 'bookId': q['bookId'],
+            if (q['itemId'] != null) 'itemId': q['itemId'],
+          }),
+        );
     }
   }
 

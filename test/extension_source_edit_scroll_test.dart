@@ -100,13 +100,13 @@ void main() {
     final beforeLongPress = scrollable.position.pixels;
     final lp = await tester.startGesture(start);
     await tester.pump(const Duration(milliseconds: 700));
-    // 手势停顿判定用真实计时，测试里同步等真实 500ms。
-    await tester.runAsync(
-      () => Future<void>.delayed(const Duration(milliseconds: 500)),
+    // 长按判定用指针事件时间戳（batch274），测试显式给时间戳。
+    await lp.moveBy(
+      const Offset(0, -120),
+      timeStamp: const Duration(milliseconds: 700),
     );
-    await lp.moveBy(const Offset(0, -120));
     await tester.pump();
-    await lp.up();
+    await lp.up(timeStamp: const Duration(milliseconds: 800));
     await tester.pumpAndSettle();
     expect(scrollable.position.pixels, closeTo(beforeLongPress, 1));
 

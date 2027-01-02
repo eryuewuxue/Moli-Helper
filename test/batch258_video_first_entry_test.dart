@@ -77,8 +77,8 @@ void main() {
 
     final detail = File('lib/features/extensions/extension_screens.dart')
         .readAsStringSync();
-    expect(detail, contains('_maybePrewarmVideo'));
-    expect(detail, contains('prewarmDetailVideo'));
+    expect(detail, contains('_maybePrewarmChapter'));
+    expect(detail, contains('prewarmDetailChapter'));
 
     final view = File(
       'android/app/src/main/kotlin/com/moli/reader/moli_reader/'

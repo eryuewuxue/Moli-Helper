@@ -2873,6 +2873,8 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
                   key: ValueKey('video-quality-$i'),
                   title: Text(
                     _qualityLabelAt(i),
+                    maxLines: 1,
+                    softWrap: false,
                     style: const TextStyle(fontSize: 15, fontFamily: 'Roboto'),
                   ),
                   trailing: i == _switchingQualityIndex
@@ -3936,6 +3938,10 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
                                       ),
                                       icon: Icons.high_quality_outlined,
                                       label: _qualityButtonLabel,
+                                      // 竖屏四按钮等宽会把 1080p 的 p
+                                      // 省略掉（batch270）：画质占更宽
+                                      // 份额，档位名完整显示。
+                                      flex: 2,
                                       onPressed: _pickQuality,
                                     ),
                                   _CapsuleButton(
@@ -3995,13 +4001,16 @@ class _CapsuleButton extends StatelessWidget {
     required this.icon,
     required this.label,
     required this.onPressed,
+    this.flex = 1,
   });
   final IconData icon;
   final String label;
   final VoidCallback onPressed;
+  final int flex;
   @override
   Widget build(BuildContext context) {
     return Expanded(
+      flex: flex,
       child: Material(
         color: Colors.transparent,
         child: InkWell(
@@ -4015,13 +4024,19 @@ class _CapsuleButton extends StatelessWidget {
                 Icon(icon, size: 19, color: Colors.white),
                 const SizedBox(width: 5),
                 Flexible(
-                  child: Text(
-                    label,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: const TextStyle(
-                      color: Colors.white,
-                      fontWeight: FontWeight.w600,
+                  // 不省略（batch270）：窄屏按比例缩字号保全文，
+                  // 1080p 的 p 不再被 … 吃掉。
+                  child: FittedBox(
+                    fit: BoxFit.scaleDown,
+                    child: Text(
+                      label,
+                      maxLines: 1,
+                      softWrap: false,
+                      style: const TextStyle(
+                        color: Colors.white,
+                        fontSize: 14,
+                        fontWeight: FontWeight.w600,
+                      ),
                     ),
                   ),
                 ),

@@ -1,7 +1,9 @@
-// batch263：目录滚动跟手无惯性——列表松手不甩动，
-// 右侧拖动条手指到哪目录到哪、松手立即停。
+// batch263/267：右侧拖动条跟手（手指到哪目录到哪、松手
+// 立即停）；目录页面本身恢复正常滚动物理与惯性滑行
+// （batch267 用户真机反馈页面卡手，跟手只指滑动条）。
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:moli_reader/app.dart';
 import 'package:moli_reader/core/app_theme.dart';
 import 'package:moli_reader/data/library_repository.dart';
 import 'package:moli_reader/features/reader/contents_sheet.dart';
@@ -18,6 +20,8 @@ void main() {
     await tester.pumpWidget(
       MaterialApp(
         theme: MoliTheme.light(),
+        // 与软件一致的统一滚动物理（安卓 Clamping + 惯性）。
+        scrollBehavior: const MoliScrollBehavior(),
         home: Scaffold(
           body: TocChaptersView(
             metas: metas,
@@ -36,25 +40,19 @@ void main() {
         .controller!;
   }
 
-  testWidgets('目录列表用跟手物理，松手无惯性模拟', (tester) async {
-    final controller = await pumpToc(tester);
+  testWidgets('目录列表不写死物理，走软件统一滚动口径', (tester) async {
+    await pumpToc(tester);
     final list = tester.widget<ListView>(
       find.byKey(const ValueKey('toc-list')),
     );
-    expect(list.physics, isA<TocFollowFingerScrollPhysics>());
-    final physics = list.physics! as TocFollowFingerScrollPhysics;
     expect(
-      physics.createBallisticSimulation(controller.position, 2000),
+      list.physics,
       isNull,
-      reason: '松手速度再大也不产生惯性滑行',
-    );
-    expect(
-      physics.createBallisticSimulation(controller.position, -2000),
-      isNull,
+      reason: '不自创物理，继承 MoliScrollBehavior（安卓 Clamping 带惯性）',
     );
   });
 
-  testWidgets('快速甩目录，松手后位置不再自己滑', (tester) async {
+  testWidgets('快速甩目录，松手后惯性滑行再停下', (tester) async {
     final controller = await pumpToc(tester);
     await tester.fling(
       find.byKey(const ValueKey('toc-list')),
@@ -64,12 +62,20 @@ void main() {
     await tester.pump();
     final atRelease = controller.offset;
     expect(atRelease, greaterThan(0), reason: '拖动本身跟手移动');
-    await tester.pump(const Duration(milliseconds: 500));
+    // 松手后惯性继续滑行：offset 明显继续增大。
+    await tester.pump(const Duration(milliseconds: 200));
+    final gliding = controller.offset;
     expect(
-      controller.offset,
-      closeTo(atRelease, 0.5),
-      reason: '松手后无惯性，停在手指离开处',
+      gliding,
+      greaterThan(atRelease + 50),
+      reason: '松手后按速度惯性滑行，不是停在手指离开处',
     );
+    // 滑行最终停下，不无限滚。
+    await tester.pumpAndSettle();
+    final settled = controller.offset;
+    await tester.pump(const Duration(milliseconds: 500));
+    expect(controller.offset, closeTo(settled, 0.5), reason: '惯性滑行丝滑停下');
+    expect(settled, greaterThan(gliding), reason: '停下位置在滑行之后');
   });
 
   testWidgets('拖动条跟手到位，松手立即停', (tester) async {

@@ -1787,6 +1787,11 @@ var moli = {
     hexEncode: function (s) { return __hostSync('crypto.hexEncode', String(s)); },
     hexDecode: function (s) { return __hostSync('crypto.hexDecode', String(s)); }
   },
+  // 清本扩展某本书的软件缓存（切音色/换源后清旧音频地址，
+  // 进度保留）：await moli.clearCache(bookId 或 itemId)
+  clearCache: function (bookId) {
+    return __moliHost('cache.clearBook', { bookId: bookId == null ? '' : String(bookId) });
+  },
   event: {
     on: function (name, handler) {
       (__moliHandlers[name] = __moliHandlers[name] || []).push(handler);
