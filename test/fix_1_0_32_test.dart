@@ -231,7 +231,7 @@ void main() {
       );
     });
 
-    test('几何：内容高整行、余量进安全区 pad（1.0.34 supersede）、四边距固定', () {
+    test('几何：边距精确、余量留内容盒（batch290）、四边距固定', () {
       final g = ReaderChromeGeometry.compute(
         390,
         844,
@@ -242,16 +242,15 @@ void main() {
       expect(g.left, 24);
       expect(g.right, 24);
       expect(g.contentWidth, 342);
-      expect(g.contentHeight, 684);
-      expect(g.contentHeight % 36, 0);
-      // 1.0.34: headerTotal/footerTotal 为声明值 35，余量 30
-      // 上下均分进安全区 pad，dividerGap 等于声明边距。
-      expect(g.headerTotal, 35);
-      expect(g.footerTotal, 35);
+      // batch290: pad 固定安全区基数，内容高取原始剩余，
+      // dividerGap 等于声明边距，每档只动自己那条边。
+      expect(g.contentHeight, 732);
+      expect(g.headerTotal, 26);
+      expect(g.footerTotal, 26);
       expect(g.headerDividerGap, settings.headerMarginBottom);
       expect(g.footerDividerGap, settings.footerMarginTop);
-      expect(g.topPad, 49);
-      expect(g.bottomPad, 41);
+      expect(g.topPad, 34);
+      expect(g.bottomPad, 26);
       expect(
         g.topPad +
             g.headerTotal +
@@ -414,14 +413,12 @@ void main() {
       expect(g.left, 0);
       expect(g.right, 0);
       expect(g.contentWidth, 390);
-      expect(g.contentHeight % 36, 0);
-      // 正文顶 = 分割线底（marginTop 0），网格余量只进间隙。
+      // 正文顶 = 页眉下边距底（marginTop 0、无分隔线）。
       final dividerBottom =
           g.topPad +
           zero.headerMarginTop +
           g.headerHeight +
-          g.headerDividerGap +
-          1;
+          g.headerDividerGap;
       expect(g.topPad + g.headerTotal, closeTo(dividerBottom, 0.001));
       final bodyBottom = g.topPad + g.headerTotal + g.contentHeight;
       final footerDividerTop = 844 - g.bottomPad - g.footerTotal;

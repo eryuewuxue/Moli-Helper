@@ -307,7 +307,7 @@ void main() {
       }
     });
 
-    test('geometry defaults on baseline grid (1.0.32)', () {
+    test('geometry defaults exact margins (batch290)', () {
       const settings = ReaderSettings();
       // Compact phone: legacy headerHeight 18, footerHeight 18,
       // 6dp gaps, no divider rules by default (batch203), body
@@ -323,16 +323,15 @@ void main() {
       expect(g.compact, isTrue);
       expect(g.left, 24);
       expect(g.contentWidth, 390 - 48);
-      expect(g.topPad, 40); // base 34 + remainder half 6 (1.0.34)
-      expect(g.bottomPad, 32);
+      expect(g.topPad, 34); // fixed safe-area base (batch290)
+      expect(g.bottomPad, 26);
       expect(g.headerHeight, 18);
       expect(g.footerHeight, 18);
-      // Baseline grid: raw content 732 -> 720 (20x36), remainder
-      // 12 split into safe-area pads (1.0.34); totals declared.
+      // Exact margins (batch290): content takes raw remaining
+      // height, remainder slack below last full line.
       expect(g.headerTotal, -8 + 18 + 6 + 0 + 10);
       expect(g.footerTotal, 10 + 0 + 6 + 18 - 8);
-      expect(g.contentHeight, 720);
-      expect(g.contentHeight % 36, 0);
+      expect(g.contentHeight, 732);
       // Header/footer sides follow the body until separated.
       expect(g.headerLeft, g.left);
       expect(g.footerRight, g.right);
@@ -353,17 +352,15 @@ void main() {
       final g = ReaderChromeGeometry.compute(390, 844, settings: settings);
       expect(g.headerHeight, 24);
       expect(g.footerHeight, 18);
-      // Raw content 699 -> grid 684, remainder 15 halves into
-      // safe-area pads (1.0.34); declared margins unchanged.
+      // Declared margins unchanged, content raw (batch290).
       expect(g.headerTotal, 12 + 24 + 2 + 0 + 10);
       expect(g.footerTotal, 10 + 0 + 0 + 18 + 20);
-      expect(g.contentHeight, 684);
+      expect(g.contentHeight, 700);
       expect(g.headerLeft, 8);
       expect(g.headerRight, g.right); // unset side still follows body
       expect(g.footerLeft, g.left);
       expect(g.footerRight, 40);
-      // Hidden chrome: declared body margin only (1.0.34;
-      // raw 776 -> 756, remainder into pads).
+      // Hidden chrome: declared body margin only.
       final hidden = ReaderChromeGeometry.compute(
         390,
         844,
@@ -371,7 +368,7 @@ void main() {
       );
       expect(hidden.headerTotal, 10);
       expect(hidden.footerTotal, 10);
-      expect(hidden.contentHeight, 756);
+      expect(hidden.contentHeight, 776);
     });
   });
 

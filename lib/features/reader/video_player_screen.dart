@@ -603,6 +603,34 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
   bool _preserveUnresolvedProgress = false;
   int _unresolvedStartChapter = -1;
 
+  /// 首进页码已同步（batch289）：继续播放 initialChapter
+  /// 为 null、PageController 初始页 0，_init 在转场期内
+  /// 解析出进度集后 _loadChapter 对仍是空目录 1 页的
+  /// PageView jumpToPage(进度集)，越界跳页触发框架
+  /// ballistic 弹簧回拉第 0 页；扩页上屏后弹簧带负速度
+  /// 重新定靶落上一集，onPageChanged 当用户切集改写
+  /// _chapter 并落盘——继续播放错集的单一主因。扩页后
+  /// （转场落定 / 首进加载收尾）再同步页码，同步完成前
+  /// onPageChanged 不当切集。明确选集入口初始页即目标集、
+  /// 起始集为第 1 集时页码本就一致，不守卫。
+  bool _initialPageSyncDone = false;
+
+  /// 扩页上屏后把页码同步到当前集（batch289）：此时
+  /// PageView itemCount 已是目录集数，jumpToPage 在
+  /// 范围内不再被弹簧拉回。同步成功后解除 onPageChanged
+  /// 首进守卫，上下滑切集恢复正常。
+  void _syncPageToChapter() {
+    if (!mounted || !_startResolved || _metas.isEmpty) return;
+    if (_pageController.hasClients &&
+        (_pageController.page?.round() ?? _chapter) != _chapter) {
+      _pageController.jumpToPage(_chapter);
+    }
+    if (!_pageController.hasClients ||
+        (_pageController.page?.round() ?? _chapter) == _chapter) {
+      _initialPageSyncDone = true;
+    }
+  }
+
   /// 目录后台刷新（batch140）：新集追加时原位扩选集，
   /// 正在播放的集与进度不动。
   late final ExtensionStore _tocStore = ExtensionStore(widget.repository);
@@ -1160,6 +1188,9 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
     _registerInvalidate();
     _syncBars(true, force: true);
     _pageController = PageController(initialPage: widget.initialChapter ?? 0);
+    // 明确选集初始页即目标集（batch289），无越界跳页弹簧，
+    // onPageChanged 不需首进守卫。
+    _initialPageSyncDone = widget.initialChapter != null;
     _landscape = widget.initialLandscape ?? _playerSettings.defaultLandscape;
     _applyOrientation(_landscape);
     // 冷启动缓存未读：异步读播放器设置补默认方向（用户
@@ -1207,7 +1238,15 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
       _entranceDone = () async {
         await waitForRouteTransition(context);
         _entranceSettled = true;
-        if (mounted) setState(() {});
+        if (mounted) {
+          setState(() {});
+          // 转场落定重建后 PageView 已扩到目录集数
+          // （batch289），帧后同步页码到进度集，不被
+          // 越界跳页的弹簧停在第 0 页/上一集。
+          WidgetsBinding.instance.addPostFrameCallback((_) {
+            _syncPageToChapter();
+          });
+        }
       }();
       if (mounted) unawaited(_init());
     });
@@ -1292,7 +1331,10 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
     if (_videoWidth == width && _videoHeight == height) return;
     _videoWidth = width;
     _videoHeight = height;
-    if (mounted) setState(() {});
+    // 转场期不整页重建（batch289）：未守卫 setState 会在
+    // 越界跳页弹簧回拉途中提前扩页，弹簧带负速度重新
+    // 定靶落上一集；尺寸先存字段，转场落定统一上屏。
+    _rebuildUnlessEntering();
   }
 
   /// 光圈延时亮：450ms 内出画面（缓存命中）不闪圈。
@@ -1404,6 +1446,9 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
     );
     _chapter = start;
     _startResolved = true;
+    // 起始集即第 1 集时页码本就一致（batch289），不守卫
+    // 首进滑动切集。
+    if (start == 0) _initialPageSyncDone = true;
     _preserveUnresolvedProgress =
         widget.initialChapter == null &&
         progressLocator != null &&
@@ -1792,6 +1837,14 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
           _posterTimer?.cancel();
         }
         if (mounted) setState(() => _loading = false);
+        // 首进加载收尾的 setState 已把 PageView 扩到目录
+        // 集数（batch289），帧后同步页码到当前集，覆盖
+        // 取址慢于转场、转场落定时目录还没解析的时序。
+        if (firstLoad) {
+          WidgetsBinding.instance.addPostFrameCallback((_) {
+            _syncPageToChapter();
+          });
+        }
         _scheduleNeighborPrefetch();
         // 平台视图看门狗（batch281）：地址已到但视图未建，
         // play 永不下达会一直转圈；10 秒未建明确报错。
@@ -3935,6 +3988,10 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
                       : null,
                   itemCount: _metas.isEmpty ? 1 : _metas.length,
                   onPageChanged: (index) {
+                    // 首进页码同步完成前（batch289）：越界跳页
+                    // 弹簧落位不是用户切集，不改 _chapter、
+                    // 不落盘错集；同步后上下滑照常切集。
+                    if (!_initialPageSyncDone) return;
                     if (index != _chapter) unawaited(_loadChapter(index));
                   },
                   itemBuilder: (context, index) => _pageGesture(

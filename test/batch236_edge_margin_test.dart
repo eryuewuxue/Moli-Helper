@@ -82,19 +82,17 @@ void main() {
         footerMarginBottom: 0,
       ),
     );
-    // Margin 0: header top = topPad = max(24, 28+10) + grid
-    // remainder half; footer bottom = max(24, 0+10) + half.
-    expect(zero.topPad + zero.headerTopOffset, greaterThanOrEqualTo(38));
-    expect(zero.topPad + zero.headerTopOffset, lessThan(38 + 18));
-    expect(zero.bottomPad + zero.footerBottomOffset, greaterThanOrEqualTo(24));
-    expect(zero.bottomPad + zero.footerBottomOffset, lessThan(24 + 18));
+    // Margin 0: header top = topPad = max(24, 28+10), footer
+    // bottom = max(24, 0+10); pads fixed (batch290, no grid
+    // remainder drift).
+    expect(zero.topPad + zero.headerTopOffset, 38);
+    expect(zero.bottomPad + zero.footerBottomOffset, 24);
 
     final defaults = geometry(const ReaderSettings());
-    // Default -8 on this 412x915 example: header row top is
-    // 34.5dp below the screen top; footer row bottom is 20.5dp
-    // above the screen bottom (grid remainder half = 4.5).
-    expect(defaults.topPad + defaults.headerTopOffset, 34.5);
-    expect(defaults.bottomPad + defaults.footerBottomOffset, 20.5);
+    // Default -8: header row top 30dp below the screen top;
+    // footer row bottom 16dp above the screen bottom.
+    expect(defaults.topPad + defaults.headerTopOffset, 30);
+    expect(defaults.bottomPad + defaults.footerBottomOffset, 16);
 
     final edge = geometry(
       const ReaderSettings().copyWith(
@@ -102,14 +100,11 @@ void main() {
         footerMarginBottom: ReaderSettings.minEdgeMargin,
       ),
     );
-    // Minimum: only the grid remainder half remains (0..18),
-    // never negative (off screen).
+    // Minimum: exactly at the screen edge, never beyond.
     final headerTop = edge.topPad + edge.headerTopOffset;
     final footerBottom = edge.bottomPad + edge.footerBottomOffset;
-    expect(headerTop, greaterThanOrEqualTo(0));
-    expect(headerTop, lessThan(18));
-    expect(footerBottom, greaterThanOrEqualTo(0));
-    expect(footerBottom, lessThan(18));
+    expect(headerTop, 0);
+    expect(footerBottom, 0);
     // Content gains the eaten pad space.
     expect(edge.contentHeight, greaterThan(zero.contentHeight));
   });

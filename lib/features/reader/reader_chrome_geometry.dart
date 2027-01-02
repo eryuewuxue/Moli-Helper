@@ -80,10 +80,10 @@ class ReaderChromeGeometry {
 
   /// Gap between header text and its divider / footer divider
   /// and footer text: exactly the declared header/footer
-  /// margin (1.0.34). The baseline-grid remainder is absorbed
-  /// OUTSIDE the chrome, in [topPad]/[bottomPad] (the safe-area
-  /// pads), never in a divider gap or a body margin — margin 0
-  /// sits tight against the divider with no colour band.
+  /// margin (1.0.34) — margin 0 sits tight against the divider
+  /// with no colour band. The sub-line remainder stays inside
+  /// [contentHeight] below the last full line (batch290), so
+  /// every margin档 moves exactly its own edge by 1dp.
   final double headerDividerGap;
   final double footerDividerGap;
 
@@ -158,15 +158,16 @@ class ReaderChromeGeometry {
       compact ? 18.0 : 20.0,
       settings.footerFontSize * 1.2,
     );
-    // Baseline grid (1.0.32, remainder relocated 1.0.34): the
-    // content box holds a whole number of fixed-height lines,
-    // so every full page's last line lands on the same bottom
-    // edge. The sub-line remainder is split into the safe-area
-    // pads OUTSIDE the chrome (topPad/bottomPad) — divider
-    // gaps and body margins keep their declared values exactly
-    // (0 = tight against the divider, no colour band), and
-    // dragging line-height/font-size can only move the pads,
-    // never a declared margin. No line-spacing stretch.
+    // Exact margins (batch290): the content box takes the raw
+    // remaining height, pads stay at their safe-area base.
+    // The old baseline-grid snap split the sub-line remainder
+    // into topPad/bottomPad, so dragging 页眉下边距/页脚上边距
+    // by 1dp also drifted header/footer/body by half a档 and
+    // jumped ~half a line at each line boundary — adjustment
+    // looked broken. Line capacity is still whole lines
+    // (pagination fits fixed-height lines into this height;
+    // the remainder is slack below the last full line), and
+    // every declared margin now moves exactly its own edge.
     final rawContentHeight = math.max(
       80.0,
       height -
@@ -187,10 +188,9 @@ class ReaderChromeGeometry {
                     footerBottomOffset
               : settings.effectiveMarginBottom),
     );
-    final contentHeight = gridHeightFor(rawContentHeight, settings);
-    final gridRemainder = rawContentHeight - contentHeight;
-    final topPad = topPadBase + gridRemainder / 2;
-    final bottomPad = bottomPadBase + gridRemainder / 2;
+    final contentHeight = rawContentHeight;
+    final topPad = topPadBase;
+    final bottomPad = bottomPadBase;
     final headerDividerGap = settings.headerMarginBottom;
     final footerDividerGap = settings.footerMarginTop;
     final headerTotal = settings.showHeader

@@ -81,7 +81,7 @@ void main() {
   });
 
   group('几何：余数移出 + 边距0 + 耦合独立', () {
-    test('dividerGap 等于声明值，余数只进 topPad/bottomPad', () {
+    test('dividerGap 等于声明值，余数留内容盒、pad 固定（batch290）', () {
       for (final lh in [1.4, 1.7, 1.9, 2.13, 2.4]) {
         final s = ReaderSettings(
           lineHeight: lh,
@@ -107,10 +107,8 @@ void main() {
               g.bottomPad,
           closeTo(844, 0.001),
         );
-        expect(
-          g.contentHeight % ReaderChromeGeometry.lineUnitFor(s),
-          closeTo(0, 0.001),
-        );
+        expect(g.topPad, 34, reason: 'lh=$lh pad 不随余数漂移');
+        expect(g.bottomPad, 26);
       }
     });
 
