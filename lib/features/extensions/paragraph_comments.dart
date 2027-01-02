@@ -783,6 +783,39 @@ final _bubbleSuffix = RegExp(
 String stripParagraphCommentBubble(String text) =>
     text.replaceFirst(_bubbleSuffix, '');
 
+/// 编辑正文保存时把原段气泡重新挂到编辑后段落（batch315）：
+/// 编辑框只显示纯文本，保存重建纯文本块会丢气泡后缀与点击
+/// 链接样式，段评气泡整章消失。按段落序号对应模板段，
+/// 气泡标签与链接原样保留，位置移到新文本末尾。
+ContentBlock reattachParagraphCommentBubble(
+  ContentBlock template,
+  ContentBlock edited,
+) {
+  InlineSpanData? bubbleSpan;
+  for (final span in template.spans) {
+    if (span.style.linkKind == paragraphCommentLinkKind &&
+        span.start >= 0 &&
+        span.end > span.start &&
+        span.end <= template.text.length) {
+      bubbleSpan = span;
+    }
+  }
+  if (bubbleSpan == null) return edited;
+  final label = template.text.substring(bubbleSpan.start, bubbleSpan.end);
+  if (label.isEmpty) return edited;
+  return edited.copyWith(
+    text: '${edited.text}\u2009$label',
+    spans: [
+      ...edited.spans,
+      InlineSpanData(
+        start: edited.text.length + 1,
+        end: edited.text.length + 1 + label.length,
+        style: bubbleSpan.style,
+      ),
+    ],
+  );
+}
+
 /// 正文评论框（batch248）：扩展在 getContent 里声明
 /// `commentBoxes:[{afterIndex|position,title,count,id?,url?,comments?,
 /// open?,openUrl?,kind?}]`，或 paragraphs 条目带 `commentBox:{...}` /

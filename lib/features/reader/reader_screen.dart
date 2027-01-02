@@ -9616,6 +9616,7 @@ class _ReaderScreenState extends State<ReaderScreen>
               block.type != BlockType.image &&
               block.type != BlockType.divider &&
               !isCommentBoxBlock(block) &&
+              !isHtmlBlockBlock(block) &&
               block.text.trim().isNotEmpty,
         )
         .toList(growable: false);
@@ -9656,7 +9657,9 @@ class _ReaderScreenState extends State<ReaderScreen>
     var insertedText = false;
     for (final original in _blocks) {
       if (original.type == BlockType.image ||
-          original.type == BlockType.divider) {
+          original.type == BlockType.divider ||
+          isCommentBoxBlock(original) ||
+          isHtmlBlockBlock(original)) {
         edited.add(original);
         continue;
       }
@@ -9664,7 +9667,12 @@ class _ReaderScreenState extends State<ReaderScreen>
       insertedText = true;
       for (var i = 0; i < lines.length; i++) {
         final template = i < source.length ? source[i] : original;
-        edited.add(_editedChapterBlock(template, lines[i]));
+        edited.add(
+          reattachParagraphCommentBubble(
+            template,
+            _editedChapterBlock(template, lines[i]),
+          ),
+        );
       }
     }
     try {
@@ -9675,6 +9683,7 @@ class _ReaderScreenState extends State<ReaderScreen>
         widget.book.id,
         _chapterIndex,
         edited,
+        preserveLocator: widget.book.format == 'extension',
       );
       // 1.1.0: the saved text is in the repository but the reader still
       // held the pre-edit content future, so the screen kept showing the

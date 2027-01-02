@@ -379,8 +379,9 @@ class LibraryRepository {
   Future<void> replaceChapterContent(
     String bookId,
     int chapterIndex,
-    List<ContentBlock> blocks,
-  ) async {
+    List<ContentBlock> blocks, {
+    bool preserveLocator = false,
+  }) async {
     final wordCount = blocks.fold<int>(
       0,
       (sum, block) =>
@@ -397,7 +398,11 @@ class LibraryRepository {
               ChaptersCompanion(
                 blocksJson: Value(encodeStoredChapterBlocks(blocks)),
                 wordCount: Value(wordCount),
-                locator: const Value(null),
+                // 扩展书编辑保留 locator（batch315）：清掉后刷新/
+                // 恢复原文无法再向扩展拉取，误报引擎未就绪。
+                locator: preserveLocator
+                    ? const Value.absent()
+                    : const Value(null),
               ),
             );
     if (changed == 0) {
@@ -468,33 +473,82 @@ class LibraryRepository {
     Book book,
     Chapter chapter,
   ) async {
+    final locator =
+        chapter.locator ??
+        await _recoverExtensionChapterLocator(book.id, chapter.idx);
     if (chapter.kind == 'volume') {
       // 卷行刷新 = 重取卷首图（batch108）；扩展未声明/取不到
       // 明确报错且保留旧缓存。
       final blocksFetcher = extensionChapterBlocksFetcher;
-      if (blocksFetcher == null || chapter.locator == null) {
+      if (blocksFetcher == null || locator == null) {
         throw StateError('卷扉页没有正文，无需刷新');
       }
-      final blocks = await blocksFetcher(book.id, chapter.locator!);
+      final blocks = await blocksFetcher(book.id, locator);
       if (blocks.isEmpty) {
         throw StateError('该卷未提供卷首图，已保留原卷扉页');
       }
       await _storeExtensionChapterText(book.id, chapter.idx, blocks);
+      if (chapter.locator == null) {
+        await _restoreChapterLocator(book.id, chapter.idx, locator);
+      }
       return;
     }
     final fetcher = extensionChapterFetcher;
-    if (fetcher == null || chapter.locator == null) {
+    if (fetcher == null) {
       throw StateError('扩展引擎未就绪，无法刷新正文');
+    }
+    if (locator == null) {
+      throw StateError('章节标识已丢失，无法刷新正文');
     }
     final blocksFetcher = extensionChapterBlocksFetcher;
     final blocks = blocksFetcher != null
-        ? await blocksFetcher(book.id, chapter.locator!)
-        : _extensionTextBlocks(await fetcher(book.id, chapter.locator!));
+        ? await blocksFetcher(book.id, locator)
+        : _extensionTextBlocks(await fetcher(book.id, locator));
     if (blocks.isEmpty ||
         (blocks.length == 1 && blocks.single.text.contains('暂无正文'))) {
       throw StateError('扩展返回空正文，已保留原正文');
     }
     await _storeExtensionChapterText(book.id, chapter.idx, blocks);
+    if (chapter.locator == null) {
+      await _restoreChapterLocator(book.id, chapter.idx, locator);
+    }
+  }
+
+  /// 旧版编辑正文清掉 locator 的扩展章节（batch315）：按章节
+  /// 序号从 ext_book 元数据目录恢复章节 id，刷新/恢复原文
+  /// 不再误报引擎未就绪。元数据缺失/对不齐返回 null。
+  Future<String?> _recoverExtensionChapterLocator(
+    String bookId,
+    int chapterIndex,
+  ) async {
+    try {
+      final raw = await getSetting('ext_book:$bookId');
+      if (raw == null) return null;
+      final meta = (jsonDecode(raw) as Map).cast<String, dynamic>();
+      final chapters = meta['chapters'];
+      if (chapters is! List ||
+          chapterIndex < 0 ||
+          chapterIndex >= chapters.length) {
+        return null;
+      }
+      final entry = chapters[chapterIndex];
+      if (entry is! Map) return null;
+      final id = entry['id']?.toString().trim();
+      return (id == null || id.isEmpty) ? null : id;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  Future<void> _restoreChapterLocator(
+    String bookId,
+    int chapterIndex,
+    String locator,
+  ) async {
+    await (db.update(db.chapters)
+          ..where((t) => t.bookId.equals(bookId) & t.idx.equals(chapterIndex)))
+        .write(ChaptersCompanion(locator: Value(locator)));
+    invalidateBookSessionCache(bookId);
   }
 
   /// Loads chapter text plus only the images this chapter needs.
