@@ -31,6 +31,7 @@ import '../../widgets/book_cover.dart';
 import '../../widgets/edge_blur_band.dart';
 import '../../widgets/export_text.dart'
     show saveBytesViaNativeSavePicker, saveImageToGallery;
+import '../../widgets/moli_color_panel.dart';
 import '../../widgets/moli_dialog.dart';
 import '../../widgets/floating_button.dart';
 import '../../widgets/moli_sheet.dart';
@@ -374,6 +375,7 @@ ReadingPalette readerPaletteFor({
   // night colours, so the reader never sits on a white page inside
   // a dark app.
   final auto = settings.paletteId == 'auto';
+  if (settings.customPaletteColorArgb != null) return settings.palette;
   if (brightness != Brightness.dark && !auto) return settings.palette;
   return ReadingPalette(
     id: auto ? 'auto' : 'night',
@@ -15880,6 +15882,29 @@ class _SelectionToolbar extends StatelessWidget {
                               ),
                             ),
                           ),
+                        Tooltip(
+                          message: '划线 · 自定义',
+                          child: InkWell(
+                            customBorder: const CircleBorder(),
+                            onTap: () async {
+                              final picked = await showMoliColorPicker(
+                                context,
+                                initialColor: const Color(defaultHighlightArgb),
+                                title: '自定义划线颜色',
+                              );
+                              if (picked != null) {
+                                onHighlight(picked.toARGB32());
+                              }
+                            },
+                            child: const SizedBox(
+                              width: 48,
+                              height: 48,
+                              child: Center(
+                                child: Icon(Icons.colorize_outlined, size: 24),
+                              ),
+                            ),
+                          ),
+                        ),
                       ],
                     ),
                   ],

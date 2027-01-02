@@ -42,6 +42,8 @@ void main() {
       '#1A2B3C',
     );
     await tester.pump();
+    await tester.ensureVisible(find.byKey(const ValueKey('moli-color-confirm')));
+    await tester.pumpAndSettle();
     await tester.tap(find.byKey(const ValueKey('moli-color-confirm')));
     await tester.pumpAndSettle();
     expect(picked, const Color(0xFF1A2B3C));

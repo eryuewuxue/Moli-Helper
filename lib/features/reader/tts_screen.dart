@@ -138,10 +138,11 @@ class _TtsScreenState extends State<TtsScreen> {
     );
   }
 
-  /// batch308：选声音页音色一个一行（batch302 两个一行
-  /// 名字/介绍会被省略）；每行名字+介绍完整显示、长了换行，
-  /// 主选声音页带试听钮，角色/多人选音色页同布局无试听。
-  Widget _edgeVoiceList(
+  /// batch308/311：选声音页音色照规则 voiceLayout 声明
+  /// 列数排（未声明默认一个一行完整信息）；每格名字+介绍
+  /// 完整显示、长了换行，主选声音页带试听钮，
+  /// 角色/多人选音色页同布局无试听。
+  Widget _ruleVoiceList(
     BuildContext context,
     TtsRule rule, {
     required String selectedId,
@@ -232,13 +233,28 @@ class _TtsScreenState extends State<TtsScreen> {
       );
     }
 
+    final columns = rule.voiceLayout.selection;
     return Padding(
       padding: const EdgeInsets.fromLTRB(16, 6, 16, 4),
       child: Column(
+        // batch309：音色行整行撑满靠左，不收缩居中。
+        crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          for (var i = 0; i < rule.voices.length; i++) ...[
-            cell(rule.voices[i]),
-            if (i + 1 < rule.voices.length) const SizedBox(height: 10),
+          for (var i = 0; i < rule.voices.length; i += columns) ...[
+            Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                for (var j = i; j < i + columns; j++) ...[
+                  if (j > i) const SizedBox(width: 10),
+                  Expanded(
+                    child: j < rule.voices.length
+                        ? cell(rule.voices[j])
+                        : const SizedBox.shrink(),
+                  ),
+                ],
+              ],
+            ),
+            if (i + columns < rule.voices.length) const SizedBox(height: 10),
           ],
         ],
       ),
@@ -351,24 +367,13 @@ class _TtsScreenState extends State<TtsScreen> {
                               ),
                             ),
                           ),
-                          if (rule.id == builtinEdgeTtsRuleId)
-                            _edgeVoiceList(
-                              context,
-                              rule,
-                              selectedId: _controller.voiceName,
-                              withPreview: true,
-                              onPick: (id) =>
-                                  Navigator.of(sheetContext).pop(id),
-                            )
-                          else
-                            for (final voice in rule.voices)
-                              voiceRow(
-                                id: ttsRuleVoiceId(rule.id, voice.id),
-                                title: voice.name,
-                                subtitle: voice.description.isEmpty
-                                    ? '在线合成 · 逐句缓存'
-                                    : voice.description,
-                              ),
+                          _ruleVoiceList(
+                            context,
+                            rule,
+                            selectedId: _controller.voiceName,
+                            withPreview: true,
+                            onPick: (id) => Navigator.of(sheetContext).pop(id),
+                          ),
                         ],
                         const SizedBox(height: 12),
                       ],
@@ -568,40 +573,28 @@ class _TtsScreenState extends State<TtsScreen> {
                   title: const Text('跟随未定档'),
                   onTap: () => Navigator.pop(sheetContext, 'role:unknown'),
                 ),
-                for (final rule in _controller.ttsRules.where((r) => r.enabled))
-                  if (rule.id == builtinEdgeTtsRuleId) ...[
-                    Padding(
-                      padding: const EdgeInsets.fromLTRB(24, 14, 24, 4),
-                      child: Text(
-                        '${rule.name}（在线规则）',
-                        style: TextStyle(
-                          color: MoliSemanticColors.of(context).secondary,
-                          fontWeight: FontWeight.w700,
-                        ),
+                for (final rule in _controller.ttsRules.where(
+                  (r) => r.enabled,
+                )) ...[
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(24, 14, 24, 4),
+                    child: Text(
+                      '${rule.name}（在线规则）',
+                      style: TextStyle(
+                        color: MoliSemanticColors.of(context).secondary,
+                        fontWeight: FontWeight.w700,
                       ),
                     ),
-                    _edgeVoiceList(
-                      context,
-                      rule,
-                      selectedId: normalizeTtsVoiceId(
-                        _controller.characterVoices.voices[name],
-                      ),
-                      onPick: (id) => Navigator.pop(sheetContext, id),
+                  ),
+                  _ruleVoiceList(
+                    context,
+                    rule,
+                    selectedId: normalizeTtsVoiceId(
+                      _controller.characterVoices.voices[name],
                     ),
-                  ] else
-                    for (final voice in rule.voices)
-                      ListTile(
-                        title: Text(voice.name),
-                        subtitle: Text(
-                          voice.description.isEmpty
-                              ? '${rule.name} · 在线规则'
-                              : '${rule.name} · ${voice.description}',
-                        ),
-                        onTap: () => Navigator.pop(
-                          sheetContext,
-                          ttsRuleVoiceId(rule.id, voice.id),
-                        ),
-                      ),
+                    onPick: (id) => Navigator.pop(sheetContext, id),
+                  ),
+                ],
               ],
             ),
           ),
@@ -662,42 +655,30 @@ class _TtsScreenState extends State<TtsScreen> {
                   title: const Text('系统默认'),
                   onTap: () => Navigator.pop(sheetContext, ''),
                 ),
-                for (final rule in _controller.ttsRules.where((r) => r.enabled))
-                  if (rule.id == builtinEdgeTtsRuleId) ...[
-                    Padding(
-                      padding: const EdgeInsets.fromLTRB(24, 14, 24, 4),
-                      child: Text(
-                        '${rule.name}（在线规则）',
-                        style: TextStyle(
-                          color: MoliSemanticColors.of(context).secondary,
-                          fontWeight: FontWeight.w700,
-                        ),
+                for (final rule in _controller.ttsRules.where(
+                  (r) => r.enabled,
+                )) ...[
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(24, 14, 24, 4),
+                    child: Text(
+                      '${rule.name}（在线规则）',
+                      style: TextStyle(
+                        color: MoliSemanticColors.of(context).secondary,
+                        fontWeight: FontWeight.w700,
                       ),
                     ),
-                    _edgeVoiceList(
-                      context,
-                      rule,
-                      selectedId:
-                          normalizeTtsVoiceId(_controller.multiVoices[role])
-                              .isEmpty
-                          ? _controller.defaultMultiVoiceId(role)
-                          : normalizeTtsVoiceId(_controller.multiVoices[role]),
-                      onPick: (id) => Navigator.pop(sheetContext, id),
-                    ),
-                  ] else
-                    for (final voice in rule.voices)
-                      ListTile(
-                        title: Text(voice.name),
-                        subtitle: Text(
-                          voice.description.isEmpty
-                              ? '${rule.name} · 在线规则'
-                              : '${rule.name} · ${voice.description}',
-                        ),
-                        onTap: () => Navigator.pop(
-                          sheetContext,
-                          ttsRuleVoiceId(rule.id, voice.id),
-                        ),
-                      ),
+                  ),
+                  _ruleVoiceList(
+                    context,
+                    rule,
+                    selectedId:
+                        normalizeTtsVoiceId(_controller.multiVoices[role])
+                            .isEmpty
+                        ? _controller.defaultMultiVoiceId(role)
+                        : normalizeTtsVoiceId(_controller.multiVoices[role]),
+                    onPick: (id) => Navigator.pop(sheetContext, id),
+                  ),
+                ],
               ],
             ),
           ),

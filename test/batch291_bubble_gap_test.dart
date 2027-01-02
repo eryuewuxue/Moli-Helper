@@ -1,8 +1,8 @@
 // batch291：段评气泡与前字间距收紧。旧版靠正文 ASCII 空格
 // （19 号字约 4.8dp + 字距）撑开，尖角距前字约 5.7dp；
 // 现在分页吃掉空格，行首不加，分页占位/点击区按槽算。
-// batch307 按尖角透明内边反推负间距，标点后更贴、汉字后
-// 保留空隙，只吃透明内边不压前字墨迹。
+// batch313 用户定版：尖角墨迹距前字约 2.0dp，
+// 标点与汉字视觉统一。
 import 'dart:io';
 import 'dart:ui' as ui;
 
@@ -52,7 +52,7 @@ void main() {
     palette: readingPalettes.first,
   );
 
-  test('batch307 按尖角内边反推，标点后更贴且不压汉字', () {
+  test('batch313 尖角视觉距离约2.0dp，标点汉字统一', () {
     const em = 19 * 0.82;
     final shape = parseSvgBubble(BubbleRule.defaultSvg)!;
     final size = paragraphCommentBubbleSize(em);
@@ -70,14 +70,12 @@ void main() {
 
     final punctuationGap = paragraphCommentBubbleGap(em, precedingChar: '。');
     final characterGap = paragraphCommentBubbleGap(em, precedingChar: '开');
-    // batch306 槽内 +0.94dp；307 标点后约 -1.10dp、
-    // 汉字后约 -0.32dp，分别左移约 2.03dp / 1.25dp。
-    expect(punctuationGap, closeTo(-1.10, 0.03));
-    expect(characterGap, closeTo(-0.32, 0.03));
-    expect(0.94 - punctuationGap, closeTo(2.03, 0.04));
-    expect(0.94 - characterGap, closeTo(1.25, 0.04));
-    // 汉字后尖角墨迹距前字占位右缘仍约 0.70dp，不压字。
-    expect(characterGap + tipCenterlineInset - 0.5, closeTo(0.70, 0.03));
+    // 标点/汉字槽内间距一致约 +0.98dp，尖角墨迹距前字
+    // 占位右缘约 2.0dp。
+    expect(punctuationGap, closeTo(characterGap, 0.001));
+    expect(punctuationGap, closeTo(0.98, 0.03));
+    expect(characterGap + tipCenterlineInset - 0.5, closeTo(2.0, 0.03));
+    expect(punctuationGap + tipCenterlineInset - 0.5, closeTo(2.0, 0.03));
 
     final slot = paragraphCommentBubbleSlotSize(
       em,
@@ -91,10 +89,10 @@ void main() {
     );
   });
 
-  test('行内气泡吃掉旧空格，标点与汉字占位间距不同', () {
+  test('行内气泡吃掉旧空格，标点与汉字占位间距一致', () {
     for (final (text, low, high) in [
-      ('春日读书，字句铺开。 💬12', -1.2, -1.0),
-      ('春日读书，字句铺开 💬12', -0.42, -0.22),
+      ('春日读书，字句铺开。 💬12', 0.88, 1.08),
+      ('春日读书，字句铺开 💬12', 0.88, 1.08),
     ]) {
       final built = styles.buildSpan(
         _bubbleBlock(text),
@@ -147,8 +145,7 @@ void main() {
       style: style,
       size: paragraphCommentBubbleSize(19 * 0.82),
     );
-    // 与分页槽同构：负间距不能用负宽 SizedBox，气泡在槽内
-    // 左移并允许溢出槽左界，只吃掉气泡盒透明内边。
+    // 与分页槽同构：气泡在槽内按间距定位，允许溢出槽左界。
     Widget bubbleSlot(double gap) {
       final slot = paragraphCommentBubbleSlotSize(
         19 * 0.82,
@@ -199,16 +196,16 @@ void main() {
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
                   row(
-                    '306后',
+                    '312标点',
                     Row(
                       children: [
                         const Text('春日读书，字句铺开。', style: style),
-                        bubbleSlot(0.94),
+                        bubbleSlot(0.48),
                       ],
                     ),
                   ),
                   row(
-                    '307标点',
+                    '313标点',
                     Row(
                       children: [
                         const Text('春日读书，字句铺开。', style: style),
@@ -217,7 +214,7 @@ void main() {
                     ),
                   ),
                   row(
-                    '307汉字',
+                    '313汉字',
                     Row(
                       children: [
                         const Text('春日读书，字句铺开', style: style),
@@ -241,7 +238,7 @@ void main() {
       final bytes = await image.toByteData(format: ui.ImageByteFormat.png);
       final dir = Directory(_outDir);
       await dir.create(recursive: true);
-      await File('${dir.path}/batch307-bubble-gap.png')
+      await File('${dir.path}/batch313-bubble-gap.png')
           .writeAsBytes(bytes!.buffer.asUint8List());
     });
   });

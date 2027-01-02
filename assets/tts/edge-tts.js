@@ -6,6 +6,7 @@ var config = {
   name: "微软 Edge",
   type: "tts",
   fields: [],
+  voiceLayout: { panel: { columns: 2 }, selection: { columns: 1 } },
   voices: [
     { id: "zh-CN-XiaoxiaoNeural", name: "晓晓", role: "female", description: "女声 · 温暖自然" },
     { id: "zh-CN-XiaoyiNeural", name: "晓伊", role: "female", description: "女声 · 活泼明快" },

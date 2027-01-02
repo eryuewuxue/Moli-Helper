@@ -12,6 +12,7 @@ import '../../widgets/export_text.dart';
 import '../../widgets/floating_button.dart';
 import '../../widgets/moli_selection_bar.dart';
 import '../../widgets/moli_sheet.dart';
+import '../../widgets/moli_color_panel.dart';
 import '../../widgets/moli_dialog.dart';
 import '../../widgets/moli_floating_page.dart';
 import '../../widgets/moli_snackbar.dart';
@@ -326,6 +327,35 @@ class _HighlightsScreenState extends State<HighlightsScreen> {
                               ),
                               const SizedBox(width: 4),
                             ],
+                            Semantics(
+                              button: true,
+                              label: '划线颜色 自定义',
+                              child: InkWell(
+                                customBorder: const CircleBorder(),
+                                onTap: () async {
+                                  final picked = await showMoliColorPicker(
+                                    context,
+                                    initialColor: Color(color),
+                                    title: '自定义划线颜色',
+                                  );
+                                  if (picked != null) {
+                                    setSheetState(
+                                      () => color = picked.toARGB32(),
+                                    );
+                                  }
+                                },
+                                child: Container(
+                                  width: 48,
+                                  height: 48,
+                                  alignment: Alignment.center,
+                                  child: Icon(
+                                    Icons.colorize_outlined,
+                                    size: 24,
+                                    color: scheme.primary,
+                                  ),
+                                ),
+                              ),
+                            ),
                           ],
                         ),
                         const SizedBox(height: 8),

@@ -806,6 +806,7 @@ class ReaderSettings {
     this.footerFontSize = 12,
     this.infoTextColorArgb,
     this.infoDividerColorArgb,
+    this.customPaletteColorArgb,
     this.tocDescending = false,
   });
 
@@ -952,12 +953,31 @@ class ReaderSettings {
   /// divider).
   final int? infoDividerColorArgb;
 
+  /// Custom page background colour (ARGB, batch314); null = preset palette.
+  final int? customPaletteColorArgb;
+
   /// 目录 order (1.0.33): false = 正序 (chapter 1 first),
   /// true = 倒序 (latest chapter first). Persisted with the
   /// reader settings; paint/list only, never pagination.
   final bool tocDescending;
 
-  ReadingPalette get palette => readingPaletteById(paletteId);
+  ReadingPalette get palette {
+    final base = readingPaletteById(paletteId);
+    final argb = customPaletteColorArgb;
+    if (argb == null) return base;
+    final bg = Color(argb);
+    final dark = bg.computeLuminance() < 0.35;
+    final text = dark ? const Color(0xFFF2EFE6) : const Color(0xFF26241F);
+    return base.copyWith(
+      background: bg,
+      surface: Color.lerp(bg, text, 0.06),
+      text: text,
+      secondary: Color.lerp(bg, text, 0.55),
+      divider: Color.lerp(bg, text, 0.18),
+      brightness: dark ? Brightness.dark : Brightness.light,
+    );
+  }
+
   ReaderFontOption get font => readerFontById(fontId);
 
   /// Display name of the active font, resolving custom records.
@@ -1277,6 +1297,7 @@ class ReaderSettings {
     double? footerFontSize,
     int? infoTextColorArgb,
     int? infoDividerColorArgb,
+    int? customPaletteColorArgb,
     bool? tocDescending,
     bool clearMargins = false,
     bool clearMarginTop = false,
@@ -1294,6 +1315,7 @@ class ReaderSettings {
     bool clearTitleMargins = false,
     bool clearInfoTextColor = false,
     bool clearInfoDividerColor = false,
+    bool clearCustomPaletteColor = false,
     bool clearHeaderSideMargins = false,
     bool clearFooterSideMargins = false,
   }) {
@@ -1496,6 +1518,9 @@ class ReaderSettings {
       infoDividerColorArgb: clearInfoDividerColor
           ? null
           : _argbOrNull(infoDividerColorArgb ?? this.infoDividerColorArgb),
+      customPaletteColorArgb: clearCustomPaletteColor
+          ? null
+          : _argbOrNull(customPaletteColorArgb ?? this.customPaletteColorArgb),
       tocDescending: tocDescending ?? this.tocDescending,
     );
   }
@@ -1554,6 +1579,7 @@ class ReaderSettings {
     'footerFontSize': footerFontSize,
     'infoTextColorArgb': infoTextColorArgb,
     'infoDividerColorArgb': infoDividerColorArgb,
+    'customPaletteColorArgb': customPaletteColorArgb,
     'tocDescending': tocDescending,
   };
 
@@ -1712,6 +1738,7 @@ class ReaderSettings {
           : savedFooterFontSize,
       infoTextColorArgb: _argbOrNull(json['infoTextColorArgb']),
       infoDividerColorArgb: _argbOrNull(json['infoDividerColorArgb']),
+      customPaletteColorArgb: _argbOrNull(json['customPaletteColorArgb']),
       tocDescending: boolOr(json['tocDescending'], defaults.tocDescending),
     ).copyWith();
   }
@@ -1786,6 +1813,7 @@ class ReaderSettings {
         other.footerFontSize == footerFontSize &&
         other.infoTextColorArgb == infoTextColorArgb &&
         other.infoDividerColorArgb == infoDividerColorArgb &&
+        other.customPaletteColorArgb == customPaletteColorArgb &&
         other.tocDescending == tocDescending;
   }
 
@@ -1851,6 +1879,7 @@ class ReaderSettings {
     footerFontSize,
     infoTextColorArgb,
     infoDividerColorArgb,
+    customPaletteColorArgb,
     tocDescending,
   ]);
 }

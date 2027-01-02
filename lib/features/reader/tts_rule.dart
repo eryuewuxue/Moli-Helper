@@ -109,6 +109,44 @@ class TtsRuleVoice {
   }
 }
 
+/// batch311：音色排版声明 config.voiceLayout。
+/// 写法：{ columns: 1|2 } 两处同列数；或分开写
+/// { panel: { columns: 2 }, selection: { columns: 1 } }
+/// （panel=配置面板，selection=朗读选声音页；值也可直接写数字）。
+/// 未声明默认：配置面板 2 列、选声音页 1 列。
+/// 只认 1/2，其它值忽略回默认。
+class TtsVoiceLayout {
+  const TtsVoiceLayout({this.panelColumns, this.selectionColumns});
+  final int? panelColumns;
+  final int? selectionColumns;
+
+  int get panel => panelColumns ?? 2;
+  int get selection => selectionColumns ?? 1;
+
+  Map<String, Object?> toJson() => {
+    if (panelColumns != null) 'panel': {'columns': panelColumns},
+    if (selectionColumns != null) 'selection': {'columns': selectionColumns},
+  };
+
+  static int? _columns(Object? raw) {
+    final value = raw is Map ? raw['columns'] : raw;
+    final n = value is num ? value.toInt() : int.tryParse('$value');
+    return (n == 1 || n == 2) ? n : null;
+  }
+
+  static TtsVoiceLayout parse(Object? raw) {
+    if (raw is Map) {
+      final both = _columns(raw['columns']);
+      return TtsVoiceLayout(
+        panelColumns: _columns(raw['panel'] ?? raw['config']) ?? both,
+        selectionColumns: _columns(raw['selection'] ?? raw['voices']) ?? both,
+      );
+    }
+    final both = _columns(raw);
+    return TtsVoiceLayout(panelColumns: both, selectionColumns: both);
+  }
+}
+
 class TtsRule {
   const TtsRule({
     required this.id,
@@ -119,6 +157,7 @@ class TtsRule {
     this.enabled = true,
     this.values = const {},
     this.builtin = false,
+    this.voiceLayout = const TtsVoiceLayout(),
   });
   final String id;
   final String name;
@@ -134,6 +173,9 @@ class TtsRule {
   /// 列表可见可启停；删除后记墓碑不自动复活，
   /// 导入菜单「恢复内置微软 Edge」可恢复。
   final bool builtin;
+
+  /// 音色排版声明（batch311），未声明走默认列数。
+  final TtsVoiceLayout voiceLayout;
 
   String valueOf(TtsRuleField f) => values[f.id] ?? f.defaultValue;
 
@@ -151,6 +193,7 @@ class TtsRule {
     enabled: enabled ?? this.enabled,
     values: values ?? this.values,
     builtin: builtin,
+    voiceLayout: voiceLayout,
   );
 
   Map<String, Object?> toJson() => {
@@ -162,6 +205,7 @@ class TtsRule {
     'enabled': enabled,
     'values': values,
     'builtin': builtin,
+    'voiceLayout': voiceLayout.toJson(),
   };
 
   static TtsRule? fromJson(Object? raw) {
@@ -186,6 +230,7 @@ class TtsRule {
           '${e.key}': '${e.value}',
       },
       builtin: raw['builtin'] == true,
+      voiceLayout: TtsVoiceLayout.parse(raw['voiceLayout']),
     );
   }
 }
@@ -302,6 +347,7 @@ Future<TtsRule> _builtinEdgeTtsRule({
     enabled: enabled,
     values: values,
     builtin: true,
+    voiceLayout: const TtsVoiceLayout(panelColumns: 2, selectionColumns: 1),
   );
 }
 
@@ -333,7 +379,9 @@ Future<List<TtsRule>> loadTtsRules(LibraryRepository repository) async {
         old.name != merged.name ||
         old.script != merged.script ||
         jsonEncode([for (final v in old.voices) v.toJson()]) !=
-            jsonEncode([for (final v in merged.voices) v.toJson()]);
+            jsonEncode([for (final v in merged.voices) v.toJson()]) ||
+        jsonEncode(old.voiceLayout.toJson()) !=
+            jsonEncode(merged.voiceLayout.toJson());
     if (changed) {
       rules = [...rules];
       rules[index] = merged;
@@ -410,6 +458,7 @@ Future<TtsRule> parseTtsRuleImport(String raw) async {
     script: script,
     fields: fields,
     voices: voices,
+    voiceLayout: TtsVoiceLayout.parse(rawCfg['voiceLayout']),
   );
 }
 
@@ -1275,10 +1324,13 @@ class _TtsRulesPageState extends State<TtsRulesPage> {
             child: SingleChildScrollView(
               child: Column(
                 mainAxisSize: MainAxisSize.min,
-                crossAxisAlignment: CrossAxisAlignment.start,
+                // batch309：整行撑满靠左。start 时无 fields 的
+                // 面板按最宽音色行收缩成窄列并被抽屉居中。
+                crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
                   Text(
                     rule.name,
+                    key: const ValueKey('tts-rule-config-title'),
                     style: const TextStyle(
                       fontSize: 22,
                       fontWeight: FontWeight.w800,
@@ -1325,34 +1377,62 @@ class _TtsRulesPageState extends State<TtsRulesPage> {
                       ),
                     const SizedBox(height: 12),
                   ],
-                  // batch308：面板音色一个一行，名字+介绍完整
-                  // 显示、长了换行；有 fields 时字段在音色上方。
-                  for (final voice in rule.voices)
+                  // batch310/311：配置面板音色照 voiceLayout
+                  // 声明列数排（未声明默认两个一行等宽对齐）；
+                  // 名字+介绍不省略、长了换行，落单占左列
+                  // 与上行左列同宽；有 fields 时字段在音色上方。
+                  for (
+                    var i = 0;
+                    i < rule.voices.length;
+                    i += rule.voiceLayout.panel
+                  )
                     Padding(
-                      key: ValueKey('tts-rule-voice-${voice.id}'),
                       padding: const EdgeInsets.symmetric(vertical: 6),
-                      child: Column(
+                      child: Row(
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
-                          Text(
-                            voice.name,
-                            softWrap: true,
-                            style: const TextStyle(
-                              fontSize: 16,
-                              fontWeight: FontWeight.w700,
+                          for (
+                            var j = i;
+                            j < i + rule.voiceLayout.panel;
+                            j++
+                          ) ...[
+                            if (j > i) const SizedBox(width: 12),
+                            Expanded(
+                              child: j < rule.voices.length
+                                  ? Column(
+                                      key: ValueKey(
+                                        'tts-rule-voice-${rule.voices[j].id}',
+                                      ),
+                                      crossAxisAlignment:
+                                          CrossAxisAlignment.start,
+                                      children: [
+                                        Text(
+                                          rule.voices[j].name,
+                                          softWrap: true,
+                                          style: const TextStyle(
+                                            fontSize: 16,
+                                            fontWeight: FontWeight.w700,
+                                          ),
+                                        ),
+                                        if (rule
+                                            .voices[j]
+                                            .description
+                                            .isNotEmpty)
+                                          Text(
+                                            rule.voices[j].description,
+                                            softWrap: true,
+                                            style: TextStyle(
+                                              color: Theme.of(context)
+                                                  .colorScheme
+                                                  .onSurfaceVariant,
+                                              fontSize: 13,
+                                            ),
+                                          ),
+                                      ],
+                                    )
+                                  : const SizedBox.shrink(),
                             ),
-                          ),
-                          if (voice.description.isNotEmpty)
-                            Text(
-                              voice.description,
-                              softWrap: true,
-                              style: TextStyle(
-                                color: Theme.of(context)
-                                    .colorScheme
-                                    .onSurfaceVariant,
-                                fontSize: 13,
-                              ),
-                            ),
+                          ],
                         ],
                       ),
                     ),

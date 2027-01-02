@@ -120,6 +120,7 @@ class MoliColorPanel extends StatefulWidget {
 
 class _MoliColorPanelState extends State<MoliColorPanel> {
   late Color _selected = widget.initialColor;
+  late HSVColor _hsv = HSVColor.fromColor(widget.initialColor);
   late final TextEditingController _hex = TextEditingController(
     text: moliColorHex(widget.initialColor),
   );
@@ -145,6 +146,7 @@ class _MoliColorPanelState extends State<MoliColorPanel> {
   void _select(Color color, {bool updateText = true}) {
     setState(() {
       _selected = color;
+      _hsv = HSVColor.fromColor(color);
       _error = null;
       if (updateText) _hex.text = moliColorHex(color);
     });
@@ -158,6 +160,7 @@ class _MoliColorPanelState extends State<MoliColorPanel> {
         _error = '请输入 # 开头的六位色值';
       } else {
         _selected = color;
+        _hsv = HSVColor.fromColor(color);
         _error = null;
       }
     });
@@ -202,6 +205,27 @@ class _MoliColorPanelState extends State<MoliColorPanel> {
               ],
             ),
             const SizedBox(height: 14),
+            _HsvPicker(hsv: _hsv, onChanged: (hsv) => _select(hsv.toColor())),
+            const SizedBox(height: 12),
+            Row(
+              children: [
+                Expanded(child: _CompareSwatch(color: widget.initialColor)),
+                const Padding(
+                  padding: EdgeInsets.symmetric(horizontal: 10),
+                  child: Icon(Icons.arrow_forward, size: 20),
+                ),
+                Expanded(child: _CompareSwatch(color: _selected)),
+                const SizedBox(width: 12),
+                Text(
+                  moliColorHex(_selected),
+                  style: const TextStyle(
+                    fontSize: 18,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 18),
             const Text('常用'),
             const SizedBox(height: 8),
             Wrap(
@@ -274,6 +298,153 @@ class _MoliColorPanelState extends State<MoliColorPanel> {
             ),
           ],
         ),
+      ),
+    );
+  }
+}
+
+class _CompareSwatch extends StatelessWidget {
+  const _CompareSwatch({required this.color});
+  final Color color;
+  @override
+  Widget build(BuildContext context) => Container(
+    height: 44,
+    decoration: BoxDecoration(
+      color: color,
+      border: Border.all(color: Theme.of(context).colorScheme.outlineVariant),
+    ),
+  );
+}
+
+/// HSV picker (batch314): saturation/value square + hue bar, drag or tap.
+class _HsvPicker extends StatelessWidget {
+  const _HsvPicker({required this.hsv, required this.onChanged});
+  final HSVColor hsv;
+  final ValueChanged<HSVColor> onChanged;
+
+  @override
+  Widget build(BuildContext context) {
+    return SizedBox(
+      height: 210,
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Expanded(
+            child: LayoutBuilder(
+              builder: (context, constraints) {
+                void update(Offset pos) {
+                  final sat = (pos.dx / constraints.maxWidth).clamp(0.0, 1.0);
+                  final val =
+                      1 - (pos.dy / constraints.maxHeight).clamp(0.0, 1.0);
+                  onChanged(hsv.withSaturation(sat).withValue(val));
+                }
+
+                return GestureDetector(
+                  key: const ValueKey('moli-hsv-square'),
+                  onTapDown: (d) => update(d.localPosition),
+                  onPanStart: (d) => update(d.localPosition),
+                  onPanUpdate: (d) => update(d.localPosition),
+                  child: Stack(
+                    children: [
+                      Positioned.fill(
+                        child: DecoratedBox(
+                          decoration: BoxDecoration(
+                            gradient: LinearGradient(
+                              colors: [
+                                Colors.white,
+                                HSVColor.fromAHSV(1, hsv.hue, 1, 1).toColor(),
+                              ],
+                            ),
+                          ),
+                        ),
+                      ),
+                      const Positioned.fill(
+                        child: DecoratedBox(
+                          decoration: BoxDecoration(
+                            gradient: LinearGradient(
+                              begin: Alignment.topCenter,
+                              end: Alignment.bottomCenter,
+                              colors: [Colors.transparent, Colors.black],
+                            ),
+                          ),
+                        ),
+                      ),
+                      Positioned(
+                        left: hsv.saturation * constraints.maxWidth - 11,
+                        top: (1 - hsv.value) * constraints.maxHeight - 11,
+                        child: Container(
+                          width: 22,
+                          height: 22,
+                          decoration: BoxDecoration(
+                            shape: BoxShape.circle,
+                            border: Border.all(color: Colors.white, width: 2),
+                            boxShadow: const [
+                              BoxShadow(color: Colors.black54, blurRadius: 3),
+                            ],
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                );
+              },
+            ),
+          ),
+          const SizedBox(width: 14),
+          SizedBox(
+            width: 36,
+            child: LayoutBuilder(
+              builder: (context, constraints) {
+                void update(Offset pos) {
+                  final t = (pos.dy / constraints.maxHeight).clamp(0.0, 1.0);
+                  onChanged(hsv.withHue(t * 360 % 360));
+                }
+
+                return GestureDetector(
+                  key: const ValueKey('moli-hue-bar'),
+                  onTapDown: (d) => update(d.localPosition),
+                  onPanStart: (d) => update(d.localPosition),
+                  onPanUpdate: (d) => update(d.localPosition),
+                  child: Stack(
+                    children: [
+                      const Positioned.fill(
+                        child: DecoratedBox(
+                          decoration: BoxDecoration(
+                            gradient: LinearGradient(
+                              begin: Alignment.topCenter,
+                              end: Alignment.bottomCenter,
+                              colors: [
+                                Color(0xFFFF0000),
+                                Color(0xFFFF00FF),
+                                Color(0xFF0000FF),
+                                Color(0xFF00FFFF),
+                                Color(0xFF00FF00),
+                                Color(0xFFFFFF00),
+                                Color(0xFFFF0000),
+                              ],
+                            ),
+                          ),
+                        ),
+                      ),
+                      Positioned(
+                        left: -3,
+                        right: -3,
+                        top: hsv.hue / 360 * constraints.maxHeight - 5,
+                        child: Container(
+                          height: 10,
+                          decoration: BoxDecoration(
+                            border: Border.all(color: Colors.black87, width: 2),
+                            borderRadius: BorderRadius.circular(2),
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                );
+              },
+            ),
+          ),
+        ],
       ),
     );
   }

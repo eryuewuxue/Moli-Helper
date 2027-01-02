@@ -8,6 +8,7 @@ import '../../core/app_theme.dart';
 import '../../core/picker_filters.dart';
 import '../../core/reader_settings.dart';
 import '../../widgets/export_text.dart' show saveBytesFile;
+import '../../widgets/moli_color_panel.dart';
 import '../../widgets/moli_dialog.dart';
 import '../../widgets/moli_sheet.dart';
 import '../../widgets/moli_snackbar.dart';
@@ -683,11 +684,13 @@ class _ReaderInterfacePanelState extends State<ReaderInterfacePanel> {
                   textColor: palette.text,
                   selected:
                       settings.customBackgroundId == null &&
+                      settings.customPaletteColorArgb == null &&
                       settings.paletteId == palette.id,
                   onTap: () => _update(
                     settings.copyWith(
                       paletteId: palette.id,
                       clearCustomBackgroundId: true,
+                      clearCustomPaletteColor: true,
                     ),
                   ),
                   onLongPress: () => _editBuiltinPalette(palette),
@@ -716,6 +719,32 @@ class _ReaderInterfacePanelState extends State<ReaderInterfacePanel> {
                   },
                   onLongPress: () => _editBackground(background),
                 ),
+              _BackgroundCircle(
+                name: '自定义',
+                color: settings.customPaletteColorArgb == null
+                    ? scheme.surfaceContainerLow
+                    : Color(settings.customPaletteColorArgb!),
+                textColor: scheme.primary,
+                selected:
+                    settings.customBackgroundId == null &&
+                    settings.customPaletteColorArgb != null,
+                onTap: () async {
+                  final picked = await showMoliColorPicker(
+                    context,
+                    initialColor: settings.palette.background,
+                    title: '自定义背景颜色',
+                  );
+                  if (picked != null && mounted) {
+                    _update(
+                      _settings.copyWith(
+                        customPaletteColorArgb: picked.toARGB32(),
+                        clearCustomBackgroundId: true,
+                      ),
+                    );
+                  }
+                },
+                onLongPress: () {},
+              ),
               _BackgroundCircle(
                 name: '导入',
                 color: scheme.surfaceContainerLow,
@@ -761,6 +790,7 @@ class _ReaderInterfacePanelState extends State<ReaderInterfacePanel> {
                             _settings.copyWith(
                               paletteId: p.id,
                               clearCustomBackgroundId: true,
+                              clearCustomPaletteColor: true,
                             ),
                           );
                         },
@@ -876,6 +906,29 @@ class _ReaderInterfacePanelState extends State<ReaderInterfacePanel> {
                               onTap: () => apply(
                                 current.copyWith(textColorArgb: 0xFFF2EFE6),
                               ),
+                            ),
+                            _ChoiceChip(
+                              label: '自定义',
+                              selected:
+                                  current.textColorArgb != null &&
+                                  current.textColorArgb != 0xFF26241F &&
+                                  current.textColorArgb != 0xFFF2EFE6,
+                              onTap: () async {
+                                final picked = await showMoliColorPicker(
+                                  context,
+                                  initialColor: current.textColorArgb == null
+                                      ? const Color(0xFF26241F)
+                                      : Color(current.textColorArgb!),
+                                  title: '自定义文字颜色',
+                                );
+                                if (picked != null) {
+                                  apply(
+                                    current.copyWith(
+                                      textColorArgb: picked.toARGB32(),
+                                    ),
+                                  );
+                                }
+                              },
                             ),
                           ],
                         ),
@@ -1432,6 +1485,11 @@ class _ReaderInterfacePanelState extends State<ReaderInterfacePanel> {
                   const SizedBox(width: MoliSpace.sm),
                 ],
                 Text(argb == null ? nullLabel : '自定义'),
+                if (argb != null)
+                  TextButton(
+                    onPressed: () => apply(null),
+                    child: Text(nullLabel),
+                  ),
                 const SizedBox(width: MoliSpace.xs),
                 Icon(Icons.chevron_right, color: scheme.onSurfaceVariant),
               ],
@@ -1791,50 +1849,14 @@ class _ReaderInterfacePanelState extends State<ReaderInterfacePanel> {
     String nullLabel,
     void Function(int? argb) apply,
   ) async {
-    const presets = <(String, int)>[
-      ('墨黑', 0xFF26241F),
-      ('灰', 0xFF6E6E6E),
-      ('黛蓝', 0xFF2F5D8A),
-      ('茉莉蓝', 0xFF6FA8DC),
-      ('棕', 0xFF6B5F4C),
-      ('暖砂', 0xFFC9A36B),
-      ('朱砂', 0xFFB03A2E),
-      ('茉莉白', 0xFFF2EFE6),
-    ];
-    await showMoliSheet<void>(
-      context: context,
-      builder: (sheetContext) {
-        final scheme = Theme.of(sheetContext).colorScheme;
-        return _SheetScaffold(
-          title: label,
-          child: Wrap(
-            spacing: MoliSpace.md,
-            runSpacing: MoliSpace.md,
-            children: [
-              _ColorChoice(
-                name: nullLabel,
-                color: scheme.surfaceContainerLow,
-                selected: current == null,
-                onTap: () {
-                  apply(null);
-                  Navigator.pop(sheetContext);
-                },
-              ),
-              for (final (name, argb) in presets)
-                _ColorChoice(
-                  name: name,
-                  color: Color(argb),
-                  selected: current == argb,
-                  onTap: () {
-                    apply(argb);
-                    Navigator.pop(sheetContext);
-                  },
-                ),
-            ],
-          ),
-        );
-      },
+    // batch314: direct to custom picker, no preset swatches.
+    // 跟随内容/默认 retained as the row's clear button (apply null).
+    final picked = await showMoliColorPicker(
+      context,
+      initialColor: current == null ? const Color(0xFF26241F) : Color(current),
+      title: label,
     );
+    if (picked != null) apply(picked.toARGB32());
   }
 }
 
@@ -2548,69 +2570,6 @@ class _BackgroundCircle extends StatelessWidget {
                 name,
                 maxLines: 1,
                 overflow: TextOverflow.ellipsis,
-                style: TextStyle(fontSize: 12, color: scheme.onSurface),
-              ),
-            ],
-          ),
-        ),
-      ),
-    );
-  }
-}
-
-class _ColorChoice extends StatelessWidget {
-  const _ColorChoice({
-    required this.name,
-    required this.color,
-    required this.selected,
-    required this.onTap,
-  });
-
-  final String name;
-  final Color color;
-  final bool selected;
-  final VoidCallback onTap;
-
-  @override
-  Widget build(BuildContext context) {
-    final scheme = Theme.of(context).colorScheme;
-    return Semantics(
-      button: true,
-      selected: selected,
-      label: name,
-      child: InkWell(
-        borderRadius: BorderRadius.circular(MoliRadius.small),
-        onTap: onTap,
-        child: SizedBox(
-          width: 64,
-          height: 76,
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Container(
-                width: 48,
-                height: 48,
-                decoration: BoxDecoration(
-                  color: color,
-                  shape: BoxShape.circle,
-                  border: Border.all(
-                    color: selected ? scheme.primary : scheme.outlineVariant,
-                    width: selected ? 2.5 : 1,
-                  ),
-                ),
-                child: selected
-                    ? Icon(
-                        Icons.check,
-                        color: color.computeLuminance() > 0.6
-                            ? scheme.primary
-                            : Colors.white,
-                      )
-                    : null,
-              ),
-              const SizedBox(height: MoliSpace.xs),
-              Text(
-                name,
-                maxLines: 1,
                 style: TextStyle(fontSize: 12, color: scheme.onSurface),
               ),
             ],

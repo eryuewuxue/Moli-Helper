@@ -524,15 +524,13 @@ Size paragraphCommentBubbleSize(double em) => Size(em * 1.67, em * 1.17);
 /// ASCII 空格撑开，19 号字时空格约 4.8dp + 字距 0.25，
 /// 尖角距前字约 5.7dp、气泡主体更远，看起来脱节。
 /// 现在分页时吃掉那个空格，换成显式小间距。
-/// batch306 收紧到 0.06em 夹 0.8–1.5dp 后真机仍嫌远。
-/// batch307 按气泡盒内尖角的实际透明内边反推槽内间距：
-/// 默认气泡 em 约 15.6 时尖角中心线内边约 1.52dp、描边
-/// 半宽 0.5dp，尖角墨迹内边约 1.02dp。槽内间距因此可为
-/// 负数，只吃掉透明内边，不压前字墨迹：标点后约 -1.10dp
-/// （306 为 +0.94dp，左移约 2.03dp；尖角墨迹约到标点
-/// 占位右缘），汉字后约 -0.32dp（左移约 1.25dp，
-/// 尖角墨迹距前字占位右缘约 0.70dp）。自定义气泡按其
-/// SVG 实际左界同样反推。
+/// batch307 按尖角透明内边反推负间距后真机嫌太近。
+/// batch313 用户定版 2.0dp：尖角墨迹距前字占位右缘
+/// 约 2.0dp（正文 19、气泡 em 约 15.6 时 0.1284em），
+/// 标点与汉字同一视觉口径。槽内间距按气泡盒内尖角
+/// 实际透明内边反推（默认尖角墨迹内边约 1.02dp，
+/// 槽内约 +0.98dp）；自定义气泡按其 SVG 实际左界
+/// 同样反推，视觉距离不变。
 final _paragraphCommentBubbleGapCache = <String, double>{};
 
 double paragraphCommentBubbleGap(
@@ -571,10 +569,10 @@ double paragraphCommentBubbleGap(
   );
   final strokeWidth = math.max(1.0, (shape.strokeWidth ?? 0.7) * scale);
   final tipInkInset = pathLeft - strokeWidth / 2;
-  // 目标是尖角墨迹相对前字占位右缘的位置。标点字形右侧
-  // 自带留白，可略进占位；普通字保留约 0.045em 空隙。
-  final desiredTipOffset = afterPunctuation ? -0.005 * em : 0.045 * em;
-  final gap = (desiredTipOffset - tipInkInset).clamp(-1.6, 1.2).toDouble();
+  // batch313：标点/汉字统一，尖角墨迹距前字占位右缘
+  // 约 0.1284em（em 约 15.6 时约 2.0dp）。
+  final desiredTipOffset = 0.1284 * em;
+  final gap = (desiredTipOffset - tipInkInset).clamp(-1.6, 2.4).toDouble();
   if (_paragraphCommentBubbleGapCache.length >= 32) {
     _paragraphCommentBubbleGapCache.clear();
   }
@@ -583,8 +581,8 @@ double paragraphCommentBubbleGap(
 }
 
 /// 气泡在行内的占位槽：间距 + 气泡本体。分页占位与
-/// 点击区都按槽算，换行时整槽一起走，不拆开。batch307
-/// 间距可为负数（吃掉气泡盒内透明内边），槽宽随之减小。
+/// 点击区都按槽算，换行时整槽一起走，不拆开。自定义
+/// 气泡尖角内边大时间距可为负数（吃掉透明内边）。
 Size paragraphCommentBubbleSlotSize(
   double em, {
   required bool withGap,

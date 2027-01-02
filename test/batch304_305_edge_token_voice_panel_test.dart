@@ -1,6 +1,6 @@
 // batch304：Edge Sec-MS-GEC CS64 swapLast rol16 位置修复
 // （旧 JS 把 rol16 套在乘积外，令牌错位致握手 403）；
-// batch305/308：点 TTS 规则弹面板音色一个一行显示名字+介绍，
+// batch305/310：点 TTS 规则弹面板音色两个一行等宽显示名字+介绍，
 // 有 fields 时字段在音色上方，删「配置只存本机」说明。
 import 'dart:io';
 import 'dart:ui' as ui;
@@ -98,19 +98,26 @@ void main() {
     expect(find.text('女声 · 温暖自然'), findsOneWidget);
     expect(find.text('晓伊'), findsOneWidget);
     expect(find.text('女声 · 活泼明快'), findsOneWidget);
-    // batch308：音色一个一行，晓伊在晓晓下方、左对齐同宽。
+    // batch310：配置面板音色两个一行，晓晓/晓伊同行等宽，
+    // 云希在下一行左列与晓晓左对齐。
     final v1 = tester.getRect(
       find.byKey(const ValueKey('tts-rule-voice-zh-CN-XiaoxiaoNeural')),
     );
     final v2 = tester.getRect(
       find.byKey(const ValueKey('tts-rule-voice-zh-CN-XiaoyiNeural')),
     );
-    expect(v2.top, greaterThanOrEqualTo(v1.bottom));
-    expect(v1.width, v2.width);
-    expect(v2.left, v1.left);
+    final v3 = tester.getRect(
+      find.byKey(const ValueKey('tts-rule-voice-zh-CN-YunxiNeural')),
+    );
+    expect(v2.top, closeTo(v1.top, 1));
+    expect(v1.width, closeTo(v2.width, 1));
+    expect(v2.left, greaterThan(v1.right));
+    expect(v3.top, greaterThanOrEqualTo(v1.bottom));
+    expect(v3.left, closeTo(v1.left, 1));
+    expect(v3.width, closeTo(v1.width, 1));
     expect(find.textContaining('配置只存本机'), findsNothing);
     expect(find.byKey(const ValueKey('tts-rule-config-save')), findsNothing);
-    await _shot(tester, 'batch308-edge-voice-panel.png');
+    await _shot(tester, 'batch310-edge-voice-panel.png');
     // 关闭面板。
     await tester.tapAt(const Offset(206, 40));
     await tester.pump();
@@ -142,7 +149,7 @@ void main() {
       expect(widget.overflow, isNull, reason: text);
       expect(widget.softWrap, isTrue, reason: text);
     }
-    await _shot(tester, 'batch308-fish-config-panel.png');
+    await _shot(tester, 'batch310-fish-config-panel.png');
     await db.close();
   });
 }
