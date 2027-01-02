@@ -347,7 +347,7 @@ abstract final class MoliAppearance {
 /// from the release it shipped in. Keep in step with pubspec
 /// version at integration time.
 abstract final class MoliAppInfo {
-  static const versionLabel = '0.2.0';
+  static const versionLabel = '0.3.0';
 }
 
 class MoliType {

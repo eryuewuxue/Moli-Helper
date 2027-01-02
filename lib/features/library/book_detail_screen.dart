@@ -14,6 +14,8 @@ import '../../data/library_repository.dart';
 import '../extensions/extension_models.dart';
 import '../extensions/extension_buttons.dart';
 import '../extensions/extension_cover_image.dart';
+import '../extensions/extension_detail_cards.dart';
+import '../extensions/extension_html_area.dart';
 import '../extensions/extension_open_url.dart';
 import '../extensions/extension_screens.dart' show ExtensionPlusPage;
 import '../extensions/extension_store.dart';
@@ -489,8 +491,7 @@ class _BookDetailScreenState extends State<BookDetailScreen> {
   }
 
   /// 扩展 detail.actions 按钮：emit button.tap，处理返回的
-  /// toast / refresh（与扩展详情同一契约；refresh 在书架
-  /// 详情即整书刷新详情与目录）。
+  /// toast / openUrl / copyText（与扩展详情同一契约）。
   Future<void> _tapExtButton(BookShelfItem item, ExtensionButton button) async {
     final store = _extStore;
     final ext = _extInstalled;
@@ -513,6 +514,7 @@ class _BookDetailScreenState extends State<BookDetailScreen> {
             baseUrl: extensionBaseUrlOf(ext.config),
             cookieProvider: (uri) =>
                 store.runtimeFor(ext).cookieHeaderForUrl(uri.toString()),
+            cookieSink: store.runtimeFor(ext).syncBrowserCookies,
           );
           if (!mounted) return;
         } else if (result['toast'] != null) {
@@ -520,7 +522,6 @@ class _BookDetailScreenState extends State<BookDetailScreen> {
         } else if (copied != null) {
           showMoliSnackBar(context, '已复制');
         }
-        if (result['refresh'] == true) await _refreshExtensionBook(item);
       }
     } catch (e) {
       if (mounted) showMoliSnackBar(context, '操作失败：$e');
@@ -645,7 +646,6 @@ class _BookDetailScreenState extends State<BookDetailScreen> {
               extension: _extInstalled!,
               button: b,
               item: _extItem,
-              onRefresh: () => _refreshExtensionBook(item),
             );
           }
         }
@@ -910,6 +910,31 @@ class _BookDetailScreenState extends State<BookDetailScreen> {
               ],
             ),
           ],
+          // 自定义卡片（batch249）：与扩展详情同渲染同动作
+          // （button.tap / openUrl），排在按钮之后、sections 之前。
+          if (extItem != null && extItem.cards.isNotEmpty)
+            ExtensionDetailCards(
+              cards: extItem.cards,
+              imageDecrypt: extItem.coverDecrypt,
+              onAction: (action) => handleExtensionDetailCardAction(
+                context,
+                store: _extStore,
+                extension: _extInstalled,
+                item: extItem,
+                action: action,
+              ),
+            ),
+          if (extItem != null &&
+              extItem.htmlBlocks.isNotEmpty &&
+              _extStore != null &&
+              _extInstalled != null)
+            ExtensionHtmlAreas(
+              blocks: extItem.htmlBlocks,
+              store: _extStore!,
+              extension: _extInstalled!,
+              place: 'detail',
+              item: extItem,
+            ),
           for (final section in extItem?.sections ?? const <ExtensionSection>[])
             MoliBookDetailSection(
               title: section.title,

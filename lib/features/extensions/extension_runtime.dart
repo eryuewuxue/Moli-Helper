@@ -3,6 +3,10 @@ import 'dart:convert';
 import 'dart:isolate';
 import 'dart:typed_data';
 
+import 'package:fast_gbk/fast_gbk.dart';
+
+import '../../core/app_theme.dart';
+import 'extension_ecosystem.dart';
 import 'extension_http.dart';
 import 'extension_models.dart';
 import 'extension_worker.dart';
@@ -23,6 +27,30 @@ class ExtensionLogEntry {
   final String message;
   @override
   String toString() => '[${time.toIso8601String()}] $extensionId · $message';
+}
+
+/// 调试期捕获的一条 HTTP 原始响应（batch257）：终端调试逐
+/// 阶段打印，定位「站点返回了什么、扩展解析出了什么」。
+/// 只在调试开启捕获时记录，Cookie 头值脱敏不进日志。
+class ExtensionRawResponse {
+  const ExtensionRawResponse({
+    required this.method,
+    required this.url,
+    required this.status,
+    required this.headers,
+    required this.bodyExcerpt,
+    required this.bodyBytes,
+    required this.truncated,
+  });
+  final String method;
+  final String url;
+  final int status;
+
+  /// 响应头（小写名 -> 值串，set-cookie 只留名脱敏）。
+  final Map<String, String> headers;
+  final String bodyExcerpt;
+  final int bodyBytes;
+  final bool truncated;
 }
 
 /// 一个扩展一个 QuickJS 作用域（batch116 起跑在后台 isolate，
@@ -133,6 +161,22 @@ class ExtensionRuntime {
   Map<String, dynamic>? _storageCache;
   final List<ExtensionLogEntry> logs = [];
 
+  /// 调试原始响应捕获（batch257）：深度计数，>0 时每次 HTTP
+  /// 响应记一条 [rawResponses]；平时零开销不记正文。
+  int _rawCaptureDepth = 0;
+  final List<ExtensionRawResponse> rawResponses = [];
+
+  void beginRawCapture() {
+    if (_rawCaptureDepth == 0) rawResponses.clear();
+    _rawCaptureDepth++;
+  }
+
+  void endRawCapture() {
+    if (_rawCaptureDepth > 0) _rawCaptureDepth--;
+  }
+
+  bool get capturingRaw => _rawCaptureDepth > 0;
+
   bool get _busy =>
       _loading ||
       _pendingCalls.isNotEmpty ||
@@ -178,6 +222,70 @@ class ExtensionRuntime {
     final store = await _storage();
     final jar = (store['__cookies'] as Map?) ?? const {};
     return cookieForHost(jar, cookieHostKey(url));
+  }
+
+  /// 官网登录 Cookie 回读同步（batch247）：内置浏览器在
+  /// [url] 站点登录后，把 WebView 当前 Cookie 头串按名合并
+  /// 进本扩展 jar 并落盘，后续 fetch/getCookie 立即带新
+  /// 登录态。只合并更新、不整串替换：扩展预置的其它 Cookie
+  /// 不被冲掉；网页里删掉的 Cookie 不在此清除（初始化扩展
+  /// 或扩展自己 setCookie 处理）。无变化不落盘。
+  Future<void> syncBrowserCookies(
+    Uri url,
+    String cookieHeader, {
+    String source = '官网登录',
+  }) async {
+    final incoming = cookieHeader.trim();
+    if (incoming.isEmpty || url.host.isEmpty) return;
+    final store = await _storage();
+    final jar =
+        (store['__cookies'] as Map?)?.cast<String, dynamic>() ??
+        <String, dynamic>{};
+    final host = cookieHostKey(url.toString());
+    final existing = cookieForHost(jar, host);
+    final merged = mergeCookies(existing, incoming);
+    if (merged == existing) return;
+    jar[host] = merged;
+    jar.removeWhere(
+      (key, _) => key.contains('://') && cookieHostKey(key) == host,
+    );
+    store['__cookies'] = jar;
+    await _persistStorage();
+    _log('$source Cookie 已同步到扩展：$host');
+  }
+
+  /// 扩展+/HTML 区域网页 console 回传（batch253）：进本扩展
+  /// 调试日志（终端页可见），与扩展 JS console 同一处。
+  /// level: log/info/warn/error/debug；消息封顶防刷屏撑爆。
+  void addWebLog(String level, String message) {
+    final text = message.length > 2000
+        ? '${message.substring(0, 2000)}…'
+        : message;
+    _log('[网页 console.$level] $text');
+  }
+
+  /// 网页桥持久存储（batch253）：与扩展 JS moli.storage
+  /// 同一份 ext_storage（同 key 互通），跨页/重启保留，
+  /// 不依赖 WebView localStorage 的 baseUrl。初始化扩展
+  /// 时随 ext_storage 一并清。
+  Future<dynamic> storageGet(String key, [dynamic defaultValue]) async {
+    final store = await _storage();
+    return store[key] ?? defaultValue;
+  }
+
+  Future<void> storageSet(String key, dynamic value) async {
+    final store = await _storage();
+    store[key] = value;
+    if (jsonEncode(store).length > 10 * 1024 * 1024) {
+      throw const ExtensionException('扩展存储超过 10MB 上限');
+    }
+    await _persistStorage();
+  }
+
+  Future<void> storageRemove(String key) async {
+    final store = await _storage();
+    store.remove(key);
+    await _persistStorage();
   }
 
   String get id => extension.config.id;
@@ -637,6 +745,9 @@ class ExtensionRuntime {
         allowNetwork,
         seed is Map ? seed.cast<String, dynamic>() : <String, dynamic>{},
         executionTimeoutMs,
+        // moli.env.appVersion 真实注入（batch254）：此前 prelude
+        // 里恒为空串，名存实亡；版本号以 MoliAppInfo 为准。
+        MoliAppInfo.versionLabel,
       ]);
       // 加载看门狗：顶层死循环先被 QuickJS interrupt（CPU 上限）
       // 打断报错；看门狗只兜 interrupt 失效，宽松不误杀大脚本解析。
@@ -730,29 +841,26 @@ class ExtensionRuntime {
         if (!allowNetwork) {
           throw const ExtensionException('导入校验阶段禁止网络请求');
         }
+        ExtensionEcosystem.requirePermission(extension.config, 'network');
         return _http(payload);
       case 'http.setCookie':
-        final store = await _storage();
-        final jar =
-            (store['__cookies'] as Map?)?.cast<String, dynamic>() ??
-            <String, dynamic>{};
-        final host = cookieHostKey('${payload['url']}');
-        jar[host] = mergeCookies(
-          cookieForHost(jar, host),
+        ExtensionEcosystem.requirePermission(extension.config, 'cookie');
+        final uri = Uri.tryParse('${payload['url']}');
+        await syncBrowserCookies(
+          uri != null && uri.host.isNotEmpty
+              ? uri
+              : Uri.https(cookieHostKey('${payload['url']}'), '/'),
           '${payload['cookie']}',
+          source: 'setCookie',
         );
-        // 清掉同 host 的旧版完整 URL key，避免双份残留。
-        jar.removeWhere(
-          (key, _) => key.contains('://') && cookieHostKey(key) == host,
-        );
-        store['__cookies'] = jar;
-        await _persistStorage();
         return true;
       case 'http.getCookie':
+        ExtensionEcosystem.requirePermission(extension.config, 'cookie');
         final store = await _storage();
         final jar = (store['__cookies'] as Map?) ?? const {};
         return cookieForHost(jar, cookieHostKey('${payload['url']}')) ?? '';
       case 'localStorage.sync':
+        ExtensionEcosystem.requirePermission(extension.config, 'storage');
         // 增量落盘：串行排队，按 set/remove/clear 应用到
         // __localStorage，不整表覆盖（未预载种子时也不丢旧键）。
         final sync = _localStorageQueue.then((_) async {
@@ -776,9 +884,11 @@ class ExtensionRuntime {
         await sync;
         return true;
       case 'storage.get':
+        ExtensionEcosystem.requirePermission(extension.config, 'storage');
         final store = await _storage();
         return store['${payload['key']}'] ?? payload['default'];
       case 'storage.set':
+        ExtensionEcosystem.requirePermission(extension.config, 'storage');
         final store = await _storage();
         store['${payload['key']}'] = payload['value'];
         final size = jsonEncode(store).length;
@@ -788,12 +898,16 @@ class ExtensionRuntime {
         await _persistStorage();
         return true;
       case 'storage.remove':
+        ExtensionEcosystem.requirePermission(extension.config, 'storage');
         final store = await _storage();
         store.remove('${payload['key']}');
         await _persistStorage();
         return true;
       default:
         if (name.startsWith('ui.')) {
+          if (name == 'ui.copyText') {
+            ExtensionEcosystem.requirePermission(extension.config, 'clipboard');
+          }
           final handler = uiHandler;
           if (handler == null) {
             throw ExtensionException('当前环境不支持 $name');
@@ -804,9 +918,14 @@ class ExtensionRuntime {
             final explicit = '${payload['cookies'] ?? payload['cookie'] ?? ''}'
                 .trim();
             final jar = await cookieHeaderForUrl('${payload['url'] ?? ''}');
-            if (jar != null && jar.isNotEmpty) {
-              payload = {...payload, 'cookies': mergeCookies(jar, explicit)};
-            }
+            payload = {
+              ...payload,
+              if (jar != null && jar.isNotEmpty)
+                'cookies': mergeCookies(jar, explicit),
+              // 官网登录后 Cookie 回读进本扩展 jar（batch247）：
+              // 内部回调不经 JS，界面层取走传给内置浏览器。
+              '__cookieSink': syncBrowserCookies,
+            };
           }
           return handler(name, payload);
         }
@@ -884,7 +1003,14 @@ class ExtensionRuntime {
     final options =
         (payload['options'] as Map?)?.cast<String, dynamic>() ??
         const <String, dynamic>{};
-    final timeoutMs = (options['timeout'] as num?)?.toInt() ?? 300000;
+    ExtensionRateLimiter.check(id, extension.config.rateLimit);
+    // 超时分级（batch255）：显式 options.timeout 优先，其次
+    // config.timeoutMs，缺省 120 秒（旧 300 秒太宽）；上限 300 秒。
+    final timeoutMs =
+        ((options['timeout'] as num?)?.toInt() ??
+                extension.config.timeoutMs ??
+                120000)
+            .clamp(1000, 300000);
     // 系统代理：请求前节流刷新（Clash 系统代理模式等），路由同时
     // 给原生通道（proxyHost/proxyPort）与 Dart 回退（findProxy）。
     await SystemProxy.ensureFresh();
@@ -913,9 +1039,20 @@ class ExtensionRuntime {
     }
     final store = await _storage();
     final jar = (store['__cookies'] as Map?) ?? const {};
+    // 单次请求 Cookie 控制（batch253）：options.cookies=false
+    // 不带 jar、响应 Set-Cookie 也不入 jar（显式 Cookie 头
+    // 照常发）；cookies 为字符串时作为本次显式 Cookie 串
+    // 按名优先合并。缺省带 jar 且收 Set-Cookie（旧行为）。
+    final cookiesOption = options['cookies'] ?? options['cookie'];
+    final useJar =
+        cookiesOption != false &&
+        ExtensionEcosystem.permissionAllowed(extension.config, 'cookie');
+    final explicitCookie = cookiesOption is String && cookiesOption.isNotEmpty
+        ? mergeCookies(headerValue('cookie') ?? '', cookiesOption)
+        : (headerValue('cookie') ?? '');
     final mergedCookie = mergeCookies(
-      cookieForHost(jar, url.host),
-      headerValue('cookie') ?? '',
+      useJar ? cookieForHost(jar, url.host) : null,
+      explicitCookie,
     );
     var cookieNames = const <String>[];
     if (mergedCookie.isNotEmpty) {
@@ -981,7 +1118,7 @@ class ExtensionRuntime {
           .map((c) => c.split(';').first.trim())
           .where((c) => c.contains('='))
           .toList();
-      if (pairs.isNotEmpty) {
+      if (pairs.isNotEmpty && useJar) {
         final mutableJar =
             (store['__cookies'] as Map?)?.cast<String, dynamic>() ??
             <String, dynamic>{};
@@ -1002,6 +1139,46 @@ class ExtensionRuntime {
         '${response.engine}，${route.description}，UA: $userAgent'
         '${cookieNames.isEmpty ? '' : '，cookie: ${cookieNames.join(',')}'}）',
       );
+      if (capturingRaw) {
+        // 调试原始响应（batch257）：按响应 charset 解码摘录
+        // 前 4000 字，set-cookie 只留名脱敏。
+        final contentType = response.header('content-type') ?? '';
+        final charset = RegExp(
+          r'charset=([\w-]+)',
+          caseSensitive: false,
+        ).firstMatch(contentType)?.group(1)?.toLowerCase();
+        final decoded =
+            (charset != null &&
+                (charset.contains('gbk') ||
+                    charset.contains('gb2312') ||
+                    charset.contains('gb18030')))
+            ? gbk.decode(bytes, allowMalformed: true)
+            : utf8.decode(bytes, allowMalformed: true);
+        const cap = 4000;
+        rawResponses.add(
+          ExtensionRawResponse(
+            method: method,
+            url: finalUrl.toString(),
+            status: response.status,
+            headers: {
+              for (final e in response.headers.entries)
+                e.key: e.key == 'set-cookie'
+                    ? e.value
+                          .map((c) => '${c.split('=').first.trim()}=…')
+                          .join('; ')
+                    : e.value.join(', '),
+            },
+            bodyExcerpt: decoded.length > cap
+                ? decoded.substring(0, cap)
+                : decoded,
+            bodyBytes: bytes.length,
+            truncated: decoded.length > cap,
+          ),
+        );
+        if (rawResponses.length > 50) {
+          rawResponses.removeRange(0, rawResponses.length - 50);
+        }
+      }
       return (
         response: response,
         finalUrl: finalUrl,

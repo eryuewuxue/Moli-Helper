@@ -90,6 +90,7 @@ class _ExtensionWorkerManager {
           allowNetwork: message[3] as bool,
           seed: (message[4] as Map).cast<String, dynamic>(),
           executionTimeoutMs: message[5] as int,
+          appVersion: message.length > 6 ? '${message[6]}' : '',
         );
       case 'call':
         final session = _sessions[extensionId];
@@ -180,6 +181,7 @@ class _ExtensionSession {
     required bool allowNetwork,
     required Map<String, dynamic> seed,
     required int executionTimeoutMs,
+    String appVersion = '',
   }) {
     _executionTimeoutMs = executionTimeoutMs;
     try {
@@ -257,6 +259,8 @@ class _ExtensionSession {
       // getItem 要能读到上次的值（主侧 load 前已 await 存储）。
       js.evaluate(
         '${allowNetwork ? '' : '__moliNoNetwork = true;'}'
+        // moli.env.appVersion 在扩展脚本执行前注入真实版本号。
+        'moli.env.appVersion = ${jsonEncode(appVersion)};'
         '__moliLocalStorageSeed(${jsonEncode(seed)});',
       );
       final result = js.evaluate(script, name: '<$_extensionId>');
@@ -404,8 +408,11 @@ JSON.stringify({
       caseSensitive: false,
     ).firstMatch(contentType);
     final charset = (charsetMatch?.group(1) ?? 'utf-8').toLowerCase();
-    final text = (charset.contains('gbk') || charset.contains('gb2312'))
-        ? gbk.decode(bytes)
+    final text =
+        (charset.contains('gbk') ||
+            charset.contains('gb2312') ||
+            charset.contains('gb18030'))
+        ? gbk.decode(bytes, allowMalformed: true)
         : utf8.decode(bytes, allowMalformed: true);
     final status = raw['status'] as int;
     if (status >= 400) {
@@ -520,6 +527,14 @@ JSON.stringify({
           bytes.add(int.parse(arg.substring(i, i + 2), radix: 16));
         }
         return utf8.decode(bytes);
+      case 'text.decodeGbk':
+        // TextDecoder('gbk') 同步宿主解码（batch257）：入
+        // base64 原字节，出 base64(utf8 文本)，fatal 时非法
+        // 序列抛错、否则 U+FFFD 替换（与浏览器语义一致）。
+        final spec = (jsonDecode(arg) as Map).cast<String, dynamic>();
+        final bytes = base64Decode('${spec['dataBase64'] ?? ''}');
+        final text = gbk.decode(bytes, allowMalformed: spec['fatal'] != true);
+        return base64Encode(utf8.encode(text));
       case 'bytes.base64DecodeLatin1':
         return latin1.decode(base64Decode(arg));
       case 'bytes.base64EncodeLatin1':

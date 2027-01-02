@@ -17,6 +17,7 @@ import '../../widgets/moli_snackbar.dart';
 import '../../widgets/moli_page_route.dart';
 import '../../widgets/moli_sheet.dart';
 import '../extensions/extension_buttons.dart';
+import '../extensions/extension_html_area.dart';
 import '../extensions/extension_store.dart';
 import '../library/bookmarks_list.dart';
 import '../library/user_error.dart';
@@ -77,6 +78,52 @@ class _ContentsSheetState extends State<ContentsSheet> {
   late int _tab = widget.initialTab;
   bool _tocScrubbing = false;
   late bool _tocDescending = widget.tocDescending;
+
+  /// 目录行（batch245）：刷新按钮重拉后原位换上，不关抽屉。
+  late List<ChapterMeta> _metas = widget.metas;
+  bool _refreshingToc = false;
+
+  @override
+  void didUpdateWidget(covariant ContentsSheet oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (!identical(oldWidget.metas, widget.metas)) _metas = widget.metas;
+  }
+
+  int get _currentIndex =>
+      widget.currentIndex >= 0 && widget.currentIndex < _metas.length
+      ? widget.currentIndex
+      : -1;
+
+  String _titleAt(int index) {
+    if (index >= 0 && index < _metas.length) {
+      final title = _metas[index].title.trim();
+      if (title.isNotEmpty) return title;
+    }
+    return widget.chapterTitleAt(index);
+  }
+
+  /// 固定刷新按钮（batch245）：扩展书强制重拉详情与目录
+  /// （绕过 60 秒冷却）落库后原位更新抽屉；本地书重读
+  /// 已落盘目录。失败/目录为空保留原目录并明说。
+  Future<void> _refreshToc() async {
+    if (_refreshingToc) return;
+    setState(() => _refreshingToc = true);
+    try {
+      var ok = true;
+      if (widget.book.format == 'extension') {
+        ok = await ExtensionStore(widget.repository)
+            .refreshBookTocInBackground(widget.book.id, force: true);
+      }
+      final metas = await widget.repository.getChapterMetas(widget.book.id);
+      if (!mounted) return;
+      if (metas.isNotEmpty) setState(() => _metas = metas);
+      showMoliSnackBar(context, ok ? '目录已刷新' : '刷新失败，已保留原目录');
+    } catch (e) {
+      if (mounted) showMoliSnackBar(context, '刷新失败，已保留原目录：$e');
+    } finally {
+      if (mounted) setState(() => _refreshingToc = false);
+    }
+  }
 
   @override
   void dispose() {
@@ -152,15 +199,39 @@ class _ContentsSheetState extends State<ContentsSheet> {
           if (_tab == 0 && widget.book.format == 'extension')
             Padding(
               padding: const EdgeInsets.fromLTRB(16, 10, 16, 0),
-              child: ExtensionButtonChips(
-                store: ExtensionStore(widget.repository),
-                place: 'chapters.toolbar',
-                bookId: widget.book.id,
-                chapterId:
-                    widget.currentIndex >= 0 &&
-                        widget.currentIndex < widget.metas.length
-                    ? widget.metas[widget.currentIndex].locator
-                    : null,
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  ExtensionButtonChips(
+                    store: ExtensionStore(widget.repository),
+                    place: 'chapters.toolbar',
+                    bookId: widget.book.id,
+                    chapterId: _currentIndex >= 0
+                        ? _metas[_currentIndex].locator
+                        : null,
+                  ),
+                  // 目录 HTML 自定义区域（batch252）：getChapters
+                  // 返回 {chapters, htmlBlocks} 时在目录顶部渲染。
+                  FutureBuilder(
+                    future: ExtensionStore(widget.repository)
+                        .extensionContextForBook(widget.book.id),
+                    builder: (context, snapshot) {
+                      final ctx = snapshot.data;
+                      if (ctx == null) return const SizedBox.shrink();
+                      return ExtensionHtmlAreas(
+                        blocks: ExtensionStore.htmlBlocksFor(
+                          ctx.ext.config.id,
+                          'toc:${ctx.item.id}',
+                        ),
+                        store: ExtensionStore(widget.repository),
+                        extension: ctx.ext,
+                        place: 'chapters',
+                        item: ctx.item,
+                        chapter: ctx.chapter,
+                      );
+                    },
+                  ),
+                ],
               ),
             ),
           Expanded(
@@ -176,8 +247,10 @@ class _ContentsSheetState extends State<ContentsSheet> {
               children: [
                 RepaintBoundary(
                   child: TocChaptersView(
-                    metas: widget.metas,
-                    currentIndex: widget.currentIndex,
+                    metas: _metas,
+                    currentIndex: _currentIndex,
+                    onRefresh: _refreshToc,
+                    refreshing: _refreshingToc,
                     descending: _tocDescending,
                     onToggleOrder: () {
                       setState(() => _tocDescending = !_tocDescending);
@@ -212,7 +285,7 @@ class _ContentsSheetState extends State<ContentsSheet> {
                     child: _ReaderHighlightsPage(
                       repository: widget.repository,
                       book: widget.book,
-                      chapterTitleAt: widget.chapterTitleAt,
+                      chapterTitleAt: _titleAt,
                       notesOnly: notesOnly,
                       onTap: (h) {
                         Navigator.of(context).pop();
@@ -230,7 +303,7 @@ class _ContentsSheetState extends State<ContentsSheet> {
 }
 
 /// The 目录 page of [ContentsSheet] and the book detail page's 目录
-/// drawer: heading (共 N 章 · 共 M 卷), 正序/倒序 toggle, volume rows
+/// drawer: heading (共 N 章 · 共 M 卷), 刷新 + 正序/倒序 toggle, volume rows
 /// badged 卷, current-chapter highlight, fast drag bar and 回到当前章.
 /// One widget so the detail page's 目录 and the reader's 目录 always
 /// list the same rows, order and counts.
@@ -248,12 +321,19 @@ class TocChaptersView extends StatefulWidget {
     this.onScrubbingChanged,
     this.descending = false,
     this.onToggleOrder,
+    this.onRefresh,
+    this.refreshing = false,
   });
 
   final List<ChapterMeta> metas;
   final int currentIndex;
   final bool descending;
   final VoidCallback? onToggleOrder;
+
+  /// 固定刷新按钮（batch245）：正倒序左边恒有，点它重拉
+  /// 目录；[refreshing] 时转圈且不可重复点。
+  final Future<void> Function()? onRefresh;
+  final bool refreshing;
   final String fallbackTitle;
   final ValueChanged<int> onSelect;
   final ValueChanged<bool>? onScrubbingChanged;
@@ -348,7 +428,7 @@ class _TocChaptersViewState extends State<TocChaptersView> {
     super.didUpdateWidget(oldWidget);
     // Lazy TOC: later pages append in the background; counts and
     // volume flags must follow the growing list.
-    if (oldWidget.metas.length != widget.metas.length) {
+    if (!identical(oldWidget.metas, widget.metas)) {
       _recomputeCounts();
     }
     if (oldWidget.descending != widget.descending && widget.currentIndex >= 0) {
@@ -384,15 +464,35 @@ class _TocChaptersViewState extends State<TocChaptersView> {
               '共 $_chapterCount 章'
               '${_hasVolumes ? ' · 共 $_volumeCount 卷' : ''}',
           title: '目录',
-          trailing: OutlinedButton.icon(
-            key: const ValueKey('toc-order-toggle'),
-            onPressed: widget.onToggleOrder,
-            style: OutlinedButton.styleFrom(
-              minimumSize: const Size(0, 48),
-              padding: const EdgeInsets.symmetric(horizontal: 12),
-            ),
-            icon: const Icon(Icons.swap_vert_rounded, size: 17),
-            label: Text(widget.descending ? '倒序' : '正序'),
+          trailing: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              OutlinedButton.icon(
+                key: const ValueKey('toc-refresh'),
+                onPressed: widget.refreshing || widget.onRefresh == null
+                    ? null
+                    : () => widget.onRefresh!(),
+                style: OutlinedButton.styleFrom(
+                  minimumSize: const Size(0, 48),
+                  padding: const EdgeInsets.symmetric(horizontal: 12),
+                ),
+                icon: widget.refreshing
+                    ? const MoliSpinner(size: 15, strokeWidth: 2)
+                    : const Icon(Icons.refresh_rounded, size: 17),
+                label: const Text('刷新'),
+              ),
+              const SizedBox(width: 8),
+              OutlinedButton.icon(
+                key: const ValueKey('toc-order-toggle'),
+                onPressed: widget.onToggleOrder,
+                style: OutlinedButton.styleFrom(
+                  minimumSize: const Size(0, 48),
+                  padding: const EdgeInsets.symmetric(horizontal: 12),
+                ),
+                icon: const Icon(Icons.swap_vert_rounded, size: 17),
+                label: Text(widget.descending ? '倒序' : '正序'),
+              ),
+            ],
           ),
         ),
         Divider(color: scheme.outlineVariant),

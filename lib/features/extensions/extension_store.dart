@@ -15,6 +15,7 @@ import '../../data/browse_history.dart';
 import '../../data/library_repository.dart';
 import 'extension_aggregate.dart';
 import 'extension_image_decrypt.dart';
+import 'extension_ecosystem.dart';
 import 'extension_export.dart' show ExportTarget, decodeExtensionBundle;
 import 'extension_html_content.dart';
 import 'extension_http.dart';
@@ -127,9 +128,13 @@ class ExtensionValidationResult {
     required this.message,
     required this.checkedAt,
     required this.scriptFingerprint,
+    this.failureLabel,
   });
 
   final bool ok;
+
+  /// 失败归因（batch255）：网络超时/登录态失效/签名或脚本失效等。
+  final String? failureLabel;
   final String message;
   final int checkedAt;
   final String scriptFingerprint;
@@ -139,6 +144,7 @@ class ExtensionValidationResult {
     'message': message,
     'checkedAt': checkedAt,
     'fp': scriptFingerprint,
+    if (failureLabel != null) 'failureLabel': failureLabel,
   };
 
   static ExtensionValidationResult? fromJson(Object? raw) {
@@ -148,6 +154,7 @@ class ExtensionValidationResult {
       message: '${raw['message'] ?? ''}',
       checkedAt: (raw['checkedAt'] as num?)?.toInt() ?? 0,
       scriptFingerprint: '${raw['fp'] ?? ''}',
+      failureLabel: raw['failureLabel']?.toString(),
     );
   }
 }
@@ -164,6 +171,31 @@ class ExtensionStore {
   static const comicCacheCapBytes = 512 * 1024 * 1024;
 
   static const _listKey = 'extensions_v1';
+
+  /// 页面 HTML 自定义区域（batch252）：发现/搜索/目录返回的
+  /// htmlBlocks 按 extId|place 暂存，页面渲染时取。静态表
+  /// （ExtensionStore 多实例共用）；新一页返回覆盖旧块，
+  /// 返回数组（无 htmlBlocks）时清掉该 place 旧块不残留。
+  static final _pageHtmlBlocks = <String, List<ExtensionHtmlBlock>>{};
+
+  static List<ExtensionHtmlBlock> htmlBlocksFor(
+    String extensionId,
+    String place,
+  ) => _pageHtmlBlocks['$extensionId|$place'] ?? const [];
+
+  static void _setHtmlBlocks(
+    String extensionId,
+    String place,
+    List<ExtensionHtmlBlock> blocks,
+  ) {
+    final key = '$extensionId|$place';
+    if (blocks.isEmpty) {
+      _pageHtmlBlocks.remove(key);
+    } else {
+      _pageHtmlBlocks[key] = blocks;
+    }
+  }
+
   static const groupsSettingKey = 'extension_groups_v1';
   static const groupMembersSettingKey = 'extension_group_members_v1';
   static const groupRowSettingKey = 'extension_group_row_v1';
@@ -675,6 +707,15 @@ class ExtensionStore {
         '扩展 ${config.name} 是 ${config.type} 类型，当前只支持 book/comic/audio/video/aggregate 类型',
       );
     }
+    final contractIssue = ExtensionEcosystem.contractIssue(config);
+    if (contractIssue != null) throw FormatException(contractIssue);
+    final selfCheck = selfCheckExtensionScript(script, config: config);
+    if (!selfCheck.ok) {
+      throw FormatException('扩展自检未通过：${selfCheck.errors.join('；')}');
+    }
+    for (final warning in selfCheck.warnings) {
+      _log(config.id, '导入自检提醒：$warning');
+    }
     final items = await list();
     // 自动生成 id 与已装的另一扩展撞车（同 id 不同名）时加后缀，
     // 不覆盖对方；同名同 id 视为同一扩展更新。
@@ -689,11 +730,15 @@ class ExtensionStore {
     }
     final oldIndex = items.indexWhere((e) => e.config.id == config.id);
     final old = oldIndex < 0 ? null : items[oldIndex];
+    if (old != null && old.locked && old.script != script) {
+      throw FormatException('扩展「${old.config.name}」已锁定，同 id 覆盖导入不生效；先在扩展管理解锁');
+    }
     final installed = InstalledExtension(
       config: config,
       script: script,
       enabled: old?.enabled ?? true,
       installedAt: old?.installedAt ?? DateTime.now().millisecondsSinceEpoch,
+      locked: old?.locked ?? config.lockedDeclared,
     );
     // 新导入扩展排最前（刚导入的文件在前面）；覆盖更新保位。
     final next = oldIndex < 0
@@ -771,40 +816,171 @@ class ExtensionStore {
   Future<({bool updated, String message})> updateExtension(
     InstalledExtension ext,
   ) async {
-    final url = ext.config.updateUrl;
-    if (url == null) {
+    final preview = await previewUpdate(ext);
+    if (preview == null) {
       return (
         updated: false,
         message: '「${ext.config.name}」未声明更新地址（config.updateUrl）',
       );
     }
-    final uri = Uri.tryParse(url);
-    if (uri == null || (uri.scheme != 'http' && uri.scheme != 'https')) {
-      throw FormatException('更新地址不是 http/https：$url');
+    if (!preview.hasChange) {
+      return (
+        updated: false,
+        message:
+            '「${ext.config.name}」已是最新版 ${preview.newConfig.versionDisplay}',
+      );
     }
-    final response = await _fetchBytes(uri, timeoutMs: 60000);
-    if (response.status != 200) {
-      throw FormatException('下载更新失败：HTTP ${response.status}（$url）');
-    }
-    final script = utf8.decode(response.bodyBytes);
+    await applyUpdatePreview(preview);
+    return (
+      updated: true,
+      message:
+          '「${ext.config.name}」已更新 ${ext.config.versionDisplay} → ${preview.newConfig.versionDisplay}',
+    );
+  }
+
+  /// 更新预览（batch255）：只拉取核对不应用，界面确认后再
+  /// [applyUpdatePreview]；未声明 updateUrl 返回 null。
+  Future<ExtensionUpdatePreview?> previewUpdate(InstalledExtension ext) async {
+    final url = ext.config.updateUrl;
+    if (url == null) return null;
+    final script = await fetchExtensionScript(url);
     final config = await ExtensionRuntime.extractConfig(script);
     if (config.id != ext.config.id) {
       throw FormatException(
         '更新脚本 id（${config.id}）与已装扩展（${ext.config.id}）不一致，已取消',
       );
     }
-    if (config.version == ext.config.version && script == ext.script) {
-      return (
-        updated: false,
-        message: '「${ext.config.name}」已是最新版 ${config.versionDisplay}',
+    final issue = ExtensionEcosystem.contractIssue(config);
+    if (issue != null) throw FormatException(issue);
+    return ExtensionUpdatePreview(
+      installed: ext,
+      newConfig: config,
+      newScript: script,
+      sameScript: script == ext.script,
+    );
+  }
+
+  static String _rollbackKey(String id) => 'extension_rollback_v1:$id';
+
+  /// 应用更新预览：先存回滚快照，导入失败自动恢复旧脚本。
+  Future<void> applyUpdatePreview(ExtensionUpdatePreview preview) async {
+    final ext = preview.installed;
+    if (ext.locked && preview.hasChange) {
+      throw FormatException('扩展「${ext.config.name}」已锁定，先解锁再更新');
+    }
+    await repository.setSetting(
+      _rollbackKey(ext.config.id),
+      jsonEncode({
+        'at': DateTime.now().millisecondsSinceEpoch,
+        'extension': ext.toJson(),
+      }),
+    );
+    try {
+      await importScript(preview.newScript);
+    } catch (e) {
+      await rollbackExtension(ext.config.id);
+      rethrow;
+    }
+  }
+
+  /// 回滚到上次更新前的脚本（batch255）；无快照返回 false。
+  Future<bool> rollbackExtension(String id) async {
+    final raw = await repository.getSetting(_rollbackKey(id));
+    if (raw == null || raw.isEmpty) return false;
+    try {
+      final decoded = (jsonDecode(raw) as Map).cast<String, dynamic>();
+      final snapshot = InstalledExtension.fromJson(
+        (decoded['extension'] as Map).cast<String, dynamic>(),
+      );
+      final items = await list();
+      final index = items.indexWhere((e) => e.config.id == id);
+      final next = index < 0
+          ? [snapshot, ...items]
+          : [
+              for (var i = 0; i < items.length; i++)
+                i == index ? snapshot : items[i],
+            ];
+      await _saveList(next);
+      _disposeStaleRuntime(id, snapshot.script);
+      return true;
+    } catch (e) {
+      _log(id, '回滚失败：$e');
+      return false;
+    }
+  }
+
+  /// 锁定/解锁（batch255）：锁定后同 id 覆盖导入与更新不生效。
+  Future<void> setLockedMany(Set<String> ids, bool locked) async {
+    if (ids.isEmpty) return;
+    final items = await list();
+    await _saveList([
+      for (final e in items)
+        ids.contains(e.config.id) ? e.copyWith(locked: locked) : e,
+    ]);
+  }
+
+  // ---- 仓库订阅（batch255） ----
+
+  static const _repositoryUrlsKey = 'extension_repository_urls_v1';
+
+  Future<List<String>> repositoryUrls() async {
+    final raw = await repository.getSetting(_repositoryUrlsKey);
+    if (raw == null || raw.isEmpty) return const [];
+    try {
+      return [for (final e in jsonDecode(raw) as List) '$e'];
+    } catch (_) {
+      return const [];
+    }
+  }
+
+  Future<void> addRepositoryUrl(String url) async {
+    final trimmed = url.trim();
+    final uri = Uri.tryParse(trimmed);
+    if (uri == null || (uri.scheme != 'http' && uri.scheme != 'https')) {
+      throw FormatException('仓库地址不是 http/https 链接：$url');
+    }
+    final urls = await repositoryUrls();
+    if (!urls.contains(trimmed)) {
+      await repository.setSetting(
+        _repositoryUrlsKey,
+        jsonEncode([...urls, trimmed]),
       );
     }
-    await importScript(script);
-    return (
-      updated: true,
-      message:
-          '「${ext.config.name}」已更新 ${ext.config.versionDisplay} → ${config.versionDisplay}',
+  }
+
+  Future<void> removeRepositoryUrl(String url) async {
+    final urls = await repositoryUrls();
+    await repository.setSetting(
+      _repositoryUrlsKey,
+      jsonEncode([
+        for (final u in urls)
+          if (u != url) u,
+      ]),
     );
+  }
+
+  /// 拉一个仓库索引并标注已装/可更新状态。
+  Future<
+    List<
+      ({
+        ExtensionRepositoryEntry entry,
+        InstalledExtension? installed,
+        bool hasUpdate,
+      })
+    >
+  >
+  checkRepository(String url) async {
+    final text = await fetchExtensionScript(url);
+    final entries = ExtensionRepositoryEntry.parseIndex(text);
+    final installed = {for (final e in await list()) e.config.id: e};
+    return [
+      for (final entry in entries)
+        (
+          entry: entry,
+          installed: installed[entry.id],
+          hasUpdate: entry.hasUpdateOver(installed[entry.id]),
+        ),
+    ];
   }
 
   /// 多行链接拆分：每行一个链接，空行忽略。
@@ -1541,16 +1717,33 @@ class ExtensionStore {
   ) async {
     final runtime = runtimeFor(ext);
     final value = await runtime.call(fn, args);
-    if (value is! List) {
+    // batch252：{items:[...], htmlBlocks:[...]} 形态，页面顶部
+    // HTML 自定义区域；旧数组形态不变（并清旧块）。
+    final List<dynamic> rawList;
+    if (value is List) {
+      rawList = value;
+      _setHtmlBlocks(
+        ext.config.id,
+        fn == 'explore' ? 'discover' : fn,
+        const [],
+      );
+    } else if (value is Map && value['items'] is List) {
+      rawList = value['items'] as List;
+      _setHtmlBlocks(
+        ext.config.id,
+        fn == 'explore' ? 'discover' : fn,
+        ExtensionHtmlBlock.ofMap(value.cast<dynamic, dynamic>()),
+      );
+    } else {
       throw ExtensionException(
-        '$fn 应返回数组，实际返回 ${value.runtimeType}',
+        '$fn 应返回数组或 {items, htmlBlocks}，实际返回 ${value.runtimeType}',
         extensionId: ext.config.id,
         functionName: fn,
       );
     }
     final items = <ExtensionItem>[];
     var dropped = 0;
-    for (final raw in value) {
+    for (final raw in rawList) {
       final item = ExtensionItem.tryFromJson(raw);
       if (item == null) {
         dropped++;
@@ -2063,15 +2256,27 @@ class ExtensionStore {
   ) async {
     final runtime = runtimeFor(ext);
     final value = await runtime.call('getChapters', [jsItemJson(item)]);
-    if (value is! List) {
+    final List<dynamic> rawChapters;
+    if (value is List) {
+      rawChapters = value;
+      _setHtmlBlocks(ext.config.id, 'toc:${item.id}', const []);
+    } else if (value is Map && value['chapters'] is List) {
+      rawChapters = value['chapters'] as List;
+      _setHtmlBlocks(
+        ext.config.id,
+        'toc:${item.id}',
+        ExtensionHtmlBlock.ofMap(value.cast<dynamic, dynamic>()),
+      );
+    } else {
       throw ExtensionException(
-        'getChapters 应返回数组，实际返回 ${value.runtimeType}',
+        'getChapters 应返回数组或 {chapters, htmlBlocks}，'
+        '实际返回 ${value.runtimeType}',
         extensionId: ext.config.id,
         functionName: 'getChapters',
       );
     }
     final chapters = [
-      for (final raw in value)
+      for (final raw in rawChapters)
         if (ExtensionChapter.tryFromJson(raw) case final chapter?) chapter,
     ];
     final withVolumes = withVolumeRows(chapters);
@@ -2111,6 +2316,12 @@ class ExtensionStore {
         rawList = value['chapters'] as List;
         complete = value['complete'] != false;
         nextCursor = value['cursor'];
+        final tocBlocks = ExtensionHtmlBlock.ofMap(
+          value.cast<dynamic, dynamic>(),
+        );
+        if (tocBlocks.isNotEmpty || page == 0) {
+          _setHtmlBlocks(ext.config.id, 'toc:${item.id}', tocBlocks);
+        }
       } else {
         throw ExtensionException(
           'getChapters 应返回数组或 {chapters, complete, cursor}，'
@@ -2175,6 +2386,14 @@ class ExtensionStore {
     return css.isEmpty ? null : css;
   }
 
+  /// 评论框三键合并（batch248）：commentBoxes / inlineComments
+  /// 数组与单个 chapterCommentBox 可同时声明，互不吞掉。
+  static List<CommentBox> _commentBoxesOf(Map<dynamic, dynamic> map) => [
+    ...parseCommentBoxes(map['commentBoxes']),
+    ...parseCommentBoxes(map['inlineComments']),
+    ...parseCommentBoxes(map['chapterCommentBox']),
+  ];
+
   ContentBlock _volumeCoverBlock(String url) => ContentBlock.image(
     null,
     text: '卷首图',
@@ -2191,6 +2410,8 @@ class ExtensionStore {
     ({
       String text,
       List<ParagraphCommentRef> paragraphComments,
+      List<CommentBox> commentBoxes,
+      List<ExtensionHtmlBlock> htmlBlocks,
       String? volumeCover,
       String? html,
       String? css,
@@ -2211,6 +2432,8 @@ class ExtensionStore {
       return (
         text: value,
         paragraphComments: const <ParagraphCommentRef>[],
+        commentBoxes: const <CommentBox>[],
+        htmlBlocks: const <ExtensionHtmlBlock>[],
         volumeCover: null,
         html: null,
         css: null,
@@ -2222,26 +2445,47 @@ class ExtensionStore {
       if (paragraphs is List) {
         final texts = <String>[];
         final refs = <ParagraphCommentRef>[];
+        final boxes = <CommentBox>[];
         for (final raw in paragraphs) {
           if (raw is String) {
             if (raw.trim().isNotEmpty) texts.add(raw.trim());
             continue;
           }
           if (raw is! Map) continue;
-          final t = '${raw['text'] ?? raw['content'] ?? ''}'.trim();
-          if (t.isEmpty) continue;
+          final entry = raw.cast<dynamic, dynamic>();
+          final t = '${entry['text'] ?? entry['content'] ?? ''}'.trim();
+          if (t.isEmpty || isStandaloneCommentBoxEntry(entry)) {
+            // 独立评论框条目 {commentBox:{...}}：插在已出段落之后
+            // （文首则 position start），不占段落下标。
+            final box = commentBoxOfParagraphEntry(
+              entry,
+              afterIndex: texts.isEmpty ? null : texts.length - 1,
+            );
+            if (box != null) {
+              boxes.add(
+                texts.isEmpty && box.afterIndex == null && box.position == null
+                    ? CommentBox(ref: box.ref, position: 'start')
+                    : box,
+              );
+            }
+            continue;
+          }
           final index = texts.length;
           texts.add(t);
           refs.addAll(
             parseParagraphCommentRefs([
-              {...raw.cast<dynamic, dynamic>(), 'index': index},
+              {...entry, 'index': index},
             ]),
           );
+          final box = commentBoxOfParagraphEntry(entry, afterIndex: index);
+          if (box != null) boxes.add(box);
         }
-        if (texts.isNotEmpty) {
+        if (texts.isNotEmpty || boxes.isNotEmpty) {
           return (
             text: texts.join('\n'),
             paragraphComments: refs,
+            commentBoxes: [...boxes, ..._commentBoxesOf(map)],
+            htmlBlocks: ExtensionHtmlBlock.ofMap(map),
             volumeCover: _volumeCoverOf(map),
             html: _htmlOf(map),
             css: _cssOf(map),
@@ -2258,16 +2502,23 @@ class ExtensionStore {
                 map['paraComments'] ??
                 map['paragraphComment'],
           ),
+          commentBoxes: _commentBoxesOf(map),
+          htmlBlocks: ExtensionHtmlBlock.ofMap(map),
           volumeCover: _volumeCoverOf(map),
           html: html,
           css: _cssOf(map),
         );
       }
       final volumeCover = _volumeCoverOf(map);
-      if (volumeCover != null) {
+      final boxesOnly = _commentBoxesOf(map);
+      if (volumeCover != null ||
+          boxesOnly.isNotEmpty ||
+          ExtensionHtmlBlock.ofMap(map).isNotEmpty) {
         return (
           text: '',
           paragraphComments: const <ParagraphCommentRef>[],
+          commentBoxes: boxesOnly,
+          htmlBlocks: ExtensionHtmlBlock.ofMap(map),
           volumeCover: volumeCover,
           html: null,
           css: null,
@@ -2544,10 +2795,39 @@ class ExtensionStore {
     var passed = 0;
     var total = 0;
     final overall = Stopwatch()..start();
+    // 逐阶段原始响应（batch257）：调试期捕获每步 HTTP 原始
+    // 响应与函数原始返回，失败步同样打印定位解析问题。
+    runtime.beginRawCapture();
     onLine(
       '开始调试《${ext.config.name}》${ext.config.version.isEmpty ? '未标版本' : 'v${ext.config.version}'}'
       '（${ext.config.id}），关键词「$keyword」',
     );
+
+    String rawValueExcerpt(Object? value) {
+      String text;
+      try {
+        Object? encodable(Object? v) {
+          if (v == null || v is num || v is bool || v is String) return v;
+          if (v is List) return [for (final e in v) encodable(e)];
+          if (v is Map) {
+            return {for (final e in v.entries) '${e.key}': encodable(e.value)};
+          }
+          try {
+            return encodable((v as dynamic).toJson());
+          } catch (_) {
+            return '$v';
+          }
+        }
+
+        text = value is String ? value : jsonEncode(encodable(value));
+      } catch (_) {
+        text = '$value';
+      }
+      const cap = 3000;
+      return text.length > cap
+          ? '${text.substring(0, cap)}…（共 ${text.length} 字符，已截断）'
+          : text;
+    }
 
     Future<T?> step<T>(
       String label,
@@ -2556,6 +2836,7 @@ class ExtensionStore {
     ) async {
       total++;
       final logBefore = runtime.logs.length;
+      final rawBefore = runtime.rawResponses.length;
       final sw = Stopwatch()..start();
       onLine('▶ $label …');
       try {
@@ -2563,6 +2844,7 @@ class ExtensionStore {
         sw.stop();
         passed++;
         onLine('✓ $label 通过（${sw.elapsedMilliseconds}ms）：${describe(value)}');
+        onLine('  原始返回：${rawValueExcerpt(value)}');
         return value;
       } catch (e, stack) {
         sw.stop();
@@ -2577,6 +2859,21 @@ class ExtensionStore {
         }
         return null;
       } finally {
+        // 本步 HTTP 原始响应（状态/头/正文摘录，Cookie 脱敏）。
+        final raws = runtime.rawResponses;
+        for (var i = rawBefore; i < raws.length; i++) {
+          final raw = raws[i];
+          onLine(
+            '  原始响应 ${raw.method} ${raw.url} → ${raw.status}'
+            '（${raw.bodyBytes} 字节${raw.truncated ? '，正文摘录已截断' : ''}）',
+          );
+          raw.headers.forEach((name, value) {
+            onLine('    $name: $value');
+          });
+          for (final line in raw.bodyExcerpt.split('\n')) {
+            onLine('    $line');
+          }
+        }
         // 本步新增的运行时日志（HTTP 状态、UA、丢弃条目等）全量透出。
         final logs = runtime.logs;
         for (var i = logBefore; i < logs.length; i++) {
@@ -2589,6 +2886,52 @@ class ExtensionStore {
       if (items.isEmpty) return '返回 0 条';
       final titles = items.take(3).map((i) => '《${i.title}》').join('、');
       return '返回 ${items.length} 条，首批 $titles';
+    }
+
+    // 调试前缀（batch255）：链接=详情、++链接=目录、--链接=正文、
+    // 标题::链接=发现条目；普通词走下方全链搜索。
+    final debugInput = ExtensionDebugInput.parse(keyword);
+    if (debugInput.mode != ExtensionDebugMode.search) {
+      final target = ExtensionItem(
+        id: debugInput.value,
+        title: debugInput.title ?? debugInput.value,
+        extra: {'url': debugInput.value},
+      );
+      onLine('调试模式：${debugInput.mode.name} ${debugInput.value}');
+      if (debugInput.mode == ExtensionDebugMode.detail ||
+          debugInput.mode == ExtensionDebugMode.discover) {
+        await step(
+          '详情 getDetail(${target.title})',
+          () => getDetail(ext, target),
+          (d) => '《${d.title}》作者 ${d.author ?? '未知'}',
+        );
+      } else if (debugInput.mode == ExtensionDebugMode.chapters) {
+        await step(
+          '目录 getChapters(${target.title})',
+          () => getChapters(ext, target),
+          (cs) => '返回 ${cs.length} 章',
+        );
+      } else {
+        final chapters = await step(
+          '目录 getChapters(${target.title})',
+          () => getChapters(ext, target),
+          (cs) => '返回 ${cs.length} 章',
+        );
+        final first = chapters?.where((c) => !c.isVolume).firstOrNull;
+        if (first == null) {
+          onLine('－ 正文跳过：目录为空或只有卷标题');
+        } else {
+          await step(
+            '正文 getContent(「${first.title}」)',
+            () => getContent(ext, first, target),
+            (text) => '正文 ${text.length} 字',
+          );
+        }
+      }
+      overall.stop();
+      runtime.endRawCapture();
+      onLine('调试结束：$passed/$total 步通过，总耗时 ${overall.elapsedMilliseconds}ms');
+      return (passed: passed, total: total);
     }
 
     final searched = await step(
@@ -2673,6 +3016,7 @@ class ExtensionStore {
     }
 
     overall.stop();
+    runtime.endRawCapture();
     onLine('调试结束：$passed/$total 步通过，总耗时 ${overall.elapsedMilliseconds}ms');
     return (passed: passed, total: total);
   }
@@ -2791,6 +3135,9 @@ class ExtensionStore {
       message: failures.isEmpty ? notes.join(' · ') : failures.join('；'),
       checkedAt: DateTime.now().millisecondsSinceEpoch,
       scriptFingerprint: fingerprint,
+      failureLabel: failures.isEmpty
+          ? null
+          : ExtensionEcosystem.classifyFailure(failures.join('；')),
     );
 
     List<ExtensionItem>? searched;
@@ -3711,7 +4058,16 @@ class ExtensionStore {
           return await _downloadChapterImages(
             bookId,
             ctx.ext,
-            applyParagraphCommentsToBlocks(htmlBlocks, data.paragraphComments),
+            insertHtmlBlocks(
+              insertCommentBoxes(
+                applyParagraphCommentsToBlocks(
+                  htmlBlocks,
+                  data.paragraphComments,
+                ),
+                data.commentBoxes,
+              ),
+              data.htmlBlocks,
+            ),
           );
         }
         _log(ctx.ext.config.id, 'HTML 正文解析为空，回退纯文本：${ctx.chapter.title}');
@@ -3719,9 +4075,17 @@ class ExtensionStore {
         _log(ctx.ext.config.id, 'HTML 正文解析失败，回退纯文本：${ctx.chapter.title} $e');
       }
     }
-    final blocks = extensionBlocksWithParagraphComments(
-      data.text,
-      data.paragraphComments,
+    final blocks = insertHtmlBlocks(
+      data.text.trim().isEmpty && data.commentBoxes.isNotEmpty
+          ? insertCommentBoxes(const [], data.commentBoxes)
+          : insertCommentBoxes(
+              extensionBlocksWithParagraphComments(
+                data.text,
+                data.paragraphComments,
+              ),
+              data.commentBoxes,
+            ),
+      data.htmlBlocks,
     );
     return _downloadChapterImages(bookId, ctx.ext, blocks);
   }
@@ -3909,6 +4273,48 @@ class ExtensionStore {
     return out;
   }
 
+  /// 评论结果补全：相对 openUrl 的 baseUrl 与 Cookie jar
+  /// （段评/章评/评论框共用，batch248 章评框此前漏补，
+  /// 相对网址进浏览器/抽屉会解析失败）。
+  Future<ParagraphCommentResult> _finishCommentResult(
+    InstalledExtension ext,
+    ParagraphCommentResult result,
+  ) async {
+    String? baseUrl;
+    for (final v in [
+      ext.config.homepage,
+      ext.config.raw['baseUrl'],
+      ext.config.raw['url'],
+    ]) {
+      final text = v?.toString().trim() ?? '';
+      if (text.isNotEmpty) {
+        baseUrl = text;
+        break;
+      }
+    }
+    var cookies = result.cookies;
+    final openUrl = result.openUrl;
+    if (openUrl != null && openUrl.isNotEmpty) {
+      try {
+        var uri = Uri.tryParse(openUrl);
+        if (uri != null && !uri.hasScheme && baseUrl != null) {
+          uri = Uri.tryParse(baseUrl)?.resolve(openUrl);
+        }
+        if (uri != null && uri.host.isNotEmpty) {
+          final jar = await runtimeFor(ext).cookieHeaderForUrl(uri.toString());
+          if (jar != null && jar.trim().isNotEmpty) {
+            cookies = ExtensionRuntime.mergeCookies(jar, cookies ?? '');
+          }
+        }
+      } catch (_) {
+        // Cookie jar 读取失败不挡扩展声明的打开动作。
+      }
+    }
+    // copyWith 保全 openInDrawer/drawerHtml：手写重建曾丢掉
+    // 抽屉标记，段评网页被误送整页内置浏览器（batch179）。
+    return result.copyWith(cookies: cookies, baseUrl: baseUrl);
+  }
+
   /// 点段评气泡：打开方式完全尊重扩展声明，软件不根据普通
   /// `url` 猜浏览器。顺序：paragraphComment.tap 自定义事件
   /// （当前扩展逻辑，压过旧缓存声明）→ 气泡显式 open 声明 →
@@ -3924,42 +4330,19 @@ class ExtensionStore {
     String? cursor,
     int page = 1,
   }) async {
-    final ctx = await _resolveChapter(bookId, chapterId);
-    final baseUrl = () {
-      for (final v in [
-        ctx.ext.config.homepage,
-        ctx.ext.config.raw['baseUrl'],
-        ctx.ext.config.raw['url'],
-      ]) {
-        final text = v?.toString().trim() ?? '';
-        if (text.isNotEmpty) return text;
-      }
-      return null;
-    }();
-    Future<ParagraphCommentResult> finish(ParagraphCommentResult result) async {
-      var cookies = result.cookies;
-      final openUrl = result.openUrl;
-      if (openUrl != null && openUrl.isNotEmpty) {
-        try {
-          var uri = Uri.tryParse(openUrl);
-          if (uri != null && !uri.hasScheme && baseUrl != null) {
-            uri = Uri.tryParse(baseUrl)?.resolve(openUrl);
-          }
-          if (uri != null && uri.host.isNotEmpty) {
-            final jar = await runtimeFor(ctx.ext)
-                .cookieHeaderForUrl(uri.toString());
-            if (jar != null && jar.trim().isNotEmpty) {
-              cookies = ExtensionRuntime.mergeCookies(jar, cookies ?? '');
-            }
-          }
-        } catch (_) {
-          // Cookie jar 读取失败不挡扩展声明的打开动作。
-        }
-      }
-      // copyWith 保全 openInDrawer/drawerHtml：手写重建曾丢掉
-      // 抽屉标记，段评网页被误送整页内置浏览器（batch179）。
-      return result.copyWith(cookies: cookies, baseUrl: baseUrl);
+    // 章评框（kind:"chapter"）走章评入口，框声明/内联评论同式。
+    if (ref.isChapterCommentBox) {
+      return fetchChapterComments(
+        bookId,
+        chapterId,
+        cursor: cursor,
+        page: page,
+        ref: ref,
+      );
     }
+    final ctx = await _resolveChapter(bookId, chapterId);
+    Future<ParagraphCommentResult> finish(ParagraphCommentResult result) =>
+        _finishCommentResult(ctx.ext, result);
 
     final paragraph = <String, dynamic>{
       ...ref.toJson(),
@@ -3973,11 +4356,21 @@ class ExtensionStore {
     // （batch182）：旧章节缓存可能还写着 open:"browser"，
     // 扩展更新后声明抽屉，点气泡应按新逻辑走抽屉，不被
     // 旧缓存送进整页浏览器。tap 无返回再用气泡声明。
-    final eventValue = await emitEvent(ctx.ext, 'paragraphComment.tap', {
-      'item': jsItemJson(ctx.item),
-      'chapter': ctx.chapter.toJson(),
-      'paragraph': paragraph,
-    });
+    var eventValue = ref.isCommentBox
+        ? await emitEvent(ctx.ext, 'commentBox.tap', {
+            'item': jsItemJson(ctx.item),
+            'chapter': ctx.chapter.toJson(),
+            'paragraph': paragraph,
+            'commentBox': paragraph,
+          })
+        : null;
+    if (parseParagraphCommentResult(eventValue) == null) {
+      eventValue = await emitEvent(ctx.ext, 'paragraphComment.tap', {
+        'item': jsItemJson(ctx.item),
+        'chapter': ctx.chapter.toJson(),
+        'paragraph': paragraph,
+      });
+    }
     final eventResult = parseParagraphCommentResult(eventValue);
     if (eventResult != null) return finish(eventResult);
 
@@ -4054,18 +4447,25 @@ class ExtensionStore {
     String chapterId, {
     String? cursor,
     int page = 1,
+    ParagraphCommentRef? ref,
   }) async {
     final ctx = await _resolveChapter(bookId, chapterId);
     final arg = <String, dynamic>{
       'chapter': ctx.chapter.toJson(),
       'item': jsItemJson(ctx.item),
+      if (ref != null) 'commentBox': ref.toJson(),
+      if (ref != null) 'paragraph': ref.toJson(),
       if (cursor != null && cursor.isNotEmpty) 'cursor': cursor,
       'page': page,
       if (page > 1) 'loadMore': true,
     };
     final eventValue = await emitEvent(ctx.ext, 'chapterComment.tap', arg);
     final eventResult = parseParagraphCommentResult(eventValue);
-    if (eventResult != null) return eventResult;
+    if (eventResult != null) return _finishCommentResult(ctx.ext, eventResult);
+    if (ref != null && page <= 1) {
+      final declared = paragraphCommentDeclaredResult(ref);
+      if (declared != null) return _finishCommentResult(ctx.ext, declared);
+    }
     Object? lastError;
     for (final name in ['getChapterComments', 'getChapterComment']) {
       dynamic value;
@@ -4077,8 +4477,18 @@ class ExtensionStore {
         continue;
       }
       final result = parseParagraphCommentResult(value);
-      if (result != null) return result;
+      if (result != null) return _finishCommentResult(ctx.ext, result);
       if (value != null) break;
+    }
+    if (ref != null && ref.comments.isNotEmpty) {
+      return _finishCommentResult(
+        ctx.ext,
+        ParagraphCommentResult(
+          comments: ref.comments,
+          message: ref.message,
+          copyText: ref.copyText,
+        ),
+      );
     }
     throw ExtensionException(
       '扩展未提供章评：请实现 getChapterComments(chapter,item,ctx) '

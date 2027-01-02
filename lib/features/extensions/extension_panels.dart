@@ -1,3 +1,5 @@
+import 'dart:async' show Timer;
+import 'dart:convert' show base64Decode;
 import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
@@ -5,6 +7,7 @@ import 'package:flutter/material.dart';
 import '../../widgets/moli_sheet.dart';
 import '../../widgets/moli_spinner.dart';
 import '../../widgets/moli_snackbar.dart';
+import 'extension_html_area.dart';
 import 'extension_models.dart';
 import 'extension_open_url.dart';
 import 'extension_store.dart';
@@ -182,6 +185,16 @@ class _ExtensionFilterSheetState extends State<ExtensionFilterSheet> {
   );
   bool _linking = false;
   bool _switchingCategory = false;
+
+  /// slider 连续拖动联动防抖：停手 350ms 才 emit 一次，
+  /// 不逐帧打 JS（其余离散组件即时联动同 select）。
+  Timer? _sliderLinkTimer;
+
+  @override
+  void dispose() {
+    _sliderLinkTimer?.cancel();
+    super.dispose();
+  }
 
   bool get _busy => _linking || _switchingCategory;
 
@@ -405,6 +418,9 @@ class _ExtensionFilterSheetState extends State<ExtensionFilterSheet> {
             cookieProvider: (uri) => widget.store
                 .runtimeFor(widget.extension)
                 .cookieHeaderForUrl(uri.toString()),
+            cookieSink: widget.store
+                .runtimeFor(widget.extension)
+                .syncBrowserCookies,
           );
           if (!mounted) return;
         } else if (result['message'] != null) {
@@ -438,9 +454,26 @@ class _ExtensionFilterSheetState extends State<ExtensionFilterSheet> {
         onValueChanged: (f, v) {
           setState(() => _values[f.id] = v);
           // 文本输入不逐字联动，提交时 grid 再报一次同值触发。
-          if (f.isSelect || f.isDropdown || f.isSwitch) _changed(f.id);
+          // 离散新组件（rating/chips/segmented）同 select 即时联动；
+          // slider 连续值防抖，停手才联动一次。
+          if (f.isSelect ||
+              f.isDropdown ||
+              f.isSwitch ||
+              f.isRating ||
+              f.isChips ||
+              f.isSegmented) {
+            _changed(f.id);
+          } else if (f.isSlider) {
+            _sliderLinkTimer?.cancel();
+            _sliderLinkTimer = Timer(const Duration(milliseconds: 350), () {
+              if (mounted) _changed(f.id);
+            });
+          }
         },
         onButton: _tapButton,
+        store: widget.store,
+        extension: widget.extension,
+        place: 'filter',
       ),
     );
   }
@@ -474,7 +507,24 @@ class _ExtensionFilterSheetState extends State<ExtensionFilterSheet> {
     // 长名换行一并估进去，否则抽屉只开一小截、分类全挤在
     // 滚动区里看不见。
     double fieldHeight(ExtensionPanelField f) {
-      if (!f.isSelect) return 76;
+      // 新组件估高：图片按声明高、文本块按行数、chips 同
+      // select 分行估，抽屉贴合不只开一小截。
+      if (f.isImage) {
+        final h = extensionNumOrNull(f.raw['height'])?.toDouble() ?? 180;
+        return h.clamp(48, 480) + 36;
+      }
+      if (f.isHtml) {
+        final h = extensionNumOrNull(f.raw['height'])?.toDouble() ?? 240;
+        return h.clamp(40, 1200) + 12;
+      }
+      if (f.isTextBlock) {
+        final text = '${f.raw['text'] ?? f.raw['content'] ?? f.title}';
+        final lines = text
+            .split('\n')
+            .fold<int>(0, (sum, line) => sum + (line.length / 24).ceil());
+        return 44 + math.max(1, lines) * 22.0;
+      }
+      if (!f.isSelect && !f.isChips) return 76;
       final layouts = [
         for (final o in f.options)
           (row: o.row, weight: o.hasWeight ? o.weight : null),
@@ -633,21 +683,128 @@ class _ExtensionFilterSheetState extends State<ExtensionFilterSheet> {
   }
 }
 
-/// 字段声明颜色名（labelColor/color）到 Color 的小映射，
-/// 海阔式红字标签写 labelColor:"red"。
-Color? extensionPanelColor(Object? raw) => switch ('$raw'.toLowerCase()) {
-  'red' => const Color(0xFFE5484D),
-  'blue' => const Color(0xFF1565E8),
-  'green' => const Color(0xFF1F9D55),
-  'orange' => const Color(0xFFF08C00),
-  'grey' || 'gray' => const Color(0xFF8A94A6),
-  _ => null,
-};
+/// 字段声明颜色（labelColor/color/background）容错解析：
+/// 色名（海阔式 labelColor:"red"）、#RGB/#RRGGBB/#AARRGGBB、
+/// rgb(r,g,b)/rgba(r,g,b,a)、整数 0xAARRGGBB；解析不了回 null
+/// 走主题色，不让坏声明整面板崩掉。
+Color? extensionPanelColor(Object? raw) {
+  if (raw is num) return Color(raw.toInt() & 0xFFFFFFFF);
+  if (raw is! String) return null;
+  final text = raw.trim().toLowerCase();
+  if (text.isEmpty) return null;
+  final named = switch (text) {
+    'red' => const Color(0xFFE5484D),
+    'blue' => const Color(0xFF1565E8),
+    'green' => const Color(0xFF1F9D55),
+    'orange' => const Color(0xFFF08C00),
+    'grey' || 'gray' => const Color(0xFF8A94A6),
+    'black' => const Color(0xFF000000),
+    'white' => const Color(0xFFFFFFFF),
+    'yellow' => const Color(0xFFF5C518),
+    'purple' => const Color(0xFF7C4DFF),
+    'pink' => const Color(0xFFEC407A),
+    'brown' => const Color(0xFF8D6E63),
+    'cyan' => const Color(0xFF00ACC1),
+    'teal' => const Color(0xFF00897B),
+    'indigo' => const Color(0xFF3949AB),
+    'lime' => const Color(0xFF9E9D24),
+    'amber' => const Color(0xFFFFB300),
+    'transparent' => const Color(0x00000000),
+    _ => null,
+  };
+  if (named != null) return named;
+  if (text.startsWith('#')) {
+    final hex = text.substring(1);
+    if (!RegExp(r'^[0-9a-f]+$').hasMatch(hex)) return null;
+    return switch (hex.length) {
+      3 => Color(
+        0xFF000000 |
+            (int.parse(hex[0] * 2, radix: 16) << 16) |
+            (int.parse(hex[1] * 2, radix: 16) << 8) |
+            int.parse(hex[2] * 2, radix: 16),
+      ),
+      6 => Color(0xFF000000 | int.parse(hex, radix: 16)),
+      8 => Color(int.parse(hex, radix: 16)),
+      _ => null,
+    };
+  }
+  final rgb = RegExp(
+    r'^rgba?\(\s*(\d{1,3})\s*,\s*(\d{1,3})\s*,\s*(\d{1,3})'
+    r'(?:\s*,\s*([0-9.]+%?))?\s*\)$',
+  ).firstMatch(text);
+  if (rgb != null) {
+    int channel(String s) => int.parse(s).clamp(0, 255);
+    var alpha = 1.0;
+    final a = rgb.group(4);
+    if (a != null) {
+      alpha = a.endsWith('%')
+          ? (double.tryParse(a.substring(0, a.length - 1)) ?? 100) / 100
+          : double.tryParse(a) ?? 1;
+    }
+    return Color.fromRGBO(
+      channel(rgb.group(1)!),
+      channel(rgb.group(2)!),
+      channel(rgb.group(3)!),
+      alpha.clamp(0, 1).toDouble(),
+    );
+  }
+  return null;
+}
+
+/// 面板字段通用样式（batch250）：color/background/radius/align/
+/// fontSize/bold 作用于 label/button 与新组件。别名 bg/
+/// borderRadius/textAlign 同义；bold 也认 fontWeight:"bold"/700。
+/// 全部容错：坏值当没声明，走主题默认。
+typedef ExtensionPanelStyle = ({
+  Color? color,
+  Color? background,
+  double? radius,
+  TextAlign? align,
+  double? fontSize,
+  bool? bold,
+});
+
+ExtensionPanelStyle extensionPanelStyleOf(ExtensionPanelField f) {
+  final raw = f.raw;
+  final radius = extensionNumOrNull(raw['radius'] ?? raw['borderRadius'])
+      ?.toDouble();
+  final fontSize = extensionNumOrNull(raw['fontSize'])?.toDouble();
+  final align = switch ('${raw['align'] ?? raw['textAlign'] ?? ''}'
+      .toLowerCase()) {
+    'left' || 'start' => TextAlign.left,
+    'center' => TextAlign.center,
+    'right' || 'end' => TextAlign.right,
+    'justify' => TextAlign.justify,
+    _ => null,
+  };
+  bool? bold;
+  if (raw['bold'] is bool) {
+    bold = raw['bold'] as bool;
+  } else {
+    final weight = raw['fontWeight'];
+    if (weight != null) {
+      bold =
+          '$weight'.toLowerCase() == 'bold' ||
+          (extensionNumOrNull(weight) ?? 0) >= 600;
+    }
+  }
+  return (
+    color: extensionPanelColor(raw['color']),
+    background: extensionPanelColor(raw['background'] ?? raw['bg']),
+    radius: radius?.clamp(0, 64).toDouble(),
+    align: align,
+    fontSize: fontSize?.clamp(8, 48).toDouble(),
+    bold: bold,
+  );
+}
 
 /// 面板声明式字段网格（筛选/登录混排）：button 按钮（row/weight 分宽）、
 /// dropdown 下拉行（标签+当前值+箭头，点开选项抽屉）、
-/// label/divider 分隔标题行，与 select/multi/switch/text 混排。
-/// 首页、筛选抽屉共用；登录抽屉同规则（见 extension_screens）。
+/// label/divider 分隔标题行，与 select/multi/switch/text 混排；
+/// batch250 新组件 rating/slider/chips/segmented（有值）与
+/// image/text-block/progress（展示无值），通用样式
+/// color/background/radius/align/fontSize/bold 作用于
+/// label/button/新组件。筛选抽屉与扩展+页共用此网格。
 class ExtensionPanelGrid extends StatefulWidget {
   const ExtensionPanelGrid({
     super.key,
@@ -656,6 +813,9 @@ class ExtensionPanelGrid extends StatefulWidget {
     required this.keyPrefix,
     required this.onValueChanged,
     required this.onButton,
+    this.store,
+    this.extension,
+    this.place = 'panel',
   });
   final List<ExtensionPanelField> fields;
   final Map<String, dynamic> values;
@@ -665,6 +825,12 @@ class ExtensionPanelGrid extends StatefulWidget {
   final String keyPrefix;
   final void Function(ExtensionPanelField field, dynamic value) onValueChanged;
   final void Function(ExtensionPanelField field) onButton;
+
+  /// HTML 字段（batch252）桥接上下文：筛选/登录传入，
+  /// 未传时 HTML 只渲染不桥接。
+  final ExtensionStore? store;
+  final InstalledExtension? extension;
+  final String place;
 
   @override
   State<ExtensionPanelGrid> createState() => _ExtensionPanelGridState();
@@ -691,35 +857,587 @@ class _ExtensionPanelGridState extends State<ExtensionPanelGrid> {
     return c;
   }
 
-  /// 灰色圆角块（截图按钮面）：主题感知，暗色自动深灰。
-  BoxDecoration _blockDecoration() {
+  /// 灰色圆角块（截图按钮面）：主题感知，暗色自动深灰；
+  /// 声明 background/radius 时按声明（通用样式）。
+  BoxDecoration _blockDecoration([ExtensionPanelStyle? style]) {
     final scheme = Theme.of(context).colorScheme;
     return BoxDecoration(
-      color: Color.lerp(scheme.surface, scheme.onSurface, 0.07)!,
-      borderRadius: BorderRadius.circular(14),
+      color:
+          style?.background ??
+          Color.lerp(scheme.surface, scheme.onSurface, 0.07)!,
+      borderRadius: BorderRadius.circular(style?.radius ?? 14),
+    );
+  }
+
+  /// align 声明到块内对齐（缺省居中，label/button 原貌）。
+  Alignment _blockAlignment(ExtensionPanelStyle style) => switch (style.align) {
+    TextAlign.left || TextAlign.start => Alignment.centerLeft,
+    TextAlign.right || TextAlign.end => Alignment.centerRight,
+    _ => Alignment.center,
+  };
+
+  FontWeight _weight(ExtensionPanelStyle style, FontWeight fallback) =>
+      style.bold == null
+      ? fallback
+      : (style.bold! ? FontWeight.w700 : FontWeight.w400);
+
+  /// 新组件标题行（同 select 标题口径）+ 右侧当前值文案。
+  /// color 是组件强调色（星/滑杆/选中填充/进度条），不染标题；
+  /// fontSize/bold/align 作用于标题与值文案。
+  Widget _titled(
+    ExtensionPanelField f,
+    ExtensionPanelStyle style,
+    Widget child, {
+    String? trailing,
+  }) {
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(0, 8, 0, 4),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Row(
+            children: [
+              Expanded(
+                child: Text(
+                  f.title,
+                  textAlign: style.align ?? TextAlign.left,
+                  style: TextStyle(
+                    fontSize: style.fontSize ?? 14,
+                    fontWeight: _weight(style, FontWeight.w700),
+                  ),
+                ),
+              ),
+              if (trailing != null)
+                Text(
+                  trailing,
+                  style: TextStyle(
+                    fontSize: style.fontSize ?? 14,
+                    fontWeight: _weight(style, FontWeight.w600),
+                  ),
+                ),
+            ],
+          ),
+          const SizedBox(height: 8),
+          child,
+        ],
+      ),
+    );
+  }
+
+  /// 填充色上的文字色：按亮度选黑/白，保证自定义 color 可读。
+  Color _onColor(Color fill) =>
+      fill.computeLuminance() > 0.55 ? Colors.black87 : Colors.white;
+
+  MainAxisAlignment _rowAlignment(ExtensionPanelStyle style) =>
+      switch (style.align) {
+        TextAlign.center => MainAxisAlignment.center,
+        TextAlign.right || TextAlign.end => MainAxisAlignment.end,
+        _ => MainAxisAlignment.start,
+      };
+
+  String _formatNumber(num v) => v == v.roundToDouble() ? '${v.toInt()}' : '$v';
+
+  /// rating/stars：星级可点，值 number；再点当前星清零（回 min），
+  /// step:0.5 时点星左半为半星。color=已选星、background=未选星。
+  Widget _rating(ExtensionPanelField f) {
+    final style = extensionPanelStyleOf(f);
+    final scheme = Theme.of(context).colorScheme;
+    final current =
+        extensionNumOrNull(widget.values[f.id])?.toDouble() ??
+        (f.initialValue as num).toDouble();
+    final count = f.maxValue.round();
+    final half = f.stepValue != null && f.stepValue! <= 0.5;
+    return _titled(
+      f,
+      style,
+      // 星格按可用宽自适应：与邻字段并排半宽或 max:10 时
+      // 缩小星格不溢出（五星固定 36 格半宽差 4px 溢出）。
+      LayoutBuilder(
+        builder: (context, constraints) {
+          final cell = constraints.maxWidth.isFinite
+              ? math.min(36.0, constraints.maxWidth / count)
+              : 36.0;
+          return Row(
+            key: ValueKey('${widget.keyPrefix}-rating-${f.id}'),
+            mainAxisAlignment: _rowAlignment(style),
+            children: [
+              for (var i = 1; i <= count; i++)
+                GestureDetector(
+                  key: ValueKey('${widget.keyPrefix}-rating-${f.id}-$i'),
+                  behavior: HitTestBehavior.opaque,
+                  onTapDown: (details) {
+                    var next = i.toDouble();
+                    if (half && details.localPosition.dx < cell / 2) {
+                      next = i - 0.5;
+                    }
+                    // 再点当前值清零；min>0 时清到 min 不越界。
+                    if (next == current) next = f.minValue;
+                    widget.onValueChanged(f, f.normalizeNumber(next));
+                  },
+                  child: SizedBox(
+                    width: cell,
+                    height: 36,
+                    child: Icon(
+                      current >= i
+                          ? Icons.star_rounded
+                          : (current >= i - 0.5
+                                ? Icons.star_half_rounded
+                                : Icons.star_border_rounded),
+                      size: math.min(32.0, cell - 2),
+                      color: current >= i - 0.5
+                          ? (style.color ?? const Color(0xFFF5A623))
+                          : (style.background ?? scheme.outlineVariant),
+                    ),
+                  ),
+                ),
+            ],
+          );
+        },
+      ),
+      trailing: current > 0 ? _formatNumber(f.normalizeNumber(current)) : null,
+    );
+  }
+
+  /// slider/range：min/max/step，值 number；unit 声明值后缀。
+  /// color=已选轨道/滑块、background=未选轨道。
+  Widget _slider(ExtensionPanelField f) {
+    final style = extensionPanelStyleOf(f);
+    final current =
+        extensionNumOrNull(widget.values[f.id])?.toDouble() ??
+        (f.initialValue as num).toDouble();
+    final value = current.clamp(f.minValue, f.maxValue).toDouble();
+    final step = f.stepValue;
+    final divisions = step == null
+        ? null
+        : math.max(1, ((f.maxValue - f.minValue) / step).round());
+    final unit = f.raw['unit']?.toString() ?? '';
+    return _titled(
+      f,
+      style,
+      Slider(
+        key: ValueKey('${widget.keyPrefix}-slider-${f.id}'),
+        value: value,
+        min: f.minValue,
+        max: f.maxValue,
+        divisions: divisions,
+        activeColor: style.color,
+        inactiveColor: style.background,
+        label: '${_formatNumber(f.normalizeNumber(value))}$unit',
+        onChanged: (v) => widget.onValueChanged(f, f.normalizeNumber(v)),
+      ),
+      trailing: '${_formatNumber(f.normalizeNumber(value))}$unit',
+    );
+  }
+
+  /// chips：多选标签，值 string[]（按 options 声明顺序回传）。
+  /// color=选中填充、background=未选填充、radius=胶囊圆角。
+  Widget _chips(ExtensionPanelField f) {
+    final style = extensionPanelStyleOf(f);
+    final scheme = Theme.of(context).colorScheme;
+    final selected = ((widget.values[f.id] as List?) ?? const [])
+        .map((e) => '$e')
+        .toSet();
+    final radius = style.radius ?? 999;
+    return _titled(
+      f,
+      style,
+      Wrap(
+        key: ValueKey('${widget.keyPrefix}-chips-${f.id}'),
+        spacing: 8,
+        runSpacing: 8,
+        alignment: switch (style.align) {
+          TextAlign.center => WrapAlignment.center,
+          TextAlign.right || TextAlign.end => WrapAlignment.end,
+          _ => WrapAlignment.start,
+        },
+        children: [
+          for (final o in f.options)
+            Builder(
+              builder: (context) {
+                final isSelected = selected.contains(o.value);
+                final fill = isSelected
+                    ? (style.color ?? scheme.primary)
+                    : (style.background ?? scheme.surfaceContainerLowest);
+                return Material(
+                  color: fill,
+                  shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(radius),
+                    side: BorderSide(
+                      color: isSelected ? fill : scheme.outlineVariant,
+                    ),
+                  ),
+                  child: InkWell(
+                    key: ValueKey(
+                      '${widget.keyPrefix}-chips-${f.id}-${o.value}',
+                    ),
+                    borderRadius: BorderRadius.circular(radius),
+                    onTap: () {
+                      final next = {...selected};
+                      isSelected ? next.remove(o.value) : next.add(o.value);
+                      widget.onValueChanged(f, [
+                        for (final option in f.options)
+                          if (next.contains(option.value)) option.value,
+                      ]);
+                    },
+                    child: Padding(
+                      padding: EdgeInsets.fromLTRB(
+                        isSelected ? 8 : 14,
+                        8,
+                        14,
+                        8,
+                      ),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          if (isSelected) ...[
+                            Icon(
+                              Icons.check_rounded,
+                              size: 16,
+                              color: _onColor(fill),
+                            ),
+                            const SizedBox(width: 4),
+                          ],
+                          Text(
+                            o.label,
+                            style: TextStyle(
+                              fontSize: style.fontSize ?? 14,
+                              fontWeight: _weight(
+                                style,
+                                isSelected ? FontWeight.w700 : FontWeight.w500,
+                              ),
+                              color: isSelected ? _onColor(fill) : null,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                );
+              },
+            ),
+        ],
+      ),
+    );
+  }
+
+  /// segmented：分段单选，值 string（同 select 口径）。
+  /// color=选中段填充、background=轨道底、radius=外框圆角。
+  Widget _segmented(ExtensionPanelField f) {
+    final style = extensionPanelStyleOf(f);
+    final scheme = Theme.of(context).colorScheme;
+    final current = '${widget.values[f.id] ?? ''}';
+    final radius = style.radius ?? 12;
+    final innerRadius = math.max(0.0, radius - 3);
+    return _titled(
+      f,
+      style,
+      Container(
+        key: ValueKey('${widget.keyPrefix}-segmented-${f.id}'),
+        padding: const EdgeInsets.all(3),
+        decoration: BoxDecoration(
+          color:
+              style.background ??
+              scheme.surfaceContainerHighest.withValues(alpha: 0.65),
+          borderRadius: BorderRadius.circular(radius),
+        ),
+        child: IntrinsicHeight(
+          child: Row(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              for (final o in f.options)
+                Expanded(
+                  child: Builder(
+                    builder: (context) {
+                      final isSelected = o.value == current;
+                      final fill = style.color ?? scheme.primary;
+                      return Material(
+                        color: isSelected ? fill : Colors.transparent,
+                        borderRadius: BorderRadius.circular(innerRadius),
+                        child: InkWell(
+                          key: ValueKey(
+                            '${widget.keyPrefix}-segmented-${f.id}-${o.value}',
+                          ),
+                          borderRadius: BorderRadius.circular(innerRadius),
+                          onTap: () => widget.onValueChanged(f, o.value),
+                          child: Container(
+                            constraints: const BoxConstraints(minHeight: 38),
+                            alignment: Alignment.center,
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 6,
+                              vertical: 8,
+                            ),
+                            child: Text(
+                              o.label,
+                              textAlign: TextAlign.center,
+                              style: TextStyle(
+                                fontSize: style.fontSize ?? 14,
+                                fontWeight: _weight(
+                                  style,
+                                  isSelected
+                                      ? FontWeight.w700
+                                      : FontWeight.w500,
+                                ),
+                                color: isSelected
+                                    ? _onColor(fill)
+                                    : scheme.onSurfaceVariant,
+                              ),
+                            ),
+                          ),
+                        ),
+                      );
+                    },
+                  ),
+                ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  /// image：展示图（url/src，http(s) 或 data: base64），无值。
+  /// 声明 event/action/clickable/openUrl 时可点，走按钮事件
+  /// （handler 返回 {openUrl}/{message} 同 button 口径）。
+  /// height/fit 可声明；radius=图片圆角、background=占位底、
+  /// color/fontSize/bold/align 作用于图下说明（显式 title）。
+  Widget _image(ExtensionPanelField f) {
+    final style = extensionPanelStyleOf(f);
+    final scheme = Theme.of(context).colorScheme;
+    final url =
+        '${f.raw['url'] ?? f.raw['src'] ?? f.raw['image'] ?? f.raw['cover'] ?? ''}'
+            .trim();
+    final height = (extensionNumOrNull(f.raw['height'])?.toDouble() ?? 180)
+        .clamp(48, 480)
+        .toDouble();
+    final fit = switch ('${f.raw['fit'] ?? ''}'.toLowerCase()) {
+      'contain' => BoxFit.contain,
+      'fill' => BoxFit.fill,
+      'fitwidth' => BoxFit.fitWidth,
+      'fitheight' => BoxFit.fitHeight,
+      'none' => BoxFit.none,
+      _ => BoxFit.cover,
+    };
+    final radius = style.radius ?? 14;
+    final placeholder = Container(
+      height: height,
+      alignment: Alignment.center,
+      decoration: BoxDecoration(
+        color: style.background ?? scheme.surfaceContainerHighest,
+        borderRadius: BorderRadius.circular(radius),
+      ),
+      child: Icon(
+        Icons.image_not_supported_outlined,
+        size: 36,
+        color: scheme.onSurfaceVariant,
+      ),
+    );
+    Widget image;
+    if (url.startsWith('data:')) {
+      try {
+        final bytes = base64Decode(url.substring(url.indexOf(',') + 1));
+        image = Image.memory(
+          bytes,
+          height: height,
+          width: double.infinity,
+          fit: fit,
+          errorBuilder: (_, _, _) => placeholder,
+        );
+      } catch (_) {
+        image = placeholder;
+      }
+    } else if (url.isNotEmpty) {
+      final headers = f.raw['headers'];
+      image = Image.network(
+        url,
+        height: height,
+        width: double.infinity,
+        fit: fit,
+        headers: headers is Map
+            ? {for (final e in headers.entries) '${e.key}': '${e.value}'}
+            : null,
+        loadingBuilder: (context, child, progress) => progress == null
+            ? child
+            : Container(
+                height: height,
+                alignment: Alignment.center,
+                decoration: BoxDecoration(
+                  color: style.background ?? scheme.surfaceContainerHighest,
+                  borderRadius: BorderRadius.circular(radius),
+                ),
+                child: const MoliSpinner(size: 24, strokeWidth: 2),
+              ),
+        errorBuilder: (_, _, _) => placeholder,
+      );
+    } else {
+      image = placeholder;
+    }
+    final clickable =
+        f.raw['event'] != null ||
+        f.raw['action'] != null ||
+        f.raw['clickable'] == true ||
+        f.raw['openUrl'] != null;
+    final hasCaption = f.raw['title'] != null || f.raw['label'] != null;
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(0, 8, 0, 4),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Material(
+            color: Colors.transparent,
+            child: InkWell(
+              key: ValueKey('${widget.keyPrefix}-image-${f.id}'),
+              borderRadius: BorderRadius.circular(radius),
+              onTap: clickable ? () => widget.onButton(f) : null,
+              child: ClipRRect(
+                borderRadius: BorderRadius.circular(radius),
+                child: image,
+              ),
+            ),
+          ),
+          if (hasCaption) ...[
+            const SizedBox(height: 8),
+            Text(
+              f.title,
+              textAlign: style.align ?? TextAlign.center,
+              style: TextStyle(
+                fontSize: style.fontSize ?? 14,
+                fontWeight: _weight(style, FontWeight.w500),
+                color: style.color,
+              ),
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+
+  /// text-block/display：多行文本展示，无值。text/content 为正文
+  /// （缺省用 title）；同时声明 title+text 时 title 作小标题。
+  /// color=文字、background=块底、radius/align/fontSize/bold 同通用。
+  Widget _textBlock(ExtensionPanelField f) {
+    final style = extensionPanelStyleOf(f);
+    final body = '${f.raw['text'] ?? f.raw['content'] ?? f.title}';
+    final hasHeading =
+        (f.raw['text'] != null || f.raw['content'] != null) &&
+        (f.raw['title'] != null || f.raw['label'] != null) &&
+        f.title != body;
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(0, 8, 0, 4),
+      child: Container(
+        key: ValueKey('${widget.keyPrefix}-text-block-${f.id}'),
+        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+        decoration: _blockDecoration(style),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            if (hasHeading) ...[
+              Text(
+                f.title,
+                textAlign: style.align ?? TextAlign.left,
+                style: TextStyle(
+                  fontSize: (style.fontSize ?? 15) + 1,
+                  fontWeight: FontWeight.w700,
+                  color: style.color,
+                ),
+              ),
+              const SizedBox(height: 6),
+            ],
+            Text(
+              body,
+              textAlign: style.align ?? TextAlign.left,
+              style: TextStyle(
+                fontSize: style.fontSize ?? 15,
+                height: 1.5,
+                fontWeight: _weight(style, FontWeight.w400),
+                color: style.color,
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  /// progress：进度条展示，无值。percent 或 value+min/max；
+  /// valueText 覆盖右侧文案，showPercent:false 隐藏百分比。
+  /// color=进度条、background=轨道、radius=条圆角、height=条高。
+  Widget _progress(ExtensionPanelField f) {
+    final style = extensionPanelStyleOf(f);
+    final scheme = Theme.of(context).colorScheme;
+    final fraction = f.progressFraction;
+    final barHeight = (extensionNumOrNull(f.raw['height'])?.toDouble() ?? 8)
+        .clamp(4, 24)
+        .toDouble();
+    final trailing =
+        f.raw['valueText']?.toString() ??
+        (f.raw['showPercent'] == false ? null : '${(fraction * 100).round()}%');
+    return _titled(
+      f,
+      style,
+      ClipRRect(
+        borderRadius: BorderRadius.circular(style.radius ?? 999),
+        child: LinearProgressIndicator(
+          key: ValueKey('${widget.keyPrefix}-progress-${f.id}'),
+          value: fraction,
+          minHeight: barHeight,
+          color: style.color ?? scheme.primary,
+          backgroundColor: style.background ?? scheme.surfaceContainerHighest,
+        ),
+      ),
+      trailing: trailing,
+    );
+  }
+
+  /// html：面板 HTML 自定义区域（batch252），字段
+  /// {type:"html",html,height,baseUrl}，桥接同其它页面。
+  Widget _html(ExtensionPanelField f) {
+    final block = ExtensionHtmlBlock.tryFromJson({
+      'id': f.id,
+      'html': f.raw['html'] ?? f.raw['content'],
+      'height': f.raw['height'],
+      'baseUrl': f.raw['baseUrl'],
+      'cookies': f.raw['cookies'],
+    });
+    if (block == null) return const SizedBox.shrink();
+    final store = widget.store;
+    final ext = widget.extension;
+    if (store == null || ext == null) {
+      return SizedBox(
+        key: ValueKey('${widget.keyPrefix}-html-${f.id}'),
+        height: block.height,
+        child: const Center(child: Text('HTML 区域')),
+      );
+    }
+    return ExtensionHtmlArea(
+      key: ValueKey('${widget.keyPrefix}-html-${f.id}'),
+      block: block,
+      store: store,
+      extension: ext,
+      place: widget.place,
     );
   }
 
   Widget _button(ExtensionPanelField f) {
+    final style = extensionPanelStyleOf(f);
     return Material(
       color: Colors.transparent,
       child: InkWell(
         key: ValueKey('${widget.keyPrefix}-button-${f.id}'),
-        borderRadius: BorderRadius.circular(14),
+        borderRadius: BorderRadius.circular(style.radius ?? 14),
         onTap: () => widget.onButton(f),
         child: Container(
           // 长名完整换行、自适应高度，不截断省略。
           constraints: const BoxConstraints(minHeight: 56),
-          alignment: Alignment.center,
+          alignment: _blockAlignment(style),
           padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
-          decoration: _blockDecoration(),
+          decoration: _blockDecoration(style),
           child: Text(
             f.title,
-            textAlign: TextAlign.center,
+            textAlign: style.align ?? TextAlign.center,
             style: TextStyle(
-              fontSize: 16,
-              fontWeight: FontWeight.w600,
-              color: extensionPanelColor(f.raw['color']),
+              fontSize: style.fontSize ?? 16,
+              fontWeight: _weight(style, FontWeight.w600),
+              color: style.color,
             ),
           ),
         ),
@@ -728,19 +1446,20 @@ class _ExtensionPanelGridState extends State<ExtensionPanelGrid> {
   }
 
   Widget _label(ExtensionPanelField f) {
+    final style = extensionPanelStyleOf(f);
     return Container(
       key: ValueKey('${widget.keyPrefix}-label-${f.id}'),
       constraints: const BoxConstraints(minHeight: 56),
-      alignment: Alignment.center,
+      alignment: _blockAlignment(style),
       padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
-      decoration: _blockDecoration(),
+      decoration: _blockDecoration(style),
       child: Text(
         f.title,
-        textAlign: TextAlign.center,
+        textAlign: style.align ?? TextAlign.center,
         style: TextStyle(
-          fontSize: 16,
-          fontWeight: FontWeight.w700,
-          color: extensionPanelColor(f.raw['color']),
+          fontSize: style.fontSize ?? 16,
+          fontWeight: _weight(style, FontWeight.w700),
+          color: style.color,
         ),
       ),
     );
@@ -922,6 +1641,14 @@ class _ExtensionPanelGridState extends State<ExtensionPanelGrid> {
     if (f.isButton) return _button(f);
     if (f.isLabel) return _label(f);
     if (f.isDropdown) return _dropdown(f);
+    if (f.isRating) return _rating(f);
+    if (f.isSlider) return _slider(f);
+    if (f.isChips) return _chips(f);
+    if (f.isSegmented) return _segmented(f);
+    if (f.isImage) return _image(f);
+    if (f.isTextBlock) return _textBlock(f);
+    if (f.isProgress) return _progress(f);
+    if (f.isHtml) return _html(f);
     if (f.isSwitch) {
       return SwitchListTile(
         key: ValueKey('${widget.keyPrefix}-field-${f.id}'),

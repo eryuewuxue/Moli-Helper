@@ -2,7 +2,8 @@
 ///
 /// 两层 API：
 /// 1. 通用 Web 习惯层（fetch / Headers / URL / URLSearchParams /
-///    localStorage / console / TextEncoder / TextDecoder / atob /
+///    localStorage / console / TextEncoder / TextDecoder / DOMParser /
+///    atob /
 ///    btoa / setTimeout 等定时器 / crypto.getRandomValues /
 ///    crypto.subtle.digest / navigator / queueMicrotask），让按
 ///    浏览器习惯写的扩展脚本直接能跑；
@@ -210,7 +211,7 @@ globalThis.btoa = function (s) {
   return __moliBytesToB64(bytes);
 };
 
-// ---- TextEncoder / TextDecoder（utf-8） ----
+// ---- TextEncoder / TextDecoder（utf-8 / gbk） ----
 class TextEncoder {
   constructor() { this.encoding = 'utf-8'; }
   encode(str) {
@@ -235,12 +236,19 @@ class TextEncoder {
 }
 class TextDecoder {
   constructor(label, options) {
-    label = String(label || 'utf-8').toLowerCase();
+    label = String(label || 'utf-8').toLowerCase().trim();
     if (['utf-8', 'utf8', 'unicode-1-1-utf-8', 'unicode11utf8',
-         'unicode20utf8', 'x-unicode20utf8'].indexOf(label) < 0) {
-      throw new RangeError('TextDecoder 只支持 utf-8，不支持 ' + label);
+         'unicode20utf8', 'x-unicode20utf8'].indexOf(label) >= 0) {
+      this.encoding = 'utf-8';
+    } else if (['gbk', 'gb2312', 'gb18030', 'x-gbk', 'chinese',
+         'csgb2312', 'iso-ir-58', 'gb_2312', 'gb_2312-80'].indexOf(label) >= 0) {
+      // GBK/GB2312/GB18030 统一走宿主 GBK 解码（batch257）：
+      // 全站 GBK 页面 fetch().arrayBuffer() 后可直接解，
+      // 不必等响应头 charset 声明。
+      this.encoding = 'gbk';
+    } else {
+      throw new RangeError('TextDecoder 只支持 utf-8 / gbk，不支持 ' + label);
     }
-    this.encoding = 'utf-8';
     this.fatal = !!(options && options.fatal);
     this.ignoreBOM = !!(options && options.ignoreBOM);
   }
@@ -250,6 +258,13 @@ class TextDecoder {
     if (input instanceof ArrayBuffer) bytes = new Uint8Array(input);
     else if (ArrayBuffer.isView(input)) bytes = new Uint8Array(input.buffer, input.byteOffset, input.byteLength);
     else throw new TypeError('TextDecoder.decode 需要 ArrayBuffer/TypedArray');
+    if (this.encoding === 'gbk') {
+      // 宿主同步解码回 base64(utf8)，避开桥字符串 NUL 截断。
+      var b64 = __hostSync('text.decodeGbk', JSON.stringify({
+        dataBase64: __moliBytesToB64(bytes), fatal: this.fatal
+      }));
+      return new TextDecoder('utf-8').decode(__moliB64ToBytes(b64));
+    }
     var out = '', i = 0;
     if (!this.ignoreBOM && bytes.length >= 3 &&
         bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf) i = 3;
@@ -288,6 +303,566 @@ class TextDecoder {
 }
 globalThis.TextEncoder = TextEncoder;
 globalThis.TextDecoder = TextDecoder;
+
+// ---- DOMParser / 选择器（batch257） ----
+// 纯 JS 解析 HTML 为节点树 + CSS 选择器子集，让扩展用
+// querySelector(All) 取数替代正则。支持：标签/*/#id/.class、
+// [attr][attr=v][attr^=$=*~=|=]、后代/子代>/相邻+/兄弟~、
+// 逗号分组、:first/last/nth-child、:first/last/nth-of-type、
+// :not(简单选择器)、:empty、:root。节点：tagName/attributes/
+// children/childNodes/parentNode/textContent/innerHTML/
+// outerHTML/getAttribute/hasAttribute/classList/dataset/id/
+// className/href/src/closest/matches/querySelector(All)/
+// getElementsByTagName/ClassName；Document 另有
+// documentElement/head/body/title/getElementById。
+var __moliVoidTags = {area:1,base:1,br:1,col:1,embed:1,hr:1,img:1,input:1,link:1,meta:1,param:1,source:1,track:1,wbr:1};
+var __moliRawTags = {script:1,style:1,textarea:1,title:1};
+var __moliAutoClose = {p:['p'],li:['li'],dt:['dt','dd'],dd:['dt','dd'],tr:['tr','td','th'],td:['td','th'],th:['td','th'],option:['option'],thead:['tbody','tfoot'],tbody:['tbody','tfoot']};
+function __moliDecodeEntities(s) {
+  if (s.indexOf('&') < 0) return s;
+  var named = {amp:'&',lt:'<',gt:'>',quot:'"',apos:"'",nbsp:'\u00a0',copy:'©',reg:'®',hellip:'…',mdash:'—',ndash:'–',lsquo:'‘',rsquo:'’',ldquo:'“',rdquo:'”',laquo:'«',raquo:'»',middot:'·',deg:'°',plusmn:'±',times:'×',divide:'÷',yen:'¥',pound:'£',euro:'€',cent:'¢'};
+  return s.replace(/&(#x[0-9a-fA-F]+|#\d+|[a-zA-Z][a-zA-Z0-9]+);/g, function (m, body) {
+    if (body.charAt(0) === '#') {
+      var cp = body.charAt(1) === 'x' || body.charAt(1) === 'X'
+        ? parseInt(body.slice(2), 16) : parseInt(body.slice(1), 10);
+      return isFinite(cp) && cp > 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : m;
+    }
+    var v = named[body.toLowerCase()];
+    return v === undefined ? m : v;
+  });
+}
+function __moliEscapeHtml(s) {
+  return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+}
+function __moliEscapeAttr(s) {
+  return __moliEscapeHtml(s).replace(/"/g, '&quot;');
+}
+class __MoliNode {
+  constructor(nodeType, nodeName) {
+    this.nodeType = nodeType;
+    this.nodeName = nodeName;
+    this.childNodes = [];
+    this.parentNode = null;
+    this.ownerDocument = null;
+  }
+  get children() {
+    return this.childNodes.filter(function (n) { return n.nodeType === 1; });
+  }
+  get firstChild() { return this.childNodes[0] || null; }
+  get lastChild() { return this.childNodes[this.childNodes.length - 1] || null; }
+  get firstElementChild() { return this.children[0] || null; }
+  get lastElementChild() { var c = this.children; return c[c.length - 1] || null; }
+  get nextSibling() {
+    if (!this.parentNode) return null;
+    var sib = this.parentNode.childNodes;
+    var i = sib.indexOf(this);
+    return i >= 0 && i + 1 < sib.length ? sib[i + 1] : null;
+  }
+  get previousSibling() {
+    if (!this.parentNode) return null;
+    var sib = this.parentNode.childNodes;
+    var i = sib.indexOf(this);
+    return i > 0 ? sib[i - 1] : null;
+  }
+  get nextElementSibling() {
+    var n = this.nextSibling;
+    while (n && n.nodeType !== 1) n = n.nextSibling;
+    return n;
+  }
+  get previousElementSibling() {
+    var n = this.previousSibling;
+    while (n && n.nodeType !== 1) n = n.previousSibling;
+    return n;
+  }
+  get textContent() {
+    if (this.nodeType === 3) return this.nodeValue;
+    var out = '';
+    for (var i = 0; i < this.childNodes.length; i++) out += this.childNodes[i].textContent;
+    return out;
+  }
+  set textContent(v) {
+    if (this.nodeType === 3) { this.nodeValue = String(v); return; }
+    var t = new __MoliNode(3, '#text');
+    t.nodeValue = String(v);
+    t.parentNode = this;
+    t.ownerDocument = this.ownerDocument;
+    this.childNodes = [t];
+  }
+  appendChild(node) {
+    if (node.parentNode) node.parentNode.removeChild(node);
+    node.parentNode = this;
+    this.childNodes.push(node);
+    return node;
+  }
+  removeChild(node) {
+    var i = this.childNodes.indexOf(node);
+    if (i >= 0) { this.childNodes.splice(i, 1); node.parentNode = null; }
+    return node;
+  }
+  remove() { if (this.parentNode) this.parentNode.removeChild(this); }
+  querySelector(sel) { return __moliQueryAll(this, sel)[0] || null; }
+  querySelectorAll(sel) { return __moliQueryAll(this, sel); }
+  getElementsByTagName(tag) {
+    tag = String(tag).toLowerCase();
+    return __moliDescendants(this).filter(function (el) {
+      return tag === '*' || el._tag === tag;
+    });
+  }
+  getElementsByClassName(cls) {
+    var names = String(cls).trim().split(/\s+/).filter(Boolean);
+    return __moliDescendants(this).filter(function (el) {
+      return names.every(function (n) { return el.classList.contains(n); });
+    });
+  }
+}
+class __MoliElement extends __MoliNode {
+  constructor(tag) {
+    super(1, tag.toUpperCase());
+    this._tag = tag;
+    this.tagName = tag.toUpperCase();
+    this.localName = tag;
+    this._attrs = {};
+    this._attrOrder = [];
+  }
+  get attributes() {
+    var self = this;
+    return this._attrOrder.map(function (name) {
+      return { name: name, value: self._attrs[name] };
+    });
+  }
+  getAttribute(name) {
+    name = String(name).toLowerCase();
+    return Object.prototype.hasOwnProperty.call(this._attrs, name) ? this._attrs[name] : null;
+  }
+  setAttribute(name, value) {
+    name = String(name).toLowerCase();
+    if (!Object.prototype.hasOwnProperty.call(this._attrs, name)) this._attrOrder.push(name);
+    this._attrs[name] = String(value);
+  }
+  hasAttribute(name) {
+    return Object.prototype.hasOwnProperty.call(this._attrs, String(name).toLowerCase());
+  }
+  removeAttribute(name) {
+    name = String(name).toLowerCase();
+    delete this._attrs[name];
+    this._attrOrder = this._attrOrder.filter(function (n) { return n !== name; });
+  }
+  get id() { return this.getAttribute('id') || ''; }
+  set id(v) { this.setAttribute('id', v); }
+  get className() { return this.getAttribute('class') || ''; }
+  set className(v) { this.setAttribute('class', v); }
+  get classList() {
+    var self = this;
+    var list = function () { return self.className.trim().split(/\s+/).filter(Boolean); };
+    return {
+      contains: function (n) { return list().indexOf(String(n)) >= 0; },
+      add: function (n) { if (!this.contains(n)) self.className = list().concat([String(n)]).join(' '); },
+      remove: function (n) { self.className = list().filter(function (x) { return x !== String(n); }).join(' '); },
+      toggle: function (n) { if (this.contains(n)) { this.remove(n); return false; } this.add(n); return true; },
+      get length() { return list().length; }
+    };
+  }
+  get dataset() {
+    var out = {}, self = this;
+    this._attrOrder.forEach(function (name) {
+      if (name.indexOf('data-') === 0) {
+        var key = name.slice(5).replace(/-([a-z])/g, function (_, c) { return c.toUpperCase(); });
+        out[key] = self._attrs[name];
+      }
+    });
+    return out;
+  }
+  get href() { return this.getAttribute('href'); }
+  get src() { return this.getAttribute('src'); }
+  get innerHTML() {
+    return this.childNodes.map(__moliSerialize).join('');
+  }
+  set innerHTML(html) {
+    var frag = __moliParseFragment(String(html), this.ownerDocument);
+    var self = this;
+    this.childNodes = [];
+    frag.childNodes.slice().forEach(function (n) { self.appendChild(n); });
+  }
+  get outerHTML() { return __moliSerialize(this); }
+  matches(sel) { return __moliMatchesSelector(this, sel); }
+  closest(sel) {
+    var node = this;
+    while (node && node.nodeType === 1) {
+      if (__moliMatchesSelector(node, sel)) return node;
+      node = node.parentNode;
+    }
+    return null;
+  }
+}
+function __moliSerialize(node) {
+  if (node.nodeType === 3) return __moliEscapeHtml(node.nodeValue);
+  if (node.nodeType !== 1) return node.childNodes.map(__moliSerialize).join('');
+  var attrs = node._attrOrder.map(function (name) {
+    return ' ' + name + '="' + __moliEscapeAttr(node._attrs[name]) + '"';
+  }).join('');
+  if (__moliVoidTags[node._tag]) return '<' + node._tag + attrs + '>';
+  return '<' + node._tag + attrs + '>' +
+    node.childNodes.map(__moliSerialize).join('') + '</' + node._tag + '>';
+}
+function __moliDescendants(root) {
+  var out = [];
+  (function walk(node) {
+    for (var i = 0; i < node.childNodes.length; i++) {
+      var child = node.childNodes[i];
+      if (child.nodeType === 1) { out.push(child); walk(child); }
+    }
+  })(root);
+  return out;
+}
+function __moliParseFragment(html, doc) {
+  var root = new __MoliNode(11, '#document-fragment');
+  root.ownerDocument = doc || null;
+  var stack = [root];
+  var i = 0;
+  function top() { return stack[stack.length - 1]; }
+  function addText(text) {
+    if (!text) return;
+    var t = new __MoliNode(3, '#text');
+    t.nodeValue = __moliDecodeEntities(text);
+    t.ownerDocument = doc || null;
+    top().appendChild(t);
+  }
+  while (i < html.length) {
+    var lt = html.indexOf('<', i);
+    if (lt < 0) { addText(html.slice(i)); break; }
+    if (lt > i) addText(html.slice(i, lt));
+    if (html.startsWith('<!--', lt)) {
+      var commentEnd = html.indexOf('-->', lt + 4);
+      i = commentEnd < 0 ? html.length : commentEnd + 3;
+      continue;
+    }
+    if (html.startsWith('<!', lt) || html.startsWith('<?', lt)) {
+      var declEnd = html.indexOf('>', lt);
+      i = declEnd < 0 ? html.length : declEnd + 1;
+      continue;
+    }
+    var tagMatch = /^<(\/?)([a-zA-Z][a-zA-Z0-9:-]*)/.exec(html.slice(lt, lt + 80));
+    if (!tagMatch) { addText('<'); i = lt + 1; continue; }
+    var closing = tagMatch[1] === '/';
+    var tag = tagMatch[2].toLowerCase();
+    // 找标签结束 >（引号内 > 不算）。
+    var j = lt + tagMatch[0].length, quote = null;
+    while (j < html.length) {
+      var ch = html.charAt(j);
+      if (quote) { if (ch === quote) quote = null; }
+      else if (ch === '"' || ch === "'") quote = ch;
+      else if (ch === '>') break;
+      j++;
+    }
+    var inside = html.slice(lt + tagMatch[0].length, j);
+    i = j < html.length ? j + 1 : html.length;
+    if (closing) {
+      for (var s = stack.length - 1; s > 0; s--) {
+        if (stack[s]._tag === tag) { stack.length = s; break; }
+      }
+      continue;
+    }
+    var selfClosing = /\/\s*$/.test(inside);
+    var el = new __MoliElement(tag);
+    el.ownerDocument = doc || null;
+    var attrRe = /([^\s"'<>\/=]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'<>\/=]+)))?/g;
+    var am;
+    while ((am = attrRe.exec(inside)) !== null) {
+      var attrName = am[1].toLowerCase();
+      if (attrName === '/') continue;
+      var attrValue = am[2] !== undefined ? am[2]
+        : am[3] !== undefined ? am[3]
+        : am[4] !== undefined ? am[4] : '';
+      if (!el.hasAttribute(attrName)) {
+        el.setAttribute(attrName, __moliDecodeEntities(attrValue));
+      }
+    }
+    var closes = __moliAutoClose[tag];
+    if (closes) {
+      while (stack.length > 1 && closes.indexOf(top()._tag) >= 0) stack.pop();
+    }
+    top().appendChild(el);
+    if (__moliVoidTags[tag] || selfClosing) continue;
+    if (__moliRawTags[tag]) {
+      var closeRe = new RegExp('</' + tag + '\\s*>', 'i');
+      var rest = html.slice(i);
+      var cm = closeRe.exec(rest);
+      var raw = cm ? rest.slice(0, cm.index) : rest;
+      if (raw) {
+        var rt = new __MoliNode(3, '#text');
+        rt.nodeValue = (tag === 'textarea' || tag === 'title')
+          ? __moliDecodeEntities(raw) : raw;
+        rt.ownerDocument = doc || null;
+        el.appendChild(rt);
+      }
+      i = cm ? i + cm.index + cm[0].length : html.length;
+      continue;
+    }
+    stack.push(el);
+  }
+  return root;
+}
+// 选择器解析：分组 -> 组合链 [{combinator, compound}]，
+// compound = {tag,id,classes,attrs:[{name,op,value}],pseudos:[{name,arg}]}
+function __moliSplitSelectorGroups(sel) {
+  var groups = [], depth = 0, quote = null, start = 0;
+  for (var i = 0; i < sel.length; i++) {
+    var ch = sel.charAt(i);
+    if (quote) { if (ch === quote) quote = null; continue; }
+    if (ch === '"' || ch === "'") quote = ch;
+    else if (ch === '[' || ch === '(') depth++;
+    else if (ch === ']' || ch === ')') depth--;
+    else if (ch === ',' && depth === 0) {
+      groups.push(sel.slice(start, i).trim());
+      start = i + 1;
+    }
+  }
+  groups.push(sel.slice(start).trim());
+  return groups.filter(Boolean);
+}
+function __moliParseCompound(text, pos) {
+  var compound = { tag: null, id: null, classes: [], attrs: [], pseudos: [] };
+  var i = pos;
+  var tagMatch = /^(\*|[a-zA-Z][a-zA-Z0-9_-]*)/.exec(text.slice(i));
+  if (tagMatch) {
+    compound.tag = tagMatch[1] === '*' ? '*' : tagMatch[1].toLowerCase();
+    i += tagMatch[0].length;
+  }
+  while (i < text.length) {
+    var ch = text.charAt(i);
+    if (ch === '#' || ch === '.') {
+      var nameMatch = /^[^\s.#\[\]:>+~,*()]+/.exec(text.slice(i + 1));
+      if (!nameMatch) throw new Error('选择器语法错误: ' + text);
+      if (ch === '#') compound.id = nameMatch[0];
+      else compound.classes.push(nameMatch[0]);
+      i += 1 + nameMatch[0].length;
+    } else if (ch === '[') {
+      var end = i + 1, quote = null;
+      while (end < text.length) {
+        var c = text.charAt(end);
+        if (quote) { if (c === quote) quote = null; }
+        else if (c === '"' || c === "'") quote = c;
+        else if (c === ']') break;
+        end++;
+      }
+      if (end >= text.length) throw new Error('选择器语法错误: ' + text);
+      var body = text.slice(i + 1, end).trim();
+      var attrMatch = /^([^\s~|^$*=\]]+)\s*(?:(~=|\|=|\^=|\$=|\*=|=)\s*(?:"([^"]*)"|'([^']*)'|([^\s\]]+))\s*[isIS]?)?$/.exec(body);
+      if (!attrMatch) throw new Error('选择器语法错误: [' + body + ']');
+      compound.attrs.push({
+        name: attrMatch[1].toLowerCase(),
+        op: attrMatch[2] || null,
+        value: attrMatch[3] !== undefined ? attrMatch[3]
+          : attrMatch[4] !== undefined ? attrMatch[4]
+          : attrMatch[5] !== undefined ? attrMatch[5] : null
+      });
+      i = end + 1;
+    } else if (ch === ':') {
+      var pseudoMatch = /^::?([a-zA-Z-]+)/.exec(text.slice(i));
+      if (!pseudoMatch) throw new Error('选择器语法错误: ' + text);
+      var pseudoName = pseudoMatch[1].toLowerCase();
+      i += pseudoMatch[0].length;
+      var arg = null;
+      if (text.charAt(i) === '(') {
+        var depth = 1, k = i + 1, q = null;
+        while (k < text.length && depth > 0) {
+          var pc = text.charAt(k);
+          if (q) { if (pc === q) q = null; }
+          else if (pc === '"' || pc === "'") q = pc;
+          else if (pc === '(') depth++;
+          else if (pc === ')') depth--;
+          k++;
+        }
+        arg = text.slice(i + 1, k - 1).trim();
+        i = k;
+      }
+      compound.pseudos.push({ name: pseudoName, arg: arg });
+    } else break;
+  }
+  if (!compound.tag && !compound.id && !compound.classes.length &&
+      !compound.attrs.length && !compound.pseudos.length) {
+    throw new Error('选择器语法错误: ' + text);
+  }
+  return { compound: compound, next: i };
+}
+function __moliParseSelectorGroup(group) {
+  var chain = [];
+  var i = 0, combinator = null;
+  while (i < group.length) {
+    var sawSpace = false;
+    while (i < group.length && /\s/.test(group.charAt(i))) { i++; sawSpace = true; }
+    if (i >= group.length) break;
+    var ch = group.charAt(i);
+    if (ch === '>' || ch === '+' || ch === '~') {
+      combinator = ch;
+      i++;
+      continue;
+    }
+    if (chain.length && combinator === null) {
+      if (!sawSpace) throw new Error('选择器语法错误: ' + group);
+      combinator = ' ';
+    }
+    var parsed = __moliParseCompound(group, i);
+    chain.push({ combinator: chain.length ? (combinator || ' ') : null, compound: parsed.compound });
+    i = parsed.next;
+    combinator = null;
+  }
+  if (!chain.length) throw new Error('选择器为空');
+  return chain;
+}
+function __moliNthMatches(expr, index) {
+  // index 1 起。
+  expr = String(expr || '').replace(/\s+/g, '').toLowerCase();
+  if (expr === 'odd') return index % 2 === 1;
+  if (expr === 'even') return index % 2 === 0;
+  var m = /^([+-]?\d*)n([+-]\d+)?$/.exec(expr);
+  if (m) {
+    var a = m[1] === '' || m[1] === '+' ? 1 : m[1] === '-' ? -1 : parseInt(m[1], 10);
+    var b = m[2] ? parseInt(m[2], 10) : 0;
+    if (a === 0) return index === b;
+    var diff = index - b;
+    return diff % a === 0 && diff / a >= 0;
+  }
+  return index === parseInt(expr, 10);
+}
+function __moliMatchCompound(el, compound) {
+  if (!el || el.nodeType !== 1) return false;
+  if (compound.tag && compound.tag !== '*' && el._tag !== compound.tag) return false;
+  if (compound.id !== null && el.id !== compound.id) return false;
+  for (var i = 0; i < compound.classes.length; i++) {
+    if (!el.classList.contains(compound.classes[i])) return false;
+  }
+  for (var a = 0; a < compound.attrs.length; a++) {
+    var attr = compound.attrs[a];
+    var value = el.getAttribute(attr.name);
+    if (value === null) return false;
+    if (!attr.op) continue;
+    var want = attr.value || '';
+    if (attr.op === '=' && value !== want) return false;
+    else if (attr.op === '^=' && value.indexOf(want) !== 0) return false;
+    else if (attr.op === '$=' && (want === '' || value.slice(-want.length) !== want)) return false;
+    else if (attr.op === '*=' && value.indexOf(want) < 0) return false;
+    else if (attr.op === '~=' && value.trim().split(/\s+/).indexOf(want) < 0) return false;
+    else if (attr.op === '|=' && value !== want && value.indexOf(want + '-') !== 0) return false;
+  }
+  for (var p = 0; p < compound.pseudos.length; p++) {
+    var pseudo = compound.pseudos[p];
+    var siblings = el.parentNode ? el.parentNode.children : [el];
+    var ofType = siblings.filter(function (s) { return s._tag === el._tag; });
+    if (pseudo.name === 'first-child') { if (siblings[0] !== el) return false; }
+    else if (pseudo.name === 'last-child') { if (siblings[siblings.length - 1] !== el) return false; }
+    else if (pseudo.name === 'nth-child') { if (!__moliNthMatches(pseudo.arg, siblings.indexOf(el) + 1)) return false; }
+    else if (pseudo.name === 'nth-last-child') { if (!__moliNthMatches(pseudo.arg, siblings.length - siblings.indexOf(el))) return false; }
+    else if (pseudo.name === 'first-of-type') { if (ofType[0] !== el) return false; }
+    else if (pseudo.name === 'last-of-type') { if (ofType[ofType.length - 1] !== el) return false; }
+    else if (pseudo.name === 'nth-of-type') { if (!__moliNthMatches(pseudo.arg, ofType.indexOf(el) + 1)) return false; }
+    else if (pseudo.name === 'nth-last-of-type') { if (!__moliNthMatches(pseudo.arg, ofType.length - ofType.indexOf(el))) return false; }
+    else if (pseudo.name === 'only-child') { if (siblings.length !== 1) return false; }
+    else if (pseudo.name === 'only-of-type') { if (ofType.length !== 1) return false; }
+    else if (pseudo.name === 'empty') { if (el.childNodes.length) return false; }
+    else if (pseudo.name === 'root') { if (!el.ownerDocument || el.ownerDocument.documentElement !== el) return false; }
+    else if (pseudo.name === 'not') {
+      var inner = __moliParseCompound(String(pseudo.arg || ''), 0).compound;
+      if (__moliMatchCompound(el, inner)) return false;
+    } else if (pseudo.name === 'checked' || pseudo.name === 'disabled' || pseudo.name === 'enabled') {
+      var has = el.hasAttribute(pseudo.name === 'enabled' ? 'disabled' : pseudo.name);
+      if (pseudo.name === 'enabled' ? has : !has) return false;
+    } else {
+      throw new Error('选择器不支持伪类 :' + pseudo.name);
+    }
+  }
+  return true;
+}
+function __moliMatchChain(el, chain, index) {
+  if (!__moliMatchCompound(el, chain[index].compound)) return false;
+  if (index === 0) return true;
+  var combinator = chain[index].combinator;
+  if (combinator === '>') {
+    return !!el.parentNode && __moliMatchChain(el.parentNode, chain, index - 1);
+  }
+  if (combinator === '+') {
+    var prev = el.previousElementSibling;
+    return !!prev && __moliMatchChain(prev, chain, index - 1);
+  }
+  if (combinator === '~') {
+    var sib = el.previousElementSibling;
+    while (sib) {
+      if (__moliMatchChain(sib, chain, index - 1)) return true;
+      sib = sib.previousElementSibling;
+    }
+    return false;
+  }
+  var ancestor = el.parentNode;
+  while (ancestor) {
+    if (ancestor.nodeType === 1 && __moliMatchChain(ancestor, chain, index - 1)) return true;
+    ancestor = ancestor.parentNode;
+  }
+  return false;
+}
+function __moliQueryAll(root, sel) {
+  var groups = __moliSplitSelectorGroups(String(sel));
+  if (!groups.length) throw new Error('选择器为空');
+  var chains = groups.map(__moliParseSelectorGroup);
+  return __moliDescendants(root).filter(function (el) {
+    return chains.some(function (chain) {
+      return __moliMatchChain(el, chain, chain.length - 1);
+    });
+  });
+}
+function __moliMatchesSelector(el, sel) {
+  var groups = __moliSplitSelectorGroups(String(sel));
+  return groups.some(function (group) {
+    var chain = __moliParseSelectorGroup(group);
+    return __moliMatchChain(el, chain, chain.length - 1);
+  });
+}
+class DOMParser {
+  parseFromString(html, type) {
+    var doc = new __MoliNode(9, '#document');
+    doc.ownerDocument = doc;
+    var frag = __moliParseFragment(String(html === undefined ? '' : html), doc);
+    frag.childNodes.slice().forEach(function (n) { doc.appendChild(n); });
+    var htmlEl = doc.children.filter(function (el) { return el._tag === 'html'; })[0];
+    if (!htmlEl) {
+      htmlEl = new __MoliElement('html');
+      htmlEl.ownerDocument = doc;
+      var head = new __MoliElement('head');
+      head.ownerDocument = doc;
+      var body = new __MoliElement('body');
+      body.ownerDocument = doc;
+      htmlEl.appendChild(head);
+      htmlEl.appendChild(body);
+      doc.childNodes.slice().forEach(function (n) {
+        if (n.nodeType === 1 && n._tag === 'head') {
+          n.childNodes.slice().forEach(function (c) { head.appendChild(c); });
+          doc.removeChild(n);
+        } else if (n.nodeType === 1 && n._tag === 'body') {
+          n.childNodes.slice().forEach(function (c) { body.appendChild(c); });
+          n._attrOrder.forEach(function (name) { body.setAttribute(name, n._attrs[name]); });
+          doc.removeChild(n);
+        } else {
+          body.appendChild(n);
+        }
+      });
+      doc.appendChild(htmlEl);
+    }
+    doc.documentElement = htmlEl;
+    doc.head = htmlEl.children.filter(function (el) { return el._tag === 'head'; })[0] || null;
+    doc.body = htmlEl.children.filter(function (el) { return el._tag === 'body'; })[0] || null;
+    var titleEl = doc.querySelector('title');
+    doc.title = titleEl ? titleEl.textContent : '';
+    doc.getElementById = function (id) {
+      return __moliDescendants(doc).filter(function (el) { return el.id === String(id); })[0] || null;
+    };
+    doc.createElement = function (tag) {
+      var el = new __MoliElement(String(tag).toLowerCase());
+      el.ownerDocument = doc;
+      return el;
+    };
+    return doc;
+  }
+}
+globalThis.DOMParser = DOMParser;
 
 // ---- Headers ----
 class Headers {
@@ -667,6 +1242,14 @@ class Request {
       ih.forEach(function (v, k) { self.headers.set(k, v); });
     }
     if (init.body !== undefined) this.body = init.body;
+    // 茉莉扩展选项（batch253）：redirect/cookies/timeout 随
+    // Request 带到 fetch，init 优先于 Request 自带。
+    this.redirect = init.redirect !== undefined ? init.redirect
+      : (input && typeof input === 'object' ? input.redirect : undefined);
+    this.cookies = init.cookies !== undefined ? init.cookies
+      : (input && typeof input === 'object' ? input.cookies : undefined);
+    this.timeout = init.timeout !== undefined ? init.timeout
+      : (input && typeof input === 'object' ? input.timeout : undefined);
     this.method = String(this.method).toUpperCase();
   }
 }
@@ -692,9 +1275,18 @@ async function fetch(input, init) {
   }
   if (init.body !== undefined) body = init.body;
   var options = { headers: hdrs._toObject(), wantBytes: true };
-  if (init.timeout !== undefined) options.timeout = init.timeout;
-  if (init.redirect === 'manual') options.followRedirects = false;
-  else if (init.redirect === 'error') options.redirectError = true;
+  var timeout = init.timeout !== undefined ? init.timeout
+    : (input && typeof input === 'object' ? input.timeout : undefined);
+  if (timeout !== undefined) options.timeout = timeout;
+  var redirect = init.redirect !== undefined ? init.redirect
+    : (input && typeof input === 'object' ? input.redirect : undefined);
+  if (redirect === 'manual') options.followRedirects = false;
+  else if (redirect === 'error') options.redirectError = true;
+  // cookies:false 本次不带 jar 也不收 Set-Cookie；
+  // cookies:"a=b" 本次显式串按名优先（batch253）。
+  var cookies = init.cookies !== undefined ? init.cookies
+    : (input && typeof input === 'object' ? input.cookies : undefined);
+  if (cookies !== undefined) options.cookies = cookies;
   if (body !== undefined && body !== null) {
     if (typeof body === 'string') options.body = body;
     else if (body instanceof URLSearchParams) {

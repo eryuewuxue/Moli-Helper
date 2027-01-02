@@ -7,6 +7,7 @@ import '../../widgets/moli_page_route.dart';
 import '../../widgets/moli_snackbar.dart';
 import '../browser/browser_screen.dart';
 import '../browser/browser_url.dart';
+import '../browser/webview_cookies.dart';
 import 'extension_models.dart';
 import 'extension_runtime.dart';
 
@@ -137,12 +138,14 @@ Uri? resolveExtensionOpenUrl(String raw, {String? baseUrl}) {
 /// 用内置浏览器打开扩展给的网页。返回是否已打开；
 /// 地址无效时提示并返回 false（不静默、不转搜索）。
 /// [cookieProvider] 供调用方补该扩展在目标站点的 Cookie jar，
-/// 与动作显式 cookies 合并（显式值优先）。
+/// 与动作显式 cookies 合并（显式值优先）。[cookieSink]
+/// 官网登录后回读 Cookie 同步进该扩展 jar（batch247）。
 Future<bool> openExtensionUrl(
   BuildContext context,
   ExtensionOpenUrlRequest request, {
   String? baseUrl,
   Future<String?> Function(Uri uri)? cookieProvider,
+  BrowserCookieSink? cookieSink,
 }) async {
   final uri = resolveExtensionOpenUrl(request.url, baseUrl: baseUrl);
   if (uri == null) {
@@ -166,8 +169,11 @@ Future<bool> openExtensionUrl(
   unawaited(
     Navigator.of(context).push(
       MoliPageRoute<void>(
-        builder: (_) =>
-            BrowserScreen(initialUrl: uri.toString(), initialCookies: cookies),
+        builder: (_) => BrowserScreen(
+          initialUrl: uri.toString(),
+          initialCookies: cookies,
+          onCookiesChanged: cookieSink,
+        ),
       ),
     ),
   );

@@ -24,6 +24,7 @@ import android.media.AudioManager
 import android.speech.SpeechRecognizer
 import android.view.KeyEvent
 import android.view.WindowManager
+import android.webkit.CookieManager
 import android.widget.Toast
 import androidx.core.content.FileProvider
 import io.flutter.embedding.android.FlutterActivity
@@ -685,6 +686,27 @@ class MainActivity : FlutterActivity() {
                     try {
                         val info = packageManager.getPackageInfo(packageName, 0)
                         result.success(info.versionName)
+                    } catch (error: Exception) {
+                        result.success(null)
+                    }
+                } else {
+                    result.notImplemented()
+                }
+            }
+        // WebView cookie readback (batch247): extension opens the
+        // official login page in the built-in browser; after login
+        // Dart reads the raw Cookie header here and syncs it into
+        // that extension's jar. Raw header, not name/value pairs:
+        // login tokens often contain '=' padding that pair parsing
+        // in webview_flutter truncates.
+        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "com.moli.reader/webview_cookies")
+            .setMethodCallHandler { call, result ->
+                if (call.method == "getCookie") {
+                    val url = call.argument<String>("url")?.trim().orEmpty()
+                    try {
+                        val manager = CookieManager.getInstance()
+                        manager.flush()
+                        result.success(if (url.isEmpty()) null else manager.getCookie(url))
                     } catch (error: Exception) {
                         result.success(null)
                     }

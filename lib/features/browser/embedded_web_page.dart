@@ -18,6 +18,9 @@ class EmbeddedWebPage extends StatefulWidget {
     this.html,
     this.onBridge,
     this.onPlusBridgeRequest,
+    this.onBridgeRequest,
+    this.onConsole,
+    this.onDynamicImages,
     this.imageSrcReplacements = const {},
     this.spinnerOffsetY = 0,
   });
@@ -49,6 +52,23 @@ class EmbeddedWebPage extends StatefulWidget {
   /// 只扩展+自有网页传；段评抽屉/普通网页不传、无此桥。
   final Future<Map<String, dynamic>> Function(Map<String, dynamic> request)?
   onPlusBridgeRequest;
+
+  /// 普通扩展 HTML 区域桥（batch252）：与扩展+同通道，
+  /// 网页侧 `window.MoliBridge.request({action,...})`，
+  /// MoliPlusBridge 为兼容别名。非空才注入。
+  final Future<Map<String, dynamic>> Function(Map<String, dynamic> request)?
+  onBridgeRequest;
+
+  /// 网页 console 回传（batch253）：console.log/info/warn/
+  /// error/debug 与 window error/unhandledrejection 转给
+  /// 宿主进扩展调试日志。非空才注入包装。
+  final void Function(String level, String message)? onConsole;
+
+  /// 动态图片发现（batch253）：MutationObserver 盯 img
+  /// 新增/src 变化（含 {data} 后网页 JS 自己渲染、动态
+  /// 创建的 img），新 http(s) src 批量回调宿主取图+解密
+  /// 后经 imageSrcReplacements 换 src。非空才注入观察。
+  final void Function(List<String> urls)? onDynamicImages;
   final double spinnerOffsetY;
 
   @override
@@ -123,11 +143,32 @@ class EmbeddedWebPageState extends State<EmbeddedWebPage> {
             },
           ),
         );
-      if (widget.onPlusBridgeRequest != null) {
+      if (widget.onPlusBridgeRequest != null ||
+          widget.onBridgeRequest != null) {
         _controller!.addJavaScriptChannel(
           'MoliPlusBridge',
           onMessageReceived: (message) =>
               unawaited(_handlePlusBridge(message.message)),
+        );
+      }
+      if (widget.onConsole != null) {
+        _controller!.addJavaScriptChannel(
+          'MoliConsole',
+          onMessageReceived: (message) {
+            final parsed = embeddedConsoleMessage(message.message);
+            if (parsed != null) {
+              widget.onConsole?.call(parsed.level, parsed.message);
+            }
+          },
+        );
+      }
+      if (widget.onDynamicImages != null) {
+        _controller!.addJavaScriptChannel(
+          'MoliImageObserver',
+          onMessageReceived: (message) {
+            final urls = embeddedDynamicImageUrls(message.message);
+            if (urls.isNotEmpty) widget.onDynamicImages?.call(urls);
+          },
         );
       }
     } catch (_) {
@@ -140,8 +181,35 @@ class EmbeddedWebPageState extends State<EmbeddedWebPage> {
     });
   }
 
-  String _htmlForLoad(String html) =>
-      widget.onPlusBridgeRequest == null ? html : embeddedPlusBridgeHtml(html);
+  String _htmlForLoad(String html) {
+    var out =
+        widget.onPlusBridgeRequest == null && widget.onBridgeRequest == null
+        ? html
+        : embeddedPlusBridgeHtml(html);
+    if (widget.onConsole != null || widget.onDynamicImages != null) {
+      out = embeddedInjectScript(
+        out,
+        embeddedConsoleObserverScript(
+          console: widget.onConsole != null,
+          images: widget.onDynamicImages != null,
+        ),
+      );
+    }
+    return out;
+  }
+
+  /// 宿主事件推送（batch253）：MoliBridge.on(name, cb) 与
+  /// CustomEvent(name) 同收，如 shelfChange 同步宝藏按钮。
+  Future<void> dispatchBridgeEvent(
+    String name,
+    Map<String, dynamic> payload,
+  ) async {
+    final controller = _controller;
+    if (controller == null || !_pageReady) return;
+    try {
+      await controller.runJavaScript(embeddedBridgeEventScript(name, payload));
+    } catch (_) {}
+  }
 
   /// MoliPlusBridge 请求（batch231）：校验后交扩展+处理，
   /// 结果经 Promise 回网页；ok=false 时网页侧 reject。
@@ -153,7 +221,9 @@ class EmbeddedWebPageState extends State<EmbeddedWebPage> {
       payload = {'ok': false, 'error': 'MoliPlusBridge 请求无效'};
     } else {
       try {
-        payload = await widget.onPlusBridgeRequest!(parsed.request);
+        payload = await (widget.onPlusBridgeRequest ?? widget.onBridgeRequest)!(
+          parsed.request,
+        );
       } catch (e) {
         payload = {'ok': false, 'error': '$e'};
       }
@@ -212,6 +282,32 @@ class EmbeddedWebPageState extends State<EmbeddedWebPage> {
     _readyFallback = null;
     _pageReady = true;
     if (mounted && _loading) setState(() => _loading = false);
+    // URL 直载页没有 loadHtmlString 注入点，就绪后补注入
+    // 桥/console/动态图观察（脚本自带防重复标记，HTML 页
+    // 已注入时无副作用）。
+    final controller = _controller;
+    if (controller != null &&
+        (widget.onConsole != null ||
+            widget.onDynamicImages != null ||
+            widget.onPlusBridgeRequest != null ||
+            widget.onBridgeRequest != null)) {
+      unawaited(() async {
+        try {
+          if (widget.onPlusBridgeRequest != null ||
+              widget.onBridgeRequest != null) {
+            await controller.runJavaScript(embeddedPlusBridgeScript());
+          }
+          if (widget.onConsole != null || widget.onDynamicImages != null) {
+            await controller.runJavaScript(
+              embeddedConsoleObserverScript(
+                console: widget.onConsole != null,
+                images: widget.onDynamicImages != null,
+              ),
+            );
+          }
+        } catch (_) {}
+      }());
+    }
     _applyImageReplacements();
   }
 
@@ -389,40 +485,10 @@ Map<String, String> embeddedImageSwapDelta(
     if (!appliedSrcs.contains(e.key)) e.key: e.value,
 };
 
-/// MoliPlusBridge Promise 包装注入（batch231）：原生通道
-/// 只有 postMessage，注入脚本把它包成
-/// `window.MoliPlusBridge.request(req) -> Promise`。
-/// 插在 `</head>` 前保证扩展页面脚本调用前就绪；无 head
-/// 时插 `<body>` 后，再无则放最前。已注入不重复。
-String embeddedPlusBridgeHtml(String html) {
-  if (html.contains('__moliPlusResolve')) return html;
-  const script =
-      '<script>(function(){'
-      'var raw=window.MoliPlusBridge;if(!raw||!raw.postMessage)return;'
-      'var pending={},seq=0;'
-      'window.__moliPlusResolve=function(id,payload){'
-      'var p=pending[id];'
-      'if(!p){'
-      // 旧 postMessage(fn/args/reqId) 无 Promise（batch232）：
-      // 回调 + message 事件派发，payload 带原 reqId。
-      'var rid=payload&&payload.reqId!==undefined?payload.reqId:id;'
-      'try{if(window.__moliPlusCallback)window.__moliPlusCallback(rid,payload);}catch(e){}'
-      'try{if(window.__moliCallback)window.__moliCallback(rid,payload);}catch(e){}'
-      'try{window.dispatchEvent(new MessageEvent("message",{data:payload}));}catch(e){}'
-      'try{window.dispatchEvent(new CustomEvent("moliPlusBridge",{detail:payload}));}catch(e){}'
-      'return;}'
-      'delete pending[id];'
-      'if(payload&&payload.ok===false){'
-      'p.reject(new Error(payload.error||"MoliPlusBridge 请求失败"));}'
-      'else{p.resolve(payload||{});}};'
-      'window.MoliPlusBridge={'
-      'postMessage:function(m){raw.postMessage(m);},'
-      'request:function(req){return new Promise(function(resolve,reject){'
-      'var id="m"+(++seq)+"_"+Date.now();pending[id]={resolve:resolve,reject:reject};'
-      'var body=Object.assign({},req||{},{id:id});'
-      'try{raw.postMessage(JSON.stringify(body));}'
-      'catch(e){delete pending[id];reject(e);}});}};'
-      '})();</script>';
+/// 脚本插入 HTML（batch253）：插 `</head>` 前保证页面脚本
+/// 调用前就绪；无 head 插 `<body>` 后，再无放最前。
+String embeddedInjectScript(String html, String js) {
+  final script = '<script>$js</script>';
   final headEnd = RegExp(r'</head\s*>', caseSensitive: false).firstMatch(html);
   if (headEnd != null) {
     return html.replaceRange(headEnd.start, headEnd.start, script);
@@ -436,6 +502,197 @@ String embeddedPlusBridgeHtml(String html) {
   }
   return '$script$html';
 }
+
+/// MoliBridge/MoliPlusBridge 注入脚本（batch231，batch253
+/// 增强）：原生通道只有 postMessage，包成 Promise 桥：
+/// request(req, {timeout, signal}) 超时/AbortSignal 取消
+/// （晚到响应吞掉不误派旧回调）；ready 握手 Promise；
+/// on/off 宿主事件（如 shelfChange）；storage 持久存储
+/// （宿主 ext_storage）；resolveImage(s) 动态图解析。
+/// 软件注入全局：本地预览/旧版不存在，扩展须判空降级。
+String embeddedPlusBridgeScript() =>
+    '(function(){'
+    'if(window.__moliPlusResolve)return;'
+    'var raw=window.MoliPlusBridge;if(!raw||!raw.postMessage)return;'
+    'var pending={},swallowed={},listeners={},seq=0;'
+    'window.__moliPlusResolve=function(id,payload){'
+    'if(swallowed[id]){delete swallowed[id];return;}'
+    'var p=pending[id];'
+    'if(!p){'
+    'var rid=payload&&payload.reqId!==undefined?payload.reqId:id;'
+    'try{if(window.__moliPlusCallback)window.__moliPlusCallback(rid,payload);}catch(e){}'
+    'try{if(window.__moliCallback)window.__moliCallback(rid,payload);}catch(e){}'
+    'try{window.dispatchEvent(new MessageEvent("message",{data:payload}));}catch(e){}'
+    'try{window.dispatchEvent(new CustomEvent("moliPlusBridge",{detail:payload}));}catch(e){}'
+    'return;}'
+    'delete pending[id];if(p.cleanup)p.cleanup();'
+    'if(payload&&payload.ok===false){'
+    'p.reject(new Error(payload.error||"MoliPlusBridge 请求失败"));}'
+    'else{p.resolve(payload||{});}};'
+    'window.__moliDispatchEvent=function(name,payload){'
+    'var cbs=(listeners[name]||[]).slice();'
+    'cbs.forEach(function(cb){try{cb(payload);}catch(e){}});'
+    'try{window.dispatchEvent(new CustomEvent(name,{detail:payload}));}catch(e){}};'
+    'function request(req,opts){return new Promise(function(resolve,reject){'
+    'opts=opts||{};req=req||{};'
+    'var timeout=opts.timeout!==undefined?opts.timeout:req.timeout;'
+    'var signal=opts.signal||req.signal;'
+    'if(signal&&signal.aborted){var ae=new Error("请求已取消");'
+    'ae.name="AbortError";reject(ae);return;}'
+    'var id="m"+(++seq)+"_"+Date.now();'
+    'var timer=null,onAbort=null;'
+    'function cleanup(){if(timer)clearTimeout(timer);'
+    'if(signal&&onAbort&&signal.removeEventListener)'
+    'signal.removeEventListener("abort",onAbort);}'
+    'pending[id]={resolve:resolve,reject:reject,cleanup:cleanup};'
+    'if(timeout>0){timer=setTimeout(function(){'
+    'if(!pending[id])return;delete pending[id];swallowed[id]=1;cleanup();'
+    'var te=new Error("MoliPlusBridge 请求超时");te.name="TimeoutError";'
+    'reject(te);},timeout);}'
+    'if(signal&&signal.addEventListener){onAbort=function(){'
+    'if(!pending[id])return;delete pending[id];swallowed[id]=1;cleanup();'
+    'var ae=new Error("请求已取消");ae.name="AbortError";reject(ae);};'
+    'signal.addEventListener("abort",onAbort);}'
+    'var body=Object.assign({},req,{id:id});delete body.signal;delete body.timeout;'
+    'try{raw.postMessage(JSON.stringify(body));}'
+    'catch(e){delete pending[id];cleanup();reject(e);}});}'
+    'var bridge={'
+    'postMessage:function(m){raw.postMessage(m);},'
+    'request:request,'
+    'ready:Promise.resolve({ok:true,bridge:"MoliBridge",version:1}),'
+    'on:function(name,cb){(listeners[name]=listeners[name]||[]).push(cb);'
+    'return function(){bridge.off(name,cb);};},'
+    'off:function(name,cb){var a=listeners[name]||[];'
+    'listeners[name]=a.filter(function(x){return x!==cb;});},'
+    'storage:{'
+    'get:function(key,def){return request({action:"storage.get",key:String(key)})'
+    '.then(function(r){return r&&r.value!==undefined?r.value:'
+    '(def===undefined?null:def);});},'
+    'set:function(key,value){return request({action:"storage.set",'
+    'key:String(key),value:value});},'
+    'remove:function(key){return request({action:"storage.remove",'
+    'key:String(key)});}},'
+    'resolveImage:function(url){return request({action:"resolveImage",'
+    'url:String(url)});},'
+    'resolveImages:function(urls){return request({action:"resolveImages",'
+    'urls:urls});}};'
+    'window.MoliBridge=window.MoliPlusBridge=bridge;'
+    'window.moli=window.moli||{};'
+    'if(!window.moli.storage)window.moli.storage=bridge.storage;'
+    'if(!window.moli.bridge)window.moli.bridge=bridge;'
+    '})();';
+
+/// MoliPlusBridge Promise 包装注入（batch231）：已注入不重复。
+String embeddedPlusBridgeHtml(String html) {
+  if (html.contains('__moliPlusResolve')) return html;
+  return embeddedInjectScript(html, embeddedPlusBridgeScript());
+}
+
+/// console 回传 + 动态图片观察注入脚本（batch253）。
+/// console 包装保留原输出；error/unhandledrejection 同回传。
+/// 图片观察：MutationObserver 盯新增 img 与 src 变化，
+/// 含 {data} 后网页 JS 渲染/动态创建的 img；新 http(s)
+/// src 去重批量上报，宿主取图+解密后换 src。
+String embeddedConsoleObserverScript({
+  required bool console,
+  required bool images,
+}) =>
+    '(function(){'
+    'if(window.__moliConsoleObserver)return;'
+    'window.__moliConsoleObserver=1;'
+    '${console ? 'var ch=window.MoliConsole;'
+              'function fmt(a){return Array.prototype.map.call(a,function(x){'
+              'if(typeof x==="string")return x;'
+              'try{var j=JSON.stringify(x);return j===undefined?String(x):j;}'
+              'catch(e){return String(x);}}).join(" ").slice(0,2000);}'
+              'function send(level,args){if(!ch||!ch.postMessage)return;'
+              'try{ch.postMessage(JSON.stringify({level:level,'
+              'message:fmt(args)}));}catch(e){}}'
+              '["log","info","warn","error","debug"].forEach(function(level){'
+              'var orig=console[level]?console[level].bind(console):null;'
+              'console[level]=function(){send(level,arguments);'
+              'if(orig)orig.apply(null,arguments);};});'
+              'window.addEventListener("error",function(e){'
+              'send("error",[e.message||"window error",'
+              'e.filename?e.filename+":"+e.lineno:""]);});'
+              'window.addEventListener("unhandledrejection",function(e){'
+              'send("error",["unhandledrejection",'
+              'e.reason&&e.reason.message?e.reason.message:e.reason]);});' : ''}'
+    '${images ? 'var ich=window.MoliImageObserver;'
+              'if(ich&&ich.postMessage){'
+              'var seen={},queue=[],timer=null;'
+              'function flush(){timer=null;if(!queue.length)return;'
+              'var urls=queue;queue=[];'
+              'try{ich.postMessage(JSON.stringify({urls:urls}));}catch(e){}}'
+              'function note(im){if(!im||!im.getAttribute)return;'
+              'var src=im.getAttribute("src")||"";'
+              'if(!/^https?:\\/\\//i.test(src)||seen[src])return;'
+              'seen[src]=1;queue.push(src);'
+              'if(queue.length>=60){if(timer)clearTimeout(timer);flush();}'
+              'else if(!timer)timer=setTimeout(flush,50);}'
+              'function scan(root){if(!root)return;'
+              'if(root.tagName==="IMG")note(root);'
+              'if(root.querySelectorAll)'
+              'root.querySelectorAll("img").forEach(note);}'
+              'scan(document);'
+              'new MutationObserver(function(muts){muts.forEach(function(m){'
+              'if(m.type==="attributes")note(m.target);'
+              'm.addedNodes&&m.addedNodes.forEach(scan);});})'
+              '.observe(document.documentElement,'
+              '{childList:true,subtree:true,attributes:true,'
+              'attributeFilter:["src"]});}' : ''}'
+    '})();';
+
+/// console 回传消息解析（batch253，纯函数）：大小封顶、
+/// level 白名单。
+({String level, String message})? embeddedConsoleMessage(String raw) {
+  if (raw.length > 8192) return null;
+  try {
+    final decoded = jsonDecode(raw);
+    if (decoded is! Map) return null;
+    final level = '${decoded['level'] ?? 'log'}';
+    if (!const {'log', 'info', 'warn', 'error', 'debug'}.contains(level)) {
+      return null;
+    }
+    final message = '${decoded['message'] ?? ''}';
+    if (message.isEmpty) return null;
+    return (
+      level: level,
+      message: message.length > 2000 ? message.substring(0, 2000) : message,
+    );
+  } catch (_) {
+    return null;
+  }
+}
+
+/// 动态图片上报解析（batch253，纯函数）：只收 http(s)、
+/// 去重、单批封顶 120。
+List<String> embeddedDynamicImageUrls(String raw) {
+  if (raw.length > 256 * 1024) return const [];
+  try {
+    final decoded = jsonDecode(raw);
+    if (decoded is! Map || decoded['urls'] is! List) return const [];
+    final out = <String>{};
+    for (final e in decoded['urls'] as List) {
+      final url = '$e'.trim();
+      final uri = Uri.tryParse(url);
+      if (uri != null &&
+          (uri.scheme == 'http' || uri.scheme == 'https') &&
+          uri.host.isNotEmpty) {
+        out.add(url);
+      }
+      if (out.length >= 120) break;
+    }
+    return out.toList();
+  } catch (_) {
+    return const [];
+  }
+}
+
+/// 宿主事件推送脚本（batch253，纯函数）。
+String embeddedBridgeEventScript(String name, Map<String, dynamic> payload) =>
+    'window.__moliDispatchEvent&&window.__moliDispatchEvent('
+    '${jsonEncode(name)},${jsonEncode(payload)});';
 
 /// MoliPlusBridge 请求校验（batch231，batch232 扩宝藏与
 /// 旧写法）：消息大小封顶，action 必填，keyword/values/
@@ -484,6 +741,19 @@ embeddedPlusBridgeRequest(String message) {
         if (itemId != null) 'itemId': '$itemId',
         if (values is Map) 'values': values.cast<String, dynamic>(),
         if (page is num) 'page': page.toInt(),
+        // 普通扩展 HTML 桥透传（batch252）。
+        if (map['buttonId'] != null) 'buttonId': '${map['buttonId']}',
+        if (map['place'] != null) 'place': '${map['place']}',
+        if (map['data'] != null && map['data'] is! String) 'data': map['data'],
+        if (map['value'] != null) 'value': map['value'],
+        if (map['url'] != null) 'url': '${map['url']}',
+        if (map['text'] != null) 'text': '${map['text']}',
+        if (map['message'] != null) 'message': '${map['message']}',
+        if (map['chapter'] != null) 'chapter': map['chapter'],
+        // batch253：storage / resolveImage(s) 透传。
+        if (map['key'] != null) 'key': '${map['key']}',
+        if (map['urls'] is List)
+          'urls': [for (final e in (map['urls'] as List).take(120)) '$e'],
       },
     );
   } catch (_) {

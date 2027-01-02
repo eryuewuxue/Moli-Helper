@@ -37,6 +37,31 @@ String? normalizeExtensionCoverUrl(String? raw) {
 /// 浏览器 UA；先带同源 Referer 请求，失败再无 Referer 重试
 /// 一次（两种防盗链策略都覆盖）。字节进内存 LRU 缓存，
 /// 列表滚动复用不重下；并发封顶防一屏封面抢带宽。
+/// 图片字节 -> data URI（batch253，动态图换 src /
+/// resolveImage 共用）：按魔数判 mime。
+String extensionImageDataUri(List<int> bytes) {
+  var mime = 'image/jpeg';
+  if (bytes.length >= 8 &&
+      bytes[0] == 0x89 &&
+      bytes[1] == 0x50 &&
+      bytes[2] == 0x4E &&
+      bytes[3] == 0x47) {
+    mime = 'image/png';
+  } else if (bytes.length >= 6 &&
+      bytes[0] == 0x47 &&
+      bytes[1] == 0x49 &&
+      bytes[2] == 0x46) {
+    mime = 'image/gif';
+  } else if (bytes.length >= 12 &&
+      bytes[0] == 0x52 &&
+      bytes[1] == 0x49 &&
+      bytes[2] == 0x46 &&
+      bytes[3] == 0x46) {
+    mime = 'image/webp';
+  }
+  return 'data:$mime;base64,${base64Encode(bytes)}';
+}
+
 class ExtensionCoverImage extends StatefulWidget {
   const ExtensionCoverImage({
     super.key,

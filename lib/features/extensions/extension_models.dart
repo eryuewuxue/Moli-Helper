@@ -300,6 +300,44 @@ class ExtensionConfig {
     return text.isEmpty ? null : text;
   }
 
+  /// 契约版本（batch255）：未声明按 1；高于软件支持时导入拦截。
+  int get contractVersion {
+    final v = raw['contractVersion'] ?? raw['contract_version'];
+    return v is num ? v.toInt() : int.tryParse('${v ?? ''}') ?? 1;
+  }
+
+  /// 最低软件版本（batch255）：config.minAppVersion。
+  String? get minAppVersion {
+    final v = raw['minAppVersion'] ?? raw['min_app_version'];
+    final text = v?.toString().trim() ?? '';
+    return text.isEmpty ? null : text;
+  }
+
+  /// config.locked：导入即锁定，同 id 覆盖不生效（用户可在管理页解锁）。
+  bool get lockedDeclared => raw['locked'] == true || raw['isLocked'] == true;
+
+  /// 限流声明（batch255）：config.rateLimit/concurrentRate "20/60000"。
+  Object? get rateLimit => raw['rateLimit'] ?? raw['concurrentRate'];
+
+  /// 单次 HTTP 超时上限声明（毫秒，batch255）。
+  int? get timeoutMs {
+    final v = raw['timeoutMs'] ?? raw['timeout'];
+    final n = v is num ? v.toInt() : int.tryParse('${v ?? ''}');
+    return n == null || n <= 0 ? null : n.clamp(1000, 300000);
+  }
+
+  /// 默认分类（batch253）：config.defaultCategory（兼容
+  /// defaultCategoryId/default_category）写分类 id（也认标题/
+  /// 路径）；未写时看分类 default:true，再未写第一个叶子。
+  String? get defaultCategory {
+    final v =
+        raw['defaultCategory'] ??
+        raw['defaultCategoryId'] ??
+        raw['default_category'];
+    final text = v?.toString().trim() ?? '';
+    return text.isEmpty ? null : text;
+  }
+
   /// 全扩展图片解密默认声明（config.imageDecrypt，兼容
   /// image_decrypt/coverDecrypt）。条目/漫画逐张声明优先。
   ExtensionImageDecrypt? get imageDecrypt => ExtensionImageDecrypt.tryParse(
@@ -679,6 +717,7 @@ class ExtensionCategory {
     this.row,
     this.sourceId,
     this.type,
+    this.isDefault = false,
   });
   final String id;
   final String title;
@@ -692,6 +731,11 @@ class ExtensionCategory {
   /// 该分类的内容类型（book/comic/audio/video），分组声明时
   /// 子分类继承；与子源 type 不符时切子源不显示。
   final String? type;
+
+  /// 默认分类标记（batch253）：categories[].default:true
+  /// （兼容 isDefault/defaultCategory:true）。分组声明时
+  /// 其第一个叶子为默认（见 pickDefaultCategoryLeaf）。
+  final bool isDefault;
   final List<ExtensionCategory> children;
 
   /// 筛选组原始声明，面板渲染见 ExtensionPanelField。
@@ -718,6 +762,10 @@ class ExtensionCategory {
         sourceId: (json['sourceId'] ?? json['source_id'] ?? json['source'])
             ?.toString(),
         type: normalizeExtensionContentType(json['type']?.toString()),
+        isDefault:
+            json['default'] == true ||
+            json['isDefault'] == true ||
+            json['defaultCategory'] == true,
       );
 
   ExtensionCategory _inherit({String? sourceId, String? type}) =>
@@ -733,6 +781,7 @@ class ExtensionCategory {
           row: row,
           sourceId: this.sourceId ?? sourceId,
           type: this.type ?? type,
+          isDefault: isDefault,
         );
 
   /// 叶子分类（可直接 explore 的节点），层级路径标题拼好。
@@ -741,7 +790,7 @@ class ExtensionCategory {
   List<({ExtensionCategory category, String path})> get leaves {
     if (children.isEmpty) return [(category: this, path: title)];
     final unwrap = title.trim() == '发现' || id == 'discover' || id == 'explore';
-    return [
+    final out = [
       for (final c in children)
         for (final leaf in c.leaves)
           (
@@ -749,10 +798,54 @@ class ExtensionCategory {
             path: unwrap ? leaf.path : '$title · ${leaf.path}',
           ),
     ];
+    // 分组标 default:true 时其第一个叶子为默认（batch253）。
+    if (isDefault && out.isNotEmpty && !out.first.category.isDefault) {
+      final first = out.first;
+      out[0] = (category: first.category._withDefault(), path: first.path);
+    }
+    return out;
   }
 
   Map<String, dynamic> get defaultFilters =>
       ExtensionPanelField.defaultValues(filterFields);
+
+  ExtensionCategory _withDefault() => isDefault
+      ? this
+      : ExtensionCategory(
+          id: id,
+          title: title,
+          children: children,
+          filters: filters,
+          weight: weight,
+          row: row,
+          sourceId: sourceId,
+          type: type,
+          isDefault: true,
+        );
+}
+
+/// 默认分类选择（batch253，纯函数）：优先级
+/// config.defaultCategory（按 id，其次标题/路径）>
+/// 分类 default:true > 第一个叶子。leaves 为当前可见
+/// （已按子源过滤）列表，选不中不跨子源乱选。
+({ExtensionCategory category, String path})? pickDefaultCategoryLeaf(
+  List<({ExtensionCategory category, String path})> leaves,
+  String? defaultCategory,
+) {
+  if (leaves.isEmpty) return null;
+  final wanted = defaultCategory?.trim() ?? '';
+  if (wanted.isNotEmpty) {
+    for (final leaf in leaves) {
+      if (leaf.category.id == wanted) return leaf;
+    }
+    for (final leaf in leaves) {
+      if (leaf.category.title == wanted || leaf.path == wanted) return leaf;
+    }
+  }
+  for (final leaf in leaves) {
+    if (leaf.category.isDefault) return leaf;
+  }
+  return leaves.first;
 }
 
 /// 声明式面板字段（筛选与登录共用）。
@@ -760,7 +853,16 @@ class ExtensionCategory {
 /// multi（多选）| switch | text | password | number | email | tel |
 /// textarea | captcha（动态验证码，仅登录）| button（按钮，row/weight
 /// 网格，点击 emit button.tap 带当前字段值；声明 categoryId 则进该
-/// 分类列表）| label | divider（分隔标题行）。
+/// 分类列表）| label | divider（分隔标题行）|
+/// rating/stars（星级可点，值 number，max 缺省 5、step:0.5 半星）|
+/// slider/range（滑杆，min/max/step，值 number）|
+/// chips（多选标签，值 string[]，options 同 select）|
+/// segmented（分段单选，值 string，options 同 select）|
+/// image（展示图 url/src，可带 event/clickable 点击走按钮事件，无值）|
+/// text-block/display（多行文本展示 text/content，无值）|
+/// progress（进度条 value/percent + min/max 展示，无值）。
+/// 通用样式（label/button/新组件）：color/background/radius/align/
+/// fontSize/bold，颜色容错解析（色名/#hex/rgb()/rgba()/整数）。
 /// options: [{id|value, title|label}] 或字符串数组。
 /// default/value 为默认值；dependsOn 声明依赖的字段 id（联动提示，
 /// 选项刷新由 getFilters/filter.change 动态返回）。
@@ -814,9 +916,74 @@ class ExtensionPanelField {
   bool get isSelect => type == 'select' || isMulti;
   bool get isButton => type == 'button';
   bool get isLabel => type == 'label' || type == 'divider';
+  bool get isRating => type == 'rating' || type == 'stars';
+  bool get isSlider => type == 'slider' || type == 'range';
+  bool get isChips => type == 'chips';
+  bool get isSegmented => type == 'segmented';
+  bool get isImage => type == 'image';
+  bool get isTextBlock =>
+      type == 'text-block' || type == 'display' || type == 'textblock';
+  bool get isProgress => type == 'progress';
+  bool get isHtml => type == 'html' || type == 'html-block';
 
-  /// 无值字段（按钮/分隔行不进 values/filters 对象）。
-  bool get isValueless => isButton || isLabel;
+  /// 无值字段（按钮/分隔行/展示组件不进 values/filters 对象）。
+  bool get isValueless =>
+      isButton || isLabel || isImage || isTextBlock || isProgress || isHtml;
+
+  /// 数值下限：rating/slider/progress 缺省 0。
+  double get minValue => extensionNumOrNull(raw['min'])?.toDouble() ?? 0;
+
+  /// 数值上限：rating 缺省 5（max/count/stars 均可声明，
+  /// 钳制 1..10）；slider 缺省 100；progress 缺省 1
+  /// （value>1 且未声明 max 时按百分制 100，见 progressFraction）。
+  double get maxValue {
+    final declared = extensionNumOrNull(
+      raw['max'] ?? raw['count'] ?? raw['stars'],
+    )?.toDouble();
+    if (isRating) return (declared ?? 5).clamp(1, 10).toDouble();
+    if (isSlider) {
+      final max = declared ?? 100;
+      return max > minValue ? max : minValue + 1;
+    }
+    if (isProgress) {
+      if (declared != null) {
+        return declared > minValue ? declared : minValue + 1;
+      }
+      final v = extensionNumOrNull(raw['value'] ?? defaultValue)?.toDouble();
+      return v != null && v > 1 ? 100 : 1;
+    }
+    return declared ?? 1;
+  }
+
+  /// 步长：slider 未声明为连续值；rating 声明 step:0.5 才半星。
+  double? get stepValue {
+    final step = extensionNumOrNull(raw['step'])?.toDouble();
+    return step != null && step > 0 ? step : null;
+  }
+
+  /// 数值钳制 + 按 step 吸附（rating/slider 共用）：
+  /// 整数结果回 int，其余保留至多两位小数，避免浮点尾巴进 values。
+  num normalizeNumber(num value) {
+    var v = value.toDouble().clamp(minValue, maxValue).toDouble();
+    final step = stepValue;
+    if (step != null) {
+      v = minValue + ((v - minValue) / step).round() * step;
+      v = v.clamp(minValue, maxValue).toDouble();
+    }
+    v = (v * 100).round() / 100;
+    return v == v.roundToDouble() ? v.toInt() : v;
+  }
+
+  /// progress 展示比例 0..1：percent（0..100）优先，
+  /// 否则 (value-min)/(max-min) 钳制。
+  double get progressFraction {
+    final percent = extensionNumOrNull(raw['percent'])?.toDouble();
+    if (percent != null) return (percent / 100).clamp(0, 1).toDouble();
+    final v =
+        extensionNumOrNull(raw['value'] ?? defaultValue)?.toDouble() ??
+        minValue;
+    return ((v - minValue) / (maxValue - minValue)).clamp(0, 1).toDouble();
+  }
 
   /// button 声明的跳转分类（点击进该分类列表，不 emit）。
   String? get categoryId => (raw['categoryId'] ?? raw['category'])?.toString();
@@ -832,6 +999,10 @@ class ExtensionPanelField {
     var type = '${json['type'] ?? 'text'}'.toLowerCase();
     if (type == 'multiple' || type == 'multiselect') type = 'multi';
     if (type == 'checkbox' || type == 'bool') type = 'switch';
+    // 新组件别名归一（与 checkbox→switch 同口径）。
+    if (type == 'stars') type = 'rating';
+    if (type == 'range') type = 'slider';
+    if (type == 'display' || type == 'textblock') type = 'text-block';
     return ExtensionPanelField(
       id: id,
       title: '${json['title'] ?? json['label'] ?? json['name'] ?? id}',
@@ -887,17 +1058,23 @@ class ExtensionPanelField {
   }
 
   /// 字段默认值：显式 default 优先；select 无 default 取首项
-  /// （兼容旧声明只给 options 的写法）；multi 取 []，switch 取 false。
+  /// （兼容旧声明只给 options 的写法）；multi 取 []，switch 取 false；
+  /// rating/slider 取钳制吸附后的 number（无 default 分别 0/min）；
+  /// chips 同 multi、segmented 同 select；展示组件无值。
   dynamic get initialValue {
     final d = defaultValue;
-    if (isMulti) {
+    if (isMulti || isChips) {
       if (d is List) return [for (final e in d) '$e'];
       if (d != null && '$d'.isNotEmpty) return ['$d'];
       return <String>[];
     }
     if (isSwitch) return d == true;
     if (isValueless) return null;
-    if (type == 'select' || isDropdown) {
+    if (isRating || isSlider) {
+      final n = extensionNumOrNull(d);
+      return normalizeNumber(n ?? (isRating ? 0 : minValue));
+    }
+    if (type == 'select' || isDropdown || isSegmented) {
       if (d != null && options.any((o) => o.value == '$d')) return '$d';
       return options.isEmpty ? null : options.first.value;
     }
@@ -914,8 +1091,17 @@ class ExtensionPanelField {
     // 多选项 select/multi（或联动字段）默认独占整行：番茄频道+
     // 分类曾被默认两个一行并排，分类选项只剩半屏宽被挤成竖线。
     // 扩展显式写同一 row 时仍尊重声明并排。
+    // 新组件：slider/image/text-block/progress 内容横向展开，
+    // 默认独占整行；chips/segmented 选项多时同 select；
+    // rating 星级半宽够放，照常两个一行。
     bool wide(ExtensionPanelField f) =>
-        f.isSelect && (f.options.length > 2 || f.dependsOn != null);
+        (f.isSelect && (f.options.length > 2 || f.dependsOn != null)) ||
+        ((f.isChips || f.isSegmented) &&
+            (f.options.length > 2 || f.dependsOn != null)) ||
+        f.isSlider ||
+        f.isImage ||
+        f.isTextBlock ||
+        f.isProgress;
     final out = <List<ExtensionPanelField>>[];
     for (final f in fields) {
       final last = out.isEmpty ? null : out.last;
@@ -953,7 +1139,7 @@ class ExtensionPanelField {
     for (final f in fields) {
       if (f.isValueless) continue;
       final v = values[f.id];
-      if (f.isMulti) {
+      if (f.isMulti || f.isChips) {
         final valid = f.options.map((o) => o.value).toSet();
         out[f.id] = v is List
             ? [
@@ -961,10 +1147,15 @@ class ExtensionPanelField {
                   if (valid.contains('$e')) '$e',
               ]
             : f.initialValue;
-      } else if (f.type == 'select' || f.isDropdown) {
+      } else if (f.type == 'select' || f.isDropdown || f.isSegmented) {
         out[f.id] = f.options.any((o) => o.value == '$v')
             ? '$v'
             : f.initialValue;
+      } else if (f.isRating || f.isSlider) {
+        // 已存值可能是数字字符串（旧登录持久化/动态 values），
+        // 容错解析后钳制吸附，解析不了回默认值不留字符串。
+        final n = extensionNumOrNull(v);
+        out[f.id] = n == null ? f.initialValue : f.normalizeNumber(n);
       } else if (f.isSwitch) {
         out[f.id] = v is bool ? v : f.initialValue;
       } else {
@@ -1064,6 +1255,101 @@ String? latestChapterText(Map<String, dynamic> json) {
   return textOf(json['latest'], allowNum: true);
 }
 
+/// 普通扩展 HTML 自定义区域（batch252）：扩展在详情/发现/搜索/
+/// 目录/正文/面板返回 `htmlBlocks:[{id,html,height,baseUrl,
+/// cookies,position,afterIndex}]`（或单个 `htmlBlock`），软件以
+/// WebView 渲染该区域，扩展自己排版美化；区域内
+/// `window.MoliBridge.request({action,...})` 与 `moli://` 链接
+/// 回软件桥接（button.tap/openUrl/toast/copyText 等）。
+/// height 缺省 240、钳制 40..1200；html 上限 512KB、最多 20 块。
+class ExtensionHtmlBlock {
+  const ExtensionHtmlBlock({
+    this.id,
+    required this.html,
+    this.height = 240,
+    this.baseUrl,
+    this.cookies,
+    this.position,
+    this.afterIndex,
+  });
+  final String? id;
+  final String html;
+  final double height;
+  final String? baseUrl;
+  final String? cookies;
+
+  /// start/end（正文文前/文后）；afterIndex 段后优先。
+  final String? position;
+  final int? afterIndex;
+
+  static ExtensionHtmlBlock? tryFromJson(Object? raw) {
+    if (raw is String) {
+      final h = raw.trim();
+      return h.isEmpty || h.length > 512 * 1024
+          ? null
+          : ExtensionHtmlBlock(html: h);
+    }
+    if (raw is! Map) return null;
+    final m = raw.cast<dynamic, dynamic>();
+    final h = '${m['html'] ?? m['content'] ?? ''}'.trim();
+    if (h.isEmpty || h.length > 512 * 1024) return null;
+    final pos = '${m['position'] ?? m['place'] ?? ''}'.trim().toLowerCase();
+    return ExtensionHtmlBlock(
+      id: _scalarText(m['id']),
+      html: h,
+      height: (extensionNumOrNull(m['height'])?.toDouble() ?? 240).clamp(
+        40,
+        1200,
+      ),
+      baseUrl: _scalarText(m['baseUrl'] ?? m['base_url']),
+      cookies: _scalarText(m['cookies'] ?? m['cookie']),
+      position: switch (pos) {
+        'start' || 'before' || 'head' => 'start',
+        'end' || 'after' || 'tail' => 'end',
+        _ => null,
+      },
+      afterIndex: extensionNumOrNull(
+        m['afterIndex'] ?? m['after'] ?? m['paragraphIndex'] ?? m['index'],
+      )?.toInt(),
+    );
+  }
+
+  static String? _scalarText(Object? v) {
+    if (v == null || v is Map || v is List) return null;
+    final t = '$v'.trim();
+    return t.isEmpty ? null : t;
+  }
+
+  /// htmlBlocks 数组 / htmlBlock 单个 / 字符串，合并解析。
+  static List<ExtensionHtmlBlock> parseList(Object? raw) {
+    if (raw == null) return const [];
+    if (raw is List) {
+      return [
+        for (final e in raw.take(20))
+          if (tryFromJson(e) case final b?) b,
+      ];
+    }
+    final one = tryFromJson(raw);
+    return one == null ? const [] : [one];
+  }
+
+  /// 从返回对象取 htmlBlocks + htmlBlock 两键合并。
+  static List<ExtensionHtmlBlock> ofMap(Map<dynamic, dynamic> m) => [
+    ...parseList(m['htmlBlocks']),
+    ...parseList(m['htmlBlock']),
+  ].take(20).toList();
+
+  Map<String, dynamic> toJson() => {
+    if (id != null) 'id': id,
+    'html': html,
+    'height': height,
+    if (baseUrl != null) 'baseUrl': baseUrl,
+    if (cookies != null) 'cookies': cookies,
+    if (position != null) 'position': position,
+    if (afterIndex != null) 'afterIndex': afterIndex,
+  };
+}
+
 class ExtensionItem {
   const ExtensionItem({
     required this.id,
@@ -1082,6 +1368,8 @@ class ExtensionItem {
     this.sourceName,
     this.extra = const {},
     this.sections = const [],
+    this.cards = const [],
+    this.htmlBlocks = const [],
   });
   final String id;
   final String title;
@@ -1115,6 +1403,18 @@ class ExtensionItem {
   final double? score;
   final Map<String, dynamic> extra;
   final List<ExtensionSection> sections;
+
+  /// 详情页自定义卡片（batch249）：getDetail（或搜索/发现条目）
+  /// 返回 `cards:[{id,type,title,subtitle,count,rating,
+  /// actionLabel,buttonId/openUrl,items,components}]`，宝藏详情
+  /// 与扩展详情同渲染（extension_detail_cards.dart）。
+  /// type: reviews|rating|text|image|stats|components，
+  /// 未知 type 带 components 按组件树渲染、带 items 按通用行。
+  final List<ExtensionDetailCard> cards;
+
+  /// 详情 HTML 自定义区域（batch252）：getDetail 返回
+  /// htmlBlocks，详情页卡片后渲染，桥接点击同扩展+。
+  final List<ExtensionHtmlBlock> htmlBlocks;
 
   /// 归一化一条扩展返回；缺 id/title 返回 null（调用方记丢弃日志）。
   static ExtensionItem? tryFromJson(Object? raw) {
@@ -1187,16 +1487,24 @@ class ExtensionItem {
           ? (json['extra'] as Map).cast<String, dynamic>()
           : const {},
       sections: [
-        for (final s in (json['sections'] as List? ?? const []))
+        for (final s
+            in (json['sections'] is List ? json['sections'] as List : const []))
           if (s is Map)
             ExtensionSection(
               title: '${s['title'] ?? ''}',
               items: [
-                for (final i in (s['items'] as List? ?? const []))
+                for (final i
+                    in (s['items'] is List ? s['items'] as List : const []))
                   if (ExtensionItem.tryFromJson(i) case final item?) item,
               ],
             ),
       ],
+      cards: ExtensionDetailCard.parseList(
+        json['cards'] ??
+            json['detailCards'] ??
+            (json['extra'] is Map ? (json['extra'] as Map)['cards'] : null),
+      ),
+      htmlBlocks: ExtensionHtmlBlock.ofMap(json),
     );
   }
 
@@ -1221,6 +1529,8 @@ class ExtensionItem {
           sourceName: sourceName,
           extra: extra,
           sections: sections,
+          cards: cards,
+          htmlBlocks: htmlBlocks,
         );
 
   ExtensionItem merge(ExtensionItem other) => ExtensionItem(
@@ -1242,6 +1552,8 @@ class ExtensionItem {
     sourceName: other.sourceName ?? sourceName,
     extra: {...extra, ...other.extra},
     sections: other.sections.isNotEmpty ? other.sections : sections,
+    cards: other.cards.isNotEmpty ? other.cards : cards,
+    htmlBlocks: other.htmlBlocks.isNotEmpty ? other.htmlBlocks : htmlBlocks,
   );
 
   /// 打子源标记：id 加 `sourceId::` 前缀（已带不重复），
@@ -1270,6 +1582,8 @@ class ExtensionItem {
         'rawId': extra['rawId'] ?? id,
       },
       sections: sections,
+      cards: cards,
+      htmlBlocks: htmlBlocks,
     );
   }
 
@@ -1288,6 +1602,9 @@ class ExtensionItem {
     if (type != null) 'type': type,
     if (sourceId != null) 'sourceId': sourceId,
     if (sourceName != null) 'sourceName': sourceName,
+    if (cards.isNotEmpty) 'cards': [for (final c in cards) c.toJson()],
+    if (htmlBlocks.isNotEmpty)
+      'htmlBlocks': [for (final b in htmlBlocks) b.toJson()],
     'extra': extra,
   };
 
@@ -1300,6 +1617,583 @@ class ExtensionSection {
   const ExtensionSection({required this.title, required this.items});
   final String title;
   final List<ExtensionItem> items;
+}
+
+// ---- 详情页自定义卡片（batch249）----
+// 契约（getDetail 返回的 Item 上，或搜索/发现条目直接带）：
+// cards: [{
+//   id, type: 'reviews'|'rating'|'text'|'image'|'stats'|'components',
+//   title, subtitle, count, rating, text, image,
+//   actionLabel, buttonId, openUrl,          // 卡片头/整卡动作
+//   rateButtonId, rateOpenUrl,               // reviews 轻点评分动作
+//   items: [{avatar, author, rating, likes, text, image, title,
+//            subtitle, time, buttonId, openUrl}],
+//   components: [{type:'text'|'image'|'stars'|'chips'|'button'|
+//                 'divider'|'progress'|'stats'|'row'|'column', ...}],
+// }]
+// 解析全容错：字段类型写错只丢该字段/该条，不拖垮整页详情；
+// 数量设上限防扩展误传巨型数组卡死详情页。未知字段进 extra
+// 原样回传 toJson，扩展自有数据不丢。
+
+String? _cardText(Object? v) {
+  if (v == null || v is Map || v is List) return null;
+  final t = '$v'.trim();
+  return t.isEmpty ? null : t;
+}
+
+String? _cardFirstText(Map<dynamic, dynamic> m, List<String> keys) {
+  for (final k in keys) {
+    final t = _cardText(m[k]);
+    if (t != null) return t;
+  }
+  return null;
+}
+
+/// count/likes 展示文案：数字按万/亿缩写，字符串原样。
+String? formatCardCount(num? count, String? countText) {
+  if (countText != null && countText.isNotEmpty) return countText;
+  if (count == null) return null;
+  final v = count.toDouble();
+  String trim(double x) =>
+      x.toStringAsFixed(1).replaceFirst(RegExp(r'\.0$'), '');
+  if (v.abs() >= 100000000) return '${trim(v / 100000000)}亿';
+  if (v.abs() >= 10000) return '${trim(v / 10000)}万';
+  return v == v.roundToDouble() ? '${v.round()}' : trim(v);
+}
+
+/// 评分归一到 0..5 星：>5 视为十分制（9.2 → 4.6 星）。
+double? cardStarsOf(double? rating) {
+  if (rating == null || rating.isNaN) return null;
+  final v = rating > 5 ? rating / 2 : rating;
+  return v.clamp(0, 5).toDouble();
+}
+
+class ExtensionDetailCardItem {
+  const ExtensionDetailCardItem({
+    this.avatar,
+    this.author,
+    this.rating,
+    this.likes,
+    this.likesText,
+    this.text,
+    this.image,
+    this.title,
+    this.subtitle,
+    this.time,
+    this.buttonId,
+    this.openUrl,
+    this.extra = const {},
+  });
+  final String? avatar;
+  final String? author;
+  final double? rating;
+  final num? likes;
+  final String? likesText;
+  final String? text;
+  final String? image;
+  final String? title;
+  final String? subtitle;
+  final String? time;
+  final String? buttonId;
+  final String? openUrl;
+  final Map<String, dynamic> extra;
+
+  String? get likesLabel => formatCardCount(likes, likesText);
+
+  static const _known = {
+    'avatar',
+    'author',
+    'name',
+    'nickname',
+    'rating',
+    'score',
+    'stars',
+    'likes',
+    'likeCount',
+    'like',
+    'text',
+    'content',
+    'comment',
+    'body',
+    'image',
+    'cover',
+    'pic',
+    'title',
+    'subtitle',
+    'time',
+    'date',
+    'buttonId',
+    'openUrl',
+    'url',
+  };
+
+  static ExtensionDetailCardItem? tryFromJson(Object? raw) {
+    if (raw is String) {
+      final t = raw.trim();
+      return t.isEmpty ? null : ExtensionDetailCardItem(text: t);
+    }
+    if (raw is! Map) return null;
+    final m = raw.cast<dynamic, dynamic>();
+    final likesRaw = m['likes'] ?? m['likeCount'] ?? m['like'];
+    final item = ExtensionDetailCardItem(
+      avatar: _cardFirstText(m, ['avatar', 'avatarUrl', 'head', 'icon']),
+      author: _cardFirstText(m, ['author', 'name', 'nickname', 'user']),
+      rating: extensionNumOrNull(m['rating'] ?? m['score'] ?? m['stars'])
+          ?.toDouble(),
+      likes: likesRaw is num ? likesRaw : null,
+      likesText: likesRaw is String ? _cardText(likesRaw) : null,
+      text: _cardFirstText(m, ['text', 'content', 'comment', 'body']),
+      image: _cardFirstText(m, ['image', 'cover', 'pic', 'img']),
+      title: _cardText(m['title']),
+      subtitle: _cardText(m['subtitle']),
+      time: _cardFirstText(m, ['time', 'date', 'createdAt']),
+      buttonId: _cardText(m['buttonId']),
+      openUrl: _cardFirstText(m, ['openUrl', 'url']),
+      extra: {
+        for (final e in m.entries)
+          if (!_known.contains('${e.key}')) '${e.key}': e.value,
+      },
+    );
+    final empty =
+        item.avatar == null &&
+        item.author == null &&
+        item.text == null &&
+        item.image == null &&
+        item.title == null &&
+        item.subtitle == null;
+    return empty ? null : item;
+  }
+
+  static List<ExtensionDetailCardItem> parseStats(Object? raw) {
+    if (raw is Map) {
+      // {阅读: '12万', 收藏: 3400} 键值形态。
+      return [
+        for (final e in raw.entries.take(12))
+          ExtensionDetailCardItem(
+            title: '${e.key}',
+            text: _cardText(e.value) ?? '${e.value}',
+          ),
+      ];
+    }
+    if (raw is! List) return const [];
+    return [
+      for (final e in raw.take(12))
+        if (e is Map)
+          ExtensionDetailCardItem(
+            title: _cardFirstText(e.cast<dynamic, dynamic>(), [
+              'label',
+              'title',
+              'name',
+            ]),
+            text: _cardFirstText(e.cast<dynamic, dynamic>(), [
+              'value',
+              'count',
+              'text',
+            ]),
+          )
+        else if (_cardText(e) case final t?)
+          ExtensionDetailCardItem(text: t),
+    ].where((s) => s.title != null || s.text != null).toList();
+  }
+
+  Map<String, dynamic> toJson() => {
+    ...extra,
+    if (avatar != null) 'avatar': avatar,
+    if (author != null) 'author': author,
+    if (rating != null) 'rating': rating,
+    if (likesText != null)
+      'likes': likesText
+    else if (likes != null)
+      'likes': likes,
+    if (text != null) 'text': text,
+    if (image != null) 'image': image,
+    if (title != null) 'title': title,
+    if (subtitle != null) 'subtitle': subtitle,
+    if (time != null) 'time': time,
+    if (buttonId != null) 'buttonId': buttonId,
+    if (openUrl != null) 'openUrl': openUrl,
+  };
+}
+
+/// 组件树节点：type 决定渲染，字段按 type 取用，未知 type
+/// 有 children/components 时按 column 渲染子节点，否则忽略。
+class ExtensionDetailCardComponent {
+  const ExtensionDetailCardComponent({
+    required this.type,
+    this.text,
+    this.title,
+    this.subtitle,
+    this.label,
+    this.value,
+    this.image,
+    this.rating,
+    this.chips = const [],
+    this.buttonId,
+    this.openUrl,
+    this.actionLabel,
+    this.progress,
+    this.stats = const [],
+    this.children = const [],
+    this.align,
+    this.fontSize,
+    this.bold,
+    this.color,
+    this.height,
+    this.aspectRatio,
+    this.extra = const {},
+  });
+  final String type;
+  final String? text;
+  final String? title;
+  final String? subtitle;
+  final String? label;
+  final String? value;
+  final String? image;
+  final double? rating;
+  final List<String> chips;
+  final String? buttonId;
+  final String? openUrl;
+  final String? actionLabel;
+
+  /// 0..1（>1 视为百分数，如 72 → 0.72）。
+  final double? progress;
+
+  /// stats 组件的数据行（复用 item：title=标签，text/value=值）。
+  final List<ExtensionDetailCardItem> stats;
+  final List<ExtensionDetailCardComponent> children;
+
+  /// left|center|right。
+  final String? align;
+  final double? fontSize;
+  final bool? bold;
+
+  /// #RRGGBB / #AARRGGBB，解析失败忽略用主题色。
+  final String? color;
+  final double? height;
+  final double? aspectRatio;
+  final Map<String, dynamic> extra;
+
+  static const _known = {
+    'type',
+    'text',
+    'content',
+    'title',
+    'subtitle',
+    'label',
+    'value',
+    'image',
+    'avatar',
+    'url',
+    'src',
+    'rating',
+    'score',
+    'stars',
+    'chips',
+    'tags',
+    'items',
+    'buttonId',
+    'openUrl',
+    'actionLabel',
+    'progress',
+    'percent',
+    'stats',
+    'children',
+    'components',
+    'align',
+    'fontSize',
+    'size',
+    'bold',
+    'color',
+    'height',
+    'aspectRatio',
+  };
+
+  static ExtensionDetailCardComponent? tryFromJson(
+    Object? raw, {
+    int depth = 0,
+  }) {
+    if (raw is String) {
+      final t = raw.trim();
+      return t.isEmpty
+          ? null
+          : ExtensionDetailCardComponent(type: 'text', text: t);
+    }
+    if (raw is! Map || depth > 4) return null;
+    final m = raw.cast<dynamic, dynamic>();
+    final type = (_cardText(m['type']) ?? 'text').toLowerCase();
+    List<String> chipsOf(Object? v) {
+      if (v is List) {
+        return [
+          for (final e in v.take(24))
+            if (e is Map)
+              ?_cardFirstText(e.cast<dynamic, dynamic>(), [
+                'label',
+                'title',
+                'text',
+                'name',
+              ])
+            else
+              ?_cardText(e),
+        ];
+      }
+      final t = _cardText(v);
+      return t == null ? const [] : [t];
+    }
+
+    final progressRaw = extensionNumOrNull(m['progress'] ?? m['percent']);
+    return ExtensionDetailCardComponent(
+      type: type,
+      text: _cardFirstText(m, ['text', 'content', 'body']),
+      title: _cardText(m['title']),
+      subtitle: _cardText(m['subtitle']),
+      label: _cardText(m['label']),
+      value: _cardFirstText(m, ['value', 'count']),
+      image: _cardFirstText(m, ['image', 'avatar', 'src', 'pic', 'cover']),
+      rating: extensionNumOrNull(m['rating'] ?? m['score'] ?? m['stars'])
+          ?.toDouble(),
+      chips: chipsOf(
+        m['chips'] ?? m['tags'] ?? (type == 'chips' ? m['items'] : null),
+      ),
+      buttonId: _cardText(m['buttonId']),
+      openUrl:
+          _cardText(m['openUrl']) ??
+          (type == 'button' || type == 'image' ? _cardText(m['url']) : null),
+      actionLabel: _cardFirstText(m, ['actionLabel', 'buttonLabel']),
+      progress: progressRaw == null
+          ? null
+          : (progressRaw > 1 ? progressRaw / 100 : progressRaw.toDouble())
+                .clamp(0, 1)
+                .toDouble(),
+      stats: type == 'stats'
+          ? ExtensionDetailCardItem.parseStats(m['stats'] ?? m['items'])
+          : const [],
+      children: parseList(m['children'] ?? m['components'], depth: depth + 1),
+      align: _cardText(m['align'])?.toLowerCase(),
+      fontSize: extensionNumOrNull(m['fontSize'] ?? m['size'])?.toDouble(),
+      bold: m['bold'] is bool ? m['bold'] as bool : null,
+      color: _cardText(m['color']),
+      height: extensionNumOrNull(m['height'])?.toDouble(),
+      aspectRatio: extensionNumOrNull(m['aspectRatio'])?.toDouble(),
+      extra: {
+        for (final e in m.entries)
+          if (!_known.contains('${e.key}')) '${e.key}': e.value,
+      },
+    );
+  }
+
+  static List<ExtensionDetailCardComponent> parseList(
+    Object? raw, {
+    int depth = 0,
+  }) {
+    if (raw is! List) return const [];
+    return [
+      for (final e in raw.take(100))
+        if (tryFromJson(e, depth: depth) case final c?) c,
+    ];
+  }
+
+  Map<String, dynamic> toJson() => {
+    ...extra,
+    'type': type,
+    if (text != null) 'text': text,
+    if (title != null) 'title': title,
+    if (subtitle != null) 'subtitle': subtitle,
+    if (label != null) 'label': label,
+    if (value != null) 'value': value,
+    if (image != null) 'image': image,
+    if (rating != null) 'rating': rating,
+    if (chips.isNotEmpty) 'chips': chips,
+    if (buttonId != null) 'buttonId': buttonId,
+    if (openUrl != null) 'openUrl': openUrl,
+    if (actionLabel != null) 'actionLabel': actionLabel,
+    if (progress != null) 'progress': progress,
+    if (stats.isNotEmpty) 'stats': [for (final s in stats) s.toJson()],
+    if (children.isNotEmpty) 'children': [for (final c in children) c.toJson()],
+    if (align != null) 'align': align,
+    if (fontSize != null) 'fontSize': fontSize,
+    if (bold != null) 'bold': bold,
+    if (color != null) 'color': color,
+    if (height != null) 'height': height,
+    if (aspectRatio != null) 'aspectRatio': aspectRatio,
+  };
+}
+
+class ExtensionDetailCard {
+  const ExtensionDetailCard({
+    this.id,
+    required this.type,
+    this.title,
+    this.subtitle,
+    this.count,
+    this.countText,
+    this.rating,
+    this.text,
+    this.image,
+    this.actionLabel,
+    this.buttonId,
+    this.openUrl,
+    this.rateButtonId,
+    this.rateOpenUrl,
+    this.background,
+    this.color,
+    this.radius,
+    this.items = const [],
+    this.components = const [],
+    this.extra = const {},
+  });
+  final String? id;
+
+  /// reviews|rating|text|image|stats|components（未知按
+  /// components/items 兜底渲染，不丢卡）。
+  final String type;
+  final String? title;
+  final String? subtitle;
+  final num? count;
+  final String? countText;
+  final double? rating;
+  final String? text;
+  final String? image;
+  final String? actionLabel;
+  final String? buttonId;
+  final String? openUrl;
+
+  /// reviews「轻点评分」动作：点星 emit button.tap
+  /// ctx 带 cardId+rating；未声明只本地亮星。
+  final String? rateButtonId;
+  final String? rateOpenUrl;
+
+  /// 卡片自定义样式：background 卡底色、color 标题色、
+  /// radius 圆角（0..32）；未声明走软件主题。颜色写法同面板
+  /// （色名/#RGB/#RRGGBB/#AARRGGBB/rgb()/rgba()）。
+  final String? background;
+  final String? color;
+  final double? radius;
+  final List<ExtensionDetailCardItem> items;
+  final List<ExtensionDetailCardComponent> components;
+  final Map<String, dynamic> extra;
+
+  String? get countLabel => formatCardCount(count, countText);
+  bool get hasAction => buttonId != null || openUrl != null;
+
+  static const _known = {
+    'id',
+    'type',
+    'title',
+    'subtitle',
+    'count',
+    'total',
+    'rating',
+    'score',
+    'text',
+    'content',
+    'body',
+    'image',
+    'cover',
+    'actionLabel',
+    'buttonLabel',
+    'buttonId',
+    'openUrl',
+    'url',
+    'rateButtonId',
+    'ratingButtonId',
+    'rateOpenUrl',
+    'background',
+    'color',
+    'radius',
+    'items',
+    'components',
+    'stats',
+  };
+
+  static ExtensionDetailCard? tryFromJson(Object? raw) {
+    if (raw is! Map) return null;
+    final m = raw.cast<dynamic, dynamic>();
+    final components = ExtensionDetailCardComponent.parseList(m['components']);
+    var items = <ExtensionDetailCardItem>[
+      if (m['items'] is List)
+        for (final e in (m['items'] as List).take(30))
+          if (ExtensionDetailCardItem.tryFromJson(e) case final i?) i,
+    ];
+    final type =
+        (_cardText(m['type']) ??
+                (components.isNotEmpty ? 'components' : 'text'))
+            .toLowerCase();
+    // stats 卡可直接给 stats 字段（数组或键值对象）。
+    if (type == 'stats' && items.isEmpty && m['stats'] != null) {
+      items = ExtensionDetailCardItem.parseStats(m['stats']);
+    }
+    final countRaw = m['count'] ?? m['total'];
+    final card = ExtensionDetailCard(
+      id: _cardText(m['id']),
+      type: type,
+      title: _cardText(m['title']),
+      subtitle: _cardText(m['subtitle']),
+      count: countRaw is num ? countRaw : null,
+      countText: countRaw is String ? _cardText(countRaw) : null,
+      rating: extensionNumOrNull(m['rating'] ?? m['score'])?.toDouble(),
+      text: _cardFirstText(m, ['text', 'content', 'body']),
+      image: _cardFirstText(m, ['image', 'cover', 'pic']),
+      actionLabel: _cardFirstText(m, ['actionLabel', 'buttonLabel']),
+      buttonId: _cardText(m['buttonId']),
+      openUrl: _cardFirstText(m, ['openUrl', 'url']),
+      rateButtonId: _cardFirstText(m, ['rateButtonId', 'ratingButtonId']),
+      rateOpenUrl: _cardText(m['rateOpenUrl']),
+      background: _cardText(m['background']),
+      color: _cardText(m['color']),
+      radius: extensionNumOrNull(m['radius'])?.toDouble().clamp(0, 32),
+      items: items,
+      components: components,
+      extra: {
+        for (final e in m.entries)
+          if (!_known.contains('${e.key}')) '${e.key}': e.value,
+      },
+    );
+    // 全空卡不渲染不占位（只给 type 的空壳多半是扩展占位）。
+    final empty =
+        card.title == null &&
+        card.subtitle == null &&
+        card.text == null &&
+        card.image == null &&
+        card.rating == null &&
+        card.items.isEmpty &&
+        card.components.isEmpty &&
+        !card.hasAction;
+    return empty ? null : card;
+  }
+
+  static List<ExtensionDetailCard> parseList(Object? raw) {
+    if (raw is! List) return const [];
+    return [
+      for (final e in raw.take(20))
+        if (tryFromJson(e) case final c?) c,
+    ];
+  }
+
+  Map<String, dynamic> toJson() => {
+    ...extra,
+    if (id != null) 'id': id,
+    'type': type,
+    if (title != null) 'title': title,
+    if (subtitle != null) 'subtitle': subtitle,
+    if (countText != null)
+      'count': countText
+    else if (count != null)
+      'count': count,
+    if (rating != null) 'rating': rating,
+    if (text != null) 'text': text,
+    if (image != null) 'image': image,
+    if (actionLabel != null) 'actionLabel': actionLabel,
+    if (buttonId != null) 'buttonId': buttonId,
+    if (openUrl != null) 'openUrl': openUrl,
+    if (rateButtonId != null) 'rateButtonId': rateButtonId,
+    if (rateOpenUrl != null) 'rateOpenUrl': rateOpenUrl,
+    if (background != null) 'background': background,
+    if (color != null) 'color': color,
+    if (radius != null) 'radius': radius,
+    if (items.isNotEmpty) 'items': [for (final i in items) i.toJson()],
+    if (components.isNotEmpty)
+      'components': [for (final c in components) c.toJson()],
+  };
 }
 
 class ExtensionChapter {
@@ -1488,24 +2382,31 @@ class InstalledExtension {
     required this.script,
     this.enabled = true,
     this.installedAt = 0,
+    this.locked = false,
   });
   final ExtensionConfig config;
   final String script;
   final bool enabled;
   final int installedAt;
 
-  InstalledExtension copyWith({bool? enabled}) => InstalledExtension(
-    config: config,
-    script: script,
-    enabled: enabled ?? this.enabled,
-    installedAt: installedAt,
-  );
+  /// 锁定（batch255）：同 id 覆盖导入/更新不生效，防手滑冲掉调好的扩展。
+  final bool locked;
+
+  InstalledExtension copyWith({bool? enabled, bool? locked}) =>
+      InstalledExtension(
+        config: config,
+        script: script,
+        enabled: enabled ?? this.enabled,
+        installedAt: installedAt,
+        locked: locked ?? this.locked,
+      );
 
   Map<String, dynamic> toJson() => {
     'config': config.toJson(),
     'script': script,
     'enabled': enabled,
     'installedAt': installedAt,
+    if (locked) 'locked': true,
   };
 
   static InstalledExtension fromJson(Map<String, dynamic> json) =>
@@ -1516,6 +2417,7 @@ class InstalledExtension {
         script: '${json['script'] ?? ''}',
         enabled: json['enabled'] != false,
         installedAt: (json['installedAt'] as num?)?.toInt() ?? 0,
+        locked: json['locked'] == true,
       );
 }
 

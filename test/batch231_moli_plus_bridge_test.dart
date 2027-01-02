@@ -9,8 +9,8 @@ void main() {
     final html = embeddedPlusBridgeHtml(
       '<html><head><title>t</title></head><body><div id="list"></div></body></html>',
     );
-    expect(html, contains('window.MoliPlusBridge={'));
-    expect(html, contains('request:function(req)'));
+    expect(html, contains('window.MoliBridge=window.MoliPlusBridge=bridge'));
+    expect(html, contains('request:request'));
     expect(
       html.indexOf('__moliPlusResolve'),
       lessThan(html.indexOf('</head>')),

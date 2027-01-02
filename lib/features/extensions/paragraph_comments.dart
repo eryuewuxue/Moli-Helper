@@ -1,6 +1,7 @@
 import 'dart:convert';
 
 import '../../core/content_block.dart';
+import 'extension_models.dart';
 
 /// 段评气泡契约（书籍型扩展）：
 /// `getContent` 返回
@@ -205,6 +206,9 @@ class ParagraphCommentRef {
     this.message,
     this.copyText,
     this.style = ParagraphCommentStyle.bubble,
+    this.title,
+    this.label,
+    this.kind,
   });
   final int index;
   final int count;
@@ -224,6 +228,15 @@ class ParagraphCommentRef {
   final String? copyText;
   final ParagraphCommentStyle style;
 
+  /// 评论框（batch248）：框标题 / 右侧文案 / 类型
+  /// （chapter=章评入口，box=文中评论框；null=段评气泡）。
+  final String? title;
+  final String? label;
+  final String? kind;
+
+  bool get isCommentBox => kind != null;
+  bool get isChapterCommentBox => kind == 'chapter';
+
   Map<String, dynamic> toJson() => {
     'index': index,
     'count': count,
@@ -233,6 +246,9 @@ class ParagraphCommentRef {
       'style': styleName,
     if (_paragraphCommentOpenModeName(openMode) case final mode?) 'open': mode,
     if (openUrl != null) 'openUrl': openUrl,
+    if (title != null) 'title': title,
+    if (label != null) 'label': label,
+    if (kind != null) 'kind': kind,
   };
 }
 
@@ -713,6 +729,9 @@ String paragraphCommentHref(ParagraphCommentRef ref) {
       'copyText': ref.copyText!,
     if (_paragraphCommentStyleName(ref.style) case final styleName?)
       'style': styleName,
+    if (ref.title != null && ref.title!.isNotEmpty) 'title': ref.title!,
+    if (ref.label != null && ref.label!.isNotEmpty) 'label': ref.label!,
+    if (ref.kind != null && ref.kind!.isNotEmpty) 'kind': ref.kind!,
     if (encodedComments != null) 'comments': encodedComments,
   };
   return Uri(
@@ -750,6 +769,9 @@ ParagraphCommentRef? paragraphCommentRefFromHref(String href) {
     message: uri.queryParameters['message'],
     copyText: uri.queryParameters['copyText'],
     style: paragraphCommentStyleOf(uri.queryParameters['style']),
+    title: uri.queryParameters['title'],
+    label: uri.queryParameters['label'],
+    kind: uri.queryParameters['kind'],
   );
 }
 
@@ -760,6 +782,260 @@ final _bubbleSuffix = RegExp(
 /// 去掉段末气泡后缀（TTS/复制等纯文本场景）。
 String stripParagraphCommentBubble(String text) =>
     text.replaceFirst(_bubbleSuffix, '');
+
+/// 正文评论框（batch248）：扩展在 getContent 里声明
+/// `commentBoxes:[{afterIndex|position,title,count,id?,url?,comments?,
+/// open?,openUrl?,kind?}]`，或 paragraphs 条目带 `commentBox:{...}` /
+/// 独立 `{commentBox:{...}}` 条目。软件把框作为独立段落块插入正文
+/// （文中 afterIndex 段后 / position:"end" 文后 / "start" 文前），
+/// 随正文一起分页：框不拆行内排版、放不下整框移下一页，
+/// 不改动相邻段落的文字与段评下标。点击同段评打开方式；
+/// kind:"chapter"（或 type:"chapter"）走章评入口
+/// getChapterComments / chapterComment.tap，其余走
+/// commentBox.tap -> 声明 -> getParagraphComments。
+class CommentBox {
+  const CommentBox({required this.ref, this.afterIndex, this.position});
+  final ParagraphCommentRef ref;
+
+  /// 插在第 afterIndex 段之后（0 计）；null 时看 [position]。
+  final int? afterIndex;
+
+  /// start / end；afterIndex 与 position 都缺省时文后。
+  final String? position;
+}
+
+String? _commentBoxKind(Map<dynamic, dynamic> m) {
+  final raw = '${m['kind'] ?? m['type'] ?? ''}'.trim().toLowerCase();
+  return switch (raw) {
+    'chapter' || 'chaptercomment' || 'chapter_comment' || '章评' => 'chapter',
+    _ => 'box',
+  };
+}
+
+CommentBox? _commentBoxOf(dynamic raw, {int? defaultAfterIndex}) {
+  if (raw is! Map) return null;
+  final m = raw.cast<dynamic, dynamic>();
+  final comments = parseParagraphComments(m['comments']);
+  final open = _paragraphCommentOpenFields(m);
+  final kind = _commentBoxKind(m);
+  final title =
+      _textOf(m['title'] ?? m['name'] ?? m['heading'] ?? m['text']) ??
+      (kind == 'chapter' ? '本章讨论' : '评论');
+  final count = _intOf(m['count'] ?? m['total'] ?? m['num']) ?? comments.length;
+  final posRaw = '${m['position'] ?? m['place'] ?? ''}'.trim().toLowerCase();
+  final position = switch (posRaw) {
+    'start' || 'before' || 'head' || '文前' || '开头' => 'start',
+    'end' || 'after' || 'tail' || '文后' || '结尾' => 'end',
+    _ => null,
+  };
+  final afterIndex =
+      _intOf(
+        m['afterIndex'] ??
+            m['after'] ??
+            m['paragraphIndex'] ??
+            m['index'] ??
+            m['para'],
+      ) ??
+      defaultAfterIndex;
+  return CommentBox(
+    afterIndex: position == null ? afterIndex : null,
+    position: position,
+    ref: ParagraphCommentRef(
+      index: afterIndex ?? -1,
+      count: count,
+      id: (m['id'] ?? m['commentId'])?.toString(),
+      url: _textOf(m['url'] ?? m['href']),
+      comments: comments,
+      openMode: open.mode,
+      openUrl: open.openUrl,
+      cookies: open.cookies,
+      message: open.message,
+      copyText: open.copyText,
+      title: title,
+      // label 缺省时认 text（仅当 title 已显式给出，避免把
+      // 标题误当右侧文案重复显示）。
+      label: _textOf(
+        m['label'] ??
+            m['subtitle'] ??
+            m['text2'] ??
+            (m['title'] != null || m['name'] != null ? m['text'] : null),
+      ),
+      kind: kind,
+    ),
+  );
+}
+
+/// commentBoxes / inlineComments 数组，或单个 chapterCommentBox 对象。
+List<CommentBox> parseCommentBoxes(dynamic value) {
+  dynamic v = value;
+  if (v is String) {
+    try {
+      v = jsonDecode(v);
+    } catch (_) {
+      return const [];
+    }
+  }
+  if (v is Map) {
+    final box = _commentBoxOf(v);
+    return box == null ? const [] : [box];
+  }
+  if (v is! List) return const [];
+  return [
+    for (final raw in v)
+      if (_commentBoxOf(raw) case final box?) box,
+  ];
+}
+
+/// paragraphs 条目上的 commentBox（附在该段后，或独立条目）。
+/// 独立条目也认 `{commentBox:true,title,count,...}`（字段写在
+/// 条目本身）与 `{type:"commentBox"|"chapterComment",...}`。
+CommentBox? commentBoxOfParagraphEntry(
+  Map<dynamic, dynamic> entry, {
+  int? afterIndex,
+}) {
+  final raw = entry['commentBox'] ?? entry['comment_box'];
+  if (raw == true) {
+    return _commentBoxOf(entry, defaultAfterIndex: afterIndex);
+  }
+  if (raw != null) {
+    return _commentBoxOf(raw, defaultAfterIndex: afterIndex);
+  }
+  final type = '${entry['type'] ?? entry['kind'] ?? ''}'.trim().toLowerCase();
+  if (type == 'commentbox' ||
+      type == 'comment_box' ||
+      type == 'chaptercomment' ||
+      type == 'chapter_comment') {
+    return _commentBoxOf(entry, defaultAfterIndex: afterIndex);
+  }
+  return null;
+}
+
+const commentBoxLinkKind = 'commentBox';
+
+bool isCommentBoxBlock(ContentBlock block) =>
+    block.spans.any((s) => s.style.linkKind == commentBoxLinkKind);
+
+/// paragraphs 独立评论框条目（不占正文段）：`{commentBox:true,...}`
+/// 或 `{type:"commentBox"|"chapterComment",...}`。条目的 text
+/// 此时是框标题/文案，不是正文段落。
+bool isStandaloneCommentBoxEntry(Map<dynamic, dynamic> entry) {
+  if (entry['commentBox'] == true || entry['comment_box'] == true) {
+    return true;
+  }
+  final type = '${entry['type'] ?? entry['kind'] ?? ''}'.trim().toLowerCase();
+  return type == 'commentbox' ||
+      type == 'comment_box' ||
+      type == 'chaptercomment' ||
+      type == 'chapter_comment';
+}
+
+/// 评论框块：一行盒子（标题 + 条数），整框可点。
+/// 单行 justify 不拉伸（末行左对齐）、start/justify 还会被
+/// 阅读器首行缩进顶进框内（仅 center/end 豁免），故居中成组，
+/// 不用空格硬凑左右分开以免大字号换行。
+/// 独立 boxGroupId/keepTogetherGroupId 保证相邻框不合并成
+/// 一大盒、分页时整框移动不拆开。
+ContentBlock commentBoxBlock(CommentBox box, int serial) {
+  final ref = box.ref;
+  final title = ref.title ?? '评论';
+  final right =
+      ref.label ??
+      (ref.count > 0 ? '${formatParagraphCommentCount(ref.count)}条讨论 ›' : '›');
+  final text = '$title $right';
+  final href = paragraphCommentHref(ref);
+  return ContentBlock.paragraph(
+    text,
+    align: ContentTextAlign.center,
+    firstLineIndentEm: 0,
+    fontScale: 0.94,
+    backgroundArgb: 0x14000000,
+    darkBackgroundArgb: 0x26FFFFFF,
+    boxPaddingEm: 0.72,
+    boxPaddingHorizontalEm: 0.9,
+    boxRadiusEm: 0.55,
+    spaceBeforeEm: 0.55,
+    spaceAfterEm: 0.55,
+    boxGroupId: -100000 - serial,
+    keepTogetherGroupId: -100000 - serial,
+    spans: [
+      InlineSpanData(
+        start: 0,
+        end: title.length,
+        style: InlineStyle(
+          bold: true,
+          // 显式中性色：不给色会被链接样式染蓝（下划线由
+          // pagination 链接规则带出，commentBox 豁免待主代理
+          // 在 pagination.dart 同 paragraphComment 处理）。
+          colorArgb: 0xFF3A3A3A,
+          darkColorArgb: 0xFFE8E8E8,
+          linkHref: href,
+          linkKind: commentBoxLinkKind,
+        ),
+      ),
+      InlineSpanData(
+        start: title.length + 1,
+        end: text.length,
+        style: InlineStyle(
+          colorArgb: 0xFF8A8A8A,
+          darkColorArgb: 0xFFAAAAAA,
+          fontScale: 0.92,
+          linkHref: href,
+          linkKind: commentBoxLinkKind,
+        ),
+      ),
+    ],
+  );
+}
+
+/// 把评论框插入已有 blocks：afterIndex 按正文段落计数
+/// （heading/图片/表格/列表不计，与段评下标一致），
+/// 超出段数落文后；position start 文前、end/缺省文后。
+List<ContentBlock> insertCommentBoxes(
+  List<ContentBlock> blocks,
+  List<CommentBox> boxes,
+) {
+  if (boxes.isEmpty) return blocks;
+  final start = <CommentBox>[];
+  final end = <CommentBox>[];
+  final after = <int, List<CommentBox>>{};
+  for (final box in boxes) {
+    if (box.position == 'start') {
+      start.add(box);
+    } else if (box.afterIndex != null && box.afterIndex! >= 0) {
+      after.putIfAbsent(box.afterIndex!, () => []).add(box);
+    } else {
+      end.add(box);
+    }
+  }
+  var serial = 0;
+  final out = <ContentBlock>[
+    for (final box in start) commentBoxBlock(box, serial++),
+  ];
+  var paragraphIndex = -1;
+  for (final block in blocks) {
+    out.add(block);
+    final isBodyParagraph =
+        block.type == BlockType.paragraph &&
+        !block.isTable &&
+        !block.isListItem &&
+        !isCommentBoxBlock(block) &&
+        block.text.trim().isNotEmpty;
+    if (!isBodyParagraph) continue;
+    paragraphIndex++;
+    for (final box in after.remove(paragraphIndex) ?? const <CommentBox>[]) {
+      out.add(commentBoxBlock(box, serial++));
+    }
+  }
+  // afterIndex 超出实际段数：落文后，不丢框。
+  final leftover = after.keys.toList()..sort();
+  for (final key in leftover) {
+    for (final box in after[key]!) {
+      end.add(box);
+    }
+  }
+  out.addAll([for (final box in end) commentBoxBlock(box, serial++)]);
+  return out;
+}
 
 /// 正文纯文本 + 段评引用 → 阅读器 blocks：有段评的段落末尾
 /// 追加气泡后缀并打特殊链接样式，分页自然换行、点击走链接链。
@@ -856,5 +1132,110 @@ List<ContentBlock> applyParagraphCommentsToBlocks(
       ),
     );
   }
+  return out;
+}
+
+/// 正文 HTML 自定义区域（batch252）：getContent 返回
+/// htmlBlocks:[{html,height,afterIndex|position}]。阅读器分页
+/// 文本内不嵌 WebView（会破坏分页/翻页手势），文中/文后插入
+/// 占位框，点开抽屉渲染扩展 HTML 并带桥接点击。
+const htmlBlockLinkKind = 'htmlBlock';
+
+bool isHtmlBlockBlock(ContentBlock block) =>
+    block.spans.any((s) => s.style.linkKind == htmlBlockLinkKind);
+
+String htmlBlockHref(ExtensionHtmlBlock block) =>
+    'moli-html://${base64Url.encode(utf8.encode(jsonEncode(block.toJson())))}';
+
+ExtensionHtmlBlock? htmlBlockFromHref(String href) {
+  if (!href.startsWith('moli-html://')) return null;
+  try {
+    final decoded = jsonDecode(
+      utf8.decode(base64Url.decode(href.substring('moli-html://'.length))),
+    );
+    return ExtensionHtmlBlock.tryFromJson(decoded);
+  } catch (_) {
+    return null;
+  }
+}
+
+ContentBlock htmlBlockPlaceholder(ExtensionHtmlBlock block, int serial) {
+  final title = block.id == null || block.id!.isEmpty ? '自定义区域' : block.id!;
+  final text = '$title 打开 ›';
+  final href = htmlBlockHref(block);
+  return ContentBlock.paragraph(
+    text,
+    align: ContentTextAlign.center,
+    firstLineIndentEm: 0,
+    fontScale: 0.94,
+    backgroundArgb: 0x14000000,
+    darkBackgroundArgb: 0x26FFFFFF,
+    boxPaddingEm: 0.72,
+    boxPaddingHorizontalEm: 0.9,
+    boxRadiusEm: 0.55,
+    spaceBeforeEm: 0.55,
+    spaceAfterEm: 0.55,
+    boxGroupId: -200000 - serial,
+    keepTogetherGroupId: -200000 - serial,
+    spans: [
+      InlineSpanData(
+        start: 0,
+        end: text.length,
+        style: InlineStyle(
+          bold: true,
+          colorArgb: 0xFF3A3A3A,
+          darkColorArgb: 0xFFE8E8E8,
+          linkHref: href,
+          linkKind: htmlBlockLinkKind,
+        ),
+      ),
+    ],
+  );
+}
+
+/// 按 afterIndex/position 插入正文（同评论框口径）。
+List<ContentBlock> insertHtmlBlocks(
+  List<ContentBlock> blocks,
+  List<ExtensionHtmlBlock> htmlBlocks,
+) {
+  if (htmlBlocks.isEmpty) return blocks;
+  final start = <ExtensionHtmlBlock>[];
+  final end = <ExtensionHtmlBlock>[];
+  final after = <int, List<ExtensionHtmlBlock>>{};
+  for (final b in htmlBlocks) {
+    if (b.position == 'start') {
+      start.add(b);
+    } else if (b.afterIndex != null && b.afterIndex! >= 0) {
+      after.putIfAbsent(b.afterIndex!, () => []).add(b);
+    } else {
+      end.add(b);
+    }
+  }
+  var serial = 0;
+  final out = <ContentBlock>[
+    for (final b in start) htmlBlockPlaceholder(b, serial++),
+  ];
+  var paragraphIndex = -1;
+  for (final block in blocks) {
+    out.add(block);
+    final isBody =
+        block.type == BlockType.paragraph &&
+        !block.isTable &&
+        !block.isListItem &&
+        !isCommentBoxBlock(block) &&
+        !isHtmlBlockBlock(block) &&
+        block.text.trim().isNotEmpty;
+    if (!isBody) continue;
+    paragraphIndex++;
+    for (final b
+        in after.remove(paragraphIndex) ?? const <ExtensionHtmlBlock>[]) {
+      out.add(htmlBlockPlaceholder(b, serial++));
+    }
+  }
+  final leftover = after.keys.toList()..sort();
+  for (final k in leftover) {
+    end.addAll(after[k]!);
+  }
+  out.addAll([for (final b in end) htmlBlockPlaceholder(b, serial++)]);
   return out;
 }

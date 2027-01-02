@@ -36,6 +36,8 @@ import '../../widgets/floating_button.dart';
 import '../../widgets/moli_sheet.dart';
 import '../../widgets/moli_snackbar.dart';
 import '../extensions/extension_buttons.dart';
+import '../extensions/extension_html_area.dart';
+import '../extensions/extension_models.dart';
 import '../extensions/extension_open_url.dart';
 import '../extensions/extension_login_sheet.dart' show ExtensionLoginButton;
 import '../extensions/extension_store.dart';
@@ -6000,10 +6002,40 @@ class _ReaderScreenState extends State<ReaderScreen>
     return 0;
   }
 
+  /// 正文 HTML 区域（batch252）：占位框点开抽屉渲染扩展
+  /// HTML，桥接点击同其它页面（button.tap/openUrl/toast/copy）。
+  Future<void> _showHtmlBlock(ExtensionHtmlBlock block) async {
+    final ctx = await _tocStore.extensionContextForBook(widget.book.id);
+    if (!mounted || ctx == null) return;
+    await showMoliSheet<void>(
+      context: context,
+      builder: (sheetContext) => SafeArea(
+        top: false,
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(16, 4, 16, 24),
+          child: ExtensionHtmlArea(
+            block: block,
+            store: _tocStore,
+            extension: ctx.ext,
+            place: 'reader.content',
+            item: ctx.item,
+            chapter: ctx.chapter,
+          ),
+        ),
+      ),
+    );
+  }
+
   Future<void> _handleLink(InlineStyle style) async {
     final href = style.linkHref;
     if (href == null || href.isEmpty) return;
-    if (style.linkKind == paragraphCommentLinkKind) {
+    if (style.linkKind == htmlBlockLinkKind) {
+      final block = htmlBlockFromHref(href);
+      if (block != null) await _showHtmlBlock(block);
+      return;
+    }
+    if (style.linkKind == paragraphCommentLinkKind ||
+        style.linkKind == commentBoxLinkKind) {
       final ref = paragraphCommentRefFromHref(href);
       if (ref != null) await _showParagraphComments(ref);
       return;
@@ -6077,7 +6109,7 @@ class _ReaderScreenState extends State<ReaderScreen>
         ? _metas[_chapterIndex].locator
         : null;
     if (locator == null || locator.isEmpty) {
-      _toast('本章没有段评来源');
+      _toast(ref.isCommentBox ? '本章没有评论来源' : '本章没有段评来源');
       return;
     }
     final future = ExtensionStore(widget.repository)
@@ -6097,7 +6129,10 @@ class _ReaderScreenState extends State<ReaderScreen>
                 // 抽屉内容由扩展控制时软件只给容器，不套标题。
                 if (ref.openMode != ParagraphCommentOpenMode.drawer)
                   SheetHeading(
-                    title: '段评 ${formatParagraphCommentCount(ref.count)}',
+                    title: ref.isCommentBox
+                        ? '${ref.title ?? '评论'}'
+                              '${ref.count > 0 ? ' ${formatParagraphCommentCount(ref.count)}' : ''}'
+                        : '段评 ${formatParagraphCommentCount(ref.count)}',
                   ),
                 Flexible(
                   child: FutureBuilder<ParagraphCommentResult>(
@@ -6155,7 +6190,7 @@ class _ReaderScreenState extends State<ReaderScreen>
                           } else if (shouldLeaveSheet &&
                               result.openUrl == null &&
                               !result.handled) {
-                            _toast('暂无段评');
+                            _toast(ref.isCommentBox ? '暂无评论' : '暂无段评');
                           }
                           if (result.openUrl != null && !isDrawerPage) {
                             await openExtensionUrl(
@@ -6194,9 +6229,11 @@ class _ReaderScreenState extends State<ReaderScreen>
                         );
                       }
                       if (result.comments.isEmpty) {
-                        return const Padding(
-                          padding: EdgeInsets.symmetric(vertical: 36),
-                          child: Center(child: Text('暂无段评')),
+                        return Padding(
+                          padding: const EdgeInsets.symmetric(vertical: 36),
+                          child: Center(
+                            child: Text(ref.isCommentBox ? '暂无评论' : '暂无段评'),
+                          ),
                         );
                       }
                       return SizedBox(
@@ -7084,7 +7121,19 @@ class _ReaderScreenState extends State<ReaderScreen>
         if (anchor != null &&
             anchor.blockIndex >= 0 &&
             anchor.blockIndex < _blocks.length) {
-          for (final span in _blocks[anchor.blockIndex].spans) {
+          final anchorBlock = _blocks[anchor.blockIndex];
+          // 评论框整框可点：框内空白（标题条数之间/内边距）
+          // 不落翻页，点哪都打开评论。
+          if (isCommentBoxBlock(anchorBlock) || isHtmlBlockBlock(anchorBlock)) {
+            final span = anchorBlock.spans.firstWhere(
+              (s) =>
+                  s.style.linkKind == commentBoxLinkKind ||
+                  s.style.linkKind == htmlBlockLinkKind,
+            );
+            _onLinkTap(span.style, span.start, span.end);
+            return;
+          }
+          for (final span in anchorBlock.spans) {
             if (span.style.linkHref != null &&
                 anchor.offset >= span.start &&
                 anchor.offset < span.end) {
@@ -9561,6 +9610,7 @@ class _ReaderScreenState extends State<ReaderScreen>
           (block) =>
               block.type != BlockType.image &&
               block.type != BlockType.divider &&
+              !isCommentBoxBlock(block) &&
               block.text.trim().isNotEmpty,
         )
         .toList(growable: false);

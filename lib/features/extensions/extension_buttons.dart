@@ -16,7 +16,7 @@ import 'paragraph_comments.dart';
 /// 渲染到发现/搜索/详情/目录/正文/四容器，点击 emit `button.tap`
 /// ctx {buttonId, place, item?, chapter?}，handler 返回
 /// {toast|message} 提示、{openUrl,cookies?} 内置浏览器、
-/// {refresh:true} 回调当前页刷新、{comments,cursor?,hasMore?}
+/// {comments,cursor?,hasMore?}
 /// 原生评论抽屉（章评由扩展自己声明按钮打开，软件无固定入口）、
 /// {drawerHtml} / {open:{mode:"drawer",url|html}} 抽屉网页。
 Future<void> tapExtensionButton(
@@ -27,7 +27,6 @@ Future<void> tapExtensionButton(
   ExtensionItem? item,
   ExtensionChapter? chapter,
   Map<String, dynamic> extra = const {},
-  Future<void> Function()? onRefresh,
 }) async {
   try {
     final result = await store.emitEvent(extension, 'button.tap', {
@@ -49,6 +48,8 @@ Future<void> tapExtensionButton(
           (commentResult.comments.isNotEmpty || commentResult.openInDrawer)) {
         await _showExtensionButtonDrawer(
           context,
+          store: store,
+          extension: extension,
           title: button.label,
           initial: commentResult,
           baseUrl: extensionBaseUrlOf(extension.config),
@@ -67,10 +68,6 @@ Future<void> tapExtensionButton(
                 const ParagraphCommentResult();
           },
         );
-        if (!context.mounted) return;
-        if (result['refresh'] == true && onRefresh != null) {
-          await onRefresh();
-        }
         return;
       }
       final openUrl = extensionOpenUrlRequestOf(result);
@@ -81,6 +78,7 @@ Future<void> tapExtensionButton(
           baseUrl: extensionBaseUrlOf(extension.config),
           cookieProvider: (uri) =>
               store.runtimeFor(extension).cookieHeaderForUrl(uri.toString()),
+          cookieSink: store.runtimeFor(extension).syncBrowserCookies,
         );
         if (!context.mounted) return;
       } else {
@@ -90,9 +88,6 @@ Future<void> tapExtensionButton(
         } else if (copied != null) {
           showMoliSnackBar(context, '已复制');
         }
-      }
-      if (result['refresh'] == true && onRefresh != null) {
-        await onRefresh();
       }
     }
   } catch (e) {
@@ -104,6 +99,8 @@ Future<void> tapExtensionButton(
 /// 标题用扩展按钮名，内容全由扩展返回决定。
 Future<void> _showExtensionButtonDrawer(
   BuildContext context, {
+  required ExtensionStore store,
+  required InstalledExtension extension,
   required String title,
   required ParagraphCommentResult initial,
   required String? baseUrl,
@@ -137,6 +134,9 @@ Future<void> _showExtensionButtonDrawer(
                               )?.toString(),
                         cookies: initial.cookies,
                         html: initial.drawerHtml,
+                        onConsole: (level, message) => store
+                            .runtimeFor(extension)
+                            .addWebLog(level, message),
                       ),
                     )
                   : SizedBox(
@@ -165,7 +165,6 @@ class ExtensionButtonChips extends StatefulWidget {
     this.bookId,
     this.chapterId,
     this.item,
-    this.onRefresh,
   });
 
   final ExtensionStore store;
@@ -174,7 +173,6 @@ class ExtensionButtonChips extends StatefulWidget {
   final String? bookId;
   final String? chapterId;
   final ExtensionItem? item;
-  final Future<void> Function()? onRefresh;
 
   @override
   State<ExtensionButtonChips> createState() => _ExtensionButtonChipsState();
@@ -243,7 +241,6 @@ class _ExtensionButtonChipsState extends State<ExtensionButtonChips> {
                     button: b,
                     item: _item,
                     chapter: _chapter,
-                    onRefresh: widget.onRefresh,
                   ),
                 ),
               ),
@@ -263,14 +260,12 @@ class ExtensionButtonTiles extends StatelessWidget {
     required this.place,
     required this.bookId,
     this.chapterId,
-    this.onRefresh,
   });
 
   final LibraryRepository repository;
   final String place;
   final String bookId;
   final String? chapterId;
-  final Future<void> Function()? onRefresh;
 
   @override
   Widget build(BuildContext context) {
@@ -330,7 +325,6 @@ class ExtensionButtonTiles extends StatelessWidget {
                           button: b,
                           item: data.ctx.item,
                           chapter: data.ctx.chapter,
-                          onRefresh: onRefresh,
                         ),
                       );
                     }
@@ -350,7 +344,6 @@ Future<void> showExtensionItemLongPressMenu(
   required ExtensionStore store,
   required InstalledExtension extension,
   required ExtensionItem item,
-  Future<void> Function()? onRefresh,
 }) async {
   final buttons = await store.buttonsFor(extension, 'item.longPress');
   if (!context.mounted || buttons.isEmpty) return;
@@ -396,7 +389,6 @@ Future<void> showExtensionItemLongPressMenu(
                         extension: extension,
                         button: b,
                         item: item,
-                        onRefresh: onRefresh,
                       ),
                     );
                   }

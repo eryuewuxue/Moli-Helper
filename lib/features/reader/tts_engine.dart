@@ -5,6 +5,7 @@ import 'package:flutter/services.dart';
 
 import '../../core/content_block.dart';
 import '../../data/library_repository.dart';
+import '../extensions/paragraph_comments.dart';
 import 'cover_artwork.dart';
 
 @immutable
@@ -530,7 +531,10 @@ class TtsReadingController extends ChangeNotifier {
           if (!_isCurrent(epoch)) return;
         }
         final text = loaded.blocks
-            .where((block) => block.type != BlockType.divider)
+            .where(
+              (block) =>
+                  block.type != BlockType.divider && !isCommentBoxBlock(block),
+            )
             .map(
               (block) =>
                   block.text.trim().replaceFirst(RegExp(r'\s*💬[\d.]+万?$'), ''),

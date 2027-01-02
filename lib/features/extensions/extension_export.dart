@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
 
+import 'extension_ecosystem.dart';
 import 'extension_models.dart';
 import 'system_proxy.dart';
 
@@ -56,12 +57,13 @@ ExtensionExportPayload buildExtensionExport(
         ext.config.plus ? '茉莉扩展+' : '茉莉扩展',
         ext.config.name,
       ),
-      script: ext.script,
+      script: stripLoginStateFromScript(ext.script),
       count: 1,
     );
   }
   final encoded = [
-    for (final ext in extensions) base64Encode(utf8.encode(ext.script)),
+    for (final ext in extensions)
+      base64Encode(utf8.encode(stripLoginStateFromScript(ext.script))),
   ];
   return ExtensionExportPayload(
     fileName:

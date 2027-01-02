@@ -1895,7 +1895,9 @@ class ReaderStyles {
     final decorations = <TextDecoration>[
       // 段评气泡是原版默认样式（蓝气泡+数量），不带链接下划线。
       if (data.underline ||
-          (isLink && data.linkKind != 'paragraphComment') ||
+          (isLink &&
+              data.linkKind != 'paragraphComment' &&
+              data.linkKind != 'commentBox') ||
           data.underlineArgb != null)
         TextDecoration.underline,
       if (data.strikethrough) TextDecoration.lineThrough,

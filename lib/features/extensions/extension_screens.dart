@@ -32,6 +32,7 @@ import '../../widgets/moli_page_route.dart';
 import '../../widgets/moli_sheet.dart';
 import '../../widgets/moli_snackbar.dart';
 import '../browser/embedded_web_page.dart';
+import '../browser/webview_cookies.dart' show BrowserCookieSink;
 import '../reader/change_source.dart';
 import '../reader/contents_sheet.dart';
 import '../reader/player_settings.dart' show playerSettingsCache;
@@ -39,6 +40,9 @@ import '../reader/comic_reader_screen.dart';
 import 'extension_aggregate.dart';
 import 'extension_buttons.dart';
 import 'extension_cover_image.dart';
+import 'extension_detail_cards.dart';
+import 'extension_ecosystem.dart';
+import 'extension_html_area.dart';
 import 'extension_export.dart';
 import 'extension_login_sheet.dart';
 import 'extension_models.dart';
@@ -139,15 +143,73 @@ Future<List<InstalledExtension>> importSelectedExtensionScripts(
   return [for (final i in selected) byIndex[i]!];
 }
 
-/// 导入确认勾选框（batch228）：单个与合集一致，默认全选，
-/// 取消勾选的不导入；「全选」勾点击变全不选、再点击全选。
-/// 返回勾选下标（原顺序），取消返回 null。
+/// 导入候选与已装扩展的对照结果（batch256）。
+enum ExtensionImportStatus {
+  /// 未装过（或自动生成 id 与已装不同名撞车、导入时会加后缀另装）。
+  newExtension,
+
+  /// 同 id 且脚本逐字相同：无更新，默认不勾选。
+  unchanged,
+
+  /// 同 id 且脚本有任何差异：有更新，默认勾选并显示「更新」。
+  updated,
+
+  /// 同 id 已锁定且脚本不同：覆盖导入会被拦截，默认不勾选。
+  locked,
+}
+
+/// 按 id 对照已装扩展、脚本逐字对比（String 相等，空白差异也算
+/// 更新；不看版本号）。scripts/installed 缺省时全部按新扩展。
+List<ExtensionImportStatus> extensionImportStatuses({
+  required List<ExtensionConfig> configs,
+  List<String>? scripts,
+  List<InstalledExtension>? installed,
+}) {
+  if (scripts == null || installed == null) {
+    return List.filled(configs.length, ExtensionImportStatus.newExtension);
+  }
+  final byId = {for (final e in installed) e.config.id: e};
+  return [
+    for (var i = 0; i < configs.length; i++)
+      () {
+        final old = byId[configs[i].id];
+        if (old == null) return ExtensionImportStatus.newExtension;
+        // 自动生成 id 与已装的另一扩展撞车（同 id 不同名）时导入
+        // 会加后缀另装一个，不是对它的更新（同 importScriptAll）。
+        if (configs[i].idGenerated && old.config.name != configs[i].name) {
+          return ExtensionImportStatus.newExtension;
+        }
+        if (i >= scripts.length || old.script == scripts[i]) {
+          return ExtensionImportStatus.unchanged;
+        }
+        return old.locked
+            ? ExtensionImportStatus.locked
+            : ExtensionImportStatus.updated;
+      }(),
+  ];
+}
+
+/// 导入确认勾选框（batch228）：单个与合集一致；新扩展与有更新
+/// 的默认勾选，同 id 无更新（脚本逐字相同）与已锁定默认不勾选
+/// （batch256），手动仍可改勾；「全选」勾点击变全不选、再点击
+/// 全选。返回勾选下标（原顺序），取消返回 null。
 Future<List<int>?> showExtensionImportSelectDialog(
   BuildContext context, {
   required List<ExtensionConfig> configs,
-  String? fileName,
+  List<String>? scripts,
+  List<InstalledExtension>? installed,
 }) {
-  final selected = {for (var i = 0; i < configs.length; i++) i};
+  final statuses = extensionImportStatuses(
+    configs: configs,
+    scripts: scripts,
+    installed: installed,
+  );
+  final selected = {
+    for (var i = 0; i < configs.length; i++)
+      if (statuses[i] == ExtensionImportStatus.newExtension ||
+          statuses[i] == ExtensionImportStatus.updated)
+        i,
+  };
   final isBundle = configs.length > 1;
   return showMoliDialog<List<int>>(
     context: context,
@@ -205,16 +267,35 @@ Future<List<int>?> showExtensionImportSelectDialog(
                             controlAffinity: ListTileControlAffinity.leading,
                             tileColor: Colors.transparent,
                             selectedTileColor: Colors.transparent,
-                            title: Text(
-                              '${configs[i].icon ?? '🧩'} ${configs[i].name}',
-                            ),
-                            subtitle: Text(
-                              '${configs[i].plus ? '扩展+' : '扩展'}'
-                              ' · 类型：${_extensionTypeLabel(configs[i].type)}'
-                              '${configs[i].sources.length > 1 ? '（${configs[i].sources.length} 个子源）' : ''}'
-                              ' · 版本 ${configs[i].versionDisplay}'
-                              '${configs[i].author != null && configs[i].author!.isNotEmpty ? '\n作者：${configs[i].author}' : ''}'
-                              '${!isBundle && configs[i].note != null && configs[i].note!.trim().isNotEmpty ? '\n${configs[i].note!.trim()}' : ''}',
+                            title: Row(
+                              children: [
+                                Expanded(
+                                  child: Text(
+                                    '${configs[i].icon ?? '🧩'} ${configs[i].name}',
+                                  ),
+                                ),
+                                if (statuses[i] !=
+                                    ExtensionImportStatus.newExtension)
+                                  Text(
+                                    switch (statuses[i]) {
+                                      ExtensionImportStatus.updated => '更新',
+                                      ExtensionImportStatus.unchanged => '无更新',
+                                      ExtensionImportStatus.locked => '已锁定',
+                                      ExtensionImportStatus.newExtension => '',
+                                    },
+                                    style: TextStyle(
+                                      fontSize: 13,
+                                      fontWeight: FontWeight.w700,
+                                      color:
+                                          statuses[i] ==
+                                              ExtensionImportStatus.updated
+                                          ? Theme.of(ctx).colorScheme.primary
+                                          : Theme.of(ctx)
+                                                .colorScheme
+                                                .onSurfaceVariant,
+                                    ),
+                                  ),
+                              ],
                             ),
                             value: selected.contains(i),
                             onChanged: (v) => setState(() {
@@ -229,9 +310,6 @@ Future<List<int>?> showExtensionImportSelectDialog(
                     ),
                   ),
                 ),
-                if (fileName != null) Text('文件：$fileName'),
-                const SizedBox(height: 12),
-                const Text('扩展会在茉莉内运行 JS 并可联网获取内容。只导入你信任来源的扩展。'),
               ],
             ),
           ),
@@ -258,7 +336,8 @@ Future<List<int>?> showExtensionImportSelectDialog(
 }
 
 /// 第三方打开 .js/.mjs/.javascript 的导入确认：先沙盒校验 config（导入阶段
-/// 禁网络），单个与合集都出勾选框（默认全选），用户确认才安装勾选的；
+/// 禁网络），单个与合集都出勾选框（同 id 无更新默认不勾、有更新勾选
+/// 并标「更新」），用户确认才安装勾选的；
 /// 取消或校验失败都不导入。合集文件（batch227）先拆开逐个校验，
 /// 此前整包当单个扩展校验必然缺顶层 var config。
 /// 返回 true 表示已导入。
@@ -278,10 +357,13 @@ Future<bool> showIncomingExtensionConfirm(
     return false;
   }
   if (!context.mounted) return false;
+  final installed = await store.list();
+  if (!context.mounted) return false;
   final selected = await showExtensionImportSelectDialog(
     context,
     configs: decoded.configs,
-    fileName: fileName,
+    scripts: decoded.scripts,
+    installed: installed,
   );
   if (selected == null || selected.isEmpty || !context.mounted) return false;
   try {
@@ -536,6 +618,7 @@ class _ExtensionDiscoverPageState extends State<ExtensionDiscoverPage> {
                   ? null
                   : '${payload['cookies']}',
             ),
+            cookieSink: payload['__cookieSink'] as BrowserCookieSink?,
           );
           if (!opened) {
             throw ExtensionException('网址无效：${payload['url'] ?? ''}');
@@ -1392,6 +1475,11 @@ class _ExtensionPlusPageState extends State<ExtensionPlusPage> {
   /// 整页重出时旧图直接命中，不重取不重编码），总量封顶
   /// 约 24MB 字符，超限淘汰最旧。
   final _pendingImgBytes = <String, Uint8List>{};
+
+  /// 动态图片已上报集合（batch253）：{data} 后网页渲染/
+  /// JS 新建 img 经 MutationObserver 上报，同一 src 只取
+  /// 一次（失败不反复重试刷请求）。
+  final _dynamicImgSeen = <String>{};
   final _pendingCachedImgs = <String, String>{};
   Timer? _imgFlushTimer;
   final _imgDataUriCache = <String, String>{};
@@ -1473,6 +1561,21 @@ class _ExtensionPlusPageState extends State<ExtensionPlusPage> {
     final urls = <String>{
       for (final m in srcPattern.allMatches(html)) m.group(1)!,
     }.take(60).toList();
+    await _fetchPlusImages(urls, gen);
+  }
+
+  /// 动态图片（batch253）：网页 JS 自己渲染/新建的 img
+  /// 不在返回 html 里，观察上报后走同一取图+解密+换 src。
+  void _onDynamicImages(List<String> urls) {
+    final fresh = [
+      for (final url in urls)
+        if (_dynamicImgSeen.add(url)) url,
+    ].take(60).toList();
+    if (fresh.isEmpty) return;
+    unawaited(_fetchPlusImages(fresh, _loadGen));
+  }
+
+  Future<void> _fetchPlusImages(List<String> urls, int gen) async {
     if (urls.isEmpty) return;
     // 缓存命中（自动加载重出/回页）直接攒批换图，不重取。
     for (final url in urls) {
@@ -1559,6 +1662,13 @@ class _ExtensionPlusPageState extends State<ExtensionPlusPage> {
         await openExtensionUrl(
           context,
           ExtensionOpenUrlRequest(url: '${map['openUrl']}'),
+          baseUrl: extensionBaseUrlOf(widget.extension.config),
+          cookieProvider: (uri) => widget.store
+              .runtimeFor(widget.extension)
+              .cookieHeaderForUrl(uri.toString()),
+          cookieSink: widget.store
+              .runtimeFor(widget.extension)
+              .syncBrowserCookies,
         );
       }
       if (map['item'] is Map) {
@@ -1594,6 +1704,13 @@ class _ExtensionPlusPageState extends State<ExtensionPlusPage> {
   ) async {
     // 宝藏查询/加入/移除（batch232）：不走局部片段、不
     // 过期在途筛选/搜索，结果回网页同步按钮状态。
+    // batch253：持久存储与动态图解析不走 getPlusPage。
+    final bridgeAction = '${request['action']}';
+    if (bridgeAction.startsWith('storage.') ||
+        bridgeAction == 'resolveImage' ||
+        bridgeAction == 'resolveImages') {
+      return _storageImageBridge(bridgeAction, request);
+    }
     final shelf = plusShelfBridgeRequest(
       request,
       detailItem: widget.detailItem,
@@ -1677,6 +1794,63 @@ class _ExtensionPlusPageState extends State<ExtensionPlusPage> {
       if (action == 'next' && seq == _partialSeq) {
         _partialNextBusy = false;
       }
+    }
+  }
+
+  /// 网页桥存储/图片解析（batch253）：storage 与扩展 JS
+  /// moli.storage 同一份 ext_storage；resolveImage(s) 取图
+  /// +config.imageDecrypt 解密回 data URI，网页自己渲染
+  /// 的动态图也能解析。
+  Future<Map<String, dynamic>> _storageImageBridge(
+    String action,
+    Map<String, dynamic> request,
+  ) async {
+    try {
+      final runtime = widget.store.runtimeFor(widget.extension);
+      switch (action) {
+        case 'storage.get':
+          return {
+            'ok': true,
+            'value': await runtime.storageGet('${request['key'] ?? ''}'),
+          };
+        case 'storage.set':
+          await runtime.storageSet('${request['key'] ?? ''}', request['value']);
+          return {'ok': true};
+        case 'storage.remove':
+          await runtime.storageRemove('${request['key'] ?? ''}');
+          return {'ok': true};
+        case 'resolveImage' || 'resolveImages':
+          final urls = action == 'resolveImage'
+              ? ['${request['url'] ?? ''}']
+              : [for (final e in (request['urls'] as List? ?? const [])) '$e'];
+          final images = <String, String>{};
+          await Future.wait([
+            for (final url in urls.take(60))
+              () async {
+                try {
+                  final bytes = await ExtensionCoverImage.load(
+                    url,
+                    decrypt: widget.extension.config.imageDecrypt,
+                  ).timeout(const Duration(seconds: 8));
+                  final shrunk = await shrinkPlusPageImageBytes(bytes);
+                  if (shrunk != null) {
+                    images[url] = extensionImageDataUri(shrunk);
+                  }
+                } catch (_) {}
+              }(),
+          ]);
+          if (action == 'resolveImage') {
+            final url = urls.first;
+            return images.containsKey(url)
+                ? {'ok': true, 'url': url, 'dataUri': images[url]}
+                : {'ok': false, 'error': '图片解析失败：$url'};
+          }
+          return {'ok': true, 'images': images};
+        default:
+          return {'ok': false, 'error': '未知桥接动作：$action'};
+      }
+    } catch (e) {
+      return {'ok': false, 'error': '$e'};
     }
   }
 
@@ -1814,6 +1988,18 @@ class _ExtensionPlusPageState extends State<ExtensionPlusPage> {
     }
   }
 
+  /// 宝藏变化推送（batch253）：MoliBridge.on('shelfChange')
+  /// 与 CustomEvent 同收，网页同步按钮不用轮询 query。
+  void _dispatchShelfChange(bool onShelf, String itemId) {
+    unawaited(
+      _plusWebKey.currentState?.dispatchBridgeEvent('shelfChange', {
+            'onShelf': onShelf,
+            'itemId': itemId,
+          }) ??
+          Future.value(),
+    );
+  }
+
   Future<Map<String, dynamic>> _addToShelfResult(ExtensionItem item) async {
     try {
       final ext = widget.extension;
@@ -1829,6 +2015,7 @@ class _ExtensionPlusPageState extends State<ExtensionPlusPage> {
       }
       final chapters = await widget.store.getChapters(ext, item);
       await widget.store.addToShelf(ext, item, chapters);
+      _dispatchShelfChange(true, item.id);
       if (mounted) {
         await context.read<LibraryController>().reload();
         if (mounted) showMoliSnackBar(context, '已加入宝藏');
@@ -1867,6 +2054,7 @@ class _ExtensionPlusPageState extends State<ExtensionPlusPage> {
         };
       }
       await widget.store.removeFromShelf(ext.config.id, itemId);
+      _dispatchShelfChange(false, itemId);
       if (mounted) {
         await context.read<LibraryController>().reload();
         if (mounted) showMoliSnackBar(context, '已移除宝藏');
@@ -2095,6 +2283,10 @@ class _ExtensionPlusPageState extends State<ExtensionPlusPage> {
                         html: html,
                         onBridge: _onBridge,
                         onPlusBridgeRequest: _onPlusBridgeRequest,
+                        onConsole: (level, message) => widget.store
+                            .runtimeFor(widget.extension)
+                            .addWebLog(level, message),
+                        onDynamicImages: _onDynamicImages,
                         imageSrcReplacements: _imgReplacements,
                         spinnerOffsetY: -contentTop / 2,
                       ),
@@ -3245,18 +3437,52 @@ class _ExtensionManagePageState extends State<ExtensionManagePage> {
     var latest = 0;
     var noUrl = 0;
     String? firstError;
+    // 先预览后应用（batch255）：全部拉取核对，确认后才覆盖。
+    final previews = <ExtensionUpdatePreview>[];
     for (final ext in targets) {
       try {
-        final r = await widget.store.updateExtension(ext);
-        if (r.updated) {
-          updated++;
-        } else if (ext.config.updateUrl == null) {
+        final preview = await widget.store.previewUpdate(ext);
+        if (preview == null) {
           noUrl++;
-        } else {
+        } else if (!preview.hasChange) {
           latest++;
+        } else {
+          previews.add(preview);
         }
       } catch (e) {
         firstError ??= '「${ext.config.name}」更新失败：$e';
+      }
+    }
+    if (previews.isNotEmpty && mounted) {
+      final confirmed = await showMoliDialog<bool>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          title: const Text('更新预览'),
+          content: SingleChildScrollView(
+            child: Text(previews.map((e) => e.summary).join('\n\n')),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx, false),
+              child: const Text('取消'),
+            ),
+            FilledButton(
+              key: const ValueKey('extension-update-preview-confirm'),
+              onPressed: () => Navigator.pop(ctx, true),
+              child: const Text('确认更新'),
+            ),
+          ],
+        ),
+      );
+      if (confirmed == true) {
+        for (final preview in previews) {
+          try {
+            await widget.store.applyUpdatePreview(preview);
+            updated++;
+          } catch (e) {
+            firstError ??= '「${preview.installed.config.name}」更新失败（已回滚）：$e';
+          }
+        }
       }
     }
     if (!mounted) return;
@@ -3459,6 +3685,30 @@ class _ExtensionManagePageState extends State<ExtensionManagePage> {
             onTap: () => Navigator.pop(sheetContext, 'link'),
           ),
           MoliMenuItem(
+            key: const ValueKey('extension-repository'),
+            icon: Icons.storefront_outlined,
+            label: '仓库订阅',
+            onTap: () => Navigator.pop(sheetContext, 'repository'),
+          ),
+          MoliMenuItem(
+            key: const ValueKey('extension-self-check'),
+            icon: Icons.fact_check_outlined,
+            label: '发布自检',
+            onTap: () => Navigator.pop(sheetContext, 'selfCheck'),
+          ),
+          MoliMenuItem(
+            key: const ValueKey('extension-lock-toggle'),
+            icon: Icons.lock_outline_rounded,
+            label: '锁定/解锁所选',
+            onTap: () => Navigator.pop(sheetContext, 'lock'),
+          ),
+          MoliMenuItem(
+            key: const ValueKey('extension-rollback'),
+            icon: Icons.history_rounded,
+            label: '回滚所选到更新前',
+            onTap: () => Navigator.pop(sheetContext, 'rollback'),
+          ),
+          MoliMenuItem(
             key: const ValueKey('extension-export-js'),
             icon: Icons.javascript_rounded,
             label: '导出为 JS 文件',
@@ -3470,8 +3720,169 @@ class _ExtensionManagePageState extends State<ExtensionManagePage> {
     if (!mounted || action == null) return;
     if (action == 'link') {
       await _exportAsLink();
+    } else if (action == 'repository') {
+      await _showRepository();
+    } else if (action == 'selfCheck') {
+      await _showSelfCheck();
+    } else if (action == 'lock') {
+      await _toggleLockSelected();
+    } else if (action == 'rollback') {
+      await _rollbackSelected();
     } else {
       await _exportAsJsFile();
+    }
+  }
+
+  Future<void> _toggleLockSelected() async {
+    if (_selected.isEmpty) {
+      showMoliSnackBar(context, '先勾选要锁定/解锁的扩展');
+      return;
+    }
+    final selected = [
+      for (final e in _extensions)
+        if (_selected.contains(e.config.id)) e,
+    ];
+    final lock = selected.any((e) => !e.locked);
+    await widget.store.setLockedMany(Set.of(_selected), lock);
+    await _reload();
+    if (mounted) {
+      showMoliSnackBar(context, lock ? '已锁定所选扩展' : '已解锁所选扩展');
+    }
+  }
+
+  Future<void> _rollbackSelected() async {
+    if (_selected.isEmpty) {
+      showMoliSnackBar(context, '先勾选要回滚的扩展');
+      return;
+    }
+    var done = 0;
+    for (final id in _selected) {
+      if (await widget.store.rollbackExtension(id)) done++;
+    }
+    await _reload();
+    if (mounted) showMoliSnackBar(context, '已回滚 $done 个扩展');
+  }
+
+  Future<void> _showSelfCheck() async {
+    final targets = _exportTargets;
+    final lines = <String>[];
+    final seen = <String>{};
+    for (final ext in targets) {
+      final check = selfCheckExtensionScript(ext.script, config: ext.config);
+      final dup = seen.add(ext.config.id) ? '' : '；id 与其它扩展重复';
+      lines.add('「${ext.config.name}」${check.summary}$dup');
+    }
+    await showMoliDialog<void>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('发布自检'),
+        content: SingleChildScrollView(child: Text(lines.join('\n\n'))),
+        actions: [
+          FilledButton(
+            onPressed: () => Navigator.pop(ctx),
+            child: const Text('知道了'),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Future<void> _showRepository() async {
+    final controller = TextEditingController();
+    final urls = await widget.store.repositoryUrls();
+    if (!mounted) return;
+    final action = await showMoliDialog<String>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('仓库订阅'),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            const Text('填 repository.json 链接，检查可安装/可更新扩展。'),
+            const SizedBox(height: 12),
+            TextField(
+              key: const ValueKey('extension-repository-url'),
+              controller: controller,
+              decoration: const InputDecoration(
+                labelText: '仓库链接',
+                hintText: 'https://.../repository.json',
+              ),
+            ),
+            if (urls.isNotEmpty) ...[
+              const SizedBox(height: 12),
+              Text('已订阅：\n${urls.join('\n')}'),
+            ],
+          ],
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            key: const ValueKey('extension-repository-check'),
+            onPressed: () => Navigator.pop(ctx, controller.text.trim()),
+            child: const Text('检查更新'),
+          ),
+        ],
+      ),
+    );
+    final url = (action == null || action.isEmpty)
+        ? (urls.isEmpty ? null : urls.first)
+        : action;
+    if (url == null || !mounted) return;
+    try {
+      await widget.store.addRepositoryUrl(url);
+      final results = await widget.store.checkRepository(url);
+      if (!mounted) return;
+      final updatable = results.where((r) => r.hasUpdate).toList();
+      final chosen = await showMoliDialog<int>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          title: Text('仓库 ${results.length} 个扩展'),
+          content: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                for (var i = 0; i < results.length; i++)
+                  ListTile(
+                    dense: true,
+                    title: Text(
+                      '${results[i].entry.name} ${results[i].entry.version}'
+                      '${results[i].entry.status == null ? '' : ' · ${results[i].entry.status}'}',
+                    ),
+                    subtitle: Text(
+                      results[i].installed == null
+                          ? '未安装，点按安装'
+                          : results[i].hasUpdate
+                          ? '可更新，点按更新'
+                          : '已是最新',
+                    ),
+                    onTap: results[i].hasUpdate
+                        ? () => Navigator.pop(ctx, i)
+                        : null,
+                  ),
+                if (updatable.isEmpty) const Text('没有可安装或可更新的扩展'),
+              ],
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx),
+              child: const Text('关闭'),
+            ),
+          ],
+        ),
+      );
+      if (chosen == null || !mounted) return;
+      final entry = results[chosen].entry;
+      await widget.store.importFromUrl(entry.downloadUrl);
+      await _reload();
+      if (mounted) showMoliSnackBar(context, '已安装「${entry.name}」');
+    } catch (e) {
+      if (mounted) showMoliSnackBar(context, '仓库检查失败：$e');
     }
   }
 
@@ -3936,6 +4347,7 @@ class _ExtensionManagePageState extends State<ExtensionManagePage> {
                                           text:
                                               '${_extensionTypeLabel(config.type)} · '
                                               '${ext.enabled ? '已启用' : '已停用'}'
+                                              '${ext.locked ? ' · 已锁定' : ''}'
                                               '${groupName == null ? '' : ' · $groupName'}',
                                         ),
                                         if (_validatingIds.contains(config.id))
@@ -3943,7 +4355,8 @@ class _ExtensionManagePageState extends State<ExtensionManagePage> {
                                         else if (_validation[config.id]
                                             case final result?)
                                           TextSpan(
-                                            text: ' ${result.message}',
+                                            text:
+                                                ' ${result.failureLabel == null ? '' : '[${result.failureLabel}] '}${result.message}',
                                             style: TextStyle(
                                               color: result.ok
                                                   ? const Color(0xFF1E9E50)
@@ -4247,8 +4660,8 @@ class _ExtensionImportPageState extends State<ExtensionImportPage> {
   }
 
   /// 应用内导入（文件/粘贴代码）与第三方打开一致（batch228）：
-  /// 单个与合集都先出勾选框（默认全选、全选勾可全不选），
-  /// 只导入勾选的，结果计数按所选个数。
+  /// 单个与合集都先出勾选框（同 id 无更新默认不勾、有更新勾选
+  /// 并标「更新」，batch256），只导入勾选的，结果计数按所选个数。
   Future<void> _confirmAndImportScript(
     String source,
     String label,
@@ -4266,10 +4679,13 @@ class _ExtensionImportPageState extends State<ExtensionImportPage> {
       return;
     }
     if (!mounted) return;
+    final installed = await _store.list();
+    if (!mounted) return;
     final selected = await showExtensionImportSelectDialog(
       context,
       configs: decoded.configs,
-      fileName: label,
+      scripts: decoded.scripts,
+      installed: installed,
     );
     if (selected == null || selected.isEmpty || !mounted) return;
     await _doImport(
@@ -4280,7 +4696,8 @@ class _ExtensionImportPageState extends State<ExtensionImportPage> {
   }
 
   /// 链接依次导入：逐条拉取后出勾选框（单个/合集一致，
-  /// 默认全选），只导入勾选的；取消勾选框撤掉该条。
+  /// 同 id 无更新默认不勾、有更新勾选并标「更新」），
+  /// 只导入勾选的；取消勾选框撤掉该条。
   /// 逐条原位进度与成功/失败，用户自己返回。
   Future<void> _doImportLinks(String source, List<String> urls) async {
     if (_busy || urls.isEmpty) return;
@@ -4295,10 +4712,14 @@ class _ExtensionImportPageState extends State<ExtensionImportPage> {
           final script = await _store.fetchExtensionScript(urls[i]);
           final decoded = await decodeAndExtractExtensions(script);
           if (!mounted) return;
+          // 逐条现取已装列表：前一条刚导入的同 id 也参与对照。
+          final installedBefore = await _store.list();
+          if (!mounted) return;
           final selected = await showExtensionImportSelectDialog(
             context,
             configs: decoded.configs,
-            fileName: urls[i],
+            scripts: decoded.scripts,
+            installed: installedBefore,
           );
           if (!mounted) return;
           if (selected == null || selected.isEmpty) {
@@ -5032,7 +5453,7 @@ class _ExtensionHomePageState extends State<ExtensionHomePage> {
         )) {
       return;
     }
-    _selected = visible.firstOrNull;
+    _selected = pickDefaultCategoryLeaf(visible, ext.config.defaultCategory);
     _filtersForCategory = null;
     _filterFields = const [];
     _filterValues = const {};
@@ -5041,8 +5462,7 @@ class _ExtensionHomePageState extends State<ExtensionHomePage> {
   @override
   void initState() {
     super.initState();
-    final leaves = _leaves;
-    if (leaves.isNotEmpty) _selected = leaves.first;
+    _selected = pickDefaultCategoryLeaf(_leaves, ext.config.defaultCategory);
     _scrollController.addListener(_onScroll);
     // 重活等入场转场播完：红果等大扩展 explore/search 会
     // ensureLoaded 同步解析上百 KB JS，压在 250ms 转场期
@@ -5938,7 +6358,6 @@ class _ExtensionHomePageState extends State<ExtensionHomePage> {
                 store: _store,
                 extension: ext,
                 place: 'home.toolbar',
-                onRefresh: () => _load(reset: true),
               ),
             ],
           ),
@@ -5985,7 +6404,15 @@ class _ExtensionHomePageState extends State<ExtensionHomePage> {
                   store: _store,
                   extension: ext,
                   place: 'home.toolbar',
-                  onRefresh: () => _load(reset: true),
+                ),
+                ExtensionHtmlAreas(
+                  blocks: ExtensionStore.htmlBlocksFor(
+                    ext.config.id,
+                    'discover',
+                  ),
+                  store: _store,
+                  extension: ext,
+                  place: 'discover',
                 ),
               ],
             );
@@ -6011,7 +6438,6 @@ class _ExtensionHomePageState extends State<ExtensionHomePage> {
               store: _store,
               extension: ext,
               item: item,
-              onRefresh: () => _load(reset: true),
             ),
           );
         },
@@ -6425,11 +6851,21 @@ class _ExtensionSearchPageState extends State<ExtensionSearchPage> {
       itemCount: _items.length + 2,
       itemBuilder: (context, i) {
         if (i == 0) {
-          return ExtensionButtonChips(
-            store: _storeOf(context),
-            extension: ext,
-            place: 'search.toolbar',
-            onRefresh: () => _search(reset: true),
+          return Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              ExtensionButtonChips(
+                store: _storeOf(context),
+                extension: ext,
+                place: 'search.toolbar',
+              ),
+              ExtensionHtmlAreas(
+                blocks: ExtensionStore.htmlBlocksFor(ext.config.id, 'search'),
+                store: _storeOf(context),
+                extension: ext,
+                place: 'search',
+              ),
+            ],
           );
         }
         if (i == _items.length + 1) {
@@ -6451,7 +6887,6 @@ class _ExtensionSearchPageState extends State<ExtensionSearchPage> {
             store: _storeOf(context),
             extension: ext,
             item: item,
-            onRefresh: () => _search(reset: true),
           ),
         );
       },
@@ -6998,7 +7433,6 @@ class _ExtensionDetailPageState extends State<ExtensionDetailPage> {
               extension: ext,
               button: b,
               item: _item,
-              onRefresh: _load,
             );
           }
         }
@@ -7107,6 +7541,7 @@ class _ExtensionDetailPageState extends State<ExtensionDetailPage> {
           baseUrl: extensionBaseUrlOf(ext.config),
           cookieProvider: (uri) =>
               _store.runtimeFor(ext).cookieHeaderForUrl(uri.toString()),
+          cookieSink: _store.runtimeFor(ext).syncBrowserCookies,
         );
         if (!mounted) return;
       } else if (result['toast'] != null) {
@@ -7114,7 +7549,6 @@ class _ExtensionDetailPageState extends State<ExtensionDetailPage> {
       } else if (copied != null) {
         showMoliSnackBar(context, '已复制');
       }
-      if (result['refresh'] == true) await _loadChapters();
     }
   }
 
@@ -7217,6 +7651,29 @@ class _ExtensionDetailPageState extends State<ExtensionDetailPage> {
             ],
           ),
         ],
+        // 自定义卡片（batch249）：与宝藏详情同渲染同动作
+        // （button.tap / openUrl），排在按钮之后、sections 之前。
+        if (_item.cards.isNotEmpty)
+          ExtensionDetailCards(
+            cards: _item.cards,
+            imageDecrypt:
+                _item.coverDecrypt ?? widget.extension.config.imageDecrypt,
+            onAction: (action) => handleExtensionDetailCardAction(
+              context,
+              store: _store,
+              extension: ext,
+              item: _item,
+              action: action,
+            ),
+          ),
+        if (_item.htmlBlocks.isNotEmpty)
+          ExtensionHtmlAreas(
+            blocks: _item.htmlBlocks,
+            store: _store,
+            extension: ext,
+            place: 'detail',
+            item: _item,
+          ),
         for (final section in _item.sections)
           MoliBookDetailSection(
             title: section.title,

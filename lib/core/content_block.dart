@@ -2346,6 +2346,8 @@ int countReadableCharacters(Iterable<ContentBlock> blocks) {
   var count = 0;
   for (final block in blocks) {
     if (!block.isText) continue;
+    // 评论框（batch248）是入口不是正文，不计字数。
+    if (block.spans.any((s) => s.style.linkKind == 'commentBox')) continue;
     count += block.text.replaceAll(whitespace, '').length;
   }
   return count;

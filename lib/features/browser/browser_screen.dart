@@ -11,6 +11,7 @@ import '../../widgets/moli_page_route.dart';
 import '../../widgets/moli_snackbar.dart';
 import '../../widgets/moli_spinner.dart';
 import 'browser_url.dart';
+import 'webview_cookies.dart';
 
 /// 内置浏览器：微软 Edge 形态——必应搜索首页落地，地址栏输入网址
 /// 直达、输入词走必应搜索；加载进度是顶部块底边的一条细线。
@@ -22,7 +23,12 @@ import 'browser_url.dart';
 /// 屏幕底边（无底部留白与底模糊带，末行内容不被遮）。系统返回先退网页历史，
 /// 退无可退才离开本页；块内左上返回键始终直接离开本页。
 class BrowserScreen extends StatefulWidget {
-  const BrowserScreen({super.key, this.initialUrl, this.initialCookies});
+  const BrowserScreen({
+    super.key,
+    this.initialUrl,
+    this.initialCookies,
+    this.onCookiesChanged,
+  });
 
   /// 初始地址；为空时打开必应首页。经 [MoliBrowserUrl.resolveInput]
   /// 归一化，与地址栏输入同一判据。
@@ -32,6 +38,12 @@ class BrowserScreen extends StatefulWidget {
   /// 扩展 openUrl 打开用户后台等网页时带上扩展登录态，
   /// 页面打开即已登录，不必在网页里再登一次。
   final String? initialCookies;
+
+  /// Cookie 回读同步（batch247）：扩展 openUrl 打开官网登录
+  /// 页时传入。页面完成/地址变化/停留期间/退出时回读
+  /// WebView Cookie 交回调落进该扩展 jar；普通浏览不传、
+  /// 不同步。回调收到访问过的每个站点地址与原始头串。
+  final BrowserCookieSink? onCookiesChanged;
 
   @override
   State<BrowserScreen> createState() => _BrowserScreenState();
@@ -65,6 +77,17 @@ class _BrowserScreenState extends State<BrowserScreen> {
   /// 只提示一次，避免 snackbar 排队刷屏。
   DateTime? _lastBlockedAt;
 
+  /// Cookie 回读（batch247）：记录本会话访问过的站点地址
+  /// （含登录跳转的中间域），去重后逐个回读同步；同址
+  /// 头串未变不重复回调。停留期间定时回读，覆盖 SPA
+  /// 登录不跳页只 Set-Cookie 的情况。
+  final _cookieSyncUrls = <String>{};
+  final _lastSyncedCookies = <String, String>{};
+  Timer? _cookieSyncTimer;
+  Timer? _cookiePollTimer;
+  bool _cookieSyncing = false;
+  bool _cookieSyncPending = false;
+
   @override
   void initState() {
     super.initState();
@@ -72,6 +95,13 @@ class _BrowserScreenState extends State<BrowserScreen> {
         ? MoliBrowserUrl.homeUri
         : MoliBrowserUrl.resolveInput(widget.initialUrl!);
     _currentUrl = initial.toString();
+    _trackCookieUrl(_currentUrl);
+    if (widget.onCookiesChanged != null) {
+      _cookiePollTimer = Timer.periodic(
+        const Duration(seconds: 2),
+        (_) => _scheduleCookieSync(),
+      );
+    }
     _addressController.text = _currentUrl;
     _addressFocus.addListener(_onAddressFocusChanged);
     _controller = WebViewController()
@@ -85,6 +115,7 @@ class _BrowserScreenState extends State<BrowserScreen> {
             if (_progress.value != stepped) _progress.value = stepped;
           },
           onPageStarted: (url) {
+            _trackCookieUrl(url);
             if (!mounted) return;
             if (_loadError != null || _currentUrl != url) {
               setState(() {
@@ -95,6 +126,8 @@ class _BrowserScreenState extends State<BrowserScreen> {
             _syncAddress(url);
           },
           onPageFinished: (url) {
+            _trackCookieUrl(url);
+            _scheduleCookieSync();
             if (!mounted) return;
             _progress.value = 100;
             if (_currentUrl != url) setState(() => _currentUrl = url);
@@ -103,7 +136,10 @@ class _BrowserScreenState extends State<BrowserScreen> {
           },
           onUrlChange: (change) {
             final url = change.url;
-            if (url == null || !mounted) return;
+            if (url == null) return;
+            _trackCookieUrl(url);
+            _scheduleCookieSync();
+            if (!mounted) return;
             // SPA 高频 urlChange：同址不重建整页。
             if (_currentUrl != url) setState(() => _currentUrl = url);
             _syncAddress(url);
@@ -188,8 +224,77 @@ class _BrowserScreenState extends State<BrowserScreen> {
     });
   }
 
+  void _trackCookieUrl(String url) {
+    if (widget.onCookiesChanged == null) return;
+    final uri = Uri.tryParse(url);
+    if (uri == null ||
+        (uri.scheme != 'http' && uri.scheme != 'https') ||
+        uri.host.isEmpty) {
+      return;
+    }
+    // 去 fragment 归一；上限防长会话无限攒地址。
+    final key = uri.replace(fragment: '').toString();
+    if (_cookieSyncUrls.add(key) && _cookieSyncUrls.length > 32) {
+      _cookieSyncUrls.remove(_cookieSyncUrls.first);
+    }
+  }
+
+  void _scheduleCookieSync() {
+    if (widget.onCookiesChanged == null) return;
+    _cookieSyncTimer?.cancel();
+    _cookieSyncTimer = Timer(
+      const Duration(milliseconds: 300),
+      () => unawaited(_syncCookies()),
+    );
+  }
+
+  /// 回读全部访问站点的 Cookie 交回调同步（batch247）。
+  /// 并发合并：进行中只记 pending，完成后补跑一轮，
+  /// 保证退出前最后一轮读到最新登录态。
+  Future<void> _syncCookies() async {
+    final sink = widget.onCookiesChanged;
+    if (sink == null) return;
+    if (_cookieSyncing) {
+      _cookieSyncPending = true;
+      return;
+    }
+    _cookieSyncing = true;
+    try {
+      do {
+        _cookieSyncPending = false;
+        for (final key in List.of(_cookieSyncUrls)) {
+          final uri = Uri.parse(key);
+          final header = await readWebViewCookieHeader(uri);
+          if (header == null || header.isEmpty) continue;
+          if (_lastSyncedCookies[key] == header) continue;
+          _lastSyncedCookies[key] = header;
+          try {
+            await sink(uri, header);
+          } catch (e) {
+            // 同步失败不挡浏览；清标记让下一轮重试。
+            _lastSyncedCookies.remove(key);
+            debugPrint('官网登录 Cookie 同步失败：$e');
+          }
+        }
+      } while (_cookieSyncPending);
+    } finally {
+      _cookieSyncing = false;
+    }
+  }
+
+  /// 退出前先回读同步再离开，登录完立刻返回也不丢。
+  Future<void> _exit() async {
+    await _syncCookies();
+    if (mounted) Navigator.of(context).pop();
+  }
+
   @override
   void dispose() {
+    _cookieSyncTimer?.cancel();
+    _cookiePollTimer?.cancel();
+    // 系统返回/手势退出不走 _exit：dispose 补最后一轮
+    // 回读（回调与通道不依赖本页存活）。
+    unawaited(_syncCookies());
     _navRefreshTimer?.cancel();
     _progress.dispose();
     _addressFocus.removeListener(_onAddressFocusChanged);
@@ -420,7 +525,7 @@ class _BrowserScreenState extends State<BrowserScreen> {
                     title: _pageTitle,
                     // 左上返回键始终离开本页（网页后退在块内第二行），
                     // 故绕开 PopScope 的历史拦截直接 pop。
-                    onExit: () => Navigator.of(context).pop(),
+                    onExit: () => unawaited(_exit()),
                     onRefresh: () => unawaited(_controller.reload()),
                     onWebBack: () => unawaited(_controller.goBack()),
                     onWebForward: () => unawaited(_controller.goForward()),
